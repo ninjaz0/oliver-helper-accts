@@ -26,6 +26,9 @@ type TopupPurchase struct {
 	Status    string `json:"status"`
 	OrderID   string `json:"orderId,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+	Effect    string `json:"effect,omitempty"`
+	Plan      string `json:"plan,omitempty"`
+	Days      int64  `json:"days,omitempty"`
 
 	terms purchaseTerms // only set to create a payment
 }
@@ -48,38 +51,10 @@ func (p *TopupPurchase) same(q *TopupPurchase) bool {
 	return p.ProductID == q.ProductID && p.ParentID == q.ParentID && p.Price == q.Price
 }
 
-// CreatePurchase starts a payment for the part of a price the wallet does not
-// cover. The order follows by itself once the money has arrived. amount is
-// what the user agreed to pay and must still be right.
-func (s *Store) CreatePurchase(tenant, provider string, amount int64, in OrderRequest) (Topup, error) {
-	if err := in.check(); err != nil {
-		return Topup{}, err
-	}
-	buy := &TopupPurchase{ProductID: in.ProductID, ParentID: in.ParentID, Price: in.Price}
-	var known bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM topups WHERE tenant_id=? AND idem=?)`, tenant, in.Idem).Scan(&known); err != nil {
-		return Topup{}, err
-	}
-	if !known {
-		var err error
-		if buy.terms, err = s.tryPurchase(tenant, amount, in); err != nil {
-			return Topup{}, err
-		}
-		buy.Name = buy.terms.name
-	}
-	return s.createTopup(tenant, provider, amount, in.Idem, buy)
-}
-
-// tryPurchase places the order as if the money were there and undoes it, so
-// nobody pays for something that would be refused afterwards.
-func (s *Store) tryPurchase(tenant string, amount int64, in OrderRequest) (v purchaseTerms, err error) {
-	s.exclusiveMu.Lock()
-	defer s.exclusiveMu.Unlock()
-	tx, err := s.db.Begin()
-	if err != nil {
-		return v, err
-	}
-	defer s.rollbackTx(tx)
+// tryPurchaseTx places the order as if the money were there and undoes it, so
+// nobody pays for something that would be refused afterwards. amount is what the
+// user agreed to pay, the part of the price that the wallet does not cover.
+func (s *Store) tryPurchaseTx(tx *sql.Tx, tenant string, amount int64, in OrderRequest) (v purchaseTerms, err error) {
 	set, err := shopSettings(tx)
 	if err != nil {
 		return v, err
@@ -95,16 +70,25 @@ func (s *Store) tryPurchase(tenant string, amount int64, in OrderRequest) (v pur
 	if amount != max(short, set.TopupMin) {
 		return v, conflict("amount_changed", "余额已变化，请重新确认付款金额")
 	}
-	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "topup", ref: "try", actor: "system", cash: amount}, s.Now().Unix()); err != nil {
+	if _, err = tx.Exec(`SAVEPOINT trial`); err != nil {
 		return v, err
 	}
-	in.Idem = "topup:try"
+	// A number that no other order has, or an earlier one would pass for this.
+	in.Idem = "try:" + NewSecret()
+	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "topup", ref: in.Idem, actor: "system", cash: amount}, s.Now().Unix()); err != nil {
+		return v, err
+	}
 	o, _, err := s.placeOrderTx(tx, tenant, in)
 	if err != nil {
 		return v, err
 	}
 	v = purchaseTerms{name: o.Name, effect: o.Effect, plan: o.Plan, days: o.Days, rebateBP: o.rebateBP, groupName: o.GroupName}
-	return v, tx.QueryRow(`SELECT group_id FROM shop_orders WHERE id=?`, o.ID).Scan(&v.groupID)
+	if err = tx.QueryRow(`SELECT group_id FROM shop_orders WHERE id=?`, o.ID).Scan(&v.groupID); err != nil {
+		return v, err
+	}
+	_, err = tx.Exec(`ROLLBACK TO trial; RELEASE trial`)
+	s.takeGrantActivity(tx) // of the trial
+	return v, err
 }
 
 // SettlePurchases places the orders whose payment has arrived. Everything is
@@ -176,7 +160,15 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 		return false, err
 	}
 	var o Order
+	var active bool
+	if err = tx.QueryRow(`SELECT status='active' FROM tenants WHERE id=?`, t.TenantID).Scan(&active); err != nil {
+		return false, err
+	}
 	switch {
+	case !active:
+		// Decided now. Otherwise it could be charged long after, when the user is
+		// back, if the shop is closed at the moment.
+		err = fmt.Errorf("%w: 账号已停用", ErrForbidden)
 	case v.effect == EffectRenew:
 		// Paid in time is in time, whatever happened to the product or how
 		// long this took.
@@ -187,6 +179,9 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 	case s.Now().Unix() > t.created+topupTTL+purchaseGrace:
 		err = conflict("paid_late", "付款到账太晚，没有自动下单")
 	default:
+		if v.effect != "" {
+			in.paidFor = &v
+		}
 		o, delivered, err = s.placeOrderTx(tx, t.TenantID, in)
 	}
 	if err == nil {
@@ -213,8 +208,11 @@ func purchaseDoneTx(tx *sql.Tx, t Topup) (done bool, err error) {
 	if t.Purchase.ParentID != "" {
 		return false, nil
 	}
-	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=? AND product_id=? AND paid_at>=? AND status NOT IN ('cancelled','refunded'))`,
-		t.TenantID, t.Purchase.ProductID, t.created).Scan(&done)
+	// Orders and payments can start in the same second. Only an older
+	// payment without an order sequence needs the conservative time check.
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=?1 AND product_id=?2
+ AND COALESCE(seq > (SELECT min(after_order) FROM client_requests WHERE tenant_id=?1 AND topup_no=?3), paid_at>=?4)
+ AND status NOT IN ('cancelled','refunded'))`, t.TenantID, t.Purchase.ProductID, t.No, t.created).Scan(&done)
 	return done, err
 }
 

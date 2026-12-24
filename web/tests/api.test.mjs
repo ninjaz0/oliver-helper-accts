@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { snapshotFreshness } from '../freshness.js';
 import {
   api, APIError, consumeSessionChangeNotice, createLatestRequest, createServerClock, createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from '../api.js';
@@ -142,11 +143,198 @@ test('silent failures publish health, preserve last success and recover', async 
   const response = await poller.refresh(true);
   assert.equal(response.error, failure);
   assert.deepEqual(poller.status, { lastSyncedAt: changes[0].lastSyncedAt, offline: true,
-    stale: true, consecutiveFailures: 2, lastError: failure });
+    stale: true, slow: false, consecutiveFailures: 2, lastError: failure });
   failure = null;
   await poller.refresh();
   assert.equal(changes.length, 4);
   assert.ok(!poller.status.stale && !poller.status.offline && !poller.status.lastError);
+});
+
+// A page as somebody sees it: what the banner says after every step.
+async function watched(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
+  const reads = [], page = { hidden: false, banner: '', reads };
+  const poller = createStatePoller({ canPoll: () => !page.hidden && !page.dialog, onSnapshot() {},
+    onStatusChange: (s) => { page.banner = snapshotFreshness(s, Date.now()).banner; },
+    loadState: ({ signal }) => new Promise((resolve, reject) => {
+      reads.push({ signal, ok: () => resolve({}), fail: () => reject(new APIError('offline', 0)) });
+      signal.addEventListener('abort', () => reject(new APIError('cancelled', 0)));
+    }) });
+  t.after(poller.stop);
+  const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  Object.assign(page, {
+    poller,
+    async answer(how) { reads.at(-1)[how](); await settle(); return page.banner; },
+    async after(ms) {
+      for (; ms > 0; ms -= 1000) { t.mock.timers.tick(Math.min(ms, 1000)); await settle(); }
+      return page.banner;
+    },
+    async back() { page.hidden = false; poller.wake(); await settle(); return page.banner; },
+    // The clock goes on while the computer sleeps, timers do not.
+    sleep(ms) { t.mock.timers.setTime(Date.now() + ms); },
+    async late(ms) { await page.after(ms - 1); page.sleep(6000); return page.after(1); },
+  });
+  poller.start();
+  poller.refresh();
+  await page.answer('ok');
+  return page;
+}
+
+test('coming back after five minutes reads again without a word', async t => {
+  const page = await watched(t);
+  page.hidden = true;
+  assert.equal(await page.after(300000), '');
+  assert.equal(page.reads.length, 1, 'nothing is read out of sight');
+  assert.equal(await page.back(), '');
+  assert.equal(page.reads.length, 2);
+  assert.equal(await page.after(9000), '', 'a slow answer is waited for');
+  assert.equal(await page.answer('ok'), '');
+  assert.equal(page.poller.status.stale, false);
+});
+
+test('coming back, one failed read is retried quietly, and what failed before does not count', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  assert.equal(await page.answer('fail'), '');
+  page.hidden = true;
+  await page.after(300000);
+  await page.back();
+  assert.equal(await page.answer('fail'), '');
+  await page.after(8000);
+  assert.equal(page.reads.length, 4);
+  assert.equal(await page.answer('ok'), '');
+  await page.after(8000);
+  assert.equal(await page.answer('fail'), '', 'the count starts again after a success');
+});
+
+test('a server that stays away is told after the second failure and until it answers', async t => {
+  const page = await watched(t);
+  page.hidden = true;
+  await page.after(300000);
+  await page.back();
+  assert.equal(await page.answer('fail'), '');
+  await page.after(8000);
+  assert.match(await page.answer('fail'), /正在自动重试.*的内容/);
+  await page.after(8000);
+  assert.match(await page.answer('fail'), /正在自动重试/);
+  await page.after(8000);
+  assert.equal(await page.answer('ok'), '');
+});
+
+test('a read without an answer is told after ten seconds, and a failure at its end does not take that back', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  assert.equal(await page.after(9999), '');
+  assert.match(await page.after(1), /暂时连不上服务器/);
+  assert.match(await page.after(20000), /暂时连不上服务器/);
+  assert.match(await page.answer('fail'), /正在自动重试/);
+  await page.after(8000);
+  assert.equal(await page.answer('ok'), '');
+});
+
+test('a read cut off by leaving is asked again, not waited for', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  page.hidden = true;
+  await page.after(300000);
+  const cut = page.reads.at(-1);
+  assert.equal(await page.back(), '');
+  assert.equal(cut.signal.aborted, true);
+  assert.equal(page.reads.length, 3);
+  assert.equal(await page.answer('ok'), '');
+});
+
+test('whoever waits for a read gets the answer to the one asked again', async t => {
+  const page = await watched(t);
+  const waiting = page.poller.refresh();
+  page.hidden = true;
+  await page.after(45000);
+  await page.back();
+  assert.equal(page.reads.length, 3);
+  await page.answer('ok');
+  assert.deepEqual(await waiting, { adopted: true, version: 2, ok: true, error: null });
+  const asleep = page.poller.refresh();
+  page.sleep(3600000);
+  await page.after(10000);
+  assert.equal(page.reads.length, 5);
+  await page.answer('ok');
+  assert.equal((await asleep).adopted, true);
+});
+
+test('timers that are always late neither hide an outage nor keep asking', async t => {
+  const page = await watched(t);
+  for (let i = 0; i < 4; i++) {
+    await page.late(8000);
+    await page.answer('fail');
+  }
+  assert.match(page.banner, /正在自动重试/);
+  await page.after(8000);
+  await page.answer('ok');
+  assert.equal(page.banner, '');
+  await page.after(8000);
+  const asked = page.reads.length;
+  for (let i = 0; i < 12; i++) await page.late(1000);
+  assert.match(page.banner, /暂时连不上服务器/);
+  assert.equal(page.reads.length, asked, 'the same read is waited for');
+});
+
+test('short naps while a read is out are no failure', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  for (let i = 0; i < 4; i++) { page.sleep(20000); assert.equal(await page.after(1000), ''); }
+  assert.equal(await page.answer('ok'), '');
+});
+
+test('a slow answer arrives although somebody comes back every few seconds', async t => {
+  const page = await watched(t);
+  const waiting = page.poller.refresh();
+  for (let i = 0; i < 5; i++) { page.hidden = true; await page.after(3000); await page.back(); assert.equal(await page.after(3000), ''); }
+  assert.deepEqual([page.reads.length, page.reads[1].signal.aborted], [2, false]);
+  await page.answer('ok');
+  assert.equal((await waiting).adopted, true);
+});
+
+test('somebody who keeps coming and going still gets the answer', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  const waiting = page.poller.refresh();
+  for (let i = 0; i < 12; i++) { page.hidden = true; await page.after(300); await page.back(); await page.after(300); }
+  assert.equal(page.reads.length, 2);
+  await page.answer('ok');
+  await page.answer('ok');
+  assert.equal((await waiting).adopted, true);
+});
+
+test('nothing is asked again under a dialog, and what was asked still counts from the return', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  await page.after(6000);
+  page.dialog = true;
+  await page.back();
+  assert.equal(page.reads.length, 2);
+  assert.equal(page.reads[1].signal.aborted, false);
+  assert.equal(await page.after(9000), '');
+  assert.match(await page.after(1000), /暂时连不上服务器/);
+});
+
+test('a computer that slept with the page in sight is treated like coming back', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  await page.answer('fail');
+  page.sleep(3600000);
+  assert.equal(await page.after(8000), '');
+  assert.equal(await page.answer('fail'), '', 'the first failure after waking');
+  await page.after(8000);
+  page.sleep(3600000);
+  const cut = page.reads.at(-1);
+  assert.equal(await page.after(10000), '', 'a read from before the sleep is not slow');
+  assert.equal(cut.signal.aborted, true);
+  assert.equal(await page.answer('ok'), '');
+  await page.after(8000);
+  page.sleep(3600000);
+  assert.equal(await page.answer('fail'), '');
+  await page.after(8000);
+  assert.match(await page.answer('fail'), /正在自动重试/);
 });
 
 test('a session change clears first and leaves only a one-shot generic reason, even with storage unavailable', t => {

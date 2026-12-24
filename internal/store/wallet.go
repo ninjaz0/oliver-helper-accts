@@ -410,6 +410,8 @@ type ShopSettings struct {
 	// subscription, AutoReissueDaily of them within 24 hours at most.
 	AutoReissue      bool  `json:"autoReissue"`
 	AutoReissueDaily int64 `json:"autoReissueDaily"`
+	// ClientShop says who may buy in the desktop client, see ClientShopOff.
+	ClientShop int64 `json:"clientShop"`
 }
 
 func shopSettings(q interface {
@@ -442,6 +444,8 @@ func shopSettings(q interface {
 			v.AutoReissue = n != 0
 		case "auto_reissue_daily":
 			v.AutoReissueDaily = n
+		case "client_shop":
+			v.ClientShop = n
 		}
 	}
 	return v, rows.Err()
@@ -456,6 +460,9 @@ func (s *Store) SaveShopSettings(v ShopSettings, actor string) error {
 	if v.AutoReissueDaily < 1 || v.AutoReissueDaily > 1000 {
 		return fmt.Errorf("%w: 24 小时自动补发上限须为 1-1000 单", ErrInvalid)
 	}
+	if v.ClientShop < ClientShopOff || v.ClientShop > ClientShopOn {
+		return fmt.Errorf("%w: 请选择客户端商店对谁开放", ErrInvalid)
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -466,7 +473,7 @@ func (s *Store) SaveShopSettings(v ShopSettings, actor string) error {
 		return err
 	}
 	for k, n := range map[string]int64{"paused": int64(boolToInt(v.Paused)), "rebate_bp": v.RebateBP, "rebate_days": v.RebateDays, "topup_min": v.TopupMin, "topup_max": v.TopupMax,
-		"auto_reissue": int64(boolToInt(v.AutoReissue)), "auto_reissue_daily": v.AutoReissueDaily} {
+		"auto_reissue": int64(boolToInt(v.AutoReissue)), "auto_reissue_daily": v.AutoReissueDaily, "client_shop": v.ClientShop} {
 		if _, err = tx.Exec(`INSERT INTO shop_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, n); err != nil {
 			return err
 		}

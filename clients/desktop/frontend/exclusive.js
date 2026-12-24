@@ -33,6 +33,9 @@ export function termLeft(end, now) {
   return `剩 ${Math.ceil(sec / 86400)} 天`;
 }
 
+/** Within the last three days, as on the website. */
+const endsSoon = (card, now) => !card.renewed && Date.parse(card.endsAt) > now && Date.parse(card.endsAt) - now <= 3 * 86400000;
+
 const WINDOW_NAMES = { 18000: '5 小时', 604800: '本周' };
 // Plus needs both windows; Pro has only the weekly window.
 const requiredWindows = (card) => card.planType === 'plus' ? [18000, 604800] : card.planType === 'pro' ? [604800] : [];
@@ -111,9 +114,10 @@ const watching = () => !document.hidden && document.hasFocus();
  * Secrets live only in this closure, for the card on screen, while the window
  * has focus.
  */
-export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null, held = () => false }) {
+export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null, held = () => false, openShop }) {
   let view = null, busy = null, shown = false;
   let viewed = '', picked = false;    // the card on screen, and whether the user chose it
+  let sought = '';                    // the email of one that may still be on its way
   let password = null;                // {value, until}
   let code = null;                    // {value, until}
   let codeError = '', retryAt = 0;
@@ -569,10 +573,17 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       viewed = '';
       picked = false;
       return [progress(list), h('div', { class: 'xc-surface empty-state' }, icon('user', 'xc-empty'),
-        h('div', { class: 'empty-state__title' }, '等待管理员开通'),
-        h('div', { class: 'empty-state__sub' }, '分配后，你的账号会出现在这里。'),
-        btn({ label: '刷新账号列表', variant: 'secondary', size: 'sm', fkey: 'xc:reload', disabled: !!busy || accountsLocked(v),
+        h('div', { class: 'empty-state__title' }, v.shop ? '还没有账号' : '等待管理员开通'),
+        v.shop ? btn({ label: '去商店', variant: 'primary', size: 'sm', fkey: 'xc:shop', onClick: () => openShop() }) : null,
+        v.shop ? null : h('div', { class: 'empty-state__sub' }, '分配后，你的账号会出现在这里。'),
+        v.shop ? null : btn({ label: '刷新账号列表', variant: 'secondary', size: 'sm', fkey: 'xc:reload', disabled: !!busy || accountsLocked(v),
           busy: busy === 'exclusive-reload', busyLabel: '刷新中…', onClick: () => op('exclusive-reload', () => call('pull_now')) }))].filter(Boolean);
+    }
+    const bought = sought && list.find((a) => a.email === sought);
+    if (bought) {
+      sought = '';
+      if (bought.id !== viewed) { forget(); viewed = bought.id; }
+      picked = true;
     }
     // Follow this computer's card until the user looks at another one.
     if (!picked || !list.some((a) => a.id === viewed)) {
@@ -602,7 +613,9 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
           h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + (card.renewed ? ' 换新账号' : ' 到期') : '已暂停计时，登录成功后继续')),
-        h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
+        h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : ''),
+        endsSoon(card, now) && v.shop && v.renewOrders?.[card.id] ? btn({ label: '续费', variant: 'secondary', size: 'sm', fkey: 'xc:renew',
+          onClick: () => openShop(v.renewOrders[card.id]) }) : null),
       login(card, now),
     ].filter(Boolean);
     queueMicrotask(startTick);
@@ -618,6 +631,11 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       if (!card || fingerprint(card) !== cardKey || accountsLocked(v) || !isUsable(card, viewNow(v)) ||
           v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
           v.exclusiveSwitching || busyKey === 'exclusive-login' || busyKey === 'exclusive-logout' || signin()?.phase === 'installing') this.hide();
+    },
+    /** Shows a card that was just bought, as soon as it is here. */
+    look(email) {
+      sought = email;
+      redraw();
     },
     /** Escape hides a revealed password first. */
     escape() {
@@ -637,7 +655,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       dom = {};
     },
     /** The window closed: the next opening starts on this computer's card. */
-    reset() { windowVisible = false; clearTimeout(redrawTimer); leave(); picked = false; },
+    reset() { sought = ''; windowVisible = false; clearTimeout(redrawTimer); leave(); picked = false; },
     show() { windowVisible = true; resume(); },
   };
 }

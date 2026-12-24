@@ -233,6 +233,21 @@ test('a failed refresh hides the present addresses and keeps the history with a 
   assert.equal(s.model.failed, '观测库无法打开');
 });
 
+test('one poll without any answer is asked again before anything is said', async (t) => {
+  const s = await opened(t);
+  s.model.read(true);
+  (await s.next('current')).fail(0, '连不上');
+  await s.settle();
+  assert.deepEqual([exitNotes(s.model), s.model.current], ['', null]);
+  s.model.read(true);
+  (await s.next('current')).fail(0, '连不上');
+  await s.settle();
+  assert.match(exitNotes(s.model), /连不上/);
+  s.model.read(true);
+  await s.reply('current', present('223.5.5.42'));
+  assert.equal(exitNotes(s.model), '');
+});
+
 test('a history that could not be read comes back by itself', async (t) => {
   const s = server(t);
   s.model.open({ tenantId: 'anna' });

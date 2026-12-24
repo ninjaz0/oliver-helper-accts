@@ -21,6 +21,8 @@ type SnapshotView struct {
 	// advances it with a monotonic clock to time expiry and quota resets.
 	ServerTime        string                `json:"serverTime,omitempty"`
 	InstalledEmail    string                `json:"installedEmail,omitempty"`
+	Shop              bool                  `json:"shop,omitempty"`
+	RenewOrders       map[string]string     `json:"renewOrders,omitempty"`
 	Lifecycle         LifecycleView         `json:"lifecycle"`
 	StatusText        string                `json:"statusText"`
 	StatusTone        string                `json:"statusTone"`
@@ -98,6 +100,8 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 		DeviceDisplayName: deviceDisplayName(s.Config),
 		SwitcherItems:     switcherItems(s, now),
 		SwapControl:       swapControl(s),
+		Shop:              s.Shop && s.Enrolled,
+		RenewOrders:       s.RenewOrders,
 	}
 	v.HasActiveRental = v.HasActiveShare && slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.Rental && c.ID == g.GrantID })
 	v.StatusText = v.statusText(s)

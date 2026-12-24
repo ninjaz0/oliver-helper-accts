@@ -33,7 +33,7 @@ description: Oliver ACCTS 从开分支到 PR 通过 CI 的开发流程。实现�
 | 改到哪里 | 至少要测 |
 | --- | --- |
 | 登录文件的写入、清理、恢复 | 每一步中断后都能续做，用户自己的登录还在。运行 `go test -run EveryWrite ./internal/agent` |
-| 付款、余额、订单 | 重复通知、并发、迟到付款、重启、退款，流水对得上 |
+| 付款、余额、订单 | 重复通知、并发、迟到付款、重启、退款，流水对得上。改了付款事务要跑 `ACCTS_FAULT_PAIRS=1 go test -run CheckoutSurvives ./internal/store`（约 3 分钟，`check.sh full` 已包含） |
 | 桌面端和后台的通信 | 迟到的旧状态、同时请求、睡眠后唤醒 |
 | 数据库结构 | 从线上版本升级，再按回退说明走一遍 |
 

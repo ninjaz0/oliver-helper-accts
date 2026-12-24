@@ -1,0 +1,341 @@
+package server
+
+import (
+	"cmp"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+// OpenAI may want the code of an email during a sign-in. The server reads it
+// from the account's mailbox if it has a link to one. Otherwise, and if nothing
+// arrives there, an administrator sees who waits and enters the code. It only
+// ever is in memory, for one sign-in on one computer, until that fetches it.
+
+const (
+	// How long a computer waits for a code. A client that does not say that the
+	// server decides gives up by itself, and starts anew after each code.
+	mailWaitTime = 10 * time.Minute
+	mailWaitOld  = 2 * time.Minute
+	// The mailbox has this long before the administrator is asked.
+	mailBoxFirst = 30 * time.Second
+	// A computer asks every few seconds. It does not say when it stops.
+	mailSilence = 20 * time.Second
+	// Too many wrong codes could lock the account.
+	mailTries = 3
+	// How long a page's question for who waits stays open.
+	mailHold = 20 * time.Second
+)
+
+// mailWait is what a sign-in's need for a code has come to.
+type mailWait struct {
+	asked, polled, until time.Time // asked is zero while it does not need one
+	seen                 bool      // the administrator is asked
+	code                 string    // entered, and not fetched yet
+	tries                int       // codes that were entered
+	sent                 int       // times that the computer had a new mail sent
+	wrong, resent        bool      // what became of the latest code, or mail
+	refused              bool      // OpenAI did not accept the password
+}
+
+type mailAsk struct {
+	Refused bool
+	Waits   bool // for as long as the server says
+	Resent  int
+}
+
+func (f *signinFlow) waiting(now time.Time) bool {
+	return !f.mail.asked.IsZero() && now.Before(f.mail.until) && now.Sub(f.mail.polled) <= mailSilence && now.Sub(f.start) <= signinTTL
+}
+
+// ask notes that a computer needs a code. The flow it returns has the one that
+// was entered for it, if any.
+func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, now time.Time) (signinFlow, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.open[device]
+	if !ok || f.id != id || f.card != box.Card || now.Sub(f.start) > signinTTL {
+		return f, false
+	}
+	m := &f.mail
+	f.owner = box
+	news := m.asked.IsZero() || in.Refused != m.refused
+	if m.asked.IsZero() {
+		m.asked = now
+		if m.until.IsZero() || !in.Waits {
+			m.until = now.Add(mailWaitTime)
+			if !in.Waits {
+				m.until = now.Add(mailWaitOld)
+			}
+		}
+	}
+	if !now.Before(m.until) {
+		m.code = ""
+	}
+	m.polled, m.refused = now, in.Refused
+	if in.Resent > m.sent {
+		// What was entered before belongs to the older mail.
+		m.sent, m.resent, m.wrong, m.code, news = in.Resent, true, false, "", true
+	}
+	s.open[device] = f
+	if news {
+		s.changedLocked()
+	}
+	return f, true
+}
+
+// needPerson puts a sign-in in front of the administrator.
+func (s *signinFlows) needPerson(device, id string) {
+	s.change(func(d string, f *signinFlow) bool {
+		if d != device || f.id != id || f.mail.asked.IsZero() || f.mail.seen {
+			return false
+		}
+		f.mail.seen = true
+		return true
+	})
+}
+
+// gave ends the wait for a code, until the page asks for another one.
+func (s *signinFlows) gave(device, id string, entered bool) {
+	s.change(func(d string, f *signinFlow) bool {
+		if d != device || f.id != id {
+			return false
+		}
+		m := &f.mail
+		// Asking again after this means that OpenAI did not take it.
+		m.asked, m.seen, m.code, m.resent, m.wrong = time.Time{}, entered, "", false, entered
+		return true
+	})
+}
+
+// enter takes a code from the administrator, for the computer to fetch. Without
+// a code it only says whether one would be taken.
+func (s *signinFlows) enter(id, code string, now time.Time) (f signinFlow, problem string) {
+	problem = "这次登录已经结束，请等客户再点一次「一键上号」"
+	s.change(func(_ string, at *signinFlow) bool {
+		if at.id != id || !at.mail.seen || !at.waiting(now) {
+			return false
+		}
+		if at.mail.tries >= mailTries {
+			problem = fmt.Sprintf("这次登录已经填过 %d 次，请让客户取消后再点一次「一键上号」", mailTries)
+			return false
+		}
+		if f, problem = *at, ""; code == "" {
+			return false
+		}
+		at.mail.tries++
+		at.mail.code = code
+		return true
+	})
+	if problem == "" && code != "" {
+		time.AfterFunc(mailSilence, func() { s.forget(id, code) })
+	}
+	return f, problem
+}
+
+// forget drops a code that nobody came for.
+func (s *signinFlows) forget(id, code string) {
+	s.change(func(_ string, f *signinFlow) bool {
+		if f.id != id || f.mail.code != code {
+			return false
+		}
+		f.mail.code = ""
+		return true
+	})
+}
+
+// end forgets the sign-ins that match.
+func (s *signinFlows) end(over func(device string, f signinFlow) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for device, f := range s.open {
+		if over(device, f) {
+			delete(s.open, device)
+		}
+	}
+	s.changedLocked()
+}
+
+func (s *signinFlows) change(with func(device string, f *signinFlow) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for device, f := range s.open {
+		if with(device, &f) {
+			s.open[device] = f
+			s.changedLocked()
+		}
+	}
+}
+
+// changedLocked wakes the pages that wait for news.
+func (s *signinFlows) changedLocked() {
+	if s.news != nil {
+		close(s.news)
+		s.news = nil
+	}
+}
+
+// shut lets go of them for good.
+func (s *signinFlows) shut() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.over = true
+	s.changedLocked()
+}
+
+// mailWaiting is one line for the administrator.
+type mailWaiting struct {
+	Flow            string `json:"flow"`
+	CardID          string `json:"cardId"`
+	Customer        string `json:"customer"`
+	Email           string `json:"email"`
+	OrderID         string `json:"orderId,omitempty"` // it can get another account
+	Until           int64  `json:"until"`             // by the server's clock, in milliseconds
+	Wrong           bool   `json:"wrong,omitempty"`
+	Resent          bool   `json:"resent,omitempty"`
+	PasswordRefused bool   `json:"passwordRefused,omitempty"`
+}
+
+// waits lists who needs a code now, the shortest time left first. news is closed
+// once there may be another answer, and nil if the server ends.
+func (s *signinFlows) waits(now time.Time) (list []mailWaiting, news <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list = []mailWaiting{}
+	for _, f := range s.open {
+		if m := f.mail; m.seen && m.code == "" && f.waiting(now) {
+			list = append(list, mailWaiting{Flow: f.id, CardID: f.card, Customer: f.owner.Customer, Email: f.owner.Address, OrderID: f.owner.Order,
+				Until: m.until.UnixMilli(), Wrong: m.wrong, Resent: m.resent, PasswordRefused: m.refused})
+		}
+	}
+	slices.SortFunc(list, func(a, b mailWaiting) int { return cmp.Or(cmp.Compare(a.Until, b.Until), cmp.Compare(a.Flow, b.Flow)) })
+	if s.over {
+		return list, nil
+	}
+	if s.news == nil {
+		s.news = make(chan struct{})
+	}
+	return list, s.news
+}
+
+// mailAnswer is empty while no code has arrived.
+type mailAnswer struct {
+	Value string `json:"value"`
+	// WaitMs is how much longer the computer shall wait.
+	WaitMs int64 `json:"waitMs"`
+}
+
+func (mailAnswer) String() string   { return "[REDACTED mailAnswer]" }
+func (mailAnswer) GoString() string { return "[REDACTED mailAnswer]" }
+
+// mailCode returns the code that OpenAI sent by email during a sign-in, or an
+// empty one while it has not arrived. Each code is handed out once: if OpenAI
+// refuses it, a newer mail has the right one.
+func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device, card, flow string, in mailAsk) {
+	if !s.admit(w, "查看过于频繁，请稍后再试", usageQuota{"exclusive-mail:" + d.ID, 40, time.Minute}) {
+		return
+	}
+	box, err := s.store.ExclusiveInbox(d.TenantID, d.ID, card)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	now := s.store.Now()
+	f, ok := s.signins.ask(d.ID, flow, box, in, now)
+	if !ok {
+		writeCodedErr(w, http.StatusConflict, "flow_missing", "这次登录已经过期，请重新开始", nil)
+		return
+	}
+	out, entered := mailAnswer{Value: f.mail.code}, f.mail.code != ""
+	reading := false
+	if !entered && box.Link != "" {
+		m, err := s.readInbox(r.Context(), box.Link, box.Address)
+		if err == nil && m.Since(f.seen, f.start) {
+			s.signins.saw(d.ID, flow, m)
+			out.Value = m.Code()
+		} else if err == nil && now.Sub(f.mail.asked) < mailBoxFirst {
+			reading = true
+		}
+	}
+	if out.Value != "" {
+		if err = s.store.RecordAudit(d.TenantID, store.DeviceOwner(d.ID), "exclusive.mail_code", "exclusive", card, "设备读取了邮箱验证码"); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		s.signins.gave(d.ID, flow, entered)
+	} else if !reading {
+		s.signins.needPerson(d.ID, flow)
+	}
+	out.WaitMs = max(0, f.mail.until.Sub(s.store.Now()).Milliseconds())
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ---------- administration ----------
+
+// handleMailWaits answers at once if the page does not know yet who waits, and
+// otherwise when that changes. Browsers slow down the timers of a page in the
+// background, but not an answer.
+func (s *Server) handleMailWaits(w http.ResponseWriter, r *http.Request, _ authCtx) {
+	known, limit := r.URL.Query().Get("known"), time.After(mailHold)
+	for {
+		list, news := s.signins.waits(s.store.Now())
+		var key strings.Builder
+		for _, m := range list {
+			fmt.Fprintf(&key, "%s.%d.%t.%t.%t,", m.Flow, m.Until, m.Wrong, m.Resent, m.PasswordRefused)
+		}
+		is := "none"
+		if key.Len() > 0 {
+			is = store.HashSHA256(key.String())[:16]
+		}
+		answer := func() { writeJSON(w, http.StatusOK, map[string]any{"known": is, "waiting": list}) }
+		if is != known || news == nil {
+			answer()
+			return
+		}
+		select {
+		case <-news:
+		case <-time.After(time.Second): // a computer that stopped asking is no news
+		case <-limit:
+			answer()
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+func (s *Server) handleMailEnter(w http.ResponseWriter, r *http.Request, a authCtx) {
+	if !s.secureExclusiveIntake(r) {
+		writeErr(w, http.StatusForbidden, "请通过 HTTPS 填写验证码")
+		return
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if !decodeStrictJSON(w, r, &body, "请输入 6 位数字的验证码") {
+		return
+	}
+	code := strings.Join(strings.FieldsFunc(body.Code, func(c rune) bool { return c == ' ' || c == '-' || c == ' ' }), "")
+	if len(code) != 6 || strings.Trim(code, "0123456789") != "" {
+		writeErr(w, http.StatusBadRequest, "请输入 6 位数字的验证码")
+		return
+	}
+	flow, now := r.PathValue("flow"), s.store.Now()
+	f, problem := s.signins.enter(flow, "", now)
+	if problem == "" {
+		if err := s.store.RecordAudit(f.owner.Tenant, a.actor(), "exclusive.mail_enter", "exclusive", f.card, "为电脑「"+f.device+"」的登录填写了邮箱验证码"); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		_, problem = s.signins.enter(flow, code, now)
+	}
+	if problem != "" {
+		writeCodedErr(w, http.StatusConflict, "mail_over", problem, nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}

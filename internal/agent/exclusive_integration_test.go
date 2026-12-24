@@ -44,6 +44,8 @@ type exclusiveGateway struct {
 	// hold, when set, keeps new streams waiting until it is closed.
 	hold    atomic.Pointer[chan struct{}]
 	waiting atomic.Int64
+	// tamper, when set, stands between the computer and the server.
+	tamper atomic.Pointer[func(http.ResponseWriter, *http.Request, http.Handler)]
 }
 
 // holdStreams keeps the computer in its connection attempt until release.
@@ -208,6 +210,10 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 			case <-r.Context().Done():
 				return
 			}
+		}
+		if f := g.tamper.Load(); f != nil {
+			(*f)(w, r, handler)
+			return
 		}
 		handler.ServeHTTP(w, r)
 	}))

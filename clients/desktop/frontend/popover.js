@@ -8,6 +8,7 @@ import {
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
 } from './ui.js';
 import { createExclusiveCard } from './exclusive.js';
+import { emptyShop } from './shop.js';
 
 const MAX_HEIGHT = 640;
 const WIDTH = 336;
@@ -29,7 +30,7 @@ const op = createOperation(S, session, notices, render, key => {
 });
 
 const updateHeld = () => !!session.update?.locked;
-const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: updateHeld });
+const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: updateHeld, openShop: (order) => openShop(order) });
 
 const pop = document.querySelector('.popover');
 const head = document.getElementById('head');
@@ -218,6 +219,7 @@ function renderCard(snap, v) {
 
     nodes.push(...budgetRows(v));
     if (cloud.length) nodes.push(rowsFor(cloud, v, cloudList));
+    else if (v.shop) nodes.push(emptyShop(() => openShop()));
     else nodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
   }
   if (local.length) {
@@ -247,11 +249,16 @@ function renderActions(snap, v) {
   if (S.drawer === 'return' && !acts.some((a) => a.id === 'voluntary_return' && !a.disabled)) closeDrawers(true);
 }
 
+function openShop(order) {
+  call('open_window', { window: 'settings', tab: 'shop', section: order ? 'renew:' + order : '' }).catch((e) => notices.error(e.message));
+}
+
 function renderFoot(snap, ro) {
   const portal = snap && snap.config && snap.config.portalUrl;
   preserveFocus(foot, () => fill(foot,
     btn({ label: '设置', icon: 'settings', variant: 'ghost', size: 'sm', fkey: 'foot:settings',
       onClick: () => call('open_window', { window: 'settings' }).catch((e) => notices.error(e.message)) }),
+    session.view?.shop ? btn({ label: '商店', icon: 'bag', variant: 'ghost', size: 'sm', fkey: 'foot:shop', onClick: () => openShop() }) : null,
     portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal',
       onClick: () => call('open_external', { url: portal }).catch((e) => notices.error(e.message)) }) : null,
     btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',

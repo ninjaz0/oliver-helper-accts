@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// A payment buys its product unless the user has it already: then the money
-// stays in the balance.
+// A payment buys its product unless the user has got it meanwhile, or has gone for
+// another payment: then the money stays in the balance.
 func TestPaymentAfterTheSamePurchase(t *testing.T) {
 	setup := func(t *testing.T) (*shopFixture, string, Product) {
 		f := newShop(t)
@@ -18,7 +18,7 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 		exclusiveOK(f.t, f.st.SettlePurchases())
 		f.orders(u, orders)
 		f.wallet(u, cash, 0)
-		if v := f.purchase(top); v.Status != PurchaseFailed || v.OrderID != "" || v.Reason != "付款期间已购买过这件商品" {
+		if v := f.purchase(top); v.Status != PurchaseFailed || v.OrderID != "" || v.Reason != "已用余额购买" && v.Reason != "已换成新的付款单" {
 			f.t.Fatalf("%+v", v)
 		}
 	}
@@ -44,13 +44,15 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 				if a.No == b.No {
 					t.Fatal("one payment")
 				}
-				f.fund(u, 20000, 0)
 				list := []Topup{a, b}
 				f.arrive(list[first])
-				f.orders(u, 1)
+				f.orders(u, first) // the first one was over
 				f.now = f.now.Add(wait)
 				f.arrive(list[1-first])
-				kept(f, u, list[1-first], 1, 4000+20000+10000+6000-10000)
+				kept(f, u, a, 1, 4000+10000+6000-10000)
+				if got := f.purchase(b); got.Status != PurchasePlaced {
+					t.Fatalf("%+v", got)
+				}
 			}
 		})
 	}
@@ -63,7 +65,6 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 			f.fund(u, 4000, 0)
 			b, err := f.payFor(u, p, "", 6000)
 			exclusiveOK(t, err)
-			f.fund(u, 20000, 0)
 			var calls []func() error
 			for _, top := range []Topup{a, b, a, b} {
 				calls = append(calls, func() error {
@@ -76,7 +77,7 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 			}
 			exclusiveOK(t, f.st.SettlePurchases())
 			f.orders(u, 1)
-			f.wallet(u, 30000, 0)
+			f.wallet(u, 10000, 0)
 		})
 	})
 	// Whoever wants a second one gets it.
@@ -127,8 +128,7 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 		o := f.buy(u, p, "")
 		exclusiveOK(t, f.st.CancelOrder(o.ID, u, "tenant:"+u, ""))
 		f.arrive(top)
-		f.orders(u, 2)
-		f.wallet(u, 10000, 0)
+		kept(f, u, top, 1, 20000)
 	})
 	t.Run("refunded", func(t *testing.T) {
 		f, u, p := setup(t)
@@ -140,8 +140,7 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 		_, err = f.st.RefundOrder(o.ID, "", "platform")
 		exclusiveOK(t, err)
 		f.arrive(top)
-		f.orders(u, 2)
-		f.wallet(u, p.Price, 0)
+		kept(f, u, top, 1, 2*p.Price)
 	})
 	for _, pause := range []bool{false, true} {
 		t.Run(fmt.Sprint("retry paused=", pause), func(t *testing.T) {
@@ -164,6 +163,10 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 			if got := f.purchase(top); got.Status != PurchaseWaiting {
 				t.Fatalf("%+v", got)
 			}
+			// Its order is still to come, so the balance cannot buy the same now.
+			f.fund(u, p.Price, 0)
+			_, err = f.st.PlaceOrder(u, OrderRequest{ProductID: p.ID, Price: p.Price, Idem: "meanwhile"})
+			wantCode(t, err, "purchase_waiting")
 			if pause {
 				set.Paused = false
 				exclusiveOK(t, f.st.SaveShopSettings(set, "platform"))
@@ -171,9 +174,6 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 				_, err = f.st.db.Exec("DROP TRIGGER fail_order")
 				exclusiveOK(t, err)
 			}
-			f.fund(u, p.Price, 0)
-			o := f.buy(u, p, "")
-			exclusiveOK(t, f.st.CompleteOrder(o.ID, "", "platform"))
 
 			var path string
 			exclusiveOK(t, f.st.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&path))
@@ -183,7 +183,13 @@ func TestPaymentAfterTheSamePurchase(t *testing.T) {
 			exclusiveOK(t, err)
 			t.Cleanup(func() { exclusiveOK(t, f.st.Close()) })
 			f.st.SetClock(func() time.Time { return f.now })
-			kept(f, u, top, 1, p.Price)
+			exclusiveOK(t, f.st.SettlePurchases())
+			exclusiveOK(t, f.st.SettlePurchases())
+			f.orders(u, 1)
+			f.wallet(u, p.Price, 0)
+			if got := f.purchase(top); got.Status != PurchasePlaced {
+				t.Fatalf("%+v", got)
+			}
 		})
 	}
 	t.Run("somebody else", func(t *testing.T) {

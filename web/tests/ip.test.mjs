@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { addressHTML, arrange, bandHTML, countryName, detailHTML, headHTML, listHTML, notesHTML, rulesHTML, situation, span, sureHTML, timelineHTML } from '../admin/ip-view.js';
 import { exclusionHTML, orderActions } from '../admin/shop.js';
-import { exclusiveHome, pausedCard } from '../home.js';
+import { exclusiveHome, pausedCard, qualityLine } from '../home.js';
 import { orderCard } from '../shop.js';
 
 const at = '2026-12-23T12:00:00.000Z', now = Date.parse(at), ago = min => new Date(now - min * 60000).toISOString();
@@ -158,4 +158,15 @@ test('address headings use only numeric percentages, as in the overview', () => 
 test('a zero-score continuation survives the omitted zero in the changes response', () => {
   const html = timelineHTML(page, { changes: [{ id: 7, kind: 'continue', at: now / 1000 }] });
   assert.match(html, /评分 0，用户确认继续使用/);
+});
+
+test('a customer sees how clean the address of a computer is, as far as it is known', () => {
+  const html = home({ quality: { d1: { place: '日本 东京', score: 83, grade: 'A', type: '住宅' }, other: { place: '美国', score: 9 } } });
+  assert.match(html, /IP 纯净度.*83<small>A<\/small>.*日本 东京，住宅/s);
+  assert.doesNotMatch(html, /美国/);
+  assert.match(qualityLine({ place: '美国 洛杉矶', score: 41, low: true }), /is-warn">41<\/strong>/);
+  assert.match(qualityLine({ place: '日本 东京' }), /IP 纯净度<\/span><span class="row-note">日本 东京</);
+  assert.match(qualityLine({ score: 0, place: '<b>' }), />0<.*&lt;b&gt;/s);
+  assert.equal(qualityLine(undefined), '');
+  assert.equal(qualityLine({}), '');
 });

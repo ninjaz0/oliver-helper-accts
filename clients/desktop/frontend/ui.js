@@ -2,7 +2,7 @@
 // Every user-visible business string comes from Go (view.go / update_state); this
 // module only maps fields to components (docs/desktop-ui-design.md §0.1).
 import { Call, Clipboard, Events } from '/wails/runtime.js';
-import { carry, enter, pop, refresh, still } from './motion.js';
+import { carry, enter, pop, pressGuard, refresh, still } from './motion.js';
 
 export { carry, enter, pop, refresh, still };
 
@@ -453,6 +453,7 @@ export function renderNoticeSlot(slot, list, page, handlers) {
   }
   slot.inert = false;
   const n = list[Math.min(page, list.length - 1)];
+  handlers.shown?.(n);
   const content = JSON.stringify([page, n.id, n.text, n.tone, n.action, n.stepper]);
   const end = h('div', { class: 'notice__end' });
   if (n.defer) {
@@ -656,6 +657,7 @@ export function openModal({ role, labelledby, onCancel, onEnter }) {
   let done = false;
   const api = {
     dialog,
+    presses: pressGuard(dialog),
     // A newer modal replaces this one: treat it as cancelled.
     cancel() { if (!done) onCancel(); },
     close() {
@@ -1036,14 +1038,16 @@ export function quitContent(q, { size, prefix, hint, titleId }) {
   const s = sm ? 'sm' : undefined;
   const btns = [btn({ label: q.acceptPending && q.pending ? '留在界面' : '取消', variant: sm ? 'ghost' : 'secondary', size: s, fkey: prefix + 'cancel',
     disabled: busyNow, onClick: () => q.cancel() })];
-  if (q.pending && q.acceptPending) {
-    btns.push(btn({ label: '仍然退出', variant: 'danger', size: s, disabled: busyNow,
+  // Whatever could not be finished is no reason to keep somebody in the program.
+  if (q.pending) {
+    btns.push(btn({ label: '仍然退出', variant: q.acceptPending ? 'danger' : 'danger-ghost', size: s, fkey: prefix + 'anyway', disabled: busyNow,
       onClick: () => q.choose(q.lastChoice, true) }));
-  } else if (q.pending || q.error) {
+  }
+  if (q.pending && !q.acceptPending || q.error) {
     const choice = q.optionsFailed ? '' : q.lastChoice;
     btns.push(btn({ label: '重试', icon: 'refresh', variant: 'primary', size: s, fkey: prefix + 'retry',
       busy: busyNow || q.loading, busyLabel: q.loading ? '' : QUIT_BUSY[choice] || '退出中…', onClick: () => q.retry() }));
-  } else {
+  } else if (!q.pending) {
     for (const opt of o.options || []) {
       if (!opt || !opt.choice) continue;
       const variant = QUIT_VARIANTS.has(opt.variant) ? opt.variant : (opt.default ? 'primary' : 'secondary');

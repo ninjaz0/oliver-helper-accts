@@ -51,6 +51,7 @@ var CoreMethods = []string{
 	"switch_account",
 	"remove_personal_slot",
 	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive",
+	"shop_get", "shop_buy", "shop_payment", "shop_seen", "shop_payment_link", "register", "register_at_server", "can_register",
 	"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel",
 	"voluntary_return",
 	"restore_personal",
@@ -164,6 +165,9 @@ type Core struct {
 	budgetStateFresh       bool
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
+	shopOpen               bool
+	renewOrders            map[string]string
+	shop                   shopState
 	cardsAsked             time.Time     // when the state above was requested, zero if it does not count any more
 	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read

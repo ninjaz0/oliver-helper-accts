@@ -153,6 +153,13 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 			}
 		}
 	}
+	if v.Shop && s.ExclusiveState == nil && len(s.CloudGrants) == 0 {
+		// Nothing to host before the first purchase, and nothing was stopped.
+		v.PrimaryActions = slices.DeleteFunc(v.PrimaryActions, func(a ActionButtonView) bool { return a.ID == "connect" })
+		if v.Lifecycle.State == "stopped" {
+			v.Lifecycle.StatusLine = ""
+		}
+	}
 	v.RestartsDesktop = desktopCannotAsk && s.Enrolled && s.DesktopRunning && v.Lifecycle.CanEnableHosting && s.ActiveAccount.Source != "cloud"
 	v.RestoreRestartsDesktop = desktopCannotAsk && s.Enrolled && s.DesktopRunning && s.ActiveAccount.Source == "cloud"
 	if v.Notices == nil {

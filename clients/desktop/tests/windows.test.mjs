@@ -94,8 +94,11 @@ async function page(name, respond = () => undefined) {
     const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
     const exports = { login: 'doLogin, session', settings: 'session, switchTo, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
+    const cards = JSON.stringify(moduleURL(replaceUI(source('exclusive.js'))));
+    const shop = moduleURL(replaceUI(source('shop.js')).replace("'./exclusive.js'", cards)
+      .replace("'./qr.js'", JSON.stringify(new URL('../../../web/qr.js', import.meta.url).href)));
     app = await import(moduleURL(replaceUI(source(name + '.js'))
-      .replace("'./exclusive.js'", JSON.stringify(moduleURL(replaceUI(source('exclusive.js')))))
+      .replace("'./exclusive.js'", cards).replace("'./shop.js'", JSON.stringify(shop))
       .replace('setInterval(() => {', 'void (() => {') + '\nexport { ' + exports + ' };'));
   }
   await flush();
@@ -415,6 +418,25 @@ test('pending stop requires a separate explicit choice and keeps the confirmed v
   assert.equal(flow.quitting, true);
 });
 
+test('a cleanup that failed can be tried again or left behind', async () => {
+  for (const [choice, latest, now] of [['stop_and_quit', { confirm: true, options: [{ choice: 'stop_and_quit' }, { choice: 'ui_only' }] }, 'ui_only'], ['quit', { confirm: true, options: [{ choice: 'quit' }] }, 'quit']]) {
+    const { shared, calls } = await page('', (method, params) => {
+      if (method === 'get_quit_options') return { expectedVersion: 'v1', ...latest };
+      if (method === 'quit_app') return params.acceptPending ? { quitting: true } : { pending: true, text: '本机清理尚未完成', exit: { localCleaned: false, cloudStatus: 'unconfirmed', systemStatus: 'unconfirmed' } };
+    });
+    const session = shared.createSession(() => {});
+    session.take(snap(1));
+    const flow = shared.createQuitFlow(() => {}, session, () => false);
+    await flow.start();
+    await flow.choose(choice);
+    const texts = JSON.stringify(shared.quitContent(flow, { prefix: 'q:' }).at(-1), (k, v) => k === 'parent' || k === 'parentNode' ? undefined : v);
+    assert.ok(/重试/.test(texts) && /仍然退出/.test(texts), texts);
+    await flow.choose(choice, true);
+    assert.equal(flow.quitting, true);
+    assert.equal(calls.at(-1)[1].choice, now);
+  }
+});
+
 test('native hide cancels a slow quit options read', async () => {
   const options = Promise.withResolvers();
   const { app, calls, emit } = await page('popover', m => m === 'get_quit_options' ? options.promise : undefined);
@@ -673,11 +695,11 @@ test('the login window shows the address only when it is needed', async () => {
   assert.equal(doubtful.ids.address.hidden, false, 'an address in doubt has to be seen');
 });
 
-test('escape closes the login window, and nothing follows its button', async () => {
+test('escape closes the login window, and only the way to register follows its button', async () => {
   const { calls } = await page('login');
   document.emit('keydown', { key: 'Escape', target: {} });
   assert.ok(calls.some(([method, params]) => method === 'close_window' && params.window === 'login'));
-  assert.match(source('login.html'), /id="submit"[^>]*>登录<\/button>\s*<\/form>\s*<\/main>/);
+  assert.match(source('login.html'), /id="submit"[^>]*>登录<\/button>\s*<button [^>]*id="mode"[^>]* hidden><\/button>\s*<\/form>\s*<\/main>/);
 });
 
 test('the rows about starting by itself speak up only when something is wrong', async () => {

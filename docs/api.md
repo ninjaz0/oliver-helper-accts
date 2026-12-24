@@ -288,9 +288,9 @@
 
 | 路径 | 请求与成功响应 |
 | --- | --- |
-| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（能否读取邮箱验证码）和可选的 `rules`（页面规则）。 |
-| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 读取这次登录之后收到的邮箱验证码，还没收到时 `value` 为空，同一个验证码只返回一次。`flow` 20 分钟有效。 |
-| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。套餐不符时，成功的登录也按 `plan` 处理。 |
+| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）和可选的 `rules`（页面规则）。 |
+| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`。`flow` 20 分钟有效。 |
+| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。套餐不符时，成功的登录也按 `plan` 处理。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
 | `/agent/v1/exclusive/login/lost` | 提交 `version`，报告 OpenAI 不再接受这份登录。 |
@@ -808,7 +808,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/ip/continue` | 客户本人，`{deviceId, cardId, heldAt}`，取自 `ipPaused`。号池账号返回 403 `ip_shared`，地区停用返回 409 `ip_region`，卡或停用时间不符返回 409 `ip_changed`，找不到当前账号返回 404。停用已解除时重复确认不再记录 |
 | `POST /agent/v1/ip/continue` | 设备认证，`{cardId, heldAt}`，同上 |
 
-- `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt}`，不含地址。`restart` 只对 Windows 为真。平台得到 `ipAttention`，是停用中和等确认的台数。
+- `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt}`，不含地址。`restart` 只对 Windows 为真。客户还得到 `ipQuality`，以正在上报的设备编号为键，值为 `{place, score, grade, type, low}`，没有的项省略，不含地址。平台得到 `ipAttention`，是停用中和等确认的台数。
 - `/agent/v1/state`：多出 `ip`（`place`、`score`、`grade`、`type`、`low`）和 `ipPause`，结构同上。0.7.0 和 0.7.1 忽略它们。客户端在 `X-Accts-Features` 里声明 `ip-pause`，表示停用时会保留并停止使用本机登录。
 - 停用期间，设备接口的选择账号、查看密码和验证码、开始本机登录返回 409 `ip_paused`。申请售后时，不在质保内的订单返回 409 `not_covered`。
 - `/api/admin/egress/history` 的地址记录多出 `country`（按当前地区库查得的国家代码）和 `lookup`（记录结束前最后一次评分，没有时取该地址最早一次评分）。`place` 仍为观测时保存的地区。
@@ -817,7 +817,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 设计和规则见[商店设计](shop/README.md)。金额均为整数分。错误返回 `{"error","code"}`，页面按 `code` 处理。
 
-**错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`renewal_exists`（已经续费）、`card_changed`（补发时账号已换过）、`shop_paused`、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
+**错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`renewal_exists`（已经续费）、`card_changed`（补发时账号已换过）、`shop_paused`、`payment_unclear`（上一笔付款暂时无法核对，稍后重试）、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -828,13 +828,37 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/auth/verify` | 管理员重新验证，`code` 或 `key`，10 分钟有效 |
 | `POST /api/auth/totp/start`、`/confirm` | 设置两步验证 |
 | `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
-| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`）、取消、申请售后（`text`）。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
-| `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`）表示到账后自动下单，结果见充值单的 `purchase` |
+| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
+| `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
 | `GET /api/invite` | 自己的邀请码和返利 |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
 | `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
+
+### 桌面客户端的商店
+
+设计和规则见[在客户端里购买](shop/client.md)。以下接口都用电脑的登录（`Authorization: Bearer`），要求有效的 `X-ACCTS-Build`，拒绝带 `Origin` 的请求。401 只表示电脑的登录已失效，其他拒绝一律是 403、409 或 429。
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /agent/v1/register` | `username`、`password`、`invite`、`idem` 和电脑信息（同 `/agent/v1/login`）。成功后返回和登录相同的内容。10 分钟内用同一 `idem` 和密码重复提交，给同一台电脑换发登录。次数和网页注册合计。商店没有对所有人开放时返回 `client_shop_off` |
+| `GET /agent/v1/register` | 不需要登录。`open` 表示现在能不能在客户端注册 |
+| `GET /agent/v1/shop` | `products`（另有 `bought`、`boughtAt`：这位用户最近 30 天买过几件、最后一次的时间）、`balance`、`orders`（使用中、排队、售后）、`payments`（在电脑上发起的充值单：未付款的，和 24 小时内到账的）、`paused`、`canTopup`、`topupMin`、`topupMax`、`lastOrder`（最后一笔订单的编号，没有时为空） |
+| `POST /agent/v1/shop/confirm` | `password`。返回 `proof` 和有效秒数 `seconds`。`/agent/v1/login` 和注册也返回 `proof` |
+| `POST /agent/v1/shop/orders` | 用余额购买：`productId`、`price`、`parentId`、`seen`、`idem`、`proof`。返回 `order` |
+| `POST /agent/v1/shop/topups` | 充值：`amount`、`idem`。返回 `payment`，已有同样金额、未付款、剩余 5 分钟以上的就返回那一张。电脑不能直接付款购买，多出的字段一律拒绝 |
+| `GET /agent/v1/shop/topups/{no}`、`POST …/check` | 一张付款单。停用后仍可查询 |
+| `POST /agent/v1/shop/requests/{idem}/close` | 回复丢失后问结果：返回 `order` 或 `payment`，都没有就作废这个编号，返回 `ended: true`。停用后仍可使用 |
+
+- `payment` 在充值单之外另有 `path`（付款页，拼在服务器地址后面，不需要网页登录）。不能再付时没有。
+- `seen` 是用户点购买时看到的：`after`（打开确认窗口时的 `lastOrder`）和 `version`（商品的 `version`）。那之后买过同一商品返回 `already_bought`，商品被改过返回 `product_changed`，价格不同先返回 `price_changed`。
+- `idem` 必须是 32 位小写十六进制。
+- `GET /agent/v1/state` 增加 `shop`（这位用户可以在客户端购买，正在使用号池的没有）和 `renewOrders`（账号编号对应的可续费订单）。
+- `/agent/v1/login` 的 `challenge_required` 也附带 `challenge` 和 `bits`，算出后带 `challenge`、`answer` 重新提交。
+- 错误码另有 `confirm_required`（要输登录密码）、`wrong_password`、`client_shop_off`、`account_suspended`、`admin_cannot_buy`、`device_ended`、`request_ended`、`purchase_waiting`（网站上的上一笔付款已到账，正在下单）。
+- 本机后台的 `shop_get` 和 `shop_buy` 在核对中或确认请求已作废时，用 `topupOnly: true` 标明原请求是单独充值。
+- 商店设置 `clientShop`：0 关闭，1 只给内测用户，2 所有人。
 
 **额外验证**　`challenge_required` 附带 `challenge` 和 `bits`。求整数字符串 `answer`，使 `SHA-256(challenge + ":" + answer)` 的前 `bits` 位为 0，再连同账号密码重新提交。每题只能用一次，5 分钟内有效。
 

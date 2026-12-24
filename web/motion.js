@@ -345,6 +345,41 @@ export function fluid(el) {
   }).observe(el, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden', 'open'] });
 }
 
+/**
+ * A second click meant for the button that opened a window must not pay in it.
+ * opened() starts anew. deliberate(event) tells whether the press behind a click
+ * or a submit came at least wait ms after the window could be seen. What counts
+ * is when the finger went down: a page that is busy handles the press later.
+ */
+export function pressGuard(el, wait = 500) {
+  const frame = globalThis.requestAnimationFrame ?? ((fn) => fn());
+  // When the pointer and the key that counts went down. A key that was already
+  // down when the window came only repeats itself here, and never counts.
+  let seen = Infinity, turn = 0, pointer, key, pressed;
+  const acts = (e) => e.key === 'Enter' || e.key === ' ';
+  const on = (type, run) => el.addEventListener(type, run, true);
+  on('pointerdown', (e) => { pointer = e.timeStamp; });
+  on('keydown', (e) => { if (acts(e)) key = e.repeat ? key ?? -Infinity : e.timeStamp; });
+  on('keyup', (e) => { if (acts(e)) setTimeout(() => { key = undefined; }); }); // the space bar clicks now
+  // A click without a pointer comes from a key, or from a tool that reads the
+  // screen. A submit follows in the same turn and does not say what it was.
+  on('click', (e) => {
+    pressed = e.detail ? pointer : key;
+    if (e.detail) pointer = undefined;
+    setTimeout(() => { pressed = undefined; });
+  });
+  return {
+    opened() {
+      const mine = ++turn;
+      seen = Infinity;
+      pointer = key = pressed = undefined; // of the window before
+      // The second frame begins when the first has been drawn.
+      frame(() => frame(() => { if (mine === turn) seen = performance.now(); }));
+    },
+    deliberate: (e) => !wait || ((e.type === 'keydown' ? key : pressed) ?? e.timeStamp) >= seen + wait,
+  };
+}
+
 /** Once for a page of the portal or the console. */
 export function startMotion() {
   if (!globalThis.MutationObserver || !page?.animate) return;

@@ -57,8 +57,9 @@ export function snapshotFreshness(status, now = Date.now(), staleMs = 24000) {
   const age = lastSyncedAt == null ? Infinity : now - lastSyncedAt;
   const stale = !!status.stale || offline || consecutiveFailures > 0 || age >= staleMs || age < 0;
   const badge = lastSyncedAt == null ? '尚未同步' : stale ? '快照已过期' : '已同步';
-  // The page tries again by itself. One failed read is not worth a word.
-  const told = offline || consecutiveFailures > 1 || age >= staleMs || age < 0;
+  // The page tries again by itself. One failed read is not worth a word, and
+  // neither is age: a page that was out of sight is old, not cut off.
+  const told = consecutiveFailures > 1 || !!status.slow;
   const banner = !told ? '' : `${offline ? '网络已断开' : '暂时连不上服务器'}，正在自动重试。${lastSyncedAt == null ? '' : `下面是 ${fmtClock(lastSyncedAt)} 的内容。`}`;
   return { badge, banner, stale, offline, lastSyncedAt };
 }

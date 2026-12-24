@@ -714,6 +714,12 @@ func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantN
 
 type rowQuerier interface{ QueryRow(string, ...any) *sql.Row }
 
+// reader is the database, or a transaction to read several things as one.
+type reader interface {
+	rowQuerier
+	Query(string, ...any) (*sql.Rows, error)
+}
+
 func lookupSession(q rowQuerier, sessionSecretHash string, now int64) (role, tenantID, tenantName string, err error) {
 	err = q.QueryRow(`SELECT role, tenant_id FROM sessions WHERE token_hash = ? AND expires_at > ?`,
 		sessionSecretHash, now).Scan(&role, &tenantID)
@@ -1035,9 +1041,10 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 			return nil, err
 		}
 	}
+	// A confirmed password must not outlast a suspension, however short.
 	res, err := tx.Exec(
-		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
-		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, id,
+		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=key_version+(?<>'' OR status='active' AND ?<>'active') WHERE id=?`,
+		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, in.Status, id,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {

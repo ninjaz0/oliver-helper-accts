@@ -180,6 +180,11 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 	switch method {
 	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "prepare_update":
 		return data, nil
+	case "shop_get", "shop_buy", "shop_payment", "shop_seen", "shop_payment_link", "can_register":
+		if !json.Valid(data) || len(data) == 0 || data[0] != '{' {
+			return nil, errIncompatible
+		}
+		return data, nil
 	case "exclusive_secret":
 		var secret store.ExclusiveSecret
 		if json.Unmarshal(data, &secret) != nil || secret.Value == "" {

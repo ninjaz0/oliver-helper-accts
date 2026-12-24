@@ -242,6 +242,8 @@ export const api = {
   lookupLogin: (requestId, opts) => request('POST', '/api/accounts/login/flows/lookup', { requestId }, opts),
   cancelLogin: (id) => request('POST', `/api/accounts/login/flows/${encodeURIComponent(id)}/cancel`, {}),
   checkExclusive: (id, { signal } = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/check`, {}, { signal, timeoutMs: 75000 }),
+  mailCodes: (known, opts) => request('GET', `/api/admin/mail-codes${query({ known })}`, undefined, opts),
+  enterMailCode: (flow, code) => request('POST', `/api/admin/mail-codes/${encodeURIComponent(flow)}`, { code }),
   editExclusive: (id, body) => request('PATCH', `/api/admin/exclusive/${encodeURIComponent(id)}/profile`, body),
   renewExclusiveLogin: (id, login) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/logins/${encodeURIComponent(login)}/renew`, {}, { timeoutMs: 45000 }),
   revokeExclusiveLogin: (id, login) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/logins/${encodeURIComponent(login)}`),
@@ -387,32 +389,70 @@ export function createServerClock({ monotonic = () => performance.now(), wall = 
 
 // Coalesce invalidated snapshots into a follow-up. Only the most recent
 // refresh caller can claim adoption, even when callers share a fetch loop.
+// A page that was hidden or slept is only old: wake() reads again and forgets
+// what failed before. slow means that a read has been out for slowMs, and
+// lasts until one succeeds.
 export function createStatePoller({
   canPoll = () => true, onSnapshot, onError, onStatusChange, clock,
-  intervalMs = 8000, staleMs = 24000, loadState = api.state,
+  intervalMs = 8000, staleMs = 24000, slowMs = 10000, loadState = api.state,
 }) {
   let version = 0;
   let session;
-  const initial = () => ({ lastSyncedAt: null, consecutiveFailures: 0, stale: true, offline: false, lastError: null });
+  const initial = () => ({ lastSyncedAt: null, consecutiveFailures: 0, slow: false, stale: true, offline: false, lastError: null });
   let status = initial();
   function publish(next) {
     status = next;
     onStatusChange?.({ ...status });
   }
+  // A timer is always due soon. A minute overdue, the computer slept, with or
+  // without the page hidden.
+  function arm(s, ms, fn) {
+    clearTimeout(s.timer);
+    s.due = Date.now() + ms;
+    s.timer = setTimeout(fn, ms);
+  }
+  const slept = s => Date.now() > s.due + 60000;
+  function calm() {
+    if (status.consecutiveFailures || status.slow) publish({ ...status, consecutiveFailures: 0, slow: false, offline: false });
+  }
   function schedule(s) {
     if (s !== session) return;
-    s.timer = setTimeout(() => {
+    arm(s, intervalMs, () => {
+      if (slept(s)) calm();
       if (canPoll()) refresh(true);
       else schedule(s);
-    }, intervalMs);
+    });
+  }
+  // Counts the seconds that somebody could have waited, not those asleep.
+  function watch(s, out = 0) {
+    arm(s, 1000, () => {
+      if (slept(s)) { wake(); return; }
+      if (out + 1000 >= slowMs && !status.slow) publish({ ...status, slow: true });
+      watch(s, out + 1000);
+    });
+  }
+  function wake() {
+    const s = session;
+    calm();
+    if (!s) return;
+    if (!s.flight) { if (canPoll()) refresh(true); return; }
+    watch(s); // the time before does not count
+    // A read ends by itself after half a minute. One that is older slept, and
+    // nothing may ever answer it: it is asked again for whoever waits for it.
+    // Any other gets its time, however often somebody comes and goes.
+    if (!canPoll() || Date.now() - s.read.at < 40000) return;
+    s.read.again = true;
+    s.read.abort();
   }
   async function load(s) {
     while (session === s) {
       const seq = version;
       const sent = performance.now();
+      const read = s.read = Object.assign(new AbortController(), { at: Date.now() });
+      watch(s);
       try {
-        const snap = await loadState({ signal: s.controller.signal });
-        if (seq !== version) continue;
+        const snap = await loadState({ signal: read.signal });
+        if (seq !== version || read.again) continue;
         const received = performance.now();
         const calibrated = clock?.record(snap.serverTime, sent, received);
         const adopted = calibrated !== false && onSnapshot(snap, { version: seq, sentMs: sent, recvMs: received }) !== false;
@@ -423,10 +463,11 @@ export function createStatePoller({
             if (session === s && !status.stale) publish({ ...status, stale: true });
           }, staleMs);
           publish({ ...initial(), lastSyncedAt: Date.now(), stale: false });
-        }
+        } else calm(); // the server answers
         if (seq === version) return { adopted, version: seq, ok: true, error: null };
       } catch (error) {
-        if (seq !== version) continue;
+        if (seq !== version || read.again) continue;
+        if (slept(s)) calm();
         const failures = status.consecutiveFailures + 1;
         publish({ ...status, stale: true, offline: error.status === 0 || globalThis.navigator?.onLine === false,
           consecutiveFailures: failures, lastError: error });
@@ -440,7 +481,7 @@ export function createStatePoller({
     const seq = ++version;
     const skipped = { adopted: false, version: seq, ok: false, error: null };
     if (!s) return skipped;
-    clearTimeout(s.timer);
+    if (!s.flight) clearTimeout(s.timer);
     if (!silent) s.report = true;
     s.flight ??= load(s);
     let result = await s.flight;
@@ -464,12 +505,12 @@ export function createStatePoller({
     clearTimeout(s.timer);
     clearTimeout(s.expiry);
     status = initial();
-    s.controller.abort();
+    s.read?.abort();
   }
   function start() {
     stop();
-    session = { controller: new AbortController() };
+    session = {};
     schedule(session);
   }
-  return { start, stop, refresh, get status() { return { ...status }; } };
+  return { start, stop, refresh, wake, get status() { return { ...status }; } };
 }

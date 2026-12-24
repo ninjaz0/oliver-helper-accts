@@ -379,6 +379,170 @@ test('the server alone decides which payment is offered, also after a lost reply
   assert.deepEqual(result, ['/pay/a', '/pay/new', 'new', '/pay/a', '/pay/new', 'new', '/pay/a', '/pay/a', 'a', '/pay/new']);
 });
 
+test('a purchase that the server answers differently starts over from what it says', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const product = { id: 'p', name: 'Plus', plan: 'plus', effect: 'exclusive', price: 500, days: 28, stock: 1 };
+    let cash = 0, reads = 0, answers = [], topups = [];
+    const sent = [], said = [], pages = [];
+    const answer = async body => { sent.push(body); const next = answers.shift(); if (next instanceof Error) throw next; return next; };
+    const no = (code, status = 409) => Object.assign(Error(code || 'lost'), { code, status });
+    api.shop = async () => { reads++; return { products: [product], wallet: { cash, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 50000 }; };
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => ({ wallet: { cash, bonus: 0 }, topups, entries: [] });
+    api.createTopup = answer;
+    api.placeOrder = answer;
+    const opened = window.open;
+    window.open = () => { const tab = { closed: false, close() { this.closed = true; }, location: { replace(url) { tab.url = url; } } }; pages.push(tab); return tab; };
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    let view;
+    const shop = createShop({ root, modal: controller, toast: text => said.push(text), now: () => 0, refresh() {}, go: (name, ...rest) => { view = name; shop.show(name, ...rest); },
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const press = selector => { document.querySelector(selector).click(); return flush(); };
+    const results = [];
+    const begin = async (money, ...next) => { shop.reset(); controller.forceClose(); cash = money; answers = next; said.length = sent.length = pages.length = 0; view = '';
+      shop.show('shop'); await flush(); await press('[data-buy]'); reads = 0; await press('[form="buy-form"][type=submit]'); };
+    try {
+      for (const money of [0, 900]) for (const code of ['payment_unclear', 'purchase_waiting', 'request_ended']) {
+        await begin(money, no(code));
+        results.push([!!controller.instanceId, reads, said.join(), pages.every(p => p.closed)].join(' '));
+        // The next attempt is a new request.
+        const before = sent[0].idem;
+        answers = [no('other')];
+        await press('[data-buy]'); await press('[form="buy-form"][type=submit]');
+        results.push(sent[1].idem !== before);
+      }
+      // The same if the refusal is the answer to the check of a lost reply.
+      for (const money of [0, 900]) {
+        await begin(money, no('', 0), no('request_ended'));
+        results.push(controller.phase);
+        await controller.reconcile(); await flush();
+        results.push([!!controller.instanceId, reads, said.join(), sent[0].idem === sent[1].idem].join(' '));
+      }
+      // The former price is still on screen while the page is read again.
+      const read = api.shop;
+      for (const lost of [false, true]) {
+        let release;
+        api.shop = () => sent.length ? new Promise(resolve => { release = () => resolve(read()); }) : read();
+        await begin(0, ...lost ? [no('', 0), no('request_ended')] : [no('payment_unclear')]);
+        if (lost) await controller.reconcile();
+        await press('[data-buy]');
+        results.push(!!controller.instanceId);
+        cash = 900;
+        release(); await flush();
+        await press('[data-buy]');
+        results.push(document.querySelector('[form="buy-form"]').textContent);
+      }
+      api.shop = read;
+      // A late refusal must not close the next window.
+      let refuse;
+      await begin(0, no('', 0), new Promise((_, reject) => { refuse = reject; }));
+      const checking = controller.reconcile();
+      controller.forceClose();
+      controller.open({ title: 'Another' });
+      refuse(no('request_ended'));
+      await checking;
+      results.push(controller.phase, reads, said.length);
+      // Any other refusal keeps the window.
+      await begin(0, no('too_many_topups')); results.push(controller.phase, said.length);
+      // An earlier payment turned out to be paid: nothing to pay any more.
+      const paid = { no: 'old', amount: 500, status: 'paid', createdAt: '2029-12-31', expiresAt: '2030-01-01', purchase: { name: 'Plus', status: 'placed' } };
+      await begin(0, { topup: paid, payUrl: '/pay/old' });
+      results.push(view, said.join(), pages[0].closed, pages[0].url ?? 'no page');
+      await begin(0, { topup: { ...paid, status: 'pending', purchase: { productId: 'p', name: 'Plus', status: 'waiting', price: 500 } }, payUrl: '/pay/new' });
+      results.push(view, said.length, pages[0].url);
+      // Another device replaced it while the provider was being asked.
+      await begin(0, { topup: { ...paid, amount: 400, status: 'pending', purchase: { productId: 'p', name: 'Plus', status: 'waiting', price: 500 } }, payUrl: '/pay/other' });
+      results.push(view, pages[0].closed, pages[0].url ?? 'no page');
+      for (const q of [{ productId: 'other' }, { parentId: 'o' }, { price: 400 }]) {
+        await begin(0, { topup: { ...paid, status: 'pending', purchase: { productId: 'p', name: 'Plus', status: 'waiting', price: 500, ...q } }, payUrl: '/pay/other' });
+        if (!pages[0].closed || pages[0].url) results.push('opened another payment');
+      }
+      results.push(JSON.stringify(sent[0].buy.seen));
+    } finally { window.open = opened; shop.reset(); controller.forceClose(); }
+    return results;
+  });
+  const again = ['payment_unclear', 'purchase_waiting', 'request_ended'].flatMap(code => [`false 1 ${code} true`, true]);
+  assert.deepEqual(result, [...again, ...again, 'uncertain', 'false 1 request_ended true', 'uncertain', 'false 1 request_ended true',
+    false, '付款 ¥5.00', false, '付款 ¥5.00', 'ready', 0, 0, 'ready', 0, 'orders', '付款成功，已购买「Plus」', true, 'no page', 'wallet', 0, '/pay/new', 'wallet', true, 'no page',
+    '{"after":"","version":0}']);
+});
+
+test('the second click of a double click never pays, however busy the page is, nor does a key held down', async () => {
+  await page.evaluate(async () => {
+    const { createModalController } = await import('/modal.js');
+    document.querySelector('dialog').outerHTML = '<dialog class="modal"><h2 class="modal__title"></h2><div class="modal__body"></div><div class="modal__foot"></div></dialog>';
+    const dialog = document.querySelector('dialog'), [title, body, foot] = dialog.children, modal = createModalController({ dialog, title, body, foot });
+    window.paid = [];
+    window.busy = 0;
+    const launch = document.querySelector('#launch');
+    launch.style.cssText = 'position:fixed;inset:0;width:100%;height:100%'; // the window opens under the pointer
+    launch.onclick = () => {
+      modal.open({ title: '确认购买', bodyHTML: '<form id="buy" data-pays></form>', footHTML: '<button class="btn" type="submit" form="buy" autofocus>付款</button>' });
+      document.querySelector('#buy').onsubmit = (e) => { e.preventDefault(); paid.push(e.timeStamp); modal.close(); };
+      for (const end = performance.now() + busy; performance.now() < end;);
+    };
+  });
+  const cdp = await page.context().newCDPSession(page), wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const open = () => page.evaluate(() => document.querySelector('dialog').open), paid = () => page.evaluate(() => window.paid.length);
+  const click = async (box) => { for (const type of ['mousePressed', 'mouseReleased']) cdp.send('Input.dispatchMouseEvent', { type, x: box.x + box.width / 2, y: box.y + box.height / 2, button: 'left', clickCount: 1 }); };
+  // Where the button to pay will be.
+  await page.evaluate(() => document.querySelector('#launch').click());
+  await wait(600);
+  const box = await page.locator('dialog button[type=submit]').boundingBox();
+  await page.keyboard.press('Escape');
+  await wait(400);
+  for (const busy of [0, 900]) {
+    await page.evaluate((ms) => { window.busy = ms; }, busy);
+    await click(box); await wait(200); await click(box);
+    await wait(busy + 300);
+    assert.deepEqual([await open(), await paid()], [true, 0], `busy for ${busy} ms`);
+    await page.keyboard.press('Escape');
+    await wait(400);
+  }
+  // Enter opens it and stays down.
+  await page.evaluate(() => { window.busy = 0; document.querySelector('#launch').focus(); });
+  const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' };
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
+  for (let i = 0; i < 12; i++) { await wait(80); await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', autoRepeat: true, ...key }); }
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+  assert.deepEqual([await open(), await paid()], [true, 0], 'a key held down');
+  // On purpose it works: with the key, with the pointer, and with a tool that
+  // reads the screen, which clicks without either.
+  await page.keyboard.press('Enter');
+  assert.deepEqual([await open(), await paid()], [false, 1]);
+  const again = async () => { await wait(400); await click(box); await wait(800); };
+  await again(); await click(box); await wait(200);
+  assert.deepEqual([await open(), await paid()], [false, 2]);
+  await again();
+  await page.evaluate(() => {
+    const pay = document.querySelector('dialog button[type=submit]');
+    pay.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); // and let go elsewhere
+    pay.click();
+  });
+  assert.deepEqual([await open(), await paid()], [false, 3]);
+  // The space bar clicks when it is let go, also after a while.
+  await again();
+  const space = { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' };
+  await page.locator('dialog button[type=submit]').focus();
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', ...space });
+  for (let i = 0; i < 4; i++) { await wait(60); await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', autoRepeat: true, ...space }); }
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...space });
+  await wait(100);
+  assert.deepEqual([await open(), await paid()], [false, 4]);
+  // Another key does not make an early click a late one.
+  await wait(400); await click(box); await wait(200);
+  await page.mouse.move(box.x + 5, box.y + 5); await page.mouse.down();
+  await wait(600); await page.keyboard.press('Shift'); await page.mouse.up(); await wait(100);
+  assert.deepEqual([await open(), await paid()], [true, 4]);
+  // Neither does Enter, pressed too early as well.
+  await page.keyboard.press('Escape');
+  await wait(400); await click(box); await wait(200);
+  await page.mouse.move(box.x + 5, box.y + 5); await page.mouse.down();
+  await wait(50); await page.keyboard.press('Enter'); await wait(600); await page.mouse.up(); await wait(100);
+  assert.deepEqual([await open(), await paid()], [true, 4]);
+});
+
 test('payments follow the page as last read: remembered, refreshed, unreadable, settled or expired', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
@@ -993,7 +1157,7 @@ function exclusiveCustomer() {
       planType: 'plus', endsAt: new Date(Date.now() + 86400000).toISOString() })) };
 }
 
-test('the newest snapshot wins when a visibility refresh joins an exclusive read-back', async () => {
+test('coming back during an exclusive read-back waits for it instead of asking twice', async () => {
   const state = exclusiveCustomer();
   await openPortal(state);
   const reading = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -1009,7 +1173,7 @@ test('the newest snapshot wins when a visibility refresh joins an exclusive read
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   resume.resolve();
   await page.waitForSelector('#portal-content[aria-busy=false]');
-  assert.equal(reads, 2);
+  assert.equal(reads, 1);
   assert.equal(await toggle.isChecked(), false);
 });
 
@@ -1206,6 +1370,52 @@ test('refresh on usage reloads the report without opening a shop view', async ()
   await refreshed;
   assert.equal(count(), before + 1);
   assert.equal(await page.locator('#portal-usage').isVisible(), true);
+});
+
+test('coming back to the portal after a while says nothing unless the server really stays away', async () => {
+  await page.clock.install();
+  await page.addInitScript(() => { window.away = false; Object.defineProperty(document, 'hidden', { get: () => away }); });
+  await openPortal(customer());
+  const show = away => page.evaluate((away) => { window.away = away; document.dispatchEvent(new Event('visibilitychange')); }, away);
+  const said = () => page.locator('#sync-warning').evaluate(el => el.hidden ? '' : el.textContent);
+  let answers = [], reads = 0;
+  await page.route('https://motion.test/api/state', async (route) => {
+    reads++;
+    if (answers.shift() === 'fail') return route.abort();
+    return route.fulfill({ json: { ...customer(), serverTime: new Date(Date.now() + 36e5).toISOString() } });
+  });
+  const read = async n => { for (let i = 0; reads < n; i++) { assert.ok(i < 400, `read ${n} was not asked for`); await new Promise(resolve => setTimeout(resolve, 10)); } await page.evaluate(() => fetch('/api/invite').catch(() => {})); };
+  await show(true); await page.clock.runFor(300000);
+  assert.deepEqual([reads, await said()], [0, '']);
+  answers = ['fail', 'ok'];
+  await show(false); await read(1); assert.equal(await said(), '');
+  await page.clock.runFor(8000); await read(2); assert.equal(await said(), '');
+  await show(true); await page.clock.runFor(300000); answers = ['fail', 'fail', 'ok'];
+  await show(false); await read(3); assert.equal(await said(), '');
+  await page.clock.runFor(8000); await read(4);
+  await page.locator('#sync-warning').getByText('正在自动重试').waitFor();
+  await page.clock.runFor(8000); await read(5);
+  await page.locator('#sync-warning').waitFor({ state: 'hidden' });
+});
+
+test('the page of addresses counts failures in a row, also while somebody has text selected', async () => {
+  const said = await page.evaluate(async () => {
+    const { createIPAdmin } = await import('/admin/ip.js'), { api } = await import('/api.js');
+    let poll, down = false;
+    window.setInterval = (fn) => { poll = fn; return 1; };
+    api.ipOverview = async () => {
+      if (down) throw Object.assign(Error('连不上'), { status: 0 });
+      return { serverTime: '2026-12-24T00:00:00Z', computers: [], rules: { region: 'off', score: 'off', countries: [], line: 60 }, used: 0, quota: 1, geo: null };
+    };
+    const ip = createIPAdmin({ workspace: root, snapshot: () => ({ devices: [], tenants: [] }), egress: { close() {} }, preserveView: fn => fn(), onHead() {}, redraw() {} });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 10));
+    ip.show(); await flush();
+    getSelection().selectAllChildren(root.querySelector('.empty__title'));
+    const out = [getSelection().isCollapsed];
+    for (const fails of [true, false, true, true, false]) { down = fails; poll(); await flush(); out.push(root.querySelector('#ip-notes').textContent.slice(0, 3)); }
+    return out;
+  });
+  assert.deepEqual(said, [false, '', '', '', '连不上', '']);
 });
 
 test('an administrator previewing an empty customer stays on services', async () => {

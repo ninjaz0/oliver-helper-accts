@@ -41,6 +41,9 @@ type Product struct {
 	Waiting int64 `json:"waiting"`
 	// Special marks a price that only this user's group has.
 	Special bool `json:"special,omitempty"`
+	// Bought counts the orders of this user in the last 30 days, for a client.
+	Bought   int64  `json:"bought,omitempty"`
+	BoughtAt string `json:"boughtAt,omitempty"` // the last of them
 }
 
 func (p *Product) validate() error {
@@ -96,15 +99,15 @@ func scanProduct(row interface{ Scan(...any) error }, extra ...any) (Product, er
 }
 
 // Products lists what users can buy, or everything for the administrator.
-func (s *Store) Products(all bool) ([]Product, error) { return s.products(all, "") }
+func (s *Store) Products(all bool) ([]Product, error) { return s.products(s.db, all, "") }
 
-func (s *Store) products(all bool, tenant string) ([]Product, error) {
+func (s *Store) products(q reader, all bool, tenant string) ([]Product, error) {
 	now := s.Now().Unix()
-	signsIn, err := buyerSignsIn(s.db, tenant)
+	signsIn, err := buyerSignsIn(q, tenant)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT `+productColumns+`,
+	rows, err := q.Query(`SELECT `+productColumns+`,
  CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=p.plan AND `+stockSQL("?")+`) ELSE 0 END,
  CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM shop_orders o WHERE o.plan=p.plan AND `+orderWaitsSQL("o", "?")+`) ELSE 0 END
  FROM shop_products p WHERE ? OR p.listed=1 ORDER BY p.sort,p.created_at,p.id`, now, signsIn, now, now, all)
@@ -127,19 +130,21 @@ func (s *Store) products(all bool, tenant string) ([]Product, error) {
 
 // ProductsFor lists what a user can buy at the prices that user pays. Nothing
 // about other prices or the shop's margins is included.
-func (s *Store) ProductsFor(tenant string) ([]Product, error) {
-	list, err := s.products(false, tenant)
+func (s *Store) ProductsFor(tenant string) ([]Product, error) { return s.productsFor(s.db, tenant) }
+
+func (s *Store) productsFor(q reader, tenant string) ([]Product, error) {
+	list, err := s.products(q, false, tenant)
 	if err != nil {
 		return nil, err
 	}
 	for i := range list {
 		p := &list[i]
 		var group string
-		if p.Price, group, _, err = priceFor(s.db, tenant, p.ID, p.Price); err != nil {
+		if p.Price, group, _, err = priceFor(q, tenant, p.ID, p.Price); err != nil {
 			return nil, err
 		}
 		p.Special = group != ""
-		p.RebateBP, p.Version, p.Sort = 0, 0, 0
+		p.RebateBP, p.Sort = 0, 0
 	}
 	return list, nil
 }
@@ -256,7 +261,11 @@ func orderTx(q queryRower, id string) (Order, error) {
 
 // Orders pages backwards. An empty tenant lists everybody.
 func (s *Store) Orders(tenant, status string, before int64, limit int) ([]Order, int64, error) {
-	rows, err := s.db.Query(`SELECT `+orderColumns+`,t.name,COALESCE(x.email,a.email,''),
+	return s.orders(s.db, tenant, status, before, limit)
+}
+
+func (s *Store) orders(q reader, tenant, status string, before int64, limit int) ([]Order, int64, error) {
+	rows, err := q.Query(`SELECT `+orderColumns+`,t.name,COALESCE(x.email,a.email,''),
  CASE WHEN `+orderWaitsSQL("o", "?5")+` THEN (SELECT count(*) FROM shop_orders q WHERE q.plan=o.plan
   AND `+orderWaitsSQL("q", "?5")+` AND (`+orderTurnSQL("q")+`)<(`+orderTurnSQL("o")+`)) ELSE 0 END,
  `+renewalPendingSQL("o", "?5")+`,COALESCE((SELECT p.ends_at FROM shop_orders p WHERE p.id=o.parent_id AND p.status='active'),0),
@@ -330,39 +339,25 @@ type OrderRequest struct {
 	ParentID  string `json:"parentId"`
 	Price     int64  `json:"price"`
 	Idem      string `json:"idem"`
+	// Seen is what the shop looked like when the user decided.
+	Seen *SeenShop `json:"seen,omitempty"`
 
 	// A renewal whose money has arrived keeps the terms that were agreed when
 	// its buyer went to pay, and counts from the moment it was paid.
 	terms *purchaseTerms
 	paid  int64
+	// Any other product has to be what its payment was made for.
+	paidFor *purchaseTerms
 }
 
 // PlaceOrder charges the wallet, records the order and delivers it in one
 // transaction. Without a card in stock the paid order waits in the queue.
 func (s *Store) PlaceOrder(tenant string, in OrderRequest) (Order, error) {
-	if err := in.check(); err != nil {
-		return Order{}, err
-	}
-	s.exclusiveMu.Lock()
-	defer s.exclusiveMu.Unlock()
-	tx, err := s.db.Begin()
+	v, err := s.Checkout(Buyer{Tenant: tenant}, "", Checkout{Idem: in.Idem, Buy: &in})
 	if err != nil {
 		return Order{}, err
 	}
-	defer s.rollbackTx(tx)
-	o, delivered, err := s.placeOrderTx(tx, tenant, in)
-	if err != nil {
-		return Order{}, err
-	}
-	return o, s.commitOrder(tx, tenant, delivered)
-}
-
-func (in *OrderRequest) check() error {
-	in.Idem = strings.TrimSpace(in.Idem)
-	if in.ProductID == "" || in.Idem == "" || len(in.Idem) > 64 {
-		return fmt.Errorf("%w: 请重新选择商品", ErrInvalid)
-	}
-	return nil
+	return *v.Order, nil
 }
 
 func (s *Store) commitOrder(tx *sql.Tx, tenant string, delivered bool) error {
@@ -427,6 +422,14 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	}
 	if p.Price != in.Price {
 		return Order{}, false, conflict("price_changed", "商品价格已更新，请确认后重新下单")
+	}
+	if in.terms == nil {
+		if in.Seen != nil && in.Seen.Version != p.Version {
+			return Order{}, false, errProductChanged
+		}
+		if v := in.paidFor; v != nil && (v.name != p.Name || v.effect != p.Effect || v.plan != p.Plan || v.days != p.Days) {
+			return Order{}, false, errProductChanged
+		}
 	}
 	if p.MaxPerUser > 0 {
 		var n int64
