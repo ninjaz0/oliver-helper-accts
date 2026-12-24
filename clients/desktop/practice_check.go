@@ -28,7 +28,7 @@ func practiceCheckMain(args []string) int {
 	_ = f.Parse(args)
 	return practiceLoop(func() int {
 		err := practiceCheck(*real, *shots)
-		if err == nil && !signinRemoved(15*time.Second) {
+		if !signinRemoved(15*time.Second) && err == nil {
 			err = errors.New("窗口关闭后临时目录没有删除")
 		}
 		if err != nil {
@@ -68,7 +68,7 @@ func practiceCheck(real bool, shots string) error {
 	tick := time.NewTicker(300 * time.Millisecond)
 	defer tick.Stop()
 	var hole signin.Rect
-	var clicked bool
+	var clicked, seen bool
 	for {
 		select {
 		case <-ctx.Done():
@@ -83,8 +83,17 @@ func practiceCheck(real bool, shots string) error {
 			if err != nil || p.Check == nil {
 				continue
 			}
+			// The page can be there a moment before the window is. After that it must
+			// not notice the cover.
 			if p.Visible != "visible" {
-				return errors.New("网页以为自己看不见")
+				if seen || time.Since(begin) > 5*time.Second {
+					return errors.New("网页以为自己看不见")
+				}
+				continue
+			}
+			if !seen {
+				seen = true
+				say("网页知道自己看得见")
 			}
 			if p.Check.Passed {
 				w.say(signin.Status{Step: "验证通过"})
