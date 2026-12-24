@@ -742,3 +742,31 @@ test('an account change or an empty list cancels the pause question', async () =
     assert.deepEqual(m.ops, []);
   }
 });
+
+test('an undisplayed pause still masks secrets and stops requests', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await m.click('xc:eye');
+  assert.match(m.text(), /pw-a/);
+  const hidden = { ...m.view, secretsPaused: true };
+  m.card.checkAccess(hidden);
+  assert.doesNotMatch(m.text(), /pw-a|761 983/);
+  calls = [];
+  m.view = hidden;
+  m.draw();
+  await settle();
+  assert.doesNotMatch(m.text(), /密码|两步码|继续使用/);
+  assert.deepEqual(calls, []);
+});
+
+test('pausing wipes the previously rendered password and code', async () => {
+  const options = {};
+  const m = mount({ exclusiveAccounts: [{ ...plus(), login: 'server' }] }, options);
+  await m.click('xc:eye');
+  const old = m.rows;
+  assert.match(m.text(), /pw-a/);
+  options.signin = { phase: 'failed', id: 'a' };
+  m.view = { ...m.view, pause: { rule: 'region' }, exclusiveAllExhausted: true };
+  m.draw();
+  assert.doesNotMatch(old.map(n => n.text).join(' '), /pw-a|761 983/);
+  assert.doesNotMatch(m.text(), /密码|两步码/);
+});

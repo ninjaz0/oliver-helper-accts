@@ -132,7 +132,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout' || signin()?.phase === 'installing';
   const running = () => signingIn(signin());
   /** The login details of this card may be on screen now. */
-  const open = (card) => visible() && !menu && !view?.pause && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
+  const open = (card) => visible() && !menu && !view?.pause && !view?.secretsPaused && !view?.pauseOver && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
 
   // Losing permission or reaching the deadline must not wait for a window redraw.
   function conceal() {
@@ -621,12 +621,12 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       forget();
       cardKey = key;
     }
-    dom = {};
     if (question && (!mayAsk() || question.key !== pauseKey(v.pause))) question.close();
     if (!open(card) && (password || code || reading || signing() || accountsLocked(v) || tickTimer)) {
       stopTick();
       forget();
     }
+    dom = {};
     // Nothing of this can be used now. The notice above says why, and what to do.
     const resting = v.pause || v.pauseOver;
     const nodes = [
@@ -634,7 +634,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
         list.every(a => exclusiveExhausted(a, now)) ? '所有账号的额度都已用完，恢复后会自动使用。' :
           '当前账号额度已用完，暂无已确认可用的替代账号。') : null,
-      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting ? [] : details(card, now))),
+      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting || v.secretsPaused ? [] : details(card, now))),
       resting ? null : quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
@@ -655,6 +655,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       if (!shown) return;
       const card = v?.exclusiveAccounts?.find(a => a.id === viewed);
       if (!card || fingerprint(card) !== cardKey || accountsLocked(v) || !isUsable(card, viewNow(v)) ||
+          !v.secretsPaused !== !view.secretsPaused || !v.pauseOver !== !view.pauseOver ||
           !v.pause !== !view.pause || pauseKey(v.pause) !== pauseKey(view.pause) || (question && (busyKey || held())) ||
           v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
           v.exclusiveSwitching || busyKey === 'exclusive-login' || busyKey === 'exclusive-logout' || signin()?.phase === 'installing') this.hide();

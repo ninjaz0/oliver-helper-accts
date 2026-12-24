@@ -52,6 +52,7 @@ func (c *Core) hearAddressLocked(q *AddressQuality, p *AddressPause, at time.Tim
 	if c.pause != nil && p == nil {
 		c.pauseOver = true
 	} else if p != nil {
+		c.secretEpoch++
 		c.pauseOver = false
 	}
 	c.address, c.pause, c.addressRead = q, p, at

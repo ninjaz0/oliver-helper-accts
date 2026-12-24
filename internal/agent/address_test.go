@@ -71,3 +71,42 @@ func TestAddressQualityReachesTheView(t *testing.T) {
 		t.Fatal("kept after the sign-in ended")
 	}
 }
+
+func TestAddressHiddenPauseStillProtectsSecrets(t *testing.T) {
+	c, _ := newTestCore(t)
+	c.cfg.DeviceID = "dev"
+	writeTestFile(t, filepath.Join(c.stateDir, "device-token"), "tok\n")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("requested a field while paused")
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer ts.Close()
+	useGateway(t, c, ts.URL)
+	c.connectionState = "disconnected"
+	c.hearAddressLocked(nil, &AddressPause{Rule: "region", Text: "paused"}, c.NowMono())
+	v := c.snapshot(nil).View
+	raw, _ := json.Marshal(v)
+	if v.Pause != nil || !strings.Contains(string(raw), `"secretsPaused":true`) {
+		t.Error("idle view should silently withhold login details")
+	}
+	if _, err := c.exclusiveSecret(t.Context(), json.RawMessage(`{"id":"a","field":"code"}`)); err == nil {
+		t.Error("paused read was accepted")
+	}
+}
+
+func TestAddressPauseDropsLateSecret(t *testing.T) {
+	c, _ := newTestCore(t)
+	c.cfg.DeviceID = "dev"
+	writeTestFile(t, filepath.Join(c.stateDir, "device-token"), "tok\n")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.mu.Lock()
+		c.hearAddressLocked(nil, &AddressPause{Rule: "region"}, c.NowMono())
+		c.mu.Unlock()
+		fmt.Fprint(w, `{"value":"fixture"}`)
+	}))
+	defer ts.Close()
+	useGateway(t, c, ts.URL)
+	if value, err := c.exclusiveSecret(t.Context(), json.RawMessage(`{"id":"a","field":"password"}`)); err == nil || value != nil {
+		t.Fatal("late login detail reached the window")
+	}
+}
