@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/cleanip"
 	"github.com/ninjaz0/oliver-helper-accts/internal/egressstore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/ipwatch"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -601,27 +603,35 @@ func ipQualityOf(c *ipComputer, line int) ipQuality {
 	return v
 }
 
-// ipQualitiesOf returns that for the computers of a user that report now.
-func (s *Server) ipQualitiesOf(tenant string) (map[string]ipQuality, error) {
+// reporting tells whether c still reports. Without looks what the last one
+// found stays, so its age counts as well.
+func (s *Server) reporting(c *ipComputer) bool {
+	return c != nil && c.Fresh && s.store.Now().Sub(c.Seen) <= ipwatch.Gap+ipTick
+}
+
+// ipQualitiesOf returns that for the computers of a user that report now. It is
+// only to be looked at, so the page does without it if the rules are unreadable.
+func (s *Server) ipQualitiesOf(tenant string) map[string]ipQuality {
 	s.ip.mu.Lock()
 	now := s.ip.now // a look replaces it as a whole
 	s.ip.mu.Unlock()
 	var out map[string]ipQuality
 	line := 0
 	for id, c := range now {
-		if c.TenantID != tenant || !c.Fresh {
+		if c.TenantID != tenant || !s.reporting(c) {
 			continue
 		}
 		if out == nil {
 			rules, err := s.store.IPRules()
 			if err != nil {
-				return nil, err
+				log.Printf("读取 IP 规则失败，首页不显示评分: %s", oauth.SanitizeError(err))
+				return nil
 			}
 			out, line = map[string]ipQuality{}, rules.Line
 		}
 		out[id] = ipQualityOf(c, line)
 	}
-	return out, nil
+	return out
 }
 
 // addAgentIP tells a client about its address. Clients that know nothing of
@@ -637,7 +647,7 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 	if err != nil {
 		return err
 	}
-	if c != nil && c.Fresh {
+	if s.reporting(c) {
 		resp["ip"] = ipQualityOf(c, rules.Line)
 	}
 	held, err := s.store.IPHoldsOf(dev.ID)

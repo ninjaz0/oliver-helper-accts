@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1023,6 +1024,50 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 	}
 	if out := e.admin("GET", "/api/admin/ip/overview", "", 200); !strings.Contains(fmt.Sprint(out["computers"]), ipUS) {
 		t.Fatal("the console has no address")
+	}
+}
+
+// What the portal says about an address is only for now, and never keeps the
+// page from being shown.
+func TestPortalQualityIsCurrentAndOptional(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	d.ip = ipUS
+	e.src.score = map[string]int{ipUS: 83}
+	e.run(3 * time.Minute)
+	shown := func() bool {
+		t.Helper()
+		_, ok := e.user(d, "GET", "/api/state", "", 200)["ipQuality"]
+		return ok
+	}
+	if !shown() {
+		t.Fatal("nothing is shown")
+	}
+	db, err := sql.Open("sqlite", e.main+"?_pragma=busy_timeout(5000)")
+	e.must(err)
+	defer db.Close()
+	var rules sql.NullString
+	if err := db.QueryRow(`SELECT value FROM meta WHERE key='ip_rules'`).Scan(&rules); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO meta(key,value) VALUES('ip_rules','{') ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+	e.must(err)
+	if shown() {
+		t.Fatal("shown without rules")
+	}
+	if rules.Valid {
+		_, err = db.Exec(`UPDATE meta SET value=? WHERE key='ip_rules'`, rules.String)
+	} else {
+		_, err = db.Exec(`DELETE FROM meta WHERE key='ip_rules'`)
+	}
+	e.must(err)
+	if !shown() {
+		t.Fatal("not shown again")
+	}
+	// The looks stop, for example because the observations cannot be read.
+	e.clock.Add(time.Hour.Milliseconds())
+	if shown() {
+		t.Fatal("an hour old address is shown as the present one")
 	}
 }
 

@@ -567,10 +567,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 			writeStoreErr(w, err)
 			return
 		}
-		if quality, err = s.ipQualitiesOf(a.tenantID); err != nil {
-			writeStoreErr(w, err)
-			return
-		}
+		quality = s.ipQualitiesOf(a.tenantID)
 	} else {
 		attention = s.ip.attention()
 	}
