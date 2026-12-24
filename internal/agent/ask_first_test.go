@@ -33,7 +33,7 @@ func hostedLogin(raw []byte) bool {
 }
 
 func (a *watchedApp) Relaunch(apps []agent.DesktopApp) error {
-	raw, _ := os.ReadFile(a.path)
+	raw, _ := readLive(a.path)
 	who := "own"
 	if hostedLogin(raw) {
 		who = "hosted"
@@ -77,6 +77,9 @@ type desk struct {
 	openai  string
 }
 
+// askFirst is how long these computers ask, instead of ten seconds.
+var askFirst = 2 * time.Second
+
 func (d *desk) prepare(c *agent.Core) {
 	c.DesktopRunning = d.app.running.Load
 	c.Desktop = agent.NewDesktopManager(d.app)
@@ -87,7 +90,7 @@ func (d *desk) prepare(c *agent.Core) {
 	uptime := func() time.Duration { return time.Hour + time.Since(testsBegan) + time.Duration(d.slept.Load()) }
 	c.Steady = agent.SteadyClock(c.Now, uptime)
 	agent.Uptime(c, uptime)
-	c.AskFirst = 2 * time.Second
+	c.AskFirst = askFirst
 	if d.openai != "" {
 		c.OpenAI.AuthBaseURL, c.OpenAI.ChatGPTBaseURL = d.openai, d.openai
 	}
@@ -167,13 +170,13 @@ func (d *desk) until(what string, ok func() bool) {
 	for until := time.Now().Add(20 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(until) {
 			s := d.core.Snapshot()
-			raw, _ := os.ReadFile(d.path)
+			raw, _ := readLive(d.path)
 			d.t.Fatalf("%s: state=%s phase=%s error=%s hosted=%v closed=%d opened=%s", what, s.ConnectionState, s.Lifecycle.DesktopPhase, s.LastError, hostedLogin(raw), d.app.quits.Load(), d.app.opened())
 		}
 	}
 }
 
-func (d *desk) onDisk() bool { raw, _ := os.ReadFile(d.path); return hostedLogin(raw) }
+func (d *desk) onDisk() bool { raw, _ := readLive(d.path); return hostedLogin(raw) }
 
 // hosts waits until the account is in use and confirmed.
 func (d *desk) hosts() {
@@ -187,7 +190,7 @@ func (d *desk) hosts() {
 func (d *desk) own() {
 	d.t.Helper()
 	d.until("the own login is not back", func() bool {
-		raw, _ := os.ReadFile(d.path)
+		raw, _ := readLive(d.path)
 		return string(raw) == d.personal
 	})
 }
@@ -251,16 +254,29 @@ func TestSleepLeavesChatGPTAlone(t *testing.T) {
 	})
 }
 
+// A night is one with the clock of Windows or of the others. On Windows a program
+// cannot tell sleep from being held up, so every sleep costs two seconds of the
+// time to ask. That goes with the real ten seconds only, not with fewer.
+func night(t *testing.T, windows bool) {
+	was := askFirst
+	if windows {
+		askFirst = 10 * time.Second
+	}
+	undo := agent.MonoSleeps(windows)
+	t.Cleanup(func() { undo(); askFirst = was }) // after the computer has ended
+}
+
 // With its lid closed a Mac wakes up by itself every quarter of an hour, for a few
 // seconds and often without a network. These moments must not add up until the
 // login is taken back during the night.
 func TestShortWakesDuringANightLeaveChatGPTAlone(t *testing.T) {
 	everywhere(t, []string{kindServer, kindRental}, func(t *testing.T, kind string, windows bool) {
+		night(t, windows)
 		d := newDesk(t, kind, windows)
 		d.answer(noServer)
 		for range 14 {
 			d.sleep(16 * time.Minute)
-			time.Sleep(400 * time.Millisecond) // of the 2 seconds that these tests allow
+			time.Sleep(400 * time.Millisecond)
 			if s := d.core.Snapshot(); !d.onDisk() || s.Lifecycle.DesktopPhase != "" {
 				t.Fatal("took the login back at night", s.Lifecycle.DesktopPhase)
 			}
@@ -271,6 +287,34 @@ func TestShortWakesDuringANightLeaveChatGPTAlone(t *testing.T) {
 		d.answer(nil)
 		d.untouched()
 	})
+}
+
+// If there are too many of these moments for Windows, the login waits for ChatGPT
+// to quit. Nobody closes that, and hosting goes on by itself afterwards.
+func TestTooManyWakesLeaveChatGPTOpenOnWindows(t *testing.T) {
+	night(t, true)
+	askFirst = 2 * time.Second
+	d := newDesk(t, kindServer, true)
+	d.answer(noServer)
+	waits := func() bool { return d.core.Snapshot().Lifecycle.DesktopPhase == "waiting_cleanup" }
+	for i := 0; i < 20 && !waits(); i++ {
+		d.sleep(16 * time.Minute)
+		time.Sleep(400 * time.Millisecond)
+	}
+	d.until("asks without end", waits)
+	d.answer(nil)
+	for range 40 {
+		d.core.TriggerGrantsRefresh()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := d.app.quits.Load(); n != 0 || !d.app.running.Load() || !d.onDisk() {
+		t.Fatalf("closed ChatGPT %d times, hosted=%v", n, d.onDisk())
+	}
+	d.app.running.Store(false) // its user quits it
+	d.until("does not host again", func() bool { return d.core.Snapshot().ConnectionState == "online" && d.onDisk() })
+	if n := d.app.quits.Load(); n != 0 {
+		t.Fatalf("closed ChatGPT %d times", n)
+	}
 }
 
 // The time that is set on the computer says nothing about the grant.
@@ -382,7 +426,7 @@ func TestRenewedLoginDuringSleep(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.answer(nil)
-	d.until("the old tokens stay", func() bool { raw, _ := os.ReadFile(d.path); return strings.Contains(string(raw), "at-first-renewed") })
+	d.until("the old tokens stay", func() bool { raw, _ := readLive(d.path); return strings.Contains(string(raw), "at-first-renewed") })
 	d.untouched()
 }
 
@@ -450,23 +494,15 @@ func TestDecisionsDuringAnAbsence(t *testing.T) {
 func (d *desk) crash(meanwhile func()) {
 	d.t.Helper()
 	keep := d.t.TempDir()
-	copyTree := func(from, to string) {
-		if err := os.RemoveAll(to); err != nil {
-			d.t.Fatal(err)
-		}
-		if err := os.CopyFS(to, os.DirFS(from)); err != nil {
-			d.t.Fatal(err)
-		}
-	}
 	home := filepath.Dir(d.path)
-	copyTree(d.dir, filepath.Join(keep, "dir"))
-	copyTree(home, filepath.Join(keep, "home"))
+	copyState(d.t, d.dir, filepath.Join(keep, "dir"))
+	copyState(d.t, home, filepath.Join(keep, "home"))
 	running := d.app.running.Swap(false)
 	if err := d.core.ShutdownLocal(d.t.Context()); err != nil {
 		d.t.Fatal(err)
 	}
-	copyTree(filepath.Join(keep, "dir"), d.dir)
-	copyTree(filepath.Join(keep, "home"), home)
+	copyState(d.t, filepath.Join(keep, "dir"), d.dir)
+	copyState(d.t, filepath.Join(keep, "home"), home)
 	d.app.running.Store(running)
 	d.app.quits.Store(0)
 	if meanwhile != nil {
@@ -567,7 +603,7 @@ func TestRestartDuringCheck(t *testing.T) {
 			checks := func() {
 				t.Helper()
 				d.until("no check", func() bool {
-					raw, _ := os.ReadFile(filepath.Join(d.dir, "lifecycle.json"))
+					raw, _ := readLive(filepath.Join(d.dir, "lifecycle.json"))
 					return strings.Contains(string(raw), "checkSpent")
 				})
 			}

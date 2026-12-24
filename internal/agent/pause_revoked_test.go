@@ -41,7 +41,7 @@ func newRestingGateway(t *testing.T) *restingGateway {
 	return g
 }
 
-func (g *restingGateway) disk() string { raw, _ := os.ReadFile(g.path); return string(raw) }
+func (g *restingGateway) disk() string { raw, _ := readLive(g.path); return string(raw) }
 
 func (g *restingGateway) pause() {
 	g.t.Helper()

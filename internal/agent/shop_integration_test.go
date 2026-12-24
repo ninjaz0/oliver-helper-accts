@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -244,7 +243,7 @@ func TestShopBuysOnce(t *testing.T) {
 			if r = g.shop("shop_get", nil); r.Ended || r.Order != nil || r.Checking {
 				t.Fatal("told twice")
 			}
-			if left, _ := os.ReadFile(filepath.Join(g.dir, "shop-request.json")); string(left) != "{}" {
+			if left, _ := readLive(filepath.Join(g.dir, "shop-request.json")); string(left) != "{}" {
 				t.Fatalf("left behind: %s", left)
 			}
 		})
@@ -301,18 +300,13 @@ func TestShopTakesThePassword(t *testing.T) {
 // noSecrets searches everything that the program has written.
 func (g *shopGateway) noSecrets(words ...string) {
 	g.t.Helper()
-	g.ok(filepath.WalkDir(g.dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		raw, err := os.ReadFile(path)
+	stateFiles(g.t, g.dir, func(path string, raw []byte) {
 		for _, word := range append(words, "?k=", "proof") {
 			if strings.Contains(string(raw), word) {
 				g.t.Errorf("%s holds %q", path, word)
 			}
 		}
-		return err
-	}))
+	})
 	raw, _ := json.Marshal(g.core.Snapshot())
 	diag, err := g.core.Call(g.ctx, "export_diagnostics", nil)
 	g.ok(err)

@@ -102,7 +102,7 @@ func (h *hostedComputer) start() {
 }
 
 func (h *hostedComputer) auth() string {
-	raw, _ := os.ReadFile(filepath.Join(h.home, "auth.json"))
+	raw, _ := readLive(filepath.Join(h.home, "auth.json"))
 	return string(raw)
 }
 
@@ -234,7 +234,7 @@ func TestSignInAfterRevocation(t *testing.T) {
 					if h.pending() || h.auth() != mine {
 						t.Fatal(h.pending(), h.auth())
 					}
-					kept, err := os.ReadFile(filepath.Join(h.dir, "offline-park.revoked.json"))
+					kept, err := readLive(filepath.Join(h.dir, "offline-park.revoked.json"))
 					if lease := kind == store.GrantLease && when != "signed in over it"; lease != strings.Contains(string(kept), "leased-rt") {
 						t.Fatal("last token", err)
 					}
@@ -306,7 +306,7 @@ func TestRevocationEveryInterruption(t *testing.T) {
 		h.core.ShutdownLocal(context.Background())
 		h.start()
 		h.must("login", `{"username":"one","password":"password-fixture-1"}`)
-		kept, _ := os.ReadFile(filepath.Join(h.dir, "offline-park.revoked.json"))
+		kept, _ := readLive(filepath.Join(h.dir, "offline-park.revoked.json"))
 		if h.pending() || h.auth() != h.personal || !strings.Contains(string(kept), "leased-rt") {
 			t.Fatal(n, h.pending(), h.auth(), len(kept))
 		}

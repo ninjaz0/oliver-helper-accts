@@ -144,7 +144,7 @@ func TestUpdateLeavesChatGPTAlone(t *testing.T) {
 			u := newUpdating(t, mode)
 			// Without ChatGPT, the program would take the login back at its end.
 			u.app.running.Store(!closed)
-			before, err := os.ReadFile(u.path)
+			before, err := readLive(u.path)
 			u.must(err)
 			info, _ := os.Stat(u.path)
 			quits := u.app.quits.Load()
@@ -152,7 +152,7 @@ func TestUpdateLeavesChatGPTAlone(t *testing.T) {
 			if r := u.handOver(); !r.Hosting {
 				t.Fatal("hosting would end")
 			}
-			raw, err := os.ReadFile(ticket(u.dir))
+			raw, err := readLive(ticket(u.dir))
 			u.must(err)
 			if fi, _ := os.Stat(ticket(u.dir)); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 || strings.Contains(string(raw), "real-rt") || strings.Contains(string(raw), "ath.") {
 				t.Fatal("the ticket is not private or holds a credential")
@@ -161,7 +161,7 @@ func TestUpdateLeavesChatGPTAlone(t *testing.T) {
 				t.Fatal("changes something during the handoff")
 			}
 			u.end()
-			if now, _ := os.ReadFile(u.path); string(now) != string(before) {
+			if now, _ := readLive(u.path); string(now) != string(before) {
 				t.Fatal("the login was taken away")
 			}
 			if fi, _ := os.Stat(u.path); !fi.ModTime().Equal(info.ModTime()) {
@@ -189,7 +189,7 @@ func TestUpdateLeavesChatGPTAlone(t *testing.T) {
 			}
 			// Everything still works as before, also taking the login back.
 			u.call(t, "stop_hosting", "")
-			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+			if now, _ := readLive(u.path); string(now) != u.personal {
 				t.Fatalf("the own login did not come back: %s", now)
 			}
 		})
@@ -229,7 +229,7 @@ func TestUpdateTicketRefused(t *testing.T) {
 	for name, change := range map[string]func(*updating){
 		"computer restarted": func(u *updating) { u.reset.Store(true) },
 		"clock changed": func(u *updating) {
-			raw, _ := os.ReadFile(ticket(u.dir))
+			raw, _ := readLive(ticket(u.dir))
 			var t map[string]any
 			_ = json.Unmarshal(raw, &t)
 			t["writtenAt"] = time.Now().Add(-time.Hour)
@@ -237,7 +237,7 @@ func TestUpdateTicketRefused(t *testing.T) {
 			u.must(os.WriteFile(ticket(u.dir), raw, 0o600))
 		},
 		"another build": func(u *updating) {
-			raw, _ := os.ReadFile(ticket(u.dir))
+			raw, _ := readLive(ticket(u.dir))
 			u.must(os.WriteFile(ticket(u.dir), []byte(strings.Replace(string(raw), "[700,701]", "[699,702]", 1)), 0o600))
 		},
 		"broken ticket": func(u *updating) { u.must(os.WriteFile(ticket(u.dir), []byte("{"), 0o600)) },
@@ -251,7 +251,7 @@ func TestUpdateTicketRefused(t *testing.T) {
 			change(u)
 			u.must(agent.ClearUpdateRecord(u.dir))
 			u.boot("701")
-			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+			if now, _ := readLive(u.path); string(now) != u.personal {
 				t.Fatalf("the hosted login stayed: %.200s", now)
 			}
 			if _, err := os.Stat(ticket(u.dir)); !errors.Is(err, os.ErrNotExist) {
@@ -269,7 +269,7 @@ func TestUpdateTicketRefused(t *testing.T) {
 		u.must(agent.ClearUpdateRecord(u.dir))
 		u.boot("701")
 		time.Sleep(100 * time.Millisecond)
-		if now, _ := os.ReadFile(u.path); string(now) != own {
+		if now, _ := readLive(u.path); string(now) != own {
 			t.Fatalf("overwrote a login of the person: %.200s", now)
 		}
 	})
@@ -291,7 +291,7 @@ func TestUpdateTicketRunsOut(t *testing.T) {
 	}
 	u.skipped.Add(int64(25 * time.Hour))
 	for until := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if now, _ := os.ReadFile(u.path); string(now) == u.personal {
+		if now, _ := readLive(u.path); string(now) == u.personal {
 			return
 		}
 		if time.Now().After(until) {
@@ -336,7 +336,7 @@ func TestLateUpdateAsksFirst(t *testing.T) {
 						u.must(os.Remove(ticket(u.dir)))
 						// That version also left no record of a live check.
 						path := filepath.Join(u.dir, "lifecycle.json")
-						raw, err := os.ReadFile(path)
+						raw, err := readLive(path)
 						u.must(err)
 						var life map[string]json.RawMessage
 						u.must(json.Unmarshal(raw, &life))
@@ -391,7 +391,7 @@ func TestUpdateHandoffWithdrawn(t *testing.T) {
 			// An end now is a real one and gives the login back.
 			u.app.running.Store(false)
 			u.end()
-			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+			if now, _ := readLive(u.path); string(now) != u.personal {
 				t.Fatal("the hosted login stayed")
 			}
 		})
@@ -432,7 +432,7 @@ func TestUpdateLock(t *testing.T) {
 			u := newUpdating(t, mode)
 			opened := u.app.opens.Load()
 			u.call(t, "set_update_lock", `{"locked":true}`)
-			if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+			if now, _ := readLive(u.path); string(now) != u.personal {
 				t.Fatalf("still hosted: %.200s", now)
 			}
 			if _, err := u.core.Call(t.Context(), "set_exclusive_current", json.RawMessage(`{"id":"`+u.card+`"}`)); err == nil {
@@ -473,7 +473,7 @@ func TestUpdateLockIsNotDoneWithTheLoginThere(t *testing.T) {
 	if _, err := u.core.Call(t.Context(), "set_update_lock", json.RawMessage(`{"locked":true}`)); err == nil {
 		t.Fatal("says that it worked")
 	}
-	if now, _ := os.ReadFile(u.path); string(now) == u.personal {
+	if now, _ := readLive(u.path); string(now) == u.personal {
 		t.Fatal("the test proves nothing")
 	}
 	if _, err := u.core.Call(t.Context(), "set_update_lock", json.RawMessage(`{"locked":true}`)); err == nil {
@@ -487,7 +487,7 @@ func TestUpdateLockIsNotDoneWithTheLoginThere(t *testing.T) {
 	u.app.running.Store(false)
 	u.boot("700")
 	u.call(t, "set_update_lock", `{"locked":true}`)
-	if now, _ := os.ReadFile(u.path); string(now) != u.personal {
+	if now, _ := readLive(u.path); string(now) != u.personal {
 		t.Fatalf("still hosted: %.200s", now)
 	}
 }

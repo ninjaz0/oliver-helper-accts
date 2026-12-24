@@ -100,3 +100,14 @@ func RefusesWrites(c *Core, refuse func(path string) error) {
 
 // SteadyClock makes the clock for terms out of the parts of a test.
 var SteadyClock = steadyClock
+
+// ReadShared reads a file like the program does.
+func ReadShared(path string) ([]byte, error) { return readShared(path) }
+
+// MonoSleeps chooses whether the clock that Go calls monotonic goes on during
+// sleep, like on Windows.
+func MonoSleeps(on bool) (undo func()) {
+	was := monoSleeps
+	monoSleeps = on
+	return func() { monoSleeps = was }
+}

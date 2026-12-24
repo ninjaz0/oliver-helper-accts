@@ -222,7 +222,7 @@ func (p *ipTrial) device() string { return p.core.Snapshot().Config.DeviceID }
 
 func (p *ipTrial) disk(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile(p.path)
+	raw, err := readLive(p.path)
 	switch text := string(raw); {
 	case err != nil && !os.IsNotExist(err):
 		t.Fatal(err)
@@ -588,7 +588,7 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p := trials[n]
 			p.ctx = t.Context()
 			sc.run(t, p)
-			if raw, err := os.ReadFile(p.path); err != nil || len(raw) == 0 {
+			if raw, err := readLive(p.path); err != nil || len(raw) == 0 {
 				t.Fatal("no login on disk", err)
 			}
 		})

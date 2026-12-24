@@ -35,7 +35,7 @@ func disturbances() []disturb {
 	own := func(s string) string { return s }
 	auth := func(change func(old string) string) func(*testing.T, string, string) {
 		return func(t *testing.T, home, _ string) {
-			raw, err := os.ReadFile(filepath.Join(home, "auth.json"))
+			raw, err := readLive(filepath.Join(home, "auth.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -131,8 +131,8 @@ func TestRevokedWithChangedFiles(t *testing.T) {
 // keeps finds a login anywhere in the private folder.
 func (h *hostedComputer) keeps(login string) (found bool) {
 	_ = filepath.WalkDir(h.dir, func(path string, e os.DirEntry, err error) error {
-		if err == nil && !e.IsDir() {
-			raw, _ := os.ReadFile(path)
+		if err == nil && !e.IsDir() && !strings.HasSuffix(path, ".lock") {
+			raw, _ := readLive(path)
 			found = found || string(raw) == login
 		}
 		return nil
@@ -259,7 +259,7 @@ func TestOwnLoginEndedByTheAdministrator(t *testing.T) {
 					g.call(t, way, `{}`)
 				}
 				g.until("not free again", func() bool {
-					raw, _ := os.ReadFile(g.path)
+					raw, _ := readLive(g.path)
 					return string(raw) == g.personal && len(g.core.Snapshot().Lifecycle.Conflicts) == 0
 				})
 				if way == "logout" {

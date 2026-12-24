@@ -267,7 +267,7 @@ func (g *signinGateway) until(what string, ok func() bool) {
 	for until := time.Now().Add(8 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(until) {
 			s := g.core.Snapshot()
-			disk, err := os.ReadFile(g.path)
+			disk, err := readLive(g.path)
 			g.t.Fatalf("%s: state=%s error=%s cards=%+v disk=%.300s %v", what, s.ConnectionState, s.LastError, s.ExclusiveState, disk, err)
 		}
 		g.core.TriggerGrantsRefresh()
@@ -278,7 +278,7 @@ func (g *signinGateway) until(what string, ok func() bool) {
 // checks that it never gets more.
 func (g *signinGateway) installed(name string) bool {
 	g.t.Helper()
-	data, _ := os.ReadFile(g.path)
+	data, _ := readLive(g.path)
 	if strings.Contains(string(data), "real-rt-") {
 		g.t.Fatal("Codex got the refresh token")
 	}
@@ -297,7 +297,7 @@ func claims(jwt string) string {
 }
 
 func (g *signinGateway) file(id string) (version int, text string) {
-	raw, err := os.ReadFile(filepath.Join(g.dir, "logins", id+".json"))
+	raw, err := readLive(filepath.Join(g.dir, "logins", id+".json"))
 	if err != nil {
 		return 0, ""
 	}
@@ -359,7 +359,7 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	if dir, _ := os.Stat(filepath.Dir(file)); !agent.PrivateFileForTest(file, info) || runtime.GOOS != "windows" && dir.Mode().Perm() != 0700 {
 		t.Fatal("readable for others", info.Mode())
 	}
-	if data, _ := os.ReadFile(g.path); string(data) != g.personal {
+	if data, _ := readLive(g.path); string(data) != g.personal {
 		t.Fatal("signing in changed the login of this computer")
 	}
 
@@ -371,11 +371,11 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	}
 
 	// Three days before the access token ends, the computer renews it.
-	before, _ := os.ReadFile(g.path)
+	before, _ := readLive(g.path)
 	g.skew.Store(int64(7*24*time.Hour + time.Hour))
 	g.until("not renewed", func() bool {
 		v, _ := g.file(id)
-		now, _ := os.ReadFile(g.path)
+		now, _ := readLive(g.path)
 		return v == 2 && g.installed("one") && string(now) != string(before)
 	})
 	g.until("the server does not know", func() bool {
@@ -395,7 +395,7 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	g.sched.RunTick(t.Context())
 	g.until("still installed", func() bool {
 		v, _ := g.file(id)
-		data, _ := os.ReadFile(g.path)
+		data, _ := readLive(g.path)
 		return v == 0 && string(data) == g.personal
 	})
 	g.revoke()
@@ -421,7 +421,7 @@ func TestOwnLoginWithoutContact(t *testing.T) {
 	}
 	g.skew.Store(int64(25 * time.Hour))
 	g.until("still installed after a day", func() bool {
-		data, err := os.ReadFile(g.path)
+		data, err := readLive(g.path)
 		if errors.Is(err, os.ErrNotExist) || err == nil && string(data) != g.personal && !g.installed("one") {
 			t.Fatalf("neither the login of the card nor the personal one: %.300s %v", data, err)
 		}
@@ -722,7 +722,7 @@ func TestOwnLoginRestsWhilePaused(t *testing.T) {
 			}
 		}
 	}
-	slow("the own login of the user is not back", func() bool { data, _ := os.ReadFile(g.path); return string(data) == g.personal })
+	slow("the own login of the user is not back", func() bool { data, _ := readLive(g.path); return string(data) == g.personal })
 	slow("the pause does not show", func() bool { return g.core.Snapshot().View.StatusText == "已暂停" })
 	v := g.core.Snapshot().View
 	if v.Pause == nil || !v.Pause.CanContinue || v.Pause.CardID != id || v.PillTone != "warn" || v.ExclusiveSwitching || len(v.PrimaryActions) != 0 ||
