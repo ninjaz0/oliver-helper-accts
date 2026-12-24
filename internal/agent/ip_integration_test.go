@@ -252,6 +252,11 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.entry.source.Store(goodExit)
 			p.until(t, "good address", "hosted", 30*time.Second)
 			p.pausedByAddress(t)
+		}},
+		{"an administrator steps in", func(t *testing.T, p *ipTrial) {
+			p.signIn(t, p.ids[0])
+			p.until(t, "start", "hosted", 15*time.Second)
+			p.pausedByAddress(t)
 			// Let through by hand, then not any more.
 			free, err := p.db.SetIPPass(p.tenant, 1, "platform")
 			if err != nil || len(free) != 1 {
