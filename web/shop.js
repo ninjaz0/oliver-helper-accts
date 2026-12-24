@@ -365,8 +365,8 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
 
   /** Pays for one product. The server orders it once the money has arrived. */
   async function payDirectly(body) {
-    // Open during the click, or the browser blocks it.
     const turn = ++turns, owner = session;
+    // Open during the click, or the browser blocks it.
     let page = null, made;
     try { page = window.open('about:blank', '_blank'); } catch { /* the wallet shows a link */ }
     const send = async () => { made = await api.createTopup(body); if (owner === session) prefer(made.topup, turn); };
@@ -442,11 +442,11 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     error.textContent = bad ? `请输入 ${yuan(shop.topupMin)} 至 ${yuan(shop.topupMax)}，最多两位小数` : '';
     error.hidden = !bad;
     if (bad) { $('#topup-amount').focus(); return; }
+    const turn = ++turns;
     // Open during the click, or the browser blocks it.
     let page = null;
     try { page = window.open('about:blank', '_blank'); } catch { /* the link below remains */ }
     setBusy(button, true, '正在创建…');
-    const turn = ++turns;
     if (retries.get(form)?.amount !== amount) retries.set(form, { amount, idem: newIdem() });
     try {
       const { topup, payUrl } = await api.createTopup(retries.get(form));

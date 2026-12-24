@@ -233,14 +233,15 @@ test('the wallet follows the payment asked for last, not the last reply or the n
     // Signing out while a purchase is sent leaves nothing for the next user.
     let answer; topups = [];
     api.createTopup = () => new Promise(resolve => { answer = resolve; });
-    await buy(); controller.close(); shop.reset();
-    answer({ topup: make('foreign'), payUrl: '/pay/foreign' }); await flush();
-    shop.show('wallet'); await flush(); results.push(offers() ?? 'none');
+    await buy(); controller.forceClose(); shop.reset();
+    shop.show('wallet'); await flush(); shop.show('orders'); await flush();
+    answer({ topup: make('foreign'), payUrl: '/pay/foreign' }); await flush(); results.push(root.dataset.view);
+    shop.show('wallet'); results.push(offers() ?? 'none');
     shop.reset();
     return results;
   });
   assert.deepEqual(result, ['/pay/bought', '/pay/bought', '/pay/bought', 'bought', '/pay/later',
-    '/pay/bought', '/pay/bought', '/pay/bought', 'orders', '/pay/later', 'none']);
+    '/pay/bought', '/pay/bought', '/pay/bought', 'orders', '/pay/later', 'orders', 'none']);
 });
 
 test('a refresh cannot retarget a focused action or drop the action next to a busy button', async () => {
