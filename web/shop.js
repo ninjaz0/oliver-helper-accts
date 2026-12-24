@@ -286,7 +286,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       shop = { ...data, wallet: w.wallet };
       // A check may have confirmed expiry while this read was on its way.
       const topups = active?.expired ? markExpired(w.topups, active.no) : w.topups;
-      const open = topups.find(t => t.status === 'pending' && Date.parse(t.expiresAt) > now());
+      const open = topups.find(payable);
       bills = { wallet: w.wallet, open, topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
       // Orders carry actions, so none are offered before they were read.
       const applyOrders = () => {
@@ -541,6 +541,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
 
   // --- Topping up ---
 
+  const payable = t => t.status === 'pending' && Date.parse(t.expiresAt) > now();
+
   async function startTopup(form) {
     const button = form.querySelector('[type="submit"]'), error = $('#topup-error');
     if (button.disabled) return;
@@ -558,12 +560,17 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     try {
       const { topup, payUrl } = await api.createTopup(retry);
       if (owner !== session) { page?.close(); return; }
-      if (page && !page.closed) page.location.replace(payUrl);
+      // Retrying the same number can return a payment that has already ended.
+      const pending = payable(topup);
+      if (!pending) page?.close();
+      else if (page && !page.closed) page.location.replace(payUrl);
       if (form.isConnected && shown === bills) {
         retry = null;
         // An earlier wallet read predates this payment. Orders may still come.
         if (!requests.isCurrent(bills.loading)) requests.abort();
-        watch(topup);
+        if (pending) watch(topup);
+        else if (topup.status === 'expired' || topup.status === 'pending') expire(topup.no);
+        else if (!settle(topup)) views.wallet();
       } else if (view === 'wallet') views.wallet(); // wallet read again in the meantime
     } catch (err) {
       page?.close();
@@ -593,9 +600,9 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     if ($('#topup-status')) morph($('#topup-status'), html);
   }
   const markExpired = (list, no) => list.map(t => t.no === no && t.status === 'pending' ? { ...t, status: 'expired' } : t);
-  function expire() {
-    watching.expired = true;
-    bills.topups = markExpired(bills.topups, watching.no);
+  function expire(no = watching.no) {
+    if (watching?.no === no) watching.expired = true;
+    bills.topups = markExpired(bills.topups, no);
     clearPayment('<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>');
     if (kind === 'topups' && $('.home--bills')) drawBills();
   }

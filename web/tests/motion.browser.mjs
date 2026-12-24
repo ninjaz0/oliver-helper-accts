@@ -241,6 +241,34 @@ test('late order history and bill filters keep a failed top-up visible until the
   assert.deepEqual(result, ['offline', 'offline', 'offline']);
 });
 
+test('retrying a lost top-up never opens a payment that has already expired or settled', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const shop = createShop({ root, toast() {}, now: () => Date.parse('2026-01-02') });
+    const seen = [], opened = [];
+    window.open = () => ({ close() {}, location: { replace: url => opened.push(url) } });
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => ({ wallet: { cash: 0, bonus: 0 }, entries: [], topups: [] });
+    for (const status of ['expired', 'pending', 'paid']) {
+      const keys = [];
+      api.createTopup = async ({ idem }) => {
+        keys.push(idem);
+        if (keys.length === 1) throw Error('offline');
+        return { topup: { no: 'a', status, amount: 200, expiresAt: '2026-01-01' }, payUrl: '/pay/a' };
+      };
+      shop.reset(); shop.show('wallet'); await flush();
+      root.querySelector('#topup-amount').value = '2';
+      root.querySelector('#topup-form button').click(); await flush();
+      root.querySelector('#topup-form button').click(); await flush();
+      seen.push(keys.length === 2 && keys[0] === keys[1], !!root.querySelector('#topup-status a'));
+    }
+    return [seen, opened];
+  });
+  assert.deepEqual(result, [[true, false, true, false, true, false], []]);
+});
+
 test('a payment made while the wallet was left replaces the older one, before or after the reply', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
