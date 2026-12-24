@@ -2,14 +2,19 @@ package agent_test
 
 import (
 	"context"
+	"crypto/pbkdf2"
 	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,13 +91,26 @@ func (h *hostedComputer) auth() string {
 	return string(raw)
 }
 
+// fixtureHash is made once and with few rounds. With the race detector, these
+// tests would otherwise take many minutes of mostly hashing.
+var fixtureHash = sync.OnceValue(func() string {
+	const rounds = 10000 // the least that is accepted
+	salt := []byte("salt-of-the-tests")
+	key, err := pbkdf2.Key(sha256.New, "password-fixture-1", salt, rounds, 32)
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("pbkdf2_sha256$%d$%x$%x", rounds, salt, key)
+})
+
 func hosting(t *testing.T, kind string) *hostedComputer {
 	h := &hostedComputer{t: t, home: t.TempDir(), dir: t.TempDir(), personal: `{"OPENAI_API_KEY":"mine"}`}
 	key := make([]byte, 32)
 	rand.Read(key)
 	v, err := vault.New(key)
 	h.check(err)
-	h.db, err = store.Open(filepath.Join(t.TempDir(), "gateway.db"), v)
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	h.db, err = store.Open(path, v)
 	h.check(err)
 	t.Cleanup(func() { h.db.Close() })
 	oa := oauth.NewClient()
@@ -113,8 +131,11 @@ func hosting(t *testing.T, kind string) *hostedComputer {
 	t.Cleanup(srv.Shutdown)
 	t.Setenv("OLIVER_ACCTS_SERVER_URL", ts.URL)
 	t.Setenv("OLIVER_ACCTS_CA", writeCertPEM(t, ts))
+	raw, err := sql.Open("sqlite", path)
+	h.check(err)
+	defer raw.Close()
 	for _, name := range []string{"one", "two"} {
-		_, err = h.db.CreateTenant(store.TenantInput{Name: name, Username: name, Password: "password-fixture-1", MaxDevices: 3, Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolFree}}, "platform")
+		_, err = raw.Exec(`INSERT INTO tenants(id,name,username,password_hash,access_mode,max_devices,created_at) VALUES(?,?,?,?,?,3,?)`, store.NewID("ten"), name, name, fixtureHash(), store.AccessPoolFree, time.Now().Unix())
 		h.check(err)
 	}
 	h.check(os.WriteFile(filepath.Join(h.home, "auth.json"), []byte(h.personal), 0600))
