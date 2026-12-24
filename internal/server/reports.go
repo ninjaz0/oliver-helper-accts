@@ -150,14 +150,30 @@ func (s *Server) registerErrorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/audit-logs", s.requireAuth(true, s.handleHistory))
 	mux.HandleFunc("GET /api/swap-requests", s.requireAuth(false, s.handleHistory))
 	mux.HandleFunc("GET /api/error-logs/summary", s.requireAuth(true, func(w http.ResponseWriter, r *http.Request, a authCtx) {
-		reports, open, err := s.store.ErrorSummary()
+		counts, err := s.store.ErrorSummary()
 		if err != nil {
 			writeStoreErr(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]int{"newReports": reports, "openServerErrors": open})
+		writeJSON(w, 200, counts)
 	}))
-	for _, path := range []string{"GET /api/client-reports", "GET /api/client-reports/{id}", "GET /api/client-reports/{id}/download", "PATCH /api/client-reports/{id}", "DELETE /api/client-reports/{id}", "GET /api/server-errors", "GET /api/server-errors/{id}", "POST /api/server-errors/{id}/resolve", "DELETE /api/server-errors/{id}"} {
+	mux.HandleFunc("POST /api/error-logs/seen", s.requireAuth(true, func(w http.ResponseWriter, r *http.Request, a authCtx) {
+		var batch store.SeenBatch
+		if !decodeJSON(w, r, &batch, 65536) {
+			return
+		}
+		if n := len(batch.Reports) + len(batch.Errors); n == 0 || n > 200 {
+			writeErr(w, 400, "请选择 1 至 200 条记录")
+			return
+		}
+		versions, err := s.store.MarkErrorsSeen(batch)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"versions": versions})
+	}))
+	for _, path := range []string{"GET /api/client-reports", "GET /api/client-reports/{id}", "GET /api/client-reports/{id}/download", "PATCH /api/client-reports/{id}", "DELETE /api/client-reports/{id}", "GET /api/server-errors", "GET /api/server-errors/{id}", "POST /api/server-errors/{id}/resolve", "POST /api/server-errors/{id}/reopen", "DELETE /api/server-errors/{id}"} {
 		mux.HandleFunc(path, s.requireAuth(true, s.handleErrors))
 	}
 }
@@ -197,7 +213,15 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, a authCtx
 	case "GET /api/token-events":
 		items, total, err = s.store.TokenEventsPage(f)
 	case "GET /api/reports":
-		items, total, err = s.store.ReportsPage(store.ReportFilter{Tenant: f.TenantID, Status: f.Status, Kind: q.Get("kind"), Device: q.Get("device"), Query: f.Query, Limit: f.Limit}, f.Offset)
+		var ids []string
+		if raw := q.Get("ids"); raw != "" {
+			ids = strings.Split(raw, ",")
+			if len(ids) > 200 {
+				writeErr(w, 400, "最多查询 200 条记录")
+				return
+			}
+		}
+		items, total, err = s.store.ReportsPage(store.ReportFilter{IDs: ids, OpenFirst: q.Get("openFirst") == "1", Tenant: f.TenantID, Status: f.Status, Kind: q.Get("kind"), Device: q.Get("device"), Query: f.Query, Limit: f.Limit}, f.Offset)
 	default:
 		writeStoreErr(w, store.ErrNotFound)
 		return
@@ -270,6 +294,9 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx)
 	}
 	if r.Method == "POST" {
 		action = "server_error.resolve"
+		if strings.HasSuffix(r.Pattern, "/reopen") {
+			action = "server_error.reopen"
+		}
 	}
 	if r.Method == "PATCH" {
 		action = "client_report.update"
@@ -300,7 +327,12 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx)
 		}
 		err = s.store.ChangeReportVersioned(a.actor(), action, id, p.Status, p.AdminNote, *p.ExpectedVersion)
 	} else {
-		err = s.store.ChangeError(a.actor(), action, id)
+		expected := r.URL.Query().Get("expectedVersion")
+		if action == "server_error.reopen" && expected == "" {
+			writeErr(w, 400, "缺少错误记录版本")
+			return
+		}
+		err = s.store.ChangeError(a.actor(), action, id, expected)
 	}
 	if err != nil {
 		writeStoreErr(w, err)

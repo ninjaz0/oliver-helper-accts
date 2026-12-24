@@ -549,7 +549,7 @@
 | `/api/swap-requests` | 平台或租户本人。指定其他租户返回 403。支持 `status`，待处理优先，再按创建时间倒序。`status=pending` 时等待最久的在前。平台可见审核人和探测详情 |
 | `/api/token-events` | 仅平台，不含独享账号。`q` 匹配账号名称、邮箱、事件名称和脱敏后的详情，按时间倒序 |
 | `/api/audit-logs` | 仅平台。支持 `targetType`，按操作时间倒序 |
-| `/api/reports` | 仅平台。支持 `status, kind, device, tenantId`。按创建时间和编号倒序 |
+| `/api/reports` | 仅平台。支持 `status, kind, device, tenantId` 和 `ids`（英文逗号分隔，最多 200 个编号）。按创建时间和编号倒序，`openFirst=1` 时先列未解决的记录 |
 
 ## 7. 客户门户专用聚合视图（`/`）
 
@@ -674,20 +674,24 @@ Agent 路由拒绝带非空 `Origin` 的请求。桌面端通过主站 HTTPS 登
 
 ### 平台管理
 
-下列接口均要求平台会话。未登录返回 401，普通租户返回 403。`/api/client-reports` 和 `/api/server-errors` 列表返回数组，时间戳以 Unix 秒计。`/api/reports` 使用[偏移分页](#换号申请和历史分页)。创建、修改、处理和删除均写审计日志。修改和删除成功返回 `{"ok":true}`。
+下列接口均要求平台会话。未登录返回 401，普通租户返回 403。`/api/client-reports` 和 `/api/server-errors` 列表返回数组，时间戳以 Unix 秒计。`/api/reports` 使用[偏移分页](#换号申请和历史分页)。创建、手动修改、解决、撤回和删除均写审计日志。手动修改和删除成功返回 `{"ok":true}`。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/api/error-logs/summary` | 返回 `newReports` 和 `openServerErrors` |
+| GET | `/api/error-logs/summary` | 总览和侧栏用未读数 `newReports`、`newServerErrors`。列表用未解决数 `openReports`（新和已看）、`openServerErrors` |
+| POST | `/api/error-logs/seen` | 提交 `reports: [{id, version}]` 或 `errors: [{fingerprint, version}]`，可混合，共 1–200 条。仅标记版本匹配的未读记录，冲突、重复或已删除的记录跳过。返回 `versions`，按编号列出本次更新的客户端反馈新版本。不写审计日志 |
 | GET | `/api/client-reports` | 用 `status, kind, tenant, device, q` 筛选。按创建时间和编号倒序，`limit` 最大 200。下一页传 `before=<createdAt>,<id>`，单独传秒数则取更早记录。含同指纹条数 `count`，省略 `payload` |
 | GET | `/api/client-reports/{id}` | 含解压后的 `payload`、处理状态、管理员备注和设备验证信息 |
 | GET | `/api/client-reports/{id}/download` | 以附件下载完整 JSON |
-| PATCH | `/api/client-reports/{id}` | 必须传 `expectedVersion` 对照记录的 `version`，已更新或删除返回 409 `report_version`。 提交 `status` 或 `adminNote`，可同时提交。状态为 `new, triaged, resolved, ignored` |
+| PATCH | `/api/client-reports/{id}` | 必须传 `expectedVersion` 对照记录的 `version`，已更新或删除返回 409 `report_version`。 提交 `status` 或 `adminNote`，可同时提交。状态依次为新、已看、已解决、已忽略（`new, triaged, resolved, ignored`），撤回解决用 `triaged` |
 | DELETE | `/api/client-reports/{id}` | 删除反馈。查询参数 `expectedVersion` 必填，记录已更新或删除时返回 409 `report_version` |
-| GET | `/api/server-errors` | 按最近时间倒序，支持 `state=open|resolved|all`、`component` 和 `q` |
+| GET | `/api/server-errors` | 未解决的在前，各组按最近时间倒序。支持 `state`（`open`、`new`、`triaged`、`resolved`、`all`）、`component` 和 `q`。列表与详情含 `seen` 和字符串 `version` |
 | GET | `/api/server-errors/{fingerprint}` | 包含栈和最近上下文 JSON 字符串，`reopened` 为真表示复发 |
-| POST | `/api/server-errors/{fingerprint}/resolve` | 标记已处理，同指纹再次出现会自动重开 |
-| DELETE | `/api/server-errors/{fingerprint}` | 删除该指纹及累计记录 |
+| POST | `/api/server-errors/{fingerprint}/resolve` | 标为已解决。同指纹再次出现时自动重开并恢复未读，即使两次发生在同一秒 |
+| POST | `/api/server-errors/{fingerprint}/reopen` | 撤回解决，恢复为已看。查询参数 `expectedVersion` 必填 |
+| DELETE | `/api/server-errors/{fingerprint}` | 删除该指纹及累计记录和已看标记 |
+
+已看状态由管理员共享。后台只在前台列表中标记实际进入可视区域的记录。客户端反馈自动从 `new` 改为 `triaged` 并递增版本号。服务端错误按指纹在 `meta` 保存已看的累计次数，自动标记不改变版本。后台解决、撤回或删除服务端错误时均在查询参数中传 `expectedVersion`，版本过期返回 409 `report_version`。为兼容旧后台，原有的解决和删除接口仍接受未传版本的请求。
 
 ### 本地反馈接口
 

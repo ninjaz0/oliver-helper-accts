@@ -416,3 +416,12 @@ button.ip-step:hover { background: var(--state-hover); }
   .ip-user > :last-child { grid-column: 1 / -1; }
   .ip-sure .ip-user > :last-child { text-align: left; }
 }
+
+#error-list .error-new { color: var(--accent-ink); }
+#error-list .is-resolved :is(td:not(:last-child), .cell-main) { color: var(--ink-muted); font-weight: 400; }
+#error-list .is-resolved .badge { color: var(--ink-muted); background: var(--under); }
+#error-list .error-owner { max-width: 18em; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  #error-list .error-title { max-width: none; white-space: normal; overflow-wrap: anywhere; }
+  #error-list .error-owner { max-width: none; }
+}

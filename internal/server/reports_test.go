@@ -94,6 +94,9 @@ func TestReportEndpoints(t *testing.T) {
 	}
 	call("GET", "/api/client-reports", "", "limited", 403)
 	call("GET", "/api/error-logs/summary", "", "limited", 403)
+	call("POST", "/api/error-logs/seen", "{}", "limited", 403)
+	call("POST", "/api/error-logs/seen", "{}", admin, 400)
+	call("POST", "/api/server-errors/abc/reopen", "{}", "limited", 403)
 	call("POST", "/api/server-errors/abc/resolve", "", "limited", 403)
 }
 
@@ -159,4 +162,59 @@ func TestClientIPHonorsTrustedProxy(t *testing.T) {
 	if ip := (&Server{trustProxy: true}).clientIP(r); ip != "203.0.113.9" {
 		t.Fatal("trusted proxy address not used:", ip)
 	}
+}
+
+func TestErrorInboxSeen(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	r := store.ClientReport{Kind: "manual", Payload: []byte("{}")}
+	id, _, err := f.store.CreateReport("inbox", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = f.store.CreateReport("other", r); err != nil {
+		t.Fatal(err)
+	}
+	e := store.ServerError{Fingerprint: "fp", Level: "error", FirstSeen: 1, LastSeen: 1}
+	push := func() {
+		t.Helper()
+		if err := f.store.UpsertServerErrors([]store.ServerError{e}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push()
+	const summary = "/api/error-logs/summary"
+	const seen = "/api/error-logs/seen"
+	const item = "/api/server-errors/fp"
+	check := func(n, open, ns, os int) {
+		t.Helper()
+		m := f.call(t, summary, nil, 200)
+		for key, want := range map[string]int{"newReports": n, "openReports": open, "newServerErrors": ns, "openServerErrors": os} {
+			if m[key] == nil || num(m[key]) != int64(want) {
+				t.Fatalf("want %s=%d, got %v", key, want, m)
+			}
+		}
+	}
+	check(2, 2, 1, 1)
+	version := func() string { return f.call(t, item, nil, 200)["version"].(string) }
+	v := version()
+	batch := map[string]any{"reports": []any{map[string]any{"id": id, "version": 1}}, "errors": []any{map[string]any{"fingerprint": "fp", "version": v}}}
+	f.call(t, seen, batch, 200)
+	f.call(t, seen, batch, 200)
+	check(1, 2, 0, 1)
+	if got := f.call(t, "/api/client-reports/"+id, nil, 200); got["status"] != "triaged" || num(got["version"]) != 2 {
+		t.Fatal(got)
+	}
+	push() // Same second, same fingerprint. A delayed acknowledgement must miss it.
+	f.call(t, seen, batch, 200)
+	check(1, 2, 1, 1)
+	f.call(t, item+"/resolve?expectedVersion="+v, map[string]any{}, 409)
+	f.call(t, item+"/resolve?expectedVersion="+version(), map[string]any{}, 200)
+	check(1, 2, 0, 0)
+	v = version()
+	f.call(t, item+"/reopen?expectedVersion="+v, map[string]any{}, 200)
+	check(1, 2, 0, 1)
+	f.call(t, item+"/resolve?expectedVersion="+version(), map[string]any{}, 200)
+	f.call(t, item+"/reopen?expectedVersion="+v, map[string]any{}, 409)
+	push()
+	check(1, 2, 1, 1)
 }

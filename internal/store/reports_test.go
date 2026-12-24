@@ -41,7 +41,7 @@ func TestReports(t *testing.T) {
 	if err = s.UpsertServerErrors([]ServerError{e}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ChangeError("platform", "server_error.resolve", "fp"); err != nil {
+	if err = s.ChangeError("platform", "server_error.resolve", "fp", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.UpsertServerErrors([]ServerError{e}); err != nil {
@@ -55,8 +55,8 @@ func TestReports(t *testing.T) {
 	if err = s.PruneErrors(); err != nil {
 		t.Fatal(err)
 	}
-	if a, b, err := s.ErrorSummary(); err != nil || a+b != 0 {
-		t.Fatal(a, b, err)
+	if c, err := s.ErrorSummary(); err != nil || c != (ErrorCounts{}) {
+		t.Fatal(c, err)
 	}
 }
 
@@ -109,8 +109,8 @@ func TestReportPruneOrder(t *testing.T) {
 	if rows, err := s.Reports(ReportFilter{ID: "5000"}); err != nil || len(rows) != 0 {
 		t.Fatal(err, rows)
 	}
-	if n, _, err := s.ErrorSummary(); err != nil || n != 5000 {
-		t.Fatal(n, err)
+	if c, err := s.ErrorSummary(); err != nil || c.NewReports != 5000 {
+		t.Fatal(c, err)
 	}
 }
 
@@ -128,5 +128,92 @@ func TestAnonymousRetentionDoesNotEvictDeviceReports(t *testing.T) {
 	var anonymous, device, oldest int
 	if err = s.db.QueryRow(`SELECT sum(verified=0),sum(verified=1),sum(id='2') FROM client_reports`).Scan(&anonymous, &device, &oldest); err != nil || anonymous != 500 || device != 1 || oldest != 0 {
 		t.Fatal(anonymous, device, oldest, err)
+	}
+}
+
+func TestInboxVersionsAndAudit(t *testing.T) {
+	s := openTestStore(t)
+	r := ClientReport{Kind: "manual", Payload: []byte("{}")}
+	id, _, err := s.CreateReport("first", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := s.CreateReport("second", r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := SeenBatch{Reports: []ReportRevision{{id, 1}, {other, 1}}}
+	note := "other admin"
+	if err = s.ChangeReportVersioned("platform", "client_report.update", other, nil, &note, 1); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err = s.MarkErrorsSeen(batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logs, total, err := s.AuditLogsPage(HistoryFilter{TargetType: "client_report"})
+	if err != nil || total != 3 {
+		t.Fatal(logs, err)
+	}
+	status := "resolved"
+	if err = s.ChangeReportVersioned("platform", "client_report.update", id, &status, nil, 1); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	if err = s.ChangeReportVersioned("platform", "client_report.update", id, &status, nil, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.MarkErrorsSeen(batch); err != nil {
+		t.Fatal(err)
+	}
+	rows, total, err := s.ReportsPage(ReportFilter{OpenFirst: true}, 0)
+	if err != nil || total != 2 || rows[0].ID != other || rows[0].Status != "new" || rows[0].AdminNote != note || rows[1].Status != "resolved" {
+		t.Fatal(rows, err)
+	}
+	rows, total, err = s.ReportsPage(ReportFilter{IDs: []string{id}}, 0)
+	if err != nil || total != 1 || rows[0].ID != id || rows[0].Payload != nil {
+		t.Fatal(rows, err)
+	}
+	if _, n, err := s.AuditLogsPage(HistoryFilter{TargetType: "client_report"}); err != nil || n != 4 {
+		t.Fatal(n, err)
+	}
+}
+
+func TestServerInboxLegacyAndPrune(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.db.Exec(`INSERT INTO server_errors(fingerprint,level,component,message,first_seen,last_seen) VALUES('legacy','error','test','m',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	row := func(status string) ServerError {
+		t.Helper()
+		es, err := s.ServerErrors(ReportFilter{Status: status})
+		if err != nil || len(es) != 1 {
+			t.Fatal(es, err)
+		}
+		return es[0]
+	}
+	e := row("new")
+	batch := SeenBatch{Errors: []ErrorRevision{{e.Fingerprint, e.Version}}}
+	if _, err := s.MarkErrorsSeen(batch); err != nil {
+		t.Fatal(err)
+	}
+	if seen := row("triaged"); !seen.Seen || seen.Version != e.Version {
+		t.Fatal(seen)
+	}
+	if err := s.ChangeError("platform", "server_error.resolve", "legacy", e.Version); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ChangeError("platform", "server_error.reopen", "legacy", row("resolved").Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, n, err := s.AuditLogsPage(HistoryFilter{TargetType: "server_error"}); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if err := s.PruneErrors(); err != nil {
+		t.Fatal(err)
+	}
+	var markers int
+	if err := s.db.QueryRow("SELECT count(*) FROM meta WHERE key GLOB 'error-inbox:*'").Scan(&markers); err != nil || markers != 0 {
+		t.Fatal(markers, err)
 	}
 }

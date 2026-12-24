@@ -1,0 +1,183 @@
+// Run with playwright-core on NODE_PATH. All routes, including assets, stay local.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { readFile } from 'node:fs/promises';
+
+let browser;
+before(async () => {
+  const engine = createRequire(import.meta.url)('playwright-core')[process.env.ENGINE || 'chromium'];
+  browser = await engine.launch({ executablePath: process.env.PW_EXECUTABLE });
+});
+after(() => browser?.close());
+
+async function inbox(t, size = 4) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(5000);
+  const problems = [];
+  page.on('pageerror', e => problems.push(e.message));
+  t.after(async () => { await page.close(); assert.deepEqual(problems, []); });
+  const reports = Array.from({ length: size }, (_, i) => ({
+    id: 'R-' + i, kind: i % 2 ? 'manual' : 'error', title: '反馈 ' + i, status: 'new', version: 1,
+    createdAt: 1000 - i, verified: true, tenantId: 'ten_test', deviceId: 'dev_test', adminNote: '',
+  }));
+  const errors = [], reads = [];
+  await page.route('**/*', async route => {
+    const req = route.request(), url = new URL(req.url()), path = url.pathname, q = url.searchParams;
+    if (url.origin !== 'https://reports.test') return route.abort();
+    if (path === '/admin/' || /^\/(admin\/)?[a-z-]+\.(js|css|svg)$/.test(path)) {
+      const file = path === '/admin/' ? '/admin/index.html' : path;
+      return route.fulfill({ body: await readFile(new URL('..' + file, import.meta.url)),
+        contentType: file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.svg') ? 'image/svg+xml' : 'text/html' });
+    }
+    let json = { items: [], orders: [], topups: [], total: 0, alerts: [], known: '' };
+    if (path === '/api/state') json = { serverTime: new Date().toISOString(), role: 'platform', summary: {},
+      tenants: [{ id: 'ten_test', name: '小周' }], devices: [{ id: 'dev_test', name: '书房电脑' }], accounts: [], exclusiveAccounts: [], grants: [], pools: [] };
+    if (path === '/api/error-logs/summary') json = {
+      newReports: reports.filter(r => r.status === 'new').length, openReports: reports.filter(r => r.status !== 'resolved').length,
+      newServerErrors: errors.filter(e => !e.seen && !e.resolvedAt).length, openServerErrors: errors.filter(e => !e.resolvedAt).length,
+    };
+    if (path === '/api/reports') {
+      const items = reports.filter(r => !q.get('ids') || q.get('ids').split(',').includes(r.id))
+        .filter(r => ['kind', 'status'].every(k => !q.get(k) || r[k] === q.get(k)));
+      if (q.get('openFirst')) items.sort((a,b) => (a.status === 'resolved') - (b.status === 'resolved'));
+      const offset = Number(q.get('offset'));
+      json = { items: items.slice(offset, offset + Number(q.get('limit'))), total: items.length };
+    }
+    if (path === '/api/client-reports') {
+      const [before] = q.get('before').split(',');
+      json = reports.filter(r => r.status === q.get('status') && r.createdAt < Number(before)).slice(0, Number(q.get('limit')));
+    }
+    if (path === '/api/server-errors') json = errors;
+    if (path === '/api/error-logs/seen') {
+      const batch = req.postDataJSON();
+      reads.push(batch);
+      json = { versions: {} };
+      for (const { id, version } of batch.reports || []) {
+        const r = reports.find(x => x.id === id);
+        if (r?.status === 'new' && r.version === version) { r.status = 'triaged'; json.versions[id] = ++r.version; }
+      }
+      for (const e of batch.errors || []) errors.find(x => x.fingerprint === e.fingerprint && x.version === e.version).seen = true;
+    }
+    if (path.startsWith('/api/client-reports/')) {
+      const r = reports.find(x => path.endsWith('/' + x.id));
+      json = r;
+      if (req.method() === 'PATCH') {
+        const patch = req.postDataJSON();
+        if (patch.expectedVersion !== r.version) return route.fulfill({ status: 409, json: { error: '版本变化' } });
+        Object.assign(r, patch, { version: r.version + 1 });
+        json = { ok: true };
+      }
+    }
+    if (path.startsWith('/api/server-errors/')) {
+      const e = errors[0];
+      json = e;
+      if (req.method() === 'POST') {
+        if (q.get('expectedVersion') !== e.version) return route.fulfill({ status: 409, json: { error: '版本变化' } });
+        Object.assign(e, { version: e.version + 'a', resolvedAt: path.endsWith('/resolve') ? 1000 : 0, seen: true });
+        json = { ok: true };
+      }
+    }
+    return route.fulfill({ json });
+  });
+  await page.goto('https://reports.test/admin/');
+  await page.click('[data-goto-tab=errors]');
+  await page.waitForSelector('[data-error]');
+  return { page, reports, errors, reads };
+}
+
+test('first visit stays highlighted, resolves and undoes immediately, then becomes seen', async t => {
+  const { page, reports, errors } = await inbox(t);
+  await page.waitForSelector('#nav-error-count[hidden]', { state: 'attached' });
+  assert.deepEqual(reports.map(r => r.status), Array(4).fill('triaged'));
+  assert.match(await page.innerText('#error-list'), /小周 \/ 书房电脑/);
+  assert.doesNotMatch(await page.innerText('#error-list'), /ten_test|dev_test/);
+  await page.click('[data-resolve="R-0"]');
+  await page.waitForSelector('tr.is-resolved:last-child[data-error="R-0"]');
+  assert.equal(await page.locator('.error-new').count(), 3);
+  await page.click('[data-resolve="R-0"]');
+  await page.waitForSelector('[data-error="R-0"]:not(.is-resolved)');
+  assert.equal(reports[0].status, 'triaged');
+  await page.click('#sidebar-nav [data-tab=overview]');
+  await page.waitForSelector('#all-done');
+  assert.equal(await page.locator('[data-goto-tab=errors]').count(), 0);
+  await page.click('#sidebar-nav [data-tab=audit]');
+  await page.click('#sub-nav [data-tab=errors]');
+  await page.waitForSelector('[data-error]');
+  assert.equal(await page.locator('.error-new').count(), 0);
+  await page.press('[data-error="R-1"]', 'Enter');
+  await page.fill('#report-note', '已联系');
+  await page.click('#error-toggle');
+  await page.waitForSelector('.is-resolved[data-error="R-1"]');
+  assert.equal(reports[1].adminNote, '已联系');
+  errors.push({ fingerprint: 'fp', version: 'a', component: 'test', message: '测试', firstSeen: 1000, lastSeen: 1000, count: 1, seen: false });
+  await page.click('#btn-refresh');
+  await page.waitForSelector('#nav-error-count:not([hidden])');
+  await page.click('#error-tabs button:last-child');
+  await page.waitForSelector('[data-error=fp] .error-new');
+  await page.waitForSelector('#nav-error-count[hidden]', { state: 'attached' });
+  await page.click('[data-resolve=fp]');
+  await page.click('.is-resolved[data-error=fp] .error-title');
+  await page.click('#error-save');
+  await page.waitForSelector('[data-error=fp]:not(.is-resolved)');
+  assert.equal(errors[0].resolvedAt, 0);
+});
+
+test('background, filtered, offscreen and unloaded records stay unread', async t => {
+  const { page, reports, reads } = await inbox(t, 120);
+  await page.waitForFunction(() => Number(document.querySelector('#nav-error-count').textContent) < 120);
+  const initial = reads.flatMap(b => b.reports.map(r => r.id));
+  assert.ok(initial.length > 0 && initial.length < 50);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.selectOption('#error-kind', 'manual');
+  await page.waitForSelector('tr:first-child[data-error="R-1"]');
+  await page.locator('[data-error="R-99"]').scrollIntoViewIfNeeded();
+  await page.waitForTimeout(100);
+  assert.equal(reports[99].status, 'new');
+  await page.evaluate(() => { delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); });
+  await page.waitForFunction(n => Number(document.querySelector('#nav-error-count').textContent) < n, 120 - initial.length);
+  assert.equal(reports[99].status, 'triaged');
+  await page.waitForFunction(() => document.querySelector('[data-error="R-99"]').getBoundingClientRect().top < innerHeight);
+  assert.equal(reports[17].status, 'new');
+  await page.click('[data-resolve="R-99"]');
+  await page.waitForSelector('.is-resolved[data-error="R-99"]');
+  assert.equal(reports[98].status, 'new');
+  assert.equal(reports[101].status, 'new');
+  await page.click('[data-resolve="R-99"]');
+  await page.waitForSelector('[data-error="R-99"]:not(.is-resolved)');
+  assert.equal(reports[99].status, 'triaged');
+});
+
+test('a filtered resolution stays on the page for undo and leaves after a filter change', async t => {
+  const { page, reports } = await inbox(t);
+  await page.waitForSelector('#nav-error-count[hidden]', { state: 'attached' });
+  await page.selectOption('#error-filter', 'triaged');
+  await page.waitForSelector('#error-list:not([inert]) [data-resolve="R-0"]');
+  await page.click('[data-resolve="R-0"]');
+  await page.waitForSelector('.is-resolved:last-child[data-error="R-0"]');
+  await page.selectOption('#error-filter', 'resolved');
+  await page.waitForFunction(() => document.querySelectorAll('tr[data-error]').length === 1);
+  await page.click('[data-resolve="R-0"]');
+  await page.waitForSelector('[data-error="R-0"]:not(.is-resolved)');
+  assert.equal(reports[0].status, 'triaged');
+  await page.selectOption('#error-filter', 'new');
+  await page.waitForSelector('#error-list .empty');
+});
+
+test('paging New continues after the last loaded report even as seen rows leave the result', async t => {
+  const { page } = await inbox(t, 130);
+  await page.waitForFunction(() => Number(document.querySelector('#nav-error-count').textContent) < 130);
+  await page.selectOption('#error-filter', 'new');
+  await page.waitForSelector('#error-list:not([inert]) [data-page="1"]');
+  const ids = () => page.locator('tr[data-error]').evaluateAll(rows => rows.map(r => r.dataset.error));
+  const first = await ids();
+  await page.click('[data-page="1"]');
+  await page.waitForFunction(id => !document.querySelector('[data-error="' + id + '"]'), first[0]);
+  assert.equal((await ids())[0], 'R-' + (Number(first.at(-1).slice(2)) + 1));
+  await page.click('[data-page="-1"]');
+  await page.waitForSelector('[data-error="' + first[0] + '"]');
+  assert.deepEqual(await ids(), first);
+});
