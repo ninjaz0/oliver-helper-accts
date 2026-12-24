@@ -185,7 +185,8 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 		}
 		c.lifeMu.Lock()
 		now := c.clock()
-		expired := c.confirm != nil && !c.confirm.valid(now)
+		// A new check writes its reservation. Leave the frozen files alone.
+		expired := !c.handoff.Load() && c.confirm != nil && !c.confirm.valid(now)
 		if expired && c.askFirstLocked(c.currentDaemon(), c.confirm) {
 			expired = false
 			if c.cancelStream != nil {

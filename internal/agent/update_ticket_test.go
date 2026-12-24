@@ -334,6 +334,16 @@ func TestLateUpdateAsksFirst(t *testing.T) {
 					u.cut.Store(false)
 					if name == "forced by 0.7.1" {
 						u.must(os.Remove(ticket(u.dir)))
+						// That version also left no record of a live check.
+						path := filepath.Join(u.dir, "lifecycle.json")
+						raw, err := os.ReadFile(path)
+						u.must(err)
+						var life map[string]json.RawMessage
+						u.must(json.Unmarshal(raw, &life))
+						delete(life, "checkSpent")
+						raw, err = json.Marshal(life)
+						u.must(err)
+						u.must(os.WriteFile(path, raw, 0600))
 					}
 				default:
 					u.handOver()

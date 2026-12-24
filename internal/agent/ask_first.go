@@ -51,28 +51,27 @@ func (c *Core) askFirstLocked(d *Daemon, prev *confirmation) bool {
 		return true
 	}
 	now := c.clock()
-	if c.AskFirst <= 0 || c.deadlineLocked(prev, now).interrupt || !c.loginInPlaceLocked(d) {
+	if c.life.CheckSpent < 0 || c.life.CheckSpent >= askWakes*c.AskFirst || c.deadlineLocked(prev, now).interrupt || !c.loginInPlaceLocked(d) {
 		return false
 	}
-	if op := c.life.Op; op != nil {
-		c.life.Op = nil
-		if !c.permitted() || c.saveLife() != nil {
-			c.life.Op = op
-			return false
-		}
-	}
-	if !c.permitted() {
+	// Persist the reservation together with any canceled cleanup. If checking
+	// fails while cleanup still waits, it can only use the time left over.
+	op, spent := c.life.Op, c.life.CheckSpent
+	c.life.Op = nil
+	c.life.CheckSpent = askWakes * c.AskFirst
+	if !c.permitted() || c.saveLife() != nil {
+		c.life.Op, c.life.CheckSpent = op, spent
 		return false
 	}
-	c.beginAskingLocked(prev)
+	c.beginAskingLocked(prev, spent)
 	return true
 }
 
-func (c *Core) beginAskingLocked(prev *confirmation) {
+func (c *Core) beginAskingLocked(prev *confirmation, spent time.Duration) {
 	now := c.clock()
 	c.freezeUsage()
 	c.confirm = nil
-	c.asking = &asking{prev: prev, seen: now}
+	c.asking = &asking{prev: prev, seen: now, total: spent}
 	c.logHosting("登录暂时保留，先向服务器核对")
 }
 
@@ -142,6 +141,7 @@ func (c *Core) askedEnoughLocked(now sentAt) bool {
 	if a.awake < c.AskFirst && a.total < askWakes*c.AskFirst && !c.deadlineLocked(a.prev, now).interrupt {
 		return false
 	}
+	c.life.CheckSpent = a.total
 	c.asking, c.confirm = nil, a.prev
 	c.logHosting("没有得到服务器的答复，收回登录")
 	return true
@@ -152,6 +152,7 @@ func (c *Core) answeredLocked() {
 	if c.asking != nil {
 		c.asking = nil
 		c.life.RecoveryCheck = false
+		c.life.CheckSpent = 0
 		c.logHosting("服务器确认授权仍有效，登录未改动")
 	}
 }
