@@ -1,0 +1,246 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+)
+
+// Taking a hosted login back closes ChatGPT. Often the grant is as good as
+// before: the computer has slept, the network was gone, or this program has just
+// started again. So ask the server first, and take the login back only if it says
+// no or does not answer soon. A term that is known to be over ends at once.
+
+const (
+	askFirst = 10 * time.Second // to get an answer, see Core.AskFirst
+	askDial  = 4 * time.Second  // for one connection, a dead one must not use it all up
+	askAgain = time.Second
+	// Steps of the deadline loop are 100 ms apart. After a longer one the computer
+	// has slept, and its network needs a moment.
+	askSlept = 2 * time.Second
+)
+
+// asking is a login that stays in place without a confirmation until the server
+// has answered. Protected by lifeMu.
+type asking struct {
+	prev  *confirmation // the one that has lapsed, nil after a start
+	until time.Time     // on the clock that c.clock calls mono
+	seen  sentAt
+	tries int
+}
+
+// askFirstLocked begins to ask if the login that is in place may still be good.
+// Called with lifeMu held. The caller makes sure that a stream connects anew.
+func (c *Core) askFirstLocked(d *Daemon, prev *confirmation) bool {
+	if c.asking != nil {
+		return true
+	}
+	now := c.clock()
+	if c.AskFirst <= 0 || c.deadlineLocked(prev, now).interrupt || !c.loginInPlaceLocked(d) {
+		return false
+	}
+	if op := c.life.Op; op != nil {
+		c.life.Op = nil
+		if !c.permitted() || c.saveLife() != nil {
+			c.life.Op = op
+			return false
+		}
+	}
+	if !c.permitted() {
+		return false
+	}
+	c.beginAskingLocked(prev)
+	return true
+}
+
+func (c *Core) beginAskingLocked(prev *confirmation) {
+	now := c.clock()
+	c.freezeUsage()
+	c.confirm = nil
+	c.asking = &asking{prev: prev, until: now.mono.Add(c.AskFirst), seen: now}
+	c.logHosting("登录暂时保留，先向服务器核对")
+}
+
+// loginInPlaceLocked reports that exactly the login of the current target is
+// installed and that nobody has begun to take it back. Called with lifeMu held.
+func (c *Core) loginInPlaceLocked(d *Daemon) bool {
+	l, t := &c.life, c.life.TargetGrant
+	if d == nil || t == nil || c.invalidLife || l.PendingReturn != nil || l.ReplacingGrant != "" || len(l.Conflicts) > 0 {
+		return false
+	}
+	if l.Op != nil {
+		// An op that only waits for ChatGPT has not touched any file.
+		if l.Op.Kind != "restoring" {
+			return false
+		}
+		for _, h := range l.Op.Homes {
+			if h.Phase != "restoring" {
+				return false
+			}
+		}
+	}
+	st := d.CurrentState()
+	return st.Mode == store.GrantShare && t.Mode == st.Mode && t.GrantID == st.GrantID && st.AccountID != "" &&
+		!st.OfflineWiped && !st.ReturnWiped && !st.Returning && !st.PausedCloud && st.Cleanup == nil && c.provenFiles(d)
+}
+
+// askFirstAtStart does the same for the login that an earlier process left when
+// it crashed or lost its power. A process that only serves one session does not
+// host by itself, so it cannot ask either. Called with lifeMu held.
+func (c *Core) askFirstAtStart(d *Daemon) bool {
+	st := d.CurrentState()
+	if end, ok := ParseISO8601(st.EndsAt); ok && !c.Now().Before(end) {
+		return false
+	}
+	c.mu.Lock()
+	cfg, enrolled := c.cfg, c.isEnrolledLocked()
+	c.mu.Unlock()
+	return enrolled && c.HostMode != "session" && c.life.Intent == "auto" && c.life.TargetGrant.belongs(cfg) && c.askFirstLocked(d, nil)
+}
+
+// askedEnoughLocked reports that the login has to go after all. It then puts the
+// confirmation back that has lapsed, which knows its terms. Called with lifeMu
+// held, every 100 ms while the computer is awake.
+func (c *Core) askedEnoughLocked(now sentAt) bool {
+	a := c.asking
+	if a == nil {
+		return false
+	}
+	if c.handoff.Load() {
+		// Nothing changes any more. The next program asks, or this one goes on.
+		a.until, a.seen = now.mono.Add(c.AskFirst), now
+		return false
+	}
+	if now.wall.Sub(a.seen.wall) > askSlept {
+		// It has slept again. What it had begun is dead.
+		a.until, a.tries = now.mono.Add(c.AskFirst), 0
+		if c.cancelStream != nil {
+			c.cancelStream()
+		}
+	}
+	a.seen = now
+	if now.mono.Before(a.until) && !c.deadlineLocked(a.prev, now).interrupt {
+		return false
+	}
+	c.asking, c.confirm = nil, a.prev
+	c.logHosting("没有得到服务器的答复，收回登录")
+	return true
+}
+
+// answeredLocked ends the question with a new confirmation. Called with lifeMu held.
+func (c *Core) answeredLocked() {
+	if c.asking != nil {
+		c.asking = nil
+		c.logHosting("服务器确认授权仍有效，登录未改动")
+	}
+}
+
+// lastConfirmed is the last word of the server about the login in place. Called
+// with lifeMu held.
+func (c *Core) lastConfirmed() *confirmation {
+	if c.asking != nil {
+		return c.asking.prev
+	}
+	return c.confirm
+}
+
+// redialAfter returns how long to wait before the next connection, and how long
+// it may take. Called with lifeMu held.
+func (c *Core) redialAfter(backoff time.Duration) time.Duration {
+	if c.asking == nil {
+		return backoff
+	}
+	c.asking.tries++
+	if c.asking.tries == 1 {
+		return 0
+	}
+	return min(backoff, askAgain)
+}
+
+func (c *Core) dialLimit() time.Duration {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if c.asking != nil {
+		return askDial
+	}
+	return 15 * time.Second
+}
+
+// notFromServer reports a failed connection that says nothing about the grant to
+// go on with. A proxy, a sign-in page of a network or a protection service may
+// answer anything, also with a certificate of its own. Called with lifeMu held.
+func (c *Core) notFromServer(res *http.Response, err error) bool {
+	if c.life.TargetGrant == nil {
+		return false
+	}
+	if tlsConfigError(err) != nil {
+		return true
+	}
+	return res != nil && slices.Contains([]int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound}, res.StatusCode) && !saysRevoked(res)
+}
+
+// errAskAgain ends a stream whose server no longer agrees with it. A new
+// verification tells what it means.
+var errAskAgain = errors.New("正在重新核对授权")
+
+func (c *Core) logHosting(text string) {
+	_ = ProcessLog(c.stateDir, "agent").Line("INFO", "hosting", text)
+}
+
+// currentDaemon returns the current daemon. Called with lifeMu held, never mu.
+func (c *Core) currentDaemon() *Daemon {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.daemon
+}
+
+// How often a deferred cleanup may be given up for a new question. Where ChatGPT
+// can ask its user before it quits, every cleanup asks again.
+const keepWaitingEvery = 5 * time.Minute
+
+// keepWaitingLogin gives up a cleanup that still waits for ChatGPT to quit when
+// the server lists the grant as good. Nothing has been changed yet, so the login
+// can stay as soon as the server confirms it.
+func (c *Core) keepWaitingLogin(ctx context.Context, read grantRead) bool {
+	good := func() bool {
+		t := &c.desk
+		if t.phase != "waiting_cleanup" || t.retry || t.personal != "" || t.cloud != "" || read.answer != grantsListed || c.life.TargetGrant == nil {
+			return false
+		}
+		now := c.clock()
+		if !t.keptAt.IsZero() && now.wall.Sub(t.keptAt) < keepWaitingEvery || c.deadlineLocked(t.waitConfirm, now).interrupt {
+			return false
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if read.gen != c.identityGen || read.seq != c.appliedStateRefreshSeq || c.pauseLocked() != nil {
+			return false
+		}
+		_, active := activeTerm(c.cloudGrants, c.life.TargetGrant.GrantID)
+		return active
+	}
+	c.lifeMu.Lock()
+	may := good()
+	c.lifeMu.Unlock()
+	if !may || !c.opMu.TryLock() {
+		return false
+	}
+	defer c.opMu.Unlock()
+	c.lifeMu.Lock()
+	if ctx.Err() != nil || !good() || !c.askFirstLocked(c.currentDaemon(), c.desk.waitConfirm) {
+		c.lifeMu.Unlock()
+		return false
+	}
+	c.desk.phase, c.desk.waitConfirm, c.desk.keptAt = "", nil, c.clock().wall
+	c.lifeMu.Unlock()
+	if err := c.startStream(""); err != nil {
+		c.mu.Lock()
+		c.lastError = UserErrorText(err.Error())
+		c.mu.Unlock()
+	}
+	return true
+}

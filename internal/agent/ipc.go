@@ -493,7 +493,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 					changed = true
 				}
 			}
-			if c.escalateWaitingCleanup(ctx, read) {
+			if c.escalateWaitingCleanup(ctx, read) || c.keepWaitingLogin(ctx, read) {
 				changed = true
 			}
 			if !retry {
@@ -579,6 +579,8 @@ type grantRead struct {
 	answer grantAnswer
 	gen    uint64 // the identity that asked
 	seq    uint64 // the last accepted read then, a newer one replaces this answer
+	// certain: it is an answer of the server itself. A proxy can refuse as well.
+	certain bool
 }
 type grantAnswer int
 
@@ -635,7 +637,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			changed = true
 		}
 		c.cards.nudge()
-		read := grantRead{grantsRefused, gen, c.appliedStateRefreshSeq}
+		read := grantRead{grantsRefused, gen, c.appliedStateRefreshSeq, remote.revoked}
 		c.mu.Unlock()
 		return changed, read, err
 	}
@@ -700,7 +702,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			log.Printf("保存本地配置失败: %s", localError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged || addressChanged, grantRead{grantsListed, gen, reqSeq}, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged || addressChanged, grantRead{grantsListed, gen, reqSeq, true}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {

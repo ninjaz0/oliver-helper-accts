@@ -133,7 +133,7 @@ func TestBudgetWaitRecovery(t *testing.T) {
 				if n > 1 {
 					g, a, seq = "next", "y", 5
 				}
-				if n > 2 || n == 2 && tc != "refill" {
+				if n > 2 || n == 2 && tc != "refill" && tc != "missed_wipe" {
 					t.Errorf("unexpected automatic connection %d", n)
 					return
 				}
@@ -144,6 +144,12 @@ func TestBudgetWaitRecovery(t *testing.T) {
 						return
 					}
 					reply := map[string]any{"type": "verify_result", "decision": "active", "reqId": q.ReqID, "grantId": g, "mode": "share", "accountId": a, "deviceSeq": seq, "deviceId": "dev", "tenantId": "ten", "generation": 7, "serverTime": time.Now().Format(time.RFC3339), "endsAt": ""}
+					if n == 2 && tc == "missed_wipe" {
+						// The client asks what the error means.
+						reply["grantId"], reply["accountId"], reply["decision"] = "g", "a", "revoked"
+						_ = wsjson.Write(ctx, conn, reply)
+						continue
+					}
 					switch q.Type {
 					case "verify", "allocate":
 						if !q.BudgetCapable || n == 1 && q.BudgetResumeID != "" || n == 2 && q.BudgetResumeID != "rule" {
@@ -200,7 +206,7 @@ func TestBudgetWaitRecovery(t *testing.T) {
 					code, text = "budget_check", "额度检查"
 				}
 				if s.View.StatusText != "已暂停" || len(s.View.Notices) != 1 || !strings.Contains(s.View.Notices[0].Text, text) ||
-					!strings.Contains(s.CloudListHint, "分配授权") || s.View.Budgets[0].Balance != "剩余 40" || streams.Load() != 1 {
+					!strings.Contains(s.CloudListHint, "分配授权") || s.View.Budgets[0].Balance != "剩余 40" || streams.Load() != map[bool]int32{false: 1, true: 2}[tc == "missed_wipe"] {
 					t.Fatalf("unexpected stop: %+v %q", s.View, s.CloudListHint)
 				}
 				diag := lifeCall(t, c, "export_diagnostics", "").(map[string]any)

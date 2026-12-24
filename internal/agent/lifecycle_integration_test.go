@@ -122,6 +122,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 		core.Desktop = agent.NewDesktopManager(app)
 		core.HostMode = "background"
 		core.Now, core.NowMono, core.Steady = now, now, now
+		core.AskFirst = 0 // This is about what follows without an answer.
 		go func(c *agent.Core) { _ = c.Run(t.Context()) }(core)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()

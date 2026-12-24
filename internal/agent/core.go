@@ -99,12 +99,15 @@ type Core struct {
 	beforeWrite  func(string) error // tests only
 	Now, NowMono func() time.Time
 	// Steady is for terms, see steadyClock. Unlike NowMono it goes on during sleep.
-	Steady                       func() time.Time
+	Steady func() time.Time
+	// AskFirst is how long a login may stay while the server is asked about it.
+	AskFirst                     time.Duration
 	DesktopRunning               func() bool
 	lifeMu                       sync.Mutex
 	life                         Lifecycle
 	invalidLife, upgradeRequired bool
 	confirm                      *confirmation
+	asking                       *asking // see ask_first.go
 	parent                       atomic.Bool
 	viewers                      atomic.Int32
 	locks                        homeLocks
@@ -227,6 +230,7 @@ func loadCore(stateDir string, explicitHomes []string) *Core {
 		Now:                   time.Now,
 		NowMono:               time.Now,
 		Steady:                steadyClock(time.Now, steadyUptime),
+		AskFirst:              askFirst,
 		uptime:                computerUptime,
 		stateDir:              stateDir,
 		tokenPath:             filepath.Join(stateDir, "device-token"),

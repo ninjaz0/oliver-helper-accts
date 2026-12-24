@@ -27,18 +27,35 @@ func (c *Core) followExclusive(ctx context.Context) {
 		return
 	}
 	defer c.opMu.Unlock()
-	if ctx.Err() == nil {
-		c.followExclusiveLocked()
+	if ctx.Err() != nil {
+		return
 	}
+	started := c.followExclusiveLocked()
+	c.lifeMu.Lock()
+	if c.desk.follow && !started {
+		c.reopenSoonLocked() // There is no other card, so the own login it is.
+	}
+	c.desk.follow = false
+	c.lifeMu.Unlock()
 }
 
-func (c *Core) followExclusiveLocked() {
+// followsLocked reports that this computer goes on by itself with the card that
+// the server selects next. ChatGPT then stays closed until that is clear, which
+// spares it from opening with the own login in between. Called with lifeMu held.
+func (c *Core) followsLocked() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	mine := c.HostMode != "session" || c.life.Intent == "session"
+	return c.exclusive != nil && c.pauseLocked() == nil && mine && c.HostMode != "none" && c.life.Intent != "stopped" && !c.life.ExclusiveHold && !c.updateLocked
+}
+
+func (c *Core) followExclusiveLocked() (started bool) {
 	c.mu.Lock()
 	ready := c.exclusive != nil && c.isEnrolledLocked() && c.connectionState == "disconnected" && len(c.cloudGrants) == 1 &&
 		c.cloudGrants[0].Status == "active" && c.cloudGrants[0].Kind == store.GrantShare && c.cloudGrants[0].AccountID == c.exclusive.ExclusiveCurrentID
 	c.mu.Unlock()
 	if !ready || c.HostMode == "none" || c.allowChange("connect") != nil {
-		return
+		return false
 	}
 	c.lifeMu.Lock()
 	// As in canResume, "auto" on disk belongs to the background helper: a
@@ -46,13 +63,16 @@ func (c *Core) followExclusiveLocked() {
 	mine := c.HostMode != "session" || c.life.Intent == "session"
 	start := mine && c.permitted() && c.life.TargetGrant == nil && c.desk.phase == "" && !c.life.ExclusiveHold
 	c.lifeMu.Unlock()
-	if start {
-		if _, err := c.selectCloud(""); err != nil {
-			c.mu.Lock()
-			c.lastError = UserErrorText(err.Error())
-			c.mu.Unlock()
-		}
+	if !start {
+		return false
 	}
+	if _, err := c.selectCloud(""); err != nil {
+		c.mu.Lock()
+		c.lastError = UserErrorText(err.Error())
+		c.mu.Unlock()
+		return false
+	}
+	return true
 }
 
 // refusal is the server's answer to a request that it did not carry out. The

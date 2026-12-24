@@ -45,6 +45,8 @@ type exclusiveGateway struct {
 	// hold, when set, keeps new streams waiting until it is closed.
 	hold    atomic.Pointer[chan struct{}]
 	waiting atomic.Int64
+	// between, when set, answers instead of the server, like a proxy.
+	between atomic.Pointer[http.HandlerFunc]
 }
 
 // holdStreams keeps the computer in its connection attempt until release.
@@ -211,6 +213,10 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 			case <-r.Context().Done():
 				return
 			}
+		}
+		if other := g.between.Load(); other != nil {
+			(*other)(w, r)
+			return
 		}
 		handler.ServeHTTP(w, r)
 	}))

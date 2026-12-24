@@ -247,7 +247,7 @@ func (c *Core) lifeHomes() []string {
 func (c *Core) initializeLocal(ticket *updateTicket) error {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	c.confirm = nil
+	c.confirm, c.asking = nil, nil
 	c.resumed = false
 	c.invalidLife = false
 	c.upgradeRequired = false
@@ -332,7 +332,7 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
 	}
-	if c.resumeUpdate(ticket, d) {
+	if c.resumeUpdate(ticket, d) || c.askFirstAtStart(d) {
 		return nil
 	}
 	return c.cleanup(d, false)
@@ -444,8 +444,11 @@ func (c *Core) cleanupFor(d *Daemon, ended, release bool) error {
 	} else if c.confirm != nil {
 		c.desk.waitConfirm = c.confirm
 	}
-	c.confirm = nil
+	c.confirm, c.asking = nil, nil
+	c.desk.hold = (c.desk.follow || !ended && c.life.TargetGrant != nil) && c.life.PendingReturn == nil && c.life.Intent != "stopped" && !c.handoff.Load() &&
+		(c.HostMode != "session" || c.parent.Load())
 	err := c.restoreHomes(d, false, ended, release)
+	c.desk.hold = false
 	if c.life.Op == nil {
 		c.desk.waitConfirm = nil
 	}

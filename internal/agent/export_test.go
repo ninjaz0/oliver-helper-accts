@@ -79,3 +79,6 @@ func RefusesWrites(c *Core, refuse func(path string) error) {
 	c.daemon.Writer.beforeWrite = refuse
 	c.mu.Unlock()
 }
+
+// SteadyClock makes the clock for terms out of the parts of a test.
+var SteadyClock = steadyClock

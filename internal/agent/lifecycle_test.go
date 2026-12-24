@@ -318,15 +318,20 @@ func TestLifecycleV2(t *testing.T) {
 			h2 := resolveHome(t.TempDir())
 			c.cfg.CodexHomes = append(c.cfg.CodexHomes, h2)
 			var activated, synced atomic.Bool
+			var refused atomic.Int32
 			var seconds atomic.Int64
 			now := time.Unix(1000, 0)
 			c.Now = func() time.Time { return now.Add(time.Duration(seconds.Load()) * time.Second) }
 			c.NowMono, c.Steady = c.Now, c.Now
+			c.AskFirst = 0 // This is about what follows without an answer.
 			gate := make(chan struct{})
 			defer close(gate)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/agent/v1/stream" {
 					t.Error("asked for the old protocol")
+				}
+				if kind == "old" && r.URL.Path == "/agent/v2/stream" {
+					refused.Add(1)
 				}
 				if kind == "old" || r.URL.Path != "/agent/v2/stream" {
 					w.WriteHeader(404)
@@ -411,7 +416,12 @@ func TestLifecycleV2(t *testing.T) {
 			startCore(t, c)
 			switch kind {
 			case "old":
-				lifeWait(t, func() bool { return c.Snapshot().Lifecycle.ServerUpgradeRequired })
+				// Something in between may say the same, so hosting that was chosen
+				// before just waits.
+				lifeWait(t, func() bool { return refused.Load() > 1 && c.Snapshot().ConnectionState == "reconnecting" })
+				if c.Snapshot().Lifecycle.ServerUpgradeRequired {
+					t.Fatal("gave up")
+				}
 			case "missing-end":
 				lifeWait(t, func() bool { return c.Snapshot().LastError != "" })
 			case "changed":

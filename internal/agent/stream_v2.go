@@ -186,6 +186,13 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 		c.lifeMu.Lock()
 		now := c.clock()
 		expired := c.confirm != nil && !c.confirm.valid(now)
+		if expired && c.askFirstLocked(c.currentDaemon(), c.confirm) {
+			expired = false
+			if c.cancelStream != nil {
+				c.cancelStream()
+			}
+		}
+		expired = expired || c.askedEnoughLocked(now)
 		var waiting cleanupDeadline
 		if !expired && c.desk.phase == "waiting_cleanup" {
 			waiting = c.deadlineLocked(c.desk.waitConfirm, now)
@@ -323,7 +330,9 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 	defer func() {
 		if ctx.Err() == nil {
 			c.lifeMu.Lock()
-			c.reopenSoonLocked()
+			if !c.desk.follow {
+				c.reopenSoonLocked()
+			}
 			c.lifeMu.Unlock()
 		}
 	}()
@@ -366,7 +375,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		c.cancelStream = cancel
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "connecting"})
-		dial, stop := context.WithTimeout(streamCtx, 15*time.Second)
+		dial, stop := context.WithTimeout(streamCtx, c.dialLimit())
 		hello := &http.Request{Header: http.Header{}}
 		announce(hello)
 		opts := &websocket.DialOptions{HTTPClient: d.HTTPClient, HTTPHeader: hello.Header}
@@ -380,9 +389,12 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			s.conn = conn
 			err = s.handshake(streamCtx, selected)
 			if err == nil {
+				before := backoff
 				backoff = time.Second
 				d.emit(DaemonEvent{Kind: "connection", State: "online"})
-				err = s.active(streamCtx)
+				if err = s.active(streamCtx); errors.Is(err, errAskAgain) {
+					backoff = before // Do not ask every second if that goes on.
+				}
 			}
 			conn.CloseNow()
 		}
@@ -401,8 +413,14 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			status = res.StatusCode
 		}
 		revoked := errors.Is(err, errDeviceRevoked) || websocket.CloseStatus(err) == hub.CloseCodeDeviceRevoked
-		denied := status == 401 || status == 403 || revoked
 		c.lifeMu.Lock()
+		if !revoked && c.notFromServer(res, err) {
+			status = 0
+			if e := tlsConfigError(err); e != nil {
+				err = errors.New(e.Error()) // The same words, but no reason to give up.
+			}
+		}
+		denied := status == 401 || status == 403 || revoked
 		c.cancelStream = nil
 		if c.life.Epoch != epoch {
 			c.lifeMu.Unlock()
@@ -446,6 +464,17 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			return err
 		}
 		if errors.Is(err, errConfirmExpired) {
+			if c.asking != nil || c.confirm != nil && c.askFirstLocked(d, c.confirm) {
+				wait := c.redialAfter(backoff)
+				c.lifeMu.Unlock()
+				d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(wait):
+				}
+				continue
+			}
 			if e := c.cleanupExpired(d, c.confirm, c.clock()); e != nil && !errors.Is(e, context.Canceled) {
 				c.invalidate()
 			}
@@ -487,6 +516,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || denied || budgetStop {
 				c.life.TargetGrant = nil
 			}
+			c.desk.follow = errors.Is(err, errVerdict) && !denied && c.followsLocked()
 			// An outdated server says nothing about the grant.
 			// A terminal connection error (e.g. TLS failure) does not end hosting.
 			ended := revoked || s.wiped || errors.Is(err, errNoGrant) || errors.Is(err, errReturning)
@@ -513,12 +543,13 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			}
 			return err
 		}
+		wait := c.redialAfter(backoff)
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 	}
 	return ctx.Err()
@@ -736,6 +767,7 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	s.verified = ack
 	s.resumeID = ""
 	c.confirm = a
+	c.answeredLocked()
 	c.upgradeRequired = false
 	c.life.TargetGrant = &TargetGrant{s.cfg.ServerURL, ack.TenantID, ack.DeviceID, ack.GrantID, ack.Mode}
 	c.life.ReplacingGrant = ""
@@ -956,7 +988,10 @@ func (s *v2Stream) active(ctx context.Context) error {
 					return errReturning
 				}
 				if !sameGrant(v, m) || m.Generation < v.Generation {
-					return errVerdict
+					if closedDecision(m.Decision) {
+						return errVerdict
+					}
+					return errAskAgain
 				}
 				next, err := confirmed(m, sent)
 				c.lifeMu.Lock()
@@ -1042,6 +1077,9 @@ func (s *v2Stream) active(ctx context.Context) error {
 					if errors.Is(err, errConfirmExpired) {
 						return errConfirmExpired
 					}
+					if v.GrantID == m.GrantID && !errors.Is(err, errVerdict) && !errors.Is(err, errReturning) {
+						return err // Only the connection failed. It is still the same grant.
+					}
 					return errVerdict
 				}
 				s.change = nil
@@ -1076,7 +1114,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 			case "revoked":
 				return errDeviceRevoked
 			case "error":
-				return errVerdict
+				return errAskAgain
 			}
 		}
 	}

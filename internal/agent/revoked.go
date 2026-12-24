@@ -38,8 +38,14 @@ func (c *Core) deviceRevoked(ctx context.Context, grant string) bool {
 		return false
 	}
 	defer res.Body.Close()
+	return saysRevoked(res)
+}
+
+// saysRevoked recognizes the answer of the server to a computer that it does
+// not know any more.
+func saysRevoked(res *http.Response) bool {
 	// A gateway may also return a JSON 401. Match only the complete answer of
-	// the receipt endpoint, see TestAnswerToARevokedComputer of the server. A
+	// the server, see TestAnswerToARevokedComputer of the server. A
 	// truncated body or a second JSON value cannot authorize local cleanup.
 	const answer = `{"error":"设备未登录或已被吊销"}`
 	kind, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
