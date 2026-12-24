@@ -279,3 +279,8 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
   .bill .icon-btn { width: 32px; }
   .bill__amount, .bill .row-title { font-size: var(--text-base); }
 }
+.toast { overflow-wrap: anywhere; }
+
+/* What a tab showed last fades only if the answer takes a moment. */
+#portal-shop { transition: opacity var(--dur-2) var(--ease-standard); }
+#portal-shop.is-stale { transition-delay: 300ms; }

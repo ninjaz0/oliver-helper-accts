@@ -99,7 +99,7 @@ test('an earlier session cannot append orders after reset while the new first pa
   assert.doesNotMatch(result, /旧订单/);
 });
 
-test('returning to cached orders keeps the matching data while a different view or failed refresh is pending', async () => {
+test('a remembered page can be looked at but not used until it has been read again', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
     api.shop = async () => ({ products: [], wallet: { cash: 0, bonus: 0 } });
@@ -108,22 +108,26 @@ test('returning to cached orders keeps the matching data while a different view 
     let opened = '';
     const shop = createShop({ root, toast() {}, open: (_, body) => { opened = body; } });
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const press = async () => { root.querySelector('[data-cancel-order]').click(); await flush(); const was = opened; opened = ''; return /测试单/.test(was); };
     shop.show('orders');
     await flush();
     root.querySelector('[data-bills=orders]').click();
     shop.show('shop');
     await flush();
-    api.orders = async () => { throw Error('offline'); };
+    const read = api.wallet;
+    let answer;
+    api.wallet = () => new Promise(resolve => { answer = async () => resolve(await read({})); });
     shop.show('orders');
     await flush();
-    root.querySelector('[data-cancel-order]').click();
+    const before = [root.inert, root.classList.contains('is-stale'), await press()];
+    await answer();
     await flush();
-    return opened;
+    return [...before, root.inert, root.classList.contains('is-stale'), await press()];
   });
-  assert.match(result, /测试单/);
+  assert.deepEqual(result, [true, true, false, false, false, true]);
 });
 
-test('wallet refresh preserves a retry key and a pause takes effect even while creating a payment', async () => {
+test('a top-up that failed is sent as the same request until the wallet is read again, and a pause takes effect even while creating a payment', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
     const wallet = { cash: 10, bonus: 0 };
@@ -143,6 +147,9 @@ test('wallet refresh preserves a retry key and a pause takes effect even while c
     button.click();
     fail();
     await flush();
+    button.click();
+    fail();
+    await flush();
     shop.show('wallet');
     await flush();
     button.click();
@@ -151,9 +158,9 @@ test('wallet refresh preserves a retry key and a pause takes effect even while c
     await flush();
     fail();
     await flush();
-    return [ids.length, ids[0] === ids[1], root.querySelector('[type=submit]').disabled];
+    return [ids.length, ids[0] === ids[1], ids[1] === ids[2], root.querySelector('[type=submit]').disabled];
   });
-  assert.deepEqual(result, [2, true, true]);
+  assert.deepEqual(result, [3, true, false, true]);
 });
 
 test('a payment made while the wallet was left replaces the older one, before or after the reply', async () => {
@@ -193,117 +200,104 @@ test('a payment made while the wallet was left replaces the older one, before or
   assert.deepEqual(result, ['/pay/new', 'new', '/pay/new', 'new']);
 });
 
-test('the wallet follows the payment asked for last, not the last reply or the newest number', async () => {
+test('the server alone decides which payment is offered, also after a lost reply', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
     const wallet = { cash: 0, bonus: 0 };
-    const make = no => ({ no, amount: 200, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01' });
-    const product = { id: 'p', name: 'Plus', plan: 'plus', effect: 'exclusive', price: 200, days: 28, stock: 1 };
-    let topups = [], hold, gate, bought = 'bought';
+    const make = (no, more) => ({ no, amount: 500, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01', ...more });
+    const product = (id, name) => ({ id, name, plan: 'plus', effect: 'exclusive', price: 500, days: 28, stock: 1 });
+    let clock = 0, topups = [], create;
     const checked = [];
-    api.shop = async () => ({ products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 50000 });
+    api.shop = async () => ({ products: [product('a', 'A'), product('b', 'B')], wallet: { ...wallet }, canTopup: true, topupMin: 100, topupMax: 50000 });
     api.orders = async () => ({ orders: [] });
-    api.wallet = async () => { if (gate) await gate; return { wallet, topups: [...topups], entries: [] }; };
-    api.createTopup = body => body.buy ? Promise.resolve({ topup: make(bought), payUrl: '/pay/' + bought })
-      : new Promise(resolve => { hold = no => { const topup = make(no); topups.unshift(topup); resolve({ topup, payUrl: '/pay/' + no }); }; });
+    api.wallet = async () => ({ wallet: { ...wallet }, topups: [...topups], entries: [] });
+    api.createTopup = body => create(body);
     api.checkTopup = async no => { checked.push(no); return make(no); };
     window.open = () => null;
-    const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
-    let sent;
-    const shop = createShop({ root, modal: controller, toast() {}, now: () => 0, refresh() {}, go: (...args) => { sent = args[0]; shop.show(...args); },
-      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
-    const offers = () => root.querySelector('#topup-status a')?.getAttribute('href');
-    const topUp = () => { root.querySelector('#topup-amount').value = '2'; root.querySelector('#topup-form [type=submit]').click(); };
-    const buy = async () => { shop.show('shop'); await flush(); root.querySelector('[data-buy]').click(); document.querySelector('#buy-form').requestSubmit(); await flush(); };
-    const results = [];
-    // A top-up is still being created when a product is bought.
-    shop.show('wallet'); await flush(); topUp();
-    topups.unshift(make('bought'));
-    await buy(); results.push(offers());
-    hold('late'); await flush(); results.push(offers());
-    shop.show('shop'); await flush(); shop.show('wallet'); await flush(); results.push(offers());
-    root.querySelector('[data-check-topup]').click(); await flush(); results.push(checked.join());
-    // Buying the same again returns the record made before the top-up. The
-    // wallet is left before it has been read.
-    shop.reset(); topups = [make('bought')];
-    shop.show('wallet'); await flush(); topUp(); hold('later'); await flush(); results.push(offers());
-    shop.show('shop'); await flush(); root.querySelector('[data-buy]').click();
-    let open; gate = new Promise(resolve => { open = resolve; });
-    document.querySelector('#buy-form').requestSubmit(); await flush(); results.push(offers());
-    shop.show('shop'); await flush(); gate = null; open(); await flush();
-    shop.show('wallet'); results.push(offers()); await flush(); results.push(offers());
-    // Once it is settled, the one that is left may be offered.
-    topups = [make('later'), { ...make('bought'), status: 'paid', purchase: { status: 'placed', name: 'Plus' } }];
-    shop.show('shop'); await flush(); shop.show('wallet'); await flush(); results.push(sent);
-    shop.show('wallet'); await flush(); results.push(offers());
-    // Signing out while a purchase is sent leaves nothing for the next user.
-    let answer; topups = [];
-    api.createTopup = () => new Promise(resolve => { answer = resolve; });
-    await buy(); controller.forceClose(); shop.reset();
-    shop.show('wallet'); await flush(); shop.show('shop'); await flush();
-    answer({ topup: make('foreign'), payUrl: '/pay/foreign' }); await flush(); results.push(root.dataset.view);
-    shop.show('wallet'); results.push(offers() ?? 'none');
-    shop.reset();
-    return results;
-  });
-  assert.deepEqual(result, ['/pay/bought', '/pay/bought', '/pay/bought', 'bought', '/pay/later',
-    '/pay/bought', '/pay/bought', '/pay/bought', 'orders', '/pay/later', 'shop', 'none']);
-});
-
-test('a payment notice never outlives its payment, and a late reply keeps what the money is for', async () => {
-  const result = await page.evaluate(async () => {
-    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
-    const wallet = { cash: 0, bonus: 0 };
-    const make = (no, more) => ({ no, amount: 200, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01', ...more });
-    const product = { id: 'p', name: 'Plus', plan: 'plus', effect: 'exclusive', price: 200, days: 28, stock: 1 };
-    let clock = 0, topups = [], down = false, gate, hold, state = {};
-    api.shop = async () => ({ products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 50000 });
-    api.orders = async () => ({ orders: [] });
-    api.wallet = async () => { if (gate) await gate; if (down) throw Error('offline'); return { wallet, topups: [...topups], entries: [] }; };
-    api.createTopup = body => body.buy ? Promise.resolve({ topup: make('old'), payUrl: '/pay/old' })
-      : new Promise(resolve => { hold = no => resolve({ topup: make(no), payUrl: '/pay/' + no }); });
-    api.checkTopup = api.topup = async no => make(no, state);
-    window.open = () => null;
-    const later = window.setTimeout;
-    const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => later(resolve, 0)); };
-    let polls = [];
-    window.setTimeout = (fn, ms, ...rest) => ms === 3000 ? polls.push(fn) : later(fn, ms, ...rest);
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
     const shop = createShop({ root, modal: controller, toast() {}, now: () => clock, refresh() {}, go: (...args) => shop.show(...args),
       open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
-    const notice = () => root.querySelector('#topup-status')?.textContent.trim().slice(0, 4) ?? 'gone';
-    const offers = () => root.querySelector('#topup-status a')?.getAttribute('href') ?? notice();
-    const topUp = () => { root.querySelector('#topup-amount').value = '2'; root.querySelector('#topup-form [type=submit]').click(); };
+    const offers = () => root.querySelector('#topup-status a')?.getAttribute('href') ?? 'none';
     const press = selector => { document.querySelector(selector).click(); return flush(); };
-    const start = async list => { shop.reset(); polls = []; clock += 20000; state = {}; down = false; topups = list; shop.show('wallet'); await flush(); };
+    const visit = async name => { shop.show(name); await flush(); };
+    const make1 = async (no, more) => { const topup = make(no, more); topups.unshift(topup); return { topup, payUrl: '/pay/' + no }; };
+    const lost = status => async () => { if (!status) topups.unshift(make('new')); throw Object.assign(Error('no answer'), { status: status || 0 }); };
+    const buyA = async () => { shop.reset(); controller.forceClose(); topups = []; clock += 20000; create = () => make1('a', { purchase: { status: 'waiting', name: 'A' } });
+      await visit('shop'); await press('[data-buy="a"]'); await press('[form="buy-form"]'); };
+    const results = [];
+    for (const [how, status] of [['refresh', 0], ['return', 0], ['refused', 409]]) {
+      await buyA(); results.push(offers());
+      await visit('shop'); await press('[data-buy="b"]'); await press('#buy-topup');
+      create = lost(status); await press('#topup-form [type=submit]');
+      if (how === 'return') await visit('orders');
+      await visit('wallet'); results.push(offers());
+      clock += 20000; await press('[data-check-topup]'); results.push(checked.at(-1));
+    }
+    // The same for a direct purchase whose window is closed without an answer.
+    await buyA(); await visit('shop'); await press('[data-buy="b"]'); create = lost(0); await press('[form="buy-form"]');
+    controller.forceClose(); await visit('wallet'); results.push(offers());
+    shop.reset(); controller.forceClose();
+    return results;
+  });
+  assert.deepEqual(result, ['/pay/a', '/pay/new', 'new', '/pay/a', '/pay/new', 'new', '/pay/a', '/pay/a', 'a', '/pay/new']);
+});
+
+test('payments follow the page as last read: remembered, refreshed, unreadable, settled or expired', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 }, keys = [], checks = [], said = [];
+    const make = (no, more) => ({ no, amount: 300, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01', ...more });
+    const product = { id: 'p', name: 'Plus', plan: 'plus', effect: 'exclusive', price: 500, days: 28, stock: 1 };
+    let topups = [], gate, down = false, create, clock = 1e6;
+    const read = async answer => { const data = structuredClone(answer()); if (gate) await gate; if (down) throw Error('offline'); return data; };
+    const find = async no => structuredClone(topups.find(t => t.no === no));
+    api.shop = () => read(() => ({ products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 50000 }));
+    api.orders = async () => ({ orders: [] });
+    api.wallet = () => read(() => ({ wallet, topups, entries: [] }));
+    api.createTopup = ({ idem }) => { keys.push(idem); return create(); };
+    api.topup = find;
+    api.checkTopup = no => { checks.push(no); return find(no); };
+    window.open = () => null;
+    const later = window.setTimeout, polls = [];
+    window.setTimeout = (fn, ms, ...rest) => ms === 3000 ? polls.push(fn) : later(fn, ms, ...rest);
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => later(resolve, 0)); };
+    const shop = createShop({ root, modal: controller, toast: text => said.push(text), now: () => clock, refresh() {}, go: (...args) => shop.show(...args),
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const link = () => root.querySelector('#topup-status a')?.getAttribute('href') ?? 'none';
+    const press = async selector => { root.querySelector(selector)?.click(); await flush(); };
+    const visit = async name => { shop.show(name); await flush(); };
+    const slowly = async run => { let open; gate = new Promise(resolve => { open = resolve; }); await run(); gate = null; open(); await flush(); };
+    const topUp = async () => { root.querySelector('#topup-amount').value = '3'; await press('#topup-form [type=submit]'); };
+    const answer = no => async () => { if (!topups.some(t => t.no === no)) topups = [make(no), ...topups]; return { topup: make(no), payUrl: '/pay/' + no }; };
     const results = [];
     try {
-      // The reply to an earlier top-up arrives while the wallet is read for a product.
-      await start([]); topUp(); shop.show('shop'); await flush();
-      product.price = 50; // too little to be paid directly
-      api.shop = async () => ({ products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 40 });
-      shop.show('shop'); await flush(); await press('[data-buy]');
-      api.shop = async () => ({ products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 50000 });
-      let open; gate = new Promise(resolve => { open = resolve; });
-      document.querySelector('#buy-form').requestSubmit(); await flush();
-      hold('early'); await flush(); gate = null; open(); await flush();
-      results.push(offers(), root.querySelector('#topup-amount').value);
-      topUp(); hold('for-product'); await flush(); state = { status: 'paid' }; await press('[data-check-topup]');
-      results.push(root.dataset.view); controller.close(); product.price = 200;
-      // The server reuses a record that is no longer among the latest ones.
-      await start([make('other')]); shop.show('shop'); await flush(); await press('[data-buy]');
-      document.querySelector('#buy-form').requestSubmit(); await flush(); results.push(offers());
-      // Settled, but the wallet cannot be read again.
-      await start([make('a')]); down = true; state = { status: 'paid' }; await press('[data-check-topup]'); await press('[data-bills=topups]'); results.push(notice()); await press('[data-bills=all]');
-      // Timed out, left, and back without a connection.
-      await start([make('b')]); down = true; state = { status: 'expired' }; await polls.at(-1)(); results.push(notice());
-      shop.show('shop'); await flush(); shop.show('wallet'); await flush(); results.push(notice());
-      // Paid, and the order is being placed.
-      await start([make('c')]); state = { status: 'paid', purchase: { status: 'waiting', name: 'Plus' } }; await press('[data-check-topup]'); results.push(notice());
-      await start([make('d')]); state = { status: 'paid', purchase: { status: 'waiting', name: 'Plus' } }; await polls.at(-1)(); results.push(notice(), polls.length);
+      // Remembered: no link, nothing is sent and no purchase opens.
+      topups = [make('old')]; await visit('wallet'); results.push(link()); await visit('shop');
+      create = answer('early');
+      await slowly(async () => { await visit('wallet'); results.push(link(), !!root.querySelector('.lead__sum')); await topUp(); });
+      await slowly(async () => { await visit('shop'); await press('[data-buy]'); });
+      results.push(keys.length, !!controller.instanceId);
+      // Refreshed: the reply to an earlier request does not replace what was read since.
+      await visit('wallet'); let reply; create = () => new Promise(resolve => { reply = no => resolve({ topup: make(no), payUrl: '' }); });
+      await topUp(); topups = [make('newer'), make('slow'), ...topups]; await visit('wallet'); results.push(link());
+      reply('slow'); await flush(); results.push(link());
+      // Settled: the same amount is a new request.
+      topups = []; await visit('wallet'); create = async () => { topups = [make('lost')]; throw Error('timeout'); };
+      await topUp(); await visit('wallet'); results.push(link());
+      topups[0].status = 'paid'; await press('[data-check-topup]'); create = answer('again'); await topUp();
+      results.push(link(), keys.at(-1) !== keys.at(-2));
+      // Unreadable: nothing is checked while nothing is offered. Expired after trying again: the link goes.
+      down = true; await visit('wallet'); clock += 60000; checks.length = 0; shop.back(); await flush(); results.push(link(), checks.length);
+      down = false; await press('[data-reload]'); results.push(link(), checks.join());
+      topups[0].status = 'expired'; await polls.at(-1)(); results.push(link(), root.querySelector('#topup-status').textContent.slice(0, 7));
+      // The button asks even right after an automatic check.
+      topups = [make('last')]; await visit('orders'); await visit('wallet'); checks.length = 0; shop.back(); await flush();
+      topups[0].status = 'paid'; said.length = 0; await press('[data-check-topup]'); results.push(checks.length, said.join());
     } finally { window.setTimeout = later; shop.reset(); }
     return results;
   });
-  assert.deepEqual(result, ['/pay/early', '1.00', 'shop', '/pay/old', '', '这笔充值', 'gone', '正在购买', '正在购买', 2]);
+  assert.deepEqual(result, ['/pay/old', 'none', true, 0, false, '/pay/newer', '/pay/newer', '/pay/lost', '/pay/again', true,
+    'none', 0, '/pay/again', 'again', 'none', '这笔充值已超时', 2, '充值 ¥3.00 已到账']);
 });
 
 test('a refresh cannot retarget a focused action or drop the action next to a busy button', async () => {
@@ -689,7 +683,7 @@ test('status and alert messages are accessible inside the active modal without m
   assert.doesNotMatch(await dialog.innerText(), /已保存|请重试/);
 });
 
-test('a renewal belongs to one shop load and cannot fall back to another account after a top-up', async () => {
+test('a renewal opens once, survives a failed read and cannot fall back to another account after a top-up', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
     const wallet = { cash: 0, bonus: 0 };
@@ -742,7 +736,7 @@ test('a renewal belongs to one shop load and cannot fall back to another account
     shop.reset();
     return [...results, payments];
   });
-  assert.deepEqual(result, ['-', '-', '-', '-', '-', '-', 'a', 0, '-', 1]);
+  assert.deepEqual(result, ['-', '-', '-', 'a', '-', '-', 'a', 0, '-', 1]);
 });
 
 // Run the real portal on the same offline routes as the component tests.
@@ -912,31 +906,63 @@ test('a verified renewal removes the reminder and retries only the original paym
   assert.equal(await page.locator('[data-home-renew]').count(), 0);
 });
 
-test('the first wallet visit keeps a payment available through a failed read and retry', async () => {
+test('a payment is only offered from a read that succeeded, also for the first visit or an unreadable catalog', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
     const payment = { no: 'first', amount: 100, status: 'pending', expiresAt: '2030-01-01' };
-    api.shop = async () => ({ products: [] });
+    const offline = async () => { throw Error('offline'); }, wallet = async () => ({ wallet: { cash: 0, bonus: 0 }, topups: [payment], entries: [] }), catalog = async () => ({ products: [] });
     api.orders = async () => ({ orders: [] });
-    api.wallet = async () => { throw Error('offline'); };
-    const checked = [];
-    api.checkTopup = async no => { checked.push(no); return payment; };
     const shop = createShop({ root, toast() {}, now: () => 0 });
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
-    const offer = () => root.querySelector('#topup-status a')?.getAttribute('href');
-    shop.show('wallet', { payment });
-    const offers = [offer()];
-    await flush();
-    offers.push(offer());
-    root.querySelector('[data-reload]').click();
-    await flush();
-    offers.push(offer());
-    root.querySelector('[data-check-topup]')?.click();
-    await flush();
+    const offer = () => root.querySelector('#topup-status a')?.getAttribute('href') ?? [...root.querySelectorAll('button')].map(b => b.textContent).join();
+    const offers = [];
+    for (const [w, c] of [[offline, catalog], [wallet, offline], [wallet, catalog]]) {
+      api.wallet = w; api.shop = c;
+      if (offers.length) root.querySelector('[data-reload]').click(); else shop.show('wallet', { paid: true });
+      await flush();
+      offers.push(offer());
+    }
     shop.reset();
-    return [offers, checked];
+    return offers;
   });
-  assert.deepEqual(result, [Array(3).fill('/pay/first'), ['first']]);
+  assert.deepEqual(result, ['重试', '重试', '/pay/first']);
+});
+
+test('buying from the bills leaves nothing old to pay until they are read again', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const make = no => ({ no, amount: 100, status: 'pending', expiresAt: '2030-01-01' });
+    const product = { id: 'r', name: '续费', effect: 'exclusive_renew', plan: 'plus', price: 500, days: 28 };
+    let topups = [make('old')], gate = null, down = false;
+    api.shop = async () => ({ products: [product], wallet: { cash: 0, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [{ id: 'o', name: 'Plus', plan: 'plus', effect: 'exclusive', status: 'active', endsAt: '2030-01-01' }] });
+    api.wallet = async () => { if (gate) await gate; if (down) throw Error('offline'); return { wallet: { cash: 0, bonus: 0 }, topups: [...topups], entries: [] }; };
+    api.createTopup = async () => { topups = [make('new'), ...topups]; return { topup: make('new'), payUrl: '/pay/new' }; };
+    window.open = () => null;
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    const shop = createShop({ root, modal: controller, toast() {}, now: () => 0, refresh() {}, go: (...args) => shop.show(...args),
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const state = () => [root.querySelector('#topup-status a')?.getAttribute('href') ?? 'none', root.inert];
+    const press = async selector => { document.querySelector(selector).click(); await flush(); };
+    const results = [];
+    for (const button of ['#buy-topup', '[form="buy-form"]']) {
+      topups = [make('old')]; shop.show('wallet'); await flush();
+      root.querySelector('[data-bills=orders]').click(); results.push(state());
+      await press('[data-renew]');
+      let open; gate = new Promise(resolve => { open = resolve; });
+      await press(button); results.push(state());
+      root.querySelector('[data-bills=topups]').click(); results.push(state());
+      gate = null; open(); await flush(); results.push(state());
+    }
+    // The amount to top up follows the answer. A failed read leaves only the way to try again.
+    shop.show('wallet'); await flush(); await press('[data-renew]'); down = true; await press('#buy-topup'); results.push(state(), root.textContent);
+    down = false; await press('[data-reload]'); results.push(state(), root.querySelector('#topup-amount').value);
+    shop.reset();
+    return results;
+  });
+  assert.deepEqual(result, [['/pay/old', false], ['none', true], ['none', true], ['/pay/old', false],
+    ['/pay/old', false], ['none', true], ['none', true], ['/pay/new', false],
+    ['none', false], 'offline重试', ['/pay/new', false], '5.00']);
 });
 
 test('refresh on usage reloads the report without opening a shop view', async () => {
@@ -1032,33 +1058,40 @@ test('the device menu takes keyboard focus back after cancelling a dialog at 320
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
 
-test('paying on a cached wallet keeps the intended product before the fresh read returns', async () => {
+test('a remembered wallet takes no payment for a product until it was read, then the way back is kept', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
     const wallet = { cash: 0, bonus: 0 };
+    let open, made = 0;
     api.shop = async () => ({ products: [], wallet, canTopup: true, topupMin: 100, topupMax: 5000 });
     api.orders = async () => ({ orders: [] });
-    api.wallet = async () => ({ wallet, entries: [], topups: [] });
-    api.createTopup = async () => ({ topup: { no: 'a', amount: 200, status: 'pending', expiresAt: '2030-01-01' } });
+    const answer = { wallet, entries: [], topups: [] };
+    api.wallet = async () => answer;
+    api.createTopup = async () => { made++; return { topup: { no: 'a', amount: 200, status: 'pending', expiresAt: '2030-01-01' } }; };
     api.checkTopup = async () => ({ no: 'a', amount: 200, status: 'paid' });
     window.open = () => null;
     const sent = [];
     const shop = createShop({ root, toast() {}, now: () => 0, go: (page, item) => sent.push([page, item.id, item.parent]) });
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const topUp = async () => { root.querySelector('#topup-form button').click(); await flush(); };
     shop.show('wallet');
     await flush();
     shop.hide();
-    api.wallet = () => new Promise(() => {});
+    api.wallet = () => new Promise(resolve => { open = () => resolve(answer); });
     shop.show('wallet', { short: 200, id: 'p', parent: 'o' });
-    root.querySelector('#topup-amount').value = '2';
-    root.querySelector('#topup-form button').click();
-    await flush();
+    root.querySelector('#topup-amount').value = '9';
+    await topUp();
+    const before = made;
+    root.querySelector('#topup-amount').value = '';
+    open(); await flush();
+    const amount = root.querySelector('#topup-amount').value, focused = document.activeElement.id;
+    await topUp();
     root.querySelector('[data-check-topup]').click();
     await flush();
     shop.reset();
-    return sent;
+    return [before, amount, focused, made, sent];
   });
-  assert.deepEqual(result, [['shop', 'p', 'o']]);
+  assert.deepEqual(result, [0, '2.00', 'topup-amount', 1, [['shop', 'p', 'o']]]);
 });
 
 test('an expired payment cannot reappear from a cached bill or a manual check', async () => {
@@ -1073,13 +1106,13 @@ test('an expired payment cannot reappear from a cached bill or a manual check', 
     const shop = createShop({ root, toast() {}, now: () => clock });
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
     const offered = () => !!root.querySelector('#topup-status a');
-    shop.show('wallet', { payment });
+    shop.show('wallet', { paid: true });
     await flush();
     root.querySelector('[data-check-topup]').click();
     await flush();
     const seen = [offered()];
     shop.reset();
-    shop.show('wallet', { payment });
+    shop.show('wallet', { paid: true });
     await flush();
     shop.hide();
     clock = Date.parse(payment.expiresAt);
@@ -1180,29 +1213,6 @@ test('a slow home read cannot replace the wallet balance shown in the header', a
     return [fresh, balance()];
   });
   assert.deepEqual(balances, ['¥2.00', '¥2.00']);
-});
-
-test('the wallet still offers its pending payment when the catalog is offline', async () => {
-  const result = await page.evaluate(async () => {
-    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
-    const wallet = { cash: 100, bonus: 0 };
-    api.shop = async () => { throw Error('offline'); };
-    api.orders = async () => ({ orders: [] });
-    api.wallet = async () => ({ wallet, entries: [], topups: [{ no: 'a', amount: 200, status: 'pending', expiresAt: '2030-01-01' }] });
-    const shop = createShop({ root, toast() {}, now: () => 0 });
-    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
-    shop.show('wallet');
-    await flush();
-    const read = () => [root.querySelector('.lead__sum')?.textContent, root.querySelector('[data-check-topup]')?.dataset.checkTopup, !!root.querySelector('#topup-form')];
-    const offline = read();
-    api.shop = async () => ({ products: [], wallet, canTopup: true, topupMin: 100, topupMax: 5000 });
-    root.querySelector('[data-reload]').click();
-    await flush();
-    const restored = read();
-    shop.reset();
-    return [offline, restored];
-  });
-  assert.deepEqual(result, [['¥1.00', 'a', false], ['¥1.00', 'a', true]]);
 });
 
 test('renewal from bills uses the balance currently displayed on the page', async () => {

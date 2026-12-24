@@ -117,8 +117,14 @@ func (s *Store) createTopup(tenant, provider string, amount int64, idem string, 
 		open, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u JOIN topup_purchases p ON p.topup_no=u.no
  WHERE u.tenant_id=? AND u.provider=? AND u.amount=? AND u.status='pending' AND u.created_at>? AND p.product_id=? AND p.parent_id=? AND p.price=? AND p.effect=? AND p.plan=? AND p.days=? ORDER BY u.created_at DESC LIMIT 1`,
 			tenant, provider, amount, now-topupTTL+topupReuse, buy.ProductID, buy.ParentID, buy.Price, buy.terms.effect, buy.terms.plan, buy.terms.days))
-		if !errors.Is(err, ErrNotFound) {
-			return open, err
+		if err == nil {
+			// One that can no longer order is of no use.
+			done, err := purchaseDoneTx(tx, open)
+			if err != nil || !done {
+				return open, err
+			}
+		} else if !errors.Is(err, ErrNotFound) {
+			return Topup{}, err
 		}
 	}
 	var valid bool
