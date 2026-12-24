@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,7 +80,10 @@ func (c *Client) key() (string, error) {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+	// Windows, where only developers run this, has no such bits and shows
+	// every file as readable by all.
+	open := err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0
+	if err != nil || !info.Mode().IsRegular() || open {
 		return "", fmt.Errorf("%w: 密钥文件的权限必须是 0600", ErrKey)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 4096))

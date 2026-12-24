@@ -150,8 +150,14 @@ export function computerState(d, clock, paused) {
   return { on, text: d.hosting === false || d.localState === 'installed' ? '在线，未启用账号' : '在线' };
 }
 
+/** The address a computer reports from: how clean it is, where and of what kind. */
+export function qualityLine(q) {
+  if (!q || q.score == null && !q.place) return '';
+  return `<div class="computer__ip"><span>IP 纯净度</span>${q.score == null ? '' : `<strong class="num${q.low ? ' is-warn' : ''}">${q.score}${q.grade ? `<small>${esc(q.grade)}</small>` : ''}</strong>`}<span class="row-note">${esc([q.place, q.type].filter(Boolean).join('，'))}</span></div>`;
+}
+
 /** detail(d): what the computer uses. Its rarer facts are in its menu. */
-export function computers({ devices, all, max, clock, detail = () => '', below = () => '', extra = () => '', paused }) {
+export function computers({ devices, all, max, clock, detail = () => '', below = () => '', extra = () => '', paused, quality }) {
   const active = devices.filter(d => d.status === 'active').length;
   return `<section class="panel" data-key="devices"><div class="panel__head"><h2 class="panel__title">电脑 <span class="panel__count num${active > max ? ' is-over' : ''}" aria-label="已登录 ${active} 台，最多 ${esc(max)} 台">${active} / ${esc(max)}</span></h2>
       <button type="button" class="link-btn" data-open-download><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg><span>下载客户端</span></button></div>
@@ -163,7 +169,7 @@ export function computers({ devices, all, max, clock, detail = () => '', below =
           <div class="row-note${now.warn ? ' is-warn' : ''}"><span class="dot ${now.paused ? 'dot--warn' : now.on ? 'dot--online' : 'dot--offline'}"></span>${esc(now.text)}</div></div>
         <div class="computer__use">${d.status === 'active' ? detail(d) : ''}</div>
         ${d.status === 'active' ? menu('pc-' + d.id, `${formatDeviceLabel(d, all)} 的更多操作`, menuItem(`data-p-revoke="${esc(d.id)}"`, '移除这台电脑', { icon: 'i-trash', danger: true }), { head: facts.map(esc).join('<br>') }) : '<span></span>'}
-        ${below(d)}</div>`;
+        ${d.status === 'active' ? qualityLine(quality?.[d.id]) : ''}${below(d)}</div>`;
     }).join('') : `<div class="empty"><div class="empty__title">还没有电脑</div><button type="button" class="btn btn--primary" data-open-download>下载客户端</button></div>`}
   </section>`;
 }
@@ -186,7 +192,7 @@ function useButton(card, device, cards, busy, clock) {
     : `<button type="button" class="btn" data-exclusive-device="${esc(device.id)}" data-card="${esc(card.id)}" ${busy ? 'disabled' : ''}>切换</button>`;
 }
 
-export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices = [], deviceId = '', market = null, customer = true, week = '', extra, paused }) {
+export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices = [], deviceId = '', market = null, customer = true, week = '', extra, paused, quality }) {
   const now = at(clock), ordered = cards.slice().sort(inUseOrder);
   const active = devices.filter(d => d.status === 'active'), device = chosenDevice(devices, deviceId);
   const main = ordered.find(c => c.id === device?.exclusiveCurrentId) || (device && active.length ? null : ordered[0]);
@@ -217,7 +223,7 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
         ${!wrong && can && urgent(c.endsAt, clock) ? `<button type="button" class="btn btn--primary" data-home-renew="${esc(order.id)}">续费</button>` : ''}</div></article>`;
   };
   return top + `<div class="wrap home">${rest.length || auto ? `<section class="panel" data-key="accounts"><div class="panel__head"><h2 class="panel__title">${main ? '其他账号' : '我的账号'}</h2>${auto}</div>${rest.map(row).join('')}</section>` : ''}
-    <div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, extra, paused,
+    <div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, extra, paused, quality,
       detail: d => exclusiveSelect(d, cards, clock, busy, devices) })}${week}</div></div>`;
 }
 

@@ -564,7 +564,9 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 	case "complete":
 		err = s.store.CompleteOrder(id, in.Note, actor)
 	case "reissue":
-		err = s.store.ReissueOrder(id, in.CardID, in.Note, actor)
+		if err = s.store.ReissueOrder(id, in.CardID, in.Note, actor); err == nil {
+			s.signins.end(func(_ string, f signinFlow) bool { return f.card == in.CardID })
+		}
 	case "cover":
 		err = s.store.CoverOrder(id, actor)
 	case "cancel":

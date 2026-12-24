@@ -579,6 +579,7 @@ const (
 	FaultReplaced = "replaced" // another card was delivered
 	FaultWaiting  = "waiting"  // the next card in stock will be
 	FaultManual   = "manual"   // an administrator has to look
+	FaultLater    = "later"    // nothing: no code came by email, and the next try may get one
 )
 
 // NoteBlocked is what the server found out if OpenAI said so in as many words.
@@ -620,6 +621,13 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 	a, err := s.endSigninTx(tx, tenant, device, card, flow, true)
 	if err != nil {
 		return FaultOutcome{}, err
+	}
+	if fault == "mail" {
+		// This says nothing about the account, so it does not count as a refusal.
+		if err = s.recordAuditTx(tx, tenant, actor, "exclusive.login_failed", "exclusive", card, "没有等到邮箱验证码", now); err != nil {
+			return FaultOutcome{}, err
+		}
+		return FaultOutcome{Outcome: FaultLater}, tx.Commit()
 	}
 	gone := a.VerifiedAt != "" && lostFaults[fault]
 	out := FaultOutcome{Outcome: FaultManual}

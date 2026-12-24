@@ -288,9 +288,9 @@
 
 | 路径 | 请求与成功响应 |
 | --- | --- |
-| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（能否读取邮箱验证码）和可选的 `rules`（页面规则）。 |
-| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 读取这次登录之后收到的邮箱验证码，还没收到时 `value` 为空，同一个验证码只返回一次。`flow` 20 分钟有效。 |
-| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。套餐不符时，成功的登录也按 `plan` 处理。 |
+| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）和可选的 `rules`（页面规则）。 |
+| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`。`flow` 20 分钟有效。 |
+| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。套餐不符时，成功的登录也按 `plan` 处理。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
 | `/agent/v1/exclusive/login/lost` | 提交 `version`，报告 OpenAI 不再接受这份登录。 |
@@ -808,7 +808,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/ip/continue` | 客户本人，`{deviceId, cardId, heldAt}`，取自 `ipPaused`。号池账号返回 403 `ip_shared`，地区停用返回 409 `ip_region`，卡或停用时间不符返回 409 `ip_changed`，找不到当前账号返回 404。停用已解除时重复确认不再记录 |
 | `POST /agent/v1/ip/continue` | 设备认证，`{cardId, heldAt}`，同上 |
 
-- `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt}`，不含地址。`restart` 只对 Windows 为真。平台得到 `ipAttention`，是停用中和等确认的台数。
+- `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt}`，不含地址。`restart` 只对 Windows 为真。客户还得到 `ipQuality`，以正在上报的设备编号为键，值为 `{place, score, grade, type, low}`，没有的项省略，不含地址。平台得到 `ipAttention`，是停用中和等确认的台数。
 - `/agent/v1/state`：多出 `ip`（`place`、`score`、`grade`、`type`、`low`）和 `ipPause`，结构同上。0.7.0 和 0.7.1 忽略它们。客户端在 `X-Accts-Features` 里声明 `ip-pause`，表示停用时会保留并停止使用本机登录。
 - 停用期间，设备接口的选择账号、查看密码和验证码、开始本机登录返回 409 `ip_paused`。申请售后时，不在质保内的订单返回 409 `not_covered`。
 - `/api/admin/egress/history` 的地址记录多出 `country`（按当前地区库查得的国家代码）和 `lookup`（记录结束前最后一次评分，没有时取该地址最早一次评分）。`place` 仍为观测时保存的地区。
