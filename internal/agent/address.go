@@ -59,7 +59,9 @@ func (c *Core) hearAddressLocked(q *AddressQuality, p *AddressPause, at sentAt) 
 	if p != nil {
 		c.secretEpoch++
 	}
-	c.pauseOver = p == nil && q != nil && (wasP != nil || wasOver)
+	// The server may have nothing to say about an address that it has just
+	// accepted, and the computer may have slept through the end of the pause.
+	c.pauseOver = p == nil && (c.pause != nil || c.pauseOver)
 	c.address, c.pause, c.addressRead = q, p, at
 	return wasOver != c.pauseOver || !reflect.DeepEqual(wasQ, q) || !reflect.DeepEqual(wasP, p)
 }

@@ -20,9 +20,14 @@ func AttachSessionParent(c *Core) { c.parent.Store(true) }
 // SignsIn makes this program one that can show OpenAI's sign-in page. begin
 // stands in for Codex.
 func SignsIn(c *Core, begin func() (*codexlogin.Attempt, error)) (undo func()) {
-	c.cards.begin = func(context.Context, *oauth.Client, codexlogin.Command) (*codexlogin.Attempt, error) { return begin() }
+	ShowsPage(c, begin)
 	signsInHere = true
 	return func() { signsInHere = false }
+}
+
+// ShowsPage is SignsIn for one more core of such a program.
+func ShowsPage(c *Core, begin func() (*codexlogin.Attempt, error)) {
+	c.cards.begin = func(context.Context, *oauth.Client, codexlogin.Command) (*codexlogin.Attempt, error) { return begin() }
 }
 
 // ContinueResumed is what follows when the shell of a session has connected.

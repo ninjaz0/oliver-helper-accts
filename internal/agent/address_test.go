@@ -156,21 +156,16 @@ func TestAddressExpiryAcrossSleep(t *testing.T) {
 		t.Error("retained a reading across sleep")
 	}
 	c.hearAddressLocked(q, nil, c.clock())
-	if c.snapshot(nil).PauseOver {
-		t.Error("an expired pause turned into a new recovery notice")
-	}
-	c.hearAddressLocked(q, p, c.clock())
-	c.hearAddressLocked(q, nil, c.clock())
 	if !c.snapshot(nil).PauseOver {
-		t.Fatal("missing a current recovery notice")
+		t.Error("slept through the end of the pause and does not say why the login waits")
 	}
 	mono = mono.Add(addressAge + time.Second)
 	if c.snapshot(nil).PauseOver {
 		t.Error("recovery notice outlived its reading")
 	}
 	c.hearAddressLocked(nil, nil, c.clock())
-	if c.snapshot(nil).PauseOver {
-		t.Error("older server revived a recovery notice")
+	if !c.snapshot(nil).PauseOver {
+		t.Error("forgot the pause because the address has no quality to show")
 	}
 }
 

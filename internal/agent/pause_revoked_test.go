@@ -123,7 +123,7 @@ func revokedWhilePaused(when string) func(*testing.T, *restingGateway) {
 			g.must(err)
 			core.DesktopRunning, core.Desktop, core.HostMode = g.app.running.Load, agent.NewDesktopManager(g.app), "background"
 			core.OpenAI.AuthBaseURL, core.OpenAI.ChatGPTBaseURL = g.openai.URL, g.openai.URL
-			t.Cleanup(agent.SignsIn(core, g.page))
+			agent.ShowsPage(core, g.page)
 			g.core = core
 			g.run(t)
 			g.ctx = t.Context()
