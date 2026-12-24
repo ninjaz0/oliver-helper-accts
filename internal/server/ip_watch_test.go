@@ -880,7 +880,9 @@ func TestFailedLookupsAreReported(t *testing.T) {
 	e.s.errors.Close() // written down now
 	list, err := e.st.ServerErrors(store.ReportFilter{Limit: 10})
 	e.must(err)
-	if len(list) != 2 || !slices.ContainsFunc(list, func(x store.ServerError) bool { return x.Component == "ip_lookup" && x.Message == "CleanIP 查询失败" && x.Level == "error" }) {
+	if len(list) != 2 || !slices.ContainsFunc(list, func(x store.ServerError) bool {
+		return x.Component == "ip_lookup" && x.Message == "CleanIP 查询失败" && x.Level == "error"
+	}) {
 		t.Fatalf("%+v", list)
 	}
 	// Then all addresses are known, and nothing new is asked for.
