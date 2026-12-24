@@ -84,6 +84,9 @@ func (s *Store) ContinueIP(in IPContinue) error {
 	if _, err = resumeIPTx(tx, now, "继续使用", in.Actor, `WHERE device_id=? AND rule=?`, in.DeviceID, IPScore); err != nil {
 		return err
 	}
+	if err = recordIPChange(tx, IPChange{DeviceID: in.DeviceID, TenantID: in.TenantID, Rule: IPScore, Kind: "continue", Score: hold.Score, Actor: in.Actor, At: now}); err != nil {
+		return err
+	}
 	if err = s.recordAuditTx(tx, in.TenantID, in.Actor, "ip.continue", "exclusive", card, "「"+name+"」"+IPNotice(hold.Score, rules.Line), now); err != nil {
 		return err
 	}

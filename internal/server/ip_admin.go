@@ -319,7 +319,24 @@ func (s *Server) handleIPChanges(w http.ResponseWriter, r *http.Request, _ authC
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"changes": list})
+	rules, err := s.store.IPRules()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	passes, err := s.store.IPPasses()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if list == nil {
+		list = []store.IPChange{}
+	}
+	out := map[string]any{"changes": list, "countries": rules.Countries, "line": rules.Line}
+	if p, ok := passes[tenant]; ok {
+		out["pass"], out["passEnds"] = true, store.FormatTime(p.Until)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 type ipUseView struct {
@@ -639,4 +656,16 @@ func (s *Server) continueIP(w http.ResponseWriter, r *http.Request, in ipContinu
 	s.pushIP(in.DeviceID)
 	s.ip.nudge()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// attention counts the computers that an administrator should look at.
+func (i *ipServer) attention() (n int) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, c := range i.now {
+		if len(c.Holds) > 0 || c.Limited {
+			n++
+		}
+	}
+	return n
 }

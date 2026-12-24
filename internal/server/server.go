@@ -560,11 +560,14 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	snap.TenantID, snap.TenantName = a.identity()
 	snap.AccountLoginFlows = a.role == "platform"
 	var paused map[string]ipPauseView
+	attention := 0
 	if a.role != "platform" {
 		if paused, err = s.ipPausesOf(r.Context(), a.tenantID); err != nil {
 			writeStoreErr(w, err)
 			return
 		}
+	} else {
+		attention = s.ip.attention()
 	}
 	writeJSON(w, http.StatusOK, struct {
 		store.DashboardSnapshot
@@ -573,7 +576,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 		LoginInstance string `json:"loginInstance"`
 		// IPPaused are the computers that may not use an account now, by id.
 		IPPaused map[string]ipPauseView `json:"ipPaused,omitempty"`
-	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused})
+		// IPAttention is how many computers are paused or wait for a yes.
+		IPAttention int `json:"ipAttention,omitempty"`
+	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused, attention})
 }
 
 // --- Account Onboarding ---

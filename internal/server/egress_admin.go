@@ -100,6 +100,7 @@ type egressRecordView struct {
 	End                 string            `json:"end,omitempty"`
 	IP                  string            `json:"ip,omitempty"`
 	Place               *egressPlaceView  `json:"place,omitempty"`
+	Country             string            `json:"country,omitempty"` // as the region file has it now
 	Before              *egressBeforeView `json:"before,omitempty"`
 	// Lookup is what was known about the address then.
 	Lookup *ipLookupBrief `json:"lookup,omitempty"`
@@ -356,7 +357,7 @@ func (s *Server) handleEgressHistory(w http.ResponseWriter, r *http.Request, a a
 		if rec.Gap {
 			v.Kind = "gap"
 		} else {
-			v.IP, v.Place = rec.Addr.String(), egressPlaceOf(rec.Place)
+			v.IP, v.Place, v.Country = rec.Addr.String(), egressPlaceOf(rec.Place), s.egress.cfg.Geo.Country(rec.Addr)
 			if l, ok := known[rec.ID]; ok {
 				v.Lookup = briefLookup(&l)
 			}
