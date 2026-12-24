@@ -16,7 +16,8 @@ func TestSeedPurchases(t *testing.T) {
 	s, err := Open(filepath.Join(os.Getenv("ACCTS_FIXTURE_DIR"), "accts.db"), v)
 	exclusiveOK(t, err)
 	defer s.Close()
-	f := &shopFixture{poolFixture: &poolFixture{t: t, st: s, now: time.Now()}}
+	f := &shopFixture{poolFixture: &poolFixture{t: t, st: s, now: time.Now().Add(-time.Second)}}
+	s.SetClock(func() time.Time { return f.now })
 	user := f.user("buyer", "")
 	p := f.product(Product{Effect: EffectManual, Price: 1000})
 	placed, err := f.payFor(user, p, "", 1000)
@@ -34,6 +35,8 @@ func TestSeedPurchases(t *testing.T) {
 	f.wallet(user, 1000, 0)
 
 	// Simulate a restart after crediting the difference but before ordering.
+	// The old database records the two separate purchases in whole seconds.
+	f.now = f.now.Add(time.Second)
 	waiting, err := f.payFor(user, p, "", 200)
 	exclusiveOK(t, err)
 	f.arrive(waiting)
