@@ -116,6 +116,7 @@ type ActiveAccountRef struct {
 // Never contains access_token, refresh_token, id_token, token hashes, device tokens, or private keys.
 type LocalSnapshot struct {
 	CLIProbeStatus  string      `json:"cliProbeStatus,omitempty"`
+	DesktopUnknown  bool        `json:"-"` // nobody could say whether ChatGPT is installed
 	InventoryAt     string      `json:"inventoryAt,omitempty"`
 	Version         string      `json:"version"`
 	HomesVersion    string      `json:"homesVersion"`
@@ -980,15 +981,8 @@ func (c *Core) stopDaemonLocked() {
 func ProbeDesktopComponents() ([]ComponentView, string) {
 	version, status := probeCodexCLI("codex")
 	info := store.AppInfo{CodexCLIVersion: version, DesktopAppRunning: IsDesktopAppRunning()}
-	switch runtime.GOOS {
-	case "darwin":
-		detectMacDesktop(&info)
-	case "windows":
-		detectWindowsDesktop(&info)
-	case "linux":
-		detectLinuxDesktop(&info)
-	}
-	return components(LocalSnapshot{AppInfo: info, CLIProbeStatus: status, InventoryStatus: "probed"}), time.Now().UTC().Format(time.RFC3339Nano)
+	known := detectDesktop(&info)
+	return components(LocalSnapshot{AppInfo: info, CLIProbeStatus: status, DesktopUnknown: !known, InventoryStatus: "probed"}), time.Now().UTC().Format(time.RFC3339Nano)
 }
 
 // Snapshot builds a sanitized, zero-token snapshot for local UI rendering.
@@ -1130,6 +1124,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		if p := lastInventoryProbe.Load(); p != nil {
 			snap.InventoryStatus = "probed"
 			snap.CLIProbeStatus = p.Status
+			snap.DesktopUnknown = p.DesktopUnknown
 			snap.InventoryAt = p.At.Format(time.RFC3339)
 		}
 	}
