@@ -415,6 +415,25 @@ test('pending stop requires a separate explicit choice and keeps the confirmed v
   assert.equal(flow.quitting, true);
 });
 
+test('a cleanup that failed can be tried again or left behind', async () => {
+  for (const [choice, latest, now] of [['stop_and_quit', { confirm: true, options: [{ choice: 'stop_and_quit' }, { choice: 'ui_only' }] }, 'ui_only'], ['quit', { confirm: true, options: [{ choice: 'quit' }] }, 'quit']]) {
+    const { shared, calls } = await page('', (method, params) => {
+      if (method === 'get_quit_options') return { expectedVersion: 'v1', ...latest };
+      if (method === 'quit_app') return params.acceptPending ? { quitting: true } : { pending: true, text: '本机清理尚未完成', exit: { localCleaned: false, cloudStatus: 'unconfirmed', systemStatus: 'unconfirmed' } };
+    });
+    const session = shared.createSession(() => {});
+    session.take(snap(1));
+    const flow = shared.createQuitFlow(() => {}, session, () => false);
+    await flow.start();
+    await flow.choose(choice);
+    const texts = JSON.stringify(shared.quitContent(flow, { prefix: 'q:' }).at(-1), (k, v) => k === 'parent' || k === 'parentNode' ? undefined : v);
+    assert.ok(/重试/.test(texts) && /仍然退出/.test(texts), texts);
+    await flow.choose(choice, true);
+    assert.equal(flow.quitting, true);
+    assert.equal(calls.at(-1)[1].choice, now);
+  }
+});
+
 test('native hide cancels a slow quit options read', async () => {
   const options = Promise.withResolvers();
   const { app, calls, emit } = await page('popover', m => m === 'get_quit_options' ? options.promise : undefined);
