@@ -63,6 +63,7 @@ func (c *Core) hearAddressLocked(q *AddressQuality, p *AddressPause, at sentAt) 
 	// accepted, and the computer may have slept through the end of the pause.
 	c.pauseOver = p == nil && (c.pause != nil || c.pauseOver)
 	c.address, c.pause, c.addressRead = q, p, at
+	c.addressEnds = c.Now().Round(0).Add(addressAge - c.clock().wall.Sub(at.wall))
 	return wasOver != c.pauseOver || !reflect.DeepEqual(wasQ, q) || !reflect.DeepEqual(wasP, p)
 }
 

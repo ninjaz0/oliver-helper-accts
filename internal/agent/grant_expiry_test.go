@@ -104,7 +104,7 @@ func TestUsageCheckRequiresLiveConfirmation(t *testing.T) {
 	cutoff, _ := ParseISO8601(s.Grant.EndsAt)
 	now := start.Add(33 * time.Second)
 	clock := func() time.Time { return now }
-	c := &Core{Now: clock, NowMono: clock}
+	c := &Core{Now: clock, NowMono: clock, Steady: clock}
 	c.usageEvidence = agentusage.Evidence{Active: true, Epoch: 1, DeviceSeq: 2, GrantID: "g", AccountID: "a", StartedAt: start}
 	if c.usageCheckPending(&s) {
 		t.Fatal("persisted delivery without a current confirmation")

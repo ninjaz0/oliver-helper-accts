@@ -321,7 +321,7 @@ func TestLifecycleV2(t *testing.T) {
 			var seconds atomic.Int64
 			now := time.Unix(1000, 0)
 			c.Now = func() time.Time { return now.Add(time.Duration(seconds.Load()) * time.Second) }
-			c.NowMono = c.Now
+			c.NowMono, c.Steady = c.Now, c.Now
 			gate := make(chan struct{})
 			defer close(gate)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -469,7 +469,7 @@ func TestLifecycleHeartbeat(t *testing.T) {
 			var elapsed atomic.Int64
 			base := time.Unix(10_000, 0)
 			c.Now = func() time.Time { return base.Add(time.Duration(elapsed.Load()) * time.Second) }
-			c.NowMono = c.Now
+			c.NowMono, c.Steady = c.Now, c.Now
 			d := c.daemon
 			d.HeartbeatSec = 25 * time.Millisecond
 			c.life.Intent = "auto"

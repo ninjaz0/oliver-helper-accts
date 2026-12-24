@@ -7,3 +7,5 @@ import (
 )
 
 func computerUptime() time.Duration { return windows.DurationSinceBoot() }
+
+func steadyUptime() time.Duration { return computerUptime() }

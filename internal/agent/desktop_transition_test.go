@@ -642,7 +642,7 @@ func TestStreamV2PreservesConfirmExpiredAcrossChecks(t *testing.T) {
 		base := time.Now().UTC().Truncate(time.Second)
 		var skewSec atomic.Int64
 		c.Now = func() time.Time { return base.Add(time.Duration(skewSec.Load()) * time.Second) }
-		c.NowMono = func() time.Time { return base.Add(time.Duration(skewSec.Load()) * time.Second) }
+		c.NowMono, c.Steady = c.Now, c.Now
 		msg := hub.ServerMessage{
 			Type: "activated", Decision: "active", ReqID: "r", ConnID: 7,
 			DeviceID: "dev", TenantID: "ten",
@@ -758,7 +758,7 @@ func TestRenewalMovesTheDeadlineOfAWaitingCleanup(t *testing.T) {
 			managed := readTestFile(t, filepath.Join(h, "auth.json"))
 			now := time.Now().Truncate(time.Second)
 			c.Now = func() time.Time { return now }
-			c.NowMono = c.Now
+			c.NowMono, c.Steady = c.Now, c.Now
 			c.runCtx, c.ready = t.Context(), true
 			server := now.Add(tc.skew)
 			at := func(d time.Duration) string {
@@ -892,7 +892,7 @@ func TestLateAnswerDuringCleanupBringsTheDeadlineForward(t *testing.T) {
 	base := time.Now().Truncate(time.Second)
 	var skew atomic.Int64
 	c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
-	c.NowMono = c.Now
+	c.NowMono, c.Steady = c.Now, c.Now
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c.runCtx, c.ready = ctx, true
@@ -948,7 +948,7 @@ func TestRenewalBeforeTheWaitSparesTheTask(t *testing.T) {
 				var skew atomic.Int64
 				base := time.Now().Truncate(time.Second)
 				c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
-				c.NowMono = c.Now
+				c.NowMono, c.Steady = c.Now, c.Now
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				c.runCtx, c.ready = ctx, true
@@ -1398,7 +1398,7 @@ func TestLateHeartbeatAnswerKeepsItsDeadline(t *testing.T) {
 			base := time.Now().UTC().Truncate(time.Second)
 			var skew atomic.Int64
 			c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
-			c.NowMono = c.Now
+			c.NowMono, c.Steady = c.Now, c.Now
 			v := hub.ServerMessage{Type: "activated", Decision: "active", ReqID: "r", ConnID: 7, DeviceID: "dev", TenantID: "ten",
 				GrantID: "g", AccountID: "account", Mode: "share", Generation: 42, DeviceSeq: 1,
 				ServerTime: base.Format(time.RFC3339), EndsAt: base.Add(time.Hour).Format(time.RFC3339)}

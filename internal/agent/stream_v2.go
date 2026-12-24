@@ -28,9 +28,12 @@ var errDeviceRevoked = errors.New("设备授权已撤销，请重新登录")
 var errNoGrant = errors.New("这台设备暂无可用的云端账号，请在门户查看分配情况或联系管理员")
 var errReturning = errors.New("授权需要归还")
 
+// sentAt is a moment on two clocks. Both measure what has passed, neither
+// follows the time that is set on the computer. mono may stand still during
+// sleep, wall goes on.
 type sentAt struct{ wall, mono time.Time }
 
-func (c *Core) clock() sentAt { return sentAt{c.Now().Round(0), c.NowMono()} }
+func (c *Core) clock() sentAt { return sentAt{c.Steady().Round(0), c.NowMono()} }
 
 // Process-local authorization. Neither persisted contact timestamps nor
 // ordinary stream traffic can create or extend a confirmation.

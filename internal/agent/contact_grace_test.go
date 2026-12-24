@@ -29,7 +29,7 @@ func newAway(t *testing.T, grace time.Duration) *away {
 	w.exclusiveGateway, ids = newIdleGateway(t, "first")
 	w.card = ids[0]
 	clock := func() time.Time { return time.Now().Add(time.Duration(w.gone.Load())) }
-	w.core.Now = clock
+	w.core.Now, w.core.Steady = clock, clock
 	agent.Uptime(w.core, func() time.Duration { return time.Hour + time.Since(testsBegan) + time.Duration(w.gone.Load()) })
 	w.run(t)
 	w.signIn(t, w.card)

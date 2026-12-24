@@ -91,13 +91,15 @@ type Core struct {
 	usageEvidence         agentusage.Evidence
 	usageChangingIdentity atomic.Bool
 
-	reports                      Reporter
-	reportWake                   chan struct{}
-	HostMode                     string
-	SystemLaunch                 bool
-	stopping                     atomic.Bool
-	beforeWrite                  func(string) error // tests only
-	Now, NowMono                 func() time.Time
+	reports      Reporter
+	reportWake   chan struct{}
+	HostMode     string
+	SystemLaunch bool
+	stopping     atomic.Bool
+	beforeWrite  func(string) error // tests only
+	Now, NowMono func() time.Time
+	// Steady is for terms, see steadyClock. Unlike NowMono it goes on during sleep.
+	Steady                       func() time.Time
 	DesktopRunning               func() bool
 	lifeMu                       sync.Mutex
 	life                         Lifecycle
@@ -170,6 +172,7 @@ type Core struct {
 	pause                  *AddressPause
 	pauseOver              bool          // one has ended, and the login is not back yet
 	addressRead            sentAt        // of both, including elapsed sleep
+	addressEnds            time.Time     // when that is outdated, by the clock that windows go by
 	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool
@@ -223,6 +226,7 @@ func loadCore(stateDir string, explicitHomes []string) *Core {
 		DesktopRunning:        isPlatformDesktopAppRunning,
 		Now:                   time.Now,
 		NowMono:               time.Now,
+		Steady:                steadyClock(time.Now, steadyUptime),
 		uptime:                computerUptime,
 		stateDir:              stateDir,
 		tokenPath:             filepath.Join(stateDir, "device-token"),

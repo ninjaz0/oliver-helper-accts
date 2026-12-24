@@ -150,7 +150,7 @@ func newSigninGateway(t *testing.T) *signinGateway {
 	g.openai = newFakeOpenAI(t, clock)
 	g.exclusiveGateway.openai.AuthBaseURL, g.exclusiveGateway.openai.ChatGPTBaseURL = g.openai.URL, g.openai.URL
 	g.core.OpenAI.AuthBaseURL, g.core.OpenAI.ChatGPTBaseURL = g.openai.URL, g.openai.URL
-	g.core.Now, g.core.NowMono = clock, clock
+	g.core.Now, g.core.NowMono, g.core.Steady = clock, clock, clock
 	t.Cleanup(agent.SignsIn(g.core, g.page))
 	inner := g.server.Config.Handler
 	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

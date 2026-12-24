@@ -238,7 +238,7 @@ func (c *Core) ticketLocked(r UpdateRecord) updateTicket {
 	c.mu.Unlock()
 	a, now := c.confirm, c.clock()
 	return updateTicket{
-		Format: ticketFormat, Builds: [2]int{r.FromBuild, r.Build}, WrittenAt: now.wall, Uptime: int64(c.uptime()), HostMode: c.HostMode,
+		Format: ticketFormat, Builds: [2]int{r.FromBuild, r.Build}, WrittenAt: c.Now().Round(0), Uptime: int64(c.uptime()), HostMode: c.HostMode,
 		Epoch: c.life.Epoch, Intent: c.life.Intent, Target: *c.life.TargetGrant,
 		AccountID: st.AccountID, DeviceSeq: st.DeviceSeq, Generation: st.Generation,
 		ConfirmedFor: int64(min(a.deadlineWall.Sub(now.wall), a.deadlineMono.Sub(now.mono))), ConfirmedAge: int64(now.wall.Sub(a.sent.wall)),
@@ -254,7 +254,7 @@ func (c *Core) resumeUpdate(t *updateTicket, d *Daemon) bool {
 		return false
 	}
 	now, elapsed := c.clock(), c.uptime()-time.Duration(t.Uptime)
-	wall := now.wall.Sub(t.WrittenAt)
+	wall := c.Now().Round(0).Sub(t.WrittenAt)
 	if elapsed < 0 || (wall-elapsed).Abs() > ticketClockSlack || t.ConfirmedFor <= 0 || t.ConfirmedFor > int64(maxGrace) || t.ConfirmedAge < 0 {
 		return false
 	}

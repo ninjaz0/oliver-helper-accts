@@ -611,7 +611,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 		return false, none, err
 	}
 	defer hc.CloseIdleConnections()
-	reqSent := c.clock()
+	reqSent, asked := c.clock(), c.Now().Round(0)
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	remote, err := fetchRemoteDeviceState(rctx, srvURL, hc, c.localExecutionState())
 	cancel()
@@ -674,7 +674,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 		remote.ExclusiveState = nil
 	}
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
-	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
+	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, asked
 	c.cards.nudge()
 	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
@@ -1115,7 +1115,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 	pauseOver := c.pauseOver && c.addressFreshLocked()
 	var addressUntil int64
 	if address != nil || pause != nil || pauseOver {
-		addressUntil = c.addressRead.wall.Add(addressAge).UnixMilli()
+		addressUntil = c.addressEnds.UnixMilli()
 	}
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)

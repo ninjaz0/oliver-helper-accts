@@ -58,7 +58,7 @@ func (g *restingGateway) restart() {
 	g.must(err)
 	core.DesktopRunning, core.Desktop, core.HostMode = g.app.running.Load, agent.NewDesktopManager(g.app), "background"
 	core.OpenAI.AuthBaseURL, core.OpenAI.ChatGPTBaseURL = g.openai.URL, g.openai.URL
-	core.Now, core.NowMono = g.core.Now, g.core.NowMono
+	core.Now, core.NowMono, core.Steady = g.core.Now, g.core.NowMono, g.core.Steady
 	agent.ShowsPage(core, g.page)
 	g.core = core
 	g.run(g.t)

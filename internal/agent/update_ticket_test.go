@@ -57,7 +57,7 @@ func (u *updating) boot(build string) {
 	c.DesktopRunning = u.app.running.Load
 	c.Desktop = agent.NewDesktopManager(u.app)
 	c.HostMode = u.mode
-	c.Now, c.NowMono = u.clock, u.clock
+	c.Now, c.NowMono, c.Steady = u.clock, u.clock, u.clock
 	agent.Uptime(c, u.uptime)
 	ctx, stop := context.WithCancel(context.Background())
 	u.core, u.stop, u.done = c, stop, make(chan struct{})

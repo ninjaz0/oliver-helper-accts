@@ -1,8 +1,10 @@
-//go:build unix && !linux
+//go:build unix && !linux && !darwin
 
 package agent
 
 import "golang.org/x/sys/unix"
 
-// On macOS this clock goes on while the computer sleeps.
-const bootClock = unix.CLOCK_MONOTONIC
+const (
+	bootClock = unix.CLOCK_MONOTONIC
+	rawClock  = bootClock
+)
