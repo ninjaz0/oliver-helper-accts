@@ -92,7 +92,7 @@ export function hero({ above = '', title, plan = '', note = '', windows = [], ac
 
 /** Why a computer is paused, and what its user can do. name: when several could be meant. */
 export function pausedCard(id, p, name = '', cardId = '') {
-  return `<aside class="due due--paused" data-key="due"><h2 class="due__title">已暂停</h2>
+  return `<aside class="due due--paused" data-key="due"><h2 class="due__title">${p.signin ? '暂时不能上号' : '已暂停'}</h2>
     <p class="due__text">${name ? `${esc(name)}：` : ''}${esc(p.text)}${p.restart ? '，没恢复就关掉 ChatGPT 再打开' : ''}。</p>
     ${p.canContinue && cardId && cardId === p.cardId && p.heldAt ? `<button type="button" class="btn btn--lg btn--block" data-ip-continue="${esc(id)}">继续使用</button>` : ''}</aside>`;
 }
@@ -196,19 +196,23 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
   const now = at(clock), ordered = cards.slice().sort(inUseOrder);
   const active = devices.filter(d => d.status === 'active'), device = chosenDevice(devices, deviceId);
   const main = ordered.find(c => c.id === device?.exclusiveCurrentId) || (device && active.length ? null : ordered[0]);
+  // A refused sign-in is no pause: whatever the computer uses goes on.
+  const ask = device && paused?.[device.id]?.signin ? paused[device.id] : null, wanted = ask && cards.find(c => c.id === ask.cardId);
   const above = tabs(active, devices, device?.id, paused);
+  if (paused) paused = Object.fromEntries(Object.entries(paused).filter(([, p]) => !p.signin));
+  const question = wanted && pausedCard(device.id, ask, cards.length > 1 ? wanted.email : '', busy ? '' : ask.cardId);
   let top;
   if (!ordered.length) {
     top = hero({ above, now, title: tenant.hasExclusiveHistory ? '账号已到期' : '还没有账号', actions: customer ? '<button type="button" class="btn btn--primary btn--lg" data-home-go="shop">去商店</button>' : '' });
   } else if (!main) {
-    top = hero({ above, now, title: '选一个账号', note: `给${esc(formatDeviceLabel(device, devices))}用` });
+    top = hero({ above, now, title: '选一个账号', note: `给${esc(formatDeviceLabel(device, devices))}用`, side: question || '' });
   } else {
     const state = device && computerState(device, clock), wrong = trouble(main, clock);
     const note = wrong || device && paused?.[device.id] ? '' : main.status === 'renewing' ? '正在恢复登录' : !device ? '还没有电脑在用'
       : device.exclusiveAllExhausted && exclusiveExhausted(main, clock) ? '<span class="is-warn">额度用完了，其他账号也没有额度</span>'
         : exclusiveExhausted(main, clock) ? '<span class="is-warn">额度用完了</span>' : state.warn || /切换/.test(state.text) ? `<span class="${state.warn ? 'is-warn' : ''}">${esc(state.text)}</span>` : '';
     top = hero({ above, now, title: main.email, plan: exclusivePlan(main), note, windows: wrong && wrong !== '一直读不到额度' ? [] : cardWindows(main, clock),
-      actions: device ? '' : '<button type="button" class="btn" data-open-download>下载客户端</button>', side: device && paused?.[device.id] && !wrong ? pausedCard(device.id, paused[device.id], '', busy ? '' : main.id) : dueCard(main, market, clock) });
+      actions: device ? '' : '<button type="button" class="btn" data-open-download>下载客户端</button>', side: device && paused?.[device.id] && !wrong ? pausedCard(device.id, paused[device.id], '', busy ? '' : main.id) : question || dueCard(main, market, clock) });
   }
   const rest = ordered.filter(c => c !== main);
   const auto = cardsInService(cards, clock) > 1 ? `<label class="switch-row"><span>额度用完自动切换</span><input type="checkbox" role="switch" data-exclusive-auto-switch

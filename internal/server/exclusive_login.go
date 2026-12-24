@@ -101,7 +101,7 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only the start: what is under way has to end properly, or the client takes
 	// the refusal for the last word and drops the login.
-	if s.refuseIP(w, r, d) {
+	if s.refuseSignin(w, r, d, body.ID) {
 		return
 	}
 	start, err := s.store.StartDeviceLogin(d.TenantID, d.ID, body.ID)

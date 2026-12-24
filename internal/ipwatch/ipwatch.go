@@ -15,13 +15,16 @@ const Gap = 15 * time.Second
 type Timing struct {
 	// Region and Score are how long before a computer is paused.
 	Region, Score time.Duration
+	// Use is how long somebody has to go on with a low score, after choosing to,
+	// for that to count.
+	Use time.Duration
 	// Resume is how long a good address has to last. A computer that is paused
 	// for the third time within a day waits for ResumeAgain.
 	Resume, ResumeAgain time.Duration
 }
 
 // Default is used unless the server is told otherwise.
-var Default = Timing{Region: 2 * time.Minute, Score: 5 * time.Minute, Resume: time.Minute, ResumeAgain: 10 * time.Minute}
+var Default = Timing{Region: 2 * time.Minute, Score: time.Minute, Use: 5 * time.Minute, Resume: time.Minute, ResumeAgain: 10 * time.Minute}
 
 // Kind is what a rule makes of an address.
 type Kind int

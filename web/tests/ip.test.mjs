@@ -185,3 +185,17 @@ test('a customer sees how clean the address of a computer is, as far as it is kn
   assert.equal(qualityLine(undefined), '');
   assert.equal(qualityLine({}), '');
 });
+
+test('a refused sign-in is no pause, and its user may go on', () => {
+  const ask = { ...low, signin: true, text: '当前 IP 评分 41，低于 60。换 IP 后再上号' };
+  const html = home({ paused: { d1: ask } });
+  assert.match(html, /暂时不能上号<.*当前 IP 评分 41，低于 60。换 IP 后再上号。<.*data-ip-continue="d1">继续使用/s);
+  assert.doesNotMatch(html, /已暂停/);
+  // A computer that has no account yet, and one that uses another account.
+  const second = { ...card, id: 'c2', email: 'second@example.com' };
+  for (const exclusiveCurrentId of ['', 'c2']) {
+    const devices = [{ id: 'd1', name: 'PC', status: 'active', online: true, exclusiveCurrentId }];
+    assert.match(home({ cards: [card, second], devices, paused: { d1: ask } }), /lin@example\.com：当前 IP 评分 41.*data-ip-continue="d1"/s);
+  }
+  assert.doesNotMatch(home({ paused: { d1: { ...ask, cardId: 'gone' } } }), /data-ip-continue/);
+});
