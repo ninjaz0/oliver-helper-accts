@@ -23,7 +23,9 @@ type signinCover struct {
 	colours              coverColours
 	brush, barBrush      uintptr
 	bold, plain, strong  uintptr // fonts
-	status               signin.Status
+	status               coverState
+	text                 coverSays
+	still                bool // the person wants no motion
 	shown                bool
 	pageWidth, pageHight int
 	begun                time.Time
@@ -35,7 +37,7 @@ var coverButtons = []struct {
 	primary      bool
 	small        bool
 }{
-	{signinCancel, "取消", false, false}, {signinRetry, "重试", true, false}, {signinBrowser, "改用浏览器", false, false},
+	{signinRetry, "重试", true, false}, {signinCancel, "取消", false, false}, {signinBrowser, "改用浏览器", false, false},
 	{"email", "复制邮箱", false, true}, {"password", "复制密码", false, true}, {"code", "复制两步码", false, true}, {signinBrowser + "-bar", "改用浏览器", false, true},
 }
 
@@ -75,6 +77,7 @@ var (
 	uAbove         = user32.NewProc("GetWindow")
 	uDPI           = user32.NewProc("GetDpiForWindow")
 	uSetProp       = user32.NewProc("SetPropW")
+	uSystem        = user32.NewProc("SystemParametersInfoW")
 	gFont          = gdi32.NewProc("CreateFontW")
 	gBrush         = gdi32.NewProc("CreateSolidBrush")
 	gDelete        = gdi32.NewProc("DeleteObject")
@@ -128,6 +131,9 @@ func (c *signinCover) px(v int) int { return scaleDIP(v, c.dpi) }
 func newSigninCover(main uintptr, pageHeight int, send func(string)) *signinCover {
 	c := &signinCover{main: main, send: send, buttons: map[string]uintptr{}, colours: coverTheme(appsUseDarkMode()), begun: time.Now(), pageWidth: pageWidth, pageHight: pageHeight}
 	coverOfProcess = c
+	animated := int32(1)
+	uSystem.Call(0x1042 /* are there animations */, 0, uintptr(unsafe.Pointer(&animated)), 0)
+	c.still = animated == 0
 	name, _ := windows.UTF16PtrFromString(coverClass)
 	class := wndClassEx{proc: windows.NewCallback(coverProc), name: name}
 	class.size = uint32(unsafe.Sizeof(class))
@@ -175,9 +181,7 @@ func (c *signinCover) scale() {
 	uSend.Call(c.note, wmSetFont, c.strong, 1)
 }
 
-func (c *signinCover) covered() bool {
-	return c.status.Show == signin.ShowCover || c.status.Show == signin.ShowError
-}
+func (c *signinCover) covered() bool { return c.status.covered() }
 
 func (c *signinCover) set(h uintptr, text string) {
 	t, _ := windows.UTF16PtrFromString(text)
@@ -187,22 +191,26 @@ func (c *signinCover) set(h uintptr, text string) {
 // show changes what the cover says, and the size of the window where necessary.
 func (c *signinCover) show(s signin.Status) {
 	turned := !c.shown || c.status.Show != s.Show
-	c.status, c.shown = s, true
-	text := s.Note
-	if text == "" {
-		text = s.Step
-	}
-	if s.Show == signin.ShowError {
-		c.set(c.title, s.Step)
-	} else {
-		c.set(c.title, "正在登录")
-	}
-	c.set(c.detail, text)
-	c.set(c.note, text)
+	c.shown = true
+	c.status.set(s, time.Now())
+	c.write()
 	if turned {
 		c.resize()
 	}
 	c.layout()
+}
+
+// write puts the texts into their places, and says whether anything changed.
+func (c *signinCover) write() bool {
+	t := c.status.says(time.Now())
+	if t == c.text {
+		return false
+	}
+	c.text = t
+	c.set(c.title, t.Title)
+	c.set(c.detail, t.Detail)
+	c.set(c.note, t.Bar)
+	return true
 }
 
 // height measures a text of a width.
@@ -218,18 +226,11 @@ func (c *signinCover) height(text string, font uintptr, width int) int {
 }
 
 func (c *signinCover) barHeight(width int) int {
-	h := c.height(c.barText(), c.strong, width-2*c.px(16)) + 2*c.px(12)
+	h := c.height(c.status.says(time.Now()).Bar, c.strong, width-2*c.px(16)) + 2*c.px(12)
 	if c.status.Show == signin.ShowPage {
 		h += c.px(38)
 	}
 	return h
-}
-
-func (c *signinCover) barText() string {
-	if c.status.Note != "" {
-		return c.status.Note
-	}
-	return c.status.Step
 }
 
 func (c *signinCover) client() (w, h int) {
@@ -292,7 +293,8 @@ func (c *signinCover) layout() {
 	}
 	uPlace.Call(c.plate, 0 /* to the top */, 0, 0, uintptr(w), uintptr(h), swpNoAct)
 	uShow.Call(c.plate, 5)
-	left, wide := c.px(52), w-c.px(52)-c.px(22)
+	left := c.px(22 + c.signSize() + 12)
+	wide := w - left - c.px(22)
 	c.place(c.title, left, c.px(24), wide, c.px(22), covered)
 	c.place(c.detail, left, c.px(50), wide, max(h-c.px(50)-c.px(58), 0), covered)
 	c.place(c.note, c.px(16), c.px(12), w-2*c.px(16), max(c.barHeight(w)-c.px(12), 0), !covered && c.status.Show == signin.ShowCheck)
@@ -308,7 +310,7 @@ func (c *signinCover) layout() {
 			across += text + c.px(6)
 			continue
 		}
-		visible := covered && (b.event == signinCancel) == (c.status.Show == signin.ShowCover)
+		visible := map[string]bool{signin.ShowCover: b.event == signinCancel, signin.ShowError: b.event != signinCancel, signin.ShowLate: b.event != signinBrowser}[c.status.Show]
 		c.place(handle, right-text, h-c.px(18)-c.px(34), text, c.px(34), visible)
 		if visible {
 			right -= text + c.px(8)
@@ -332,17 +334,36 @@ func (c *signinCover) blit(dc uintptr, x, y int, p *picture) {
 	runtime.KeepAlive(p)
 }
 
+// signSize is larger for the ring of a countdown, which has to be read.
+func (c *signinCover) signSize() int {
+	if c.text.Share >= 0 {
+		return 28
+	}
+	return 18
+}
+
 // sign draws the ring, or the mark that something went wrong.
 func (c *signinCover) sign(dc uintptr) {
 	if !c.covered() {
 		return
 	}
-	p := newPicture(c.px(18), c.px(18), c.colours.plate)
-	if c.status.Show == signin.ShowError {
+	size, line := c.signSize(), float64(c.px(24))/10
+	p := newPicture(c.px(size), c.px(size), c.colours.plate)
+	switch {
+	case c.status.Show != signin.ShowCover:
 		p.alert(c.colours.warn, c.colours.plate)
-	} else {
-		turn := float64(time.Since(c.begun)%(800*time.Millisecond)) / float64(800*time.Millisecond)
-		p.ring(c.colours.edge, accentColour, float64(c.px(24))/10, turn)
+	case c.text.Share >= 0:
+		ink := accentColour
+		if c.text.Urgent {
+			ink = c.colours.warn
+		}
+		p.left(c.colours.edge, ink, line, c.text.Share)
+	default:
+		turn := 0.0
+		if !c.still {
+			turn = float64(time.Since(c.begun)%(800*time.Millisecond)) / float64(800*time.Millisecond)
+		}
+		p.ring(c.colours.edge, accentColour, line, turn)
 	}
 	c.blit(dc, c.px(22), c.px(26), p)
 }
@@ -402,7 +423,7 @@ func coverProc(h, msg, wp, lp uintptr) uintptr {
 		if above, _, _ := uAbove.Call(h, 3); above != 0 {
 			uPlace.Call(h, 0, 0, 0, 0, 0, swpNoSize|swpNoMove|swpNoAct)
 		}
-		if c.status.Show == signin.ShowCover {
+		if c.status.Show == signin.ShowCover && (c.write() || c.text.Share < 0 && !c.still) {
 			dc, _, _ := uGetDC.Call(h)
 			c.sign(dc)
 			uReleaseDC.Call(h, dc)
@@ -412,7 +433,9 @@ func coverProc(h, msg, wp, lp uintptr) uintptr {
 		ink, ground, brush := c.colours.ink, c.colours.plate, c.brush
 		switch lp {
 		case c.detail:
-			ink = c.colours.soft
+			if ink = c.colours.soft; c.text.Urgent {
+				ink = c.colours.warn
+			}
 		case c.note:
 			ink, ground, brush = c.colours.warn, c.colours.bar, c.barBrush
 		}

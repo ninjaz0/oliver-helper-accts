@@ -7,6 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 )
 
 func TestCoverPaint(t *testing.T) {
@@ -33,13 +36,18 @@ func TestCoverPaint(t *testing.T) {
 	if at(turned, 14, 14) != at(ring, 3, 3) {
 		t.Fatal("does not turn")
 	}
+	half := newPicture(28, 28, c.plate)
+	half.left(c.edge, accentColour, 2.4, .5) // from the top to the bottom, on the right
+	if at(half, 26, 14) != accentColour || at(half, 1, 14) != c.edge || at(half, 14, 14) != c.plate {
+		t.Fatalf("countdown %06x %06x", at(half, 26, 14), at(half, 1, 14))
+	}
 	mark := newPicture(18, 18, c.plate)
 	mark.alert(c.warn, c.plate)
 	if at(mark, 3, 9) != c.warn || at(mark, 9, 6) == c.warn || at(mark, 0, 0) != c.plate {
 		t.Fatalf("alert %06x %06x", at(mark, 3, 9), at(mark, 9, 6))
 	}
 	if dir := os.Getenv("PAINT"); dir != "" {
-		for name, p := range map[string]*picture{"button": b, "plain": plain, "ring": ring, "alert": mark} {
+		for name, p := range map[string]*picture{"button": b, "plain": plain, "ring": ring, "left": half, "alert": mark} {
 			img := image.NewRGBA(image.Rect(0, 0, p.w*8, p.h*8))
 			for y := range p.h * 8 {
 				for x := range p.w * 8 {
@@ -56,5 +64,35 @@ func TestCoverPaint(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+func TestCoverSays(t *testing.T) {
+	now := time.UnixMilli(1_000_000)
+	c := coverState{}
+	c.set(signin.Status{Step: "填写密码"}, now)
+	if s := c.says(now); s != (coverSays{"正在登录", "填写密码", "填写密码", -1, false}) || !c.covered() {
+		t.Fatalf("%+v", s)
+	}
+	until := now.Add(10 * time.Minute).UnixMilli()
+	c.set(signin.Status{Step: signin.StepMailWait, Until: until}, now)
+	if s := c.says(now.Add(28 * time.Second)); s.Title != signin.StepMailWait || s.Detail != "还剩 9:32" || s.Urgent || s.Share < .95 || s.Share > .96 {
+		t.Fatalf("%+v", s)
+	}
+	// A correction of the time does not fill the ring again.
+	c.set(signin.Status{Step: signin.StepMailWait, Until: until - 2000, Note: "网络连接失败"}, now.Add(5*time.Minute))
+	if s := c.says(now.Add(9*time.Minute + 3*time.Second)); s.Detail != "还剩 0:55，网络连接失败" || !s.Urgent || s.Share > .1 {
+		t.Fatalf("%+v", s)
+	}
+	if s := c.says(now.Add(time.Hour)); s.Detail != "还剩 0:00，网络连接失败" || s.Share != 0 {
+		t.Fatalf("%+v", s)
+	}
+	c.set(signin.Status{Step: "还没收到验证码", Show: signin.ShowLate}, now)
+	if s := c.says(now); s.Title != "还没收到验证码" || s.Detail != "" || s.Share != -1 || !c.covered() {
+		t.Fatalf("%+v", s)
+	}
+	c.set(signin.Status{Step: signin.StepHuman, Note: "请点一下方框", Show: signin.ShowCheck}, now)
+	if s := c.says(now); s.Bar != "请点一下方框" || c.covered() {
+		t.Fatalf("%+v", s)
 	}
 }

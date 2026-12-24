@@ -1,6 +1,12 @@
 package main
 
-import "math"
+import (
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
+)
 
 // The cover of the sign-in window on Windows is made of system controls, which
 // people can reach with the keyboard and a screen reader. What those cannot
@@ -84,6 +90,21 @@ func (p *picture) ring(track, c rgb, line, turn float64) {
 	})
 }
 
+// left draws the ring of a countdown, like the one beside the two-step code. It
+// begins at the top, and share goes from 1 to 0.
+func (p *picture) left(track, c rgb, line, share float64) {
+	mid := float64(p.w) / 2
+	r := mid - line/2 - .5
+	band := func(x, y float64) float64 { return line/2 - math.Abs(math.Hypot(x-mid, y-mid)-r) }
+	p.shape(track, band)
+	p.shape(c, func(x, y float64) float64 {
+		if math.Mod(math.Atan2(y-mid, x-mid)/(2*math.Pi)+1.25, 1) > share {
+			return -1
+		}
+		return band(x, y)
+	})
+}
+
 // alert draws a disc with an exclamation mark.
 func (p *picture) alert(c, mark rgb) {
 	mid, r := float64(p.w)/2, float64(p.w)/2-.5
@@ -93,6 +114,58 @@ func (p *picture) alert(c, mark rgb) {
 		return min(half-math.Abs(x-mid), r*.38-math.Abs(y-mid+r*.18))
 	})
 	p.shape(mark, func(x, y float64) float64 { return half*1.25 - math.Hypot(x-mid, y-mid-r*.52) })
+}
+
+// coverSays is what the window says about a status, on every system.
+type coverSays struct {
+	Title, Detail string
+	Bar           string  // above the page, when it shows
+	Share         float64 // of the time that is left, negative without a countdown
+	Urgent        bool
+}
+
+// coverState remembers when a countdown began, for its ring.
+type coverState struct {
+	signin.Status
+	from time.Time
+}
+
+func (c *coverState) set(s signin.Status, now time.Time) {
+	if s.Until > 0 && (c.Until == 0 || max(s.Until-c.Until, c.Until-s.Until) > 5000) {
+		c.from = now
+	}
+	c.Status = s
+}
+
+func (c *coverState) says(now time.Time) coverSays {
+	out := coverSays{Title: "正在登录", Detail: c.Note, Bar: c.Note, Share: -1}
+	if out.Bar == "" {
+		out.Bar = c.Step
+	}
+	switch {
+	case c.Show == signin.ShowError || c.Show == signin.ShowLate:
+		out.Title = c.Step
+	case c.Until > 0:
+		left := max(time.UnixMilli(c.Until).Sub(now), 0)
+		s := int(math.Ceil(left.Seconds()))
+		out.Title, out.Detail = c.Step, fmt.Sprintf("还剩 %d:%02d", s/60, s%60)
+		if c.Note != "" {
+			out.Detail += "，" + c.Note
+		}
+		out.Urgent = s < 60
+		if all := time.UnixMilli(c.Until).Sub(c.from); all > 0 {
+			out.Share = min(left.Seconds()/all.Seconds(), 1)
+		} else {
+			out.Share = 0
+		}
+	case c.Note == "":
+		out.Detail = c.Step
+	}
+	return out
+}
+
+func (c *coverState) covered() bool {
+	return c.Show == signin.ShowCover || c.Show == signin.ShowError || c.Show == signin.ShowLate
 }
 
 // Sizes of the window in points of 1/96 inch.

@@ -113,6 +113,37 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 }
 @end
 
+// The ring of a countdown, like the one beside the two-step code in the client.
+@interface AcctsRing : NSView
+@property(nonatomic) double share;
+@property(nonatomic) BOOL urgent;
+@end
+
+@implementation AcctsRing
+- (NSSize)intrinsicContentSize {
+	return NSMakeSize(28, 28);
+}
+- (void)drawRect:(NSRect)dirty {
+	const CGFloat line = 2.4;
+	NSPoint mid = NSMakePoint(NSMidX(self.bounds), NSMidY(self.bounds));
+	CGFloat r = MIN(self.bounds.size.width, self.bounds.size.height) / 2 - line / 2;
+	NSBezierPath *track = [NSBezierPath bezierPath];
+	[track appendBezierPathWithArcWithCenter:mid radius:r startAngle:0 endAngle:360];
+	track.lineWidth = line;
+	[tint(0xDDE2EA, 0x363C49) setStroke];
+	[track stroke];
+	if (self.share <= 0) {
+		return;
+	}
+	NSBezierPath *arc = [NSBezierPath bezierPath];
+	[arc appendBezierPathWithArcWithCenter:mid radius:r startAngle:90 endAngle:90 - 360 * self.share clockwise:YES];
+	arc.lineWidth = line;
+	arc.lineCapStyle = NSLineCapStyleRound;
+	[(self.urgent ? tint(0x92400E, 0xFBBF24) : tint(0x2563EB, 0x2563EB)) setStroke];
+	[arc stroke];
+}
+@end
+
 @interface AcctsSignin : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
 @property uintptr_t handle;
 @property(strong) NSWindow *window;
@@ -123,6 +154,8 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 @property(strong) AcctsStage *stage;
 @property(strong) NSProgressIndicator *busy;
 @property(strong) NSImageView *alert;
+@property(strong) AcctsRing *ring;
+@property NSUInteger loads; // counts the pages that this app has asked for
 @property(strong) NSTextField *title;
 @property(strong) NSTextField *detail;
 @property(strong) NSStackView *actions;
@@ -192,13 +225,14 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	_busy.displayedWhenStopped = NO;
 	_alert = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"exclamationmark.circle.fill" accessibilityDescription:nil] ?: [NSImage new]];
 	_alert.contentTintColor = tint(0x92400E, 0xFBBF24);
+	_ring = [AcctsRing new];
 	_title = [self label:15 weight:NSFontWeightSemibold color:tint(0x11141A, 0xEEF1F6)];
 	_detail = [self label:13 weight:NSFontWeightRegular color:tint(0x4B5565, 0xA9B2C2)];
 	NSStackView *text = [NSStackView stackViewWithViews:@[ _title, _detail ]];
 	text.orientation = NSUserInterfaceLayoutOrientationVertical;
 	text.alignment = NSLayoutAttributeLeading;
 	text.spacing = 3;
-	NSStackView *head = [NSStackView stackViewWithViews:@[ _busy, _alert, text ]];
+	NSStackView *head = [NSStackView stackViewWithViews:@[ _busy, _alert, _ring, text ]];
 	head.alignment = NSLayoutAttributeTop;
 	head.spacing = 12;
 	head.detachesHiddenViews = YES;
@@ -206,6 +240,8 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 		[v.widthAnchor constraintEqualToConstant:18].active = YES;
 		[v.heightAnchor constraintEqualToConstant:20].active = YES;
 	}
+	[_ring.widthAnchor constraintEqualToConstant:28].active = YES;
+	[_ring.heightAnchor constraintEqualToConstant:28].active = YES;
 	_actions = [NSStackView new];
 	_actions.spacing = 8;
 	NSView *all = [NSView new];
@@ -277,7 +313,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	_window.contentView = _stage;
 	_window.delegate = self;
 	[_window center];
-	[self show:@"" step:@"正在打开登录页" note:@""];
+	[self show:@"" title:@"正在登录" detail:@"正在打开登录页" bar:@"" share:-1 urgent:NO];
 	[_web loadRequest:[NSURLRequest requestWithURL:link]];
 	return self;
 }
@@ -292,16 +328,24 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 
 // show changes between the cover and the page. The page itself notices nothing but
 // the few points that the bar takes from its height.
-- (void)show:(NSString *)what step:(NSString *)step note:(NSString *)note {
-	BOOL failed = [what isEqualToString:@"failed"];
+- (void)show:(NSString *)what title:(NSString *)title detail:(NSString *)detail bar:(NSString *)bar share:(double)share urgent:(BOOL)urgent {
+	BOOL late = [what isEqualToString:@"late"];
+	BOOL failed = late || [what isEqualToString:@"failed"];
 	BOOL covered = failed || what.length == 0;
-	self.step.stringValue = note.length > 0 ? note : step;
+	BOOL counting = !failed && share >= 0;
+	self.step.stringValue = bar;
 	self.tools.hidden = ![what isEqualToString:@"page"];
-	self.title.stringValue = failed ? step : @"正在登录";
-	self.detail.stringValue = failed ? note : (note.length > 0 ? note : step);
+	self.title.stringValue = title;
+	self.detail.stringValue = detail;
+	self.detail.hidden = detail.length == 0;
+	self.detail.textColor = urgent ? tint(0x92400E, 0xFBBF24) : tint(0x4B5565, 0xA9B2C2);
 	self.alert.hidden = !failed;
-	self.busy.hidden = failed;
-	if (failed) {
+	self.busy.hidden = failed || counting;
+	self.ring.hidden = !counting;
+	self.ring.share = share;
+	self.ring.urgent = urgent;
+	self.ring.needsDisplay = YES;
+	if (failed || counting) {
 		[self.busy stopAnimation:nil];
 	} else {
 		[self.busy startAnimation:nil];
@@ -310,7 +354,8 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 		return;
 	}
 	self.showing = what;
-	NSArray *buttons = failed ? @[ [self button:@"改用浏览器" event:@"browser" small:NO primary:NO], [self button:@"重试" event:@"retry" small:NO primary:YES] ]
+	NSArray *buttons = late ? @[ [self button:@"取消" event:@"cancel" small:NO primary:NO], [self button:@"重试" event:@"retry" small:NO primary:YES] ]
+	                   : failed ? @[ [self button:@"改用浏览器" event:@"browser" small:NO primary:NO], [self button:@"重试" event:@"retry" small:NO primary:YES] ]
 	                          : @[ [self button:@"取消" event:@"cancel" small:NO primary:NO] ];
 	for (NSView *v in self.actions.arrangedSubviews.copy) {
 		[v removeFromSuperview];
@@ -380,9 +425,12 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 		self.detail.stringValue = @"打不开登录页，正在重试";
 	}
 	NSURL *again = error.userInfo[NSURLErrorFailingURLErrorKey] ?: self.link;
+	NSUInteger load = self.loads;
 	__weak AcctsSignin *weak = self;
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		[weak.web loadRequest:[NSURLRequest requestWithURL:again]];
+		if (weak.loads == load) { // nobody has started again meanwhile
+			[weak.web loadRequest:[NSURLRequest requestWithURL:again]];
+		}
 	});
 }
 
@@ -437,17 +485,19 @@ void acctsSigninLoad(void *window, const char *link) {
 	NSURL *url = [NSURL URLWithString:@(link)];
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (url != nil) {
+			s.loads++;
+			s.link = url;
 			[s.web loadRequest:[NSURLRequest requestWithURL:url]];
 		}
 	});
 }
 
-void acctsSigninSay(void *window, const char *step, const char *note, const char *show) {
+void acctsSigninSay(void *window, const char *title, const char *detail, const char *bar, const char *show, double share, int urgent) {
 	AcctsSignin *s = (__bridge AcctsSignin *)window;
-	NSString *first = @(step), *second = @(note), *what = @(show);
+	NSString *first = @(title), *second = @(detail), *third = @(bar), *what = @(show);
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (s.window != nil) {
-			[s show:what step:first note:second];
+			[s show:what title:first detail:second bar:third share:share urgent:urgent != 0];
 		}
 	});
 }

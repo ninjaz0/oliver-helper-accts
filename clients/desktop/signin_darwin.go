@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
@@ -30,6 +31,8 @@ type macSignin struct {
 	native unsafe.Pointer // nil once it is closed
 	calls  map[uint64]chan evalAnswer
 	n      uint64
+	status coverState
+	tick   *time.Timer // while a countdown shows
 }
 
 // macSignins finds a window for a call from the native side, which may come
@@ -147,11 +150,33 @@ func (w *macSignin) load(link string) {
 }
 
 func (w *macSignin) say(s signin.Status) {
-	step, note, show := C.CString(s.Step), C.CString(s.Note), C.CString(s.Show)
-	defer C.free(unsafe.Pointer(step))
-	defer C.free(unsafe.Pointer(note))
+	w.with(func(native unsafe.Pointer) {
+		w.status.set(s, time.Now())
+		w.write(native)
+	})
+}
+
+// write shows the status, and goes on by itself while a countdown shows. The
+// caller holds the lock.
+func (w *macSignin) write(native unsafe.Pointer) {
+	t := w.status.says(time.Now())
+	title, detail, bar, show := C.CString(t.Title), C.CString(t.Detail), C.CString(t.Bar), C.CString(w.status.Show)
+	defer C.free(unsafe.Pointer(title))
+	defer C.free(unsafe.Pointer(detail))
+	defer C.free(unsafe.Pointer(bar))
 	defer C.free(unsafe.Pointer(show))
-	w.with(func(native unsafe.Pointer) { C.acctsSigninSay(native, step, note, show) })
+	urgent := C.int(0)
+	if t.Urgent {
+		urgent = 1
+	}
+	C.acctsSigninSay(native, title, detail, bar, show, C.double(t.Share), urgent)
+	if w.tick != nil {
+		w.tick.Stop()
+		w.tick = nil
+	}
+	if t.Share > 0 {
+		w.tick = time.AfterFunc(time.Second, func() { w.with(w.write) })
+	}
 }
 
 func (w *macSignin) show() {
@@ -163,6 +188,9 @@ func (w *macSignin) events() <-chan string { return w.happen }
 func (w *macSignin) close() {
 	w.with(func(native unsafe.Pointer) {
 		w.native = nil
+		if w.tick != nil {
+			w.tick.Stop()
+		}
 		C.acctsSigninClose(native)
 	})
 	w.forget()
