@@ -86,8 +86,10 @@ export function productCard(p, shop, orders, compared = false) {
 
 /** Two products or more side by side, only with what is really known. */
 export function compare(products) {
-  if (products.length < 2) return '';
-  const all = products.map(p => new Map([...describe(p.description).rows, ...facts(p)])), names = [...new Set(all.flatMap(m => [...m.keys()]))];
+  const described = products.map(p => describe(p.description).rows);
+  // The term and the delivery alone are on the cards already.
+  if (products.length < 2 || !described.some(rows => rows.length)) return '';
+  const all = products.map((p, i) => new Map([...described[i], ...facts(p)])), names = [...new Set(all.flatMap(m => [...m.keys()]))];
   return `<section class="compare" data-key="compare"><h2 class="panel__title">差在哪</h2><div class="table-wrap"><table><thead><tr><th><span class="sr-only">项目</span></th>${products.map(p => `<th scope="col">${esc(plans[p.plan] || p.name)}</th>`).join('')}</tr></thead>
     <tbody>${names.map(n => `<tr data-key="${esc(n)}"><th scope="row">${esc(n)}</th>${all.map(m => `<td>${esc(m.get(n) || '—')}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>`;
 }

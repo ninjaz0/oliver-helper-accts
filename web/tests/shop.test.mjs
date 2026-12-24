@@ -302,6 +302,7 @@ test('the description of a product fills the comparison, and nothing is made up'
   assert.match(html, /代码审查[^]*<td>—<\/td><td>&lt;b&gt;<\/td>/);
   assert.doesNotMatch(html, /5 小时|限额/);
   assert.equal(compare([card]), '');
+  assert.equal(compare([{ ...card, description: '日常写代码' }, { ...pro, description: '' }]), '', 'nothing to compare beyond what the cards say');
   assert.doesNotMatch(productCard(card, {}, []), /product__line">[^<]/);
 });
 
