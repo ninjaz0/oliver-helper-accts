@@ -148,7 +148,8 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
   // ---------- one address ----------
 
   const addressActions = () => {
-    const url = /^https:\/\/([\w-]+\.)*cleanip\.io\//.test(address?.got?.latest?.report_url || '') ? address.got.latest.report_url : '';
+    const report = address?.got?.latest?.report_url;
+    const url = typeof report === 'string' && /^https:\/\/([\w-]+\.)*cleanip\.io\//.test(report) ? report : '';
     return `<button type="button" class="btn" data-ip-lookup><svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>重新查询</button>${url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener noreferrer">CleanIP 报告<svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg></a>` : ''}`;
   };
   async function readAddress() {

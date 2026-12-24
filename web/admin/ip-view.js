@@ -8,7 +8,8 @@ const pad = n => String(n).padStart(2, '0');
 /** Beijing time, whatever this computer is set to. */
 export function beijing(at) {
   const ms = typeof at === 'number' ? at : Date.parse(at);
-  return Number.isNaN(ms) ? '' : new Date(ms + 8 * HOUR).toISOString().slice(0, 19).replace('T', ' ');
+  const date = new Date(ms + 8 * HOUR);
+  return Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 19).replace('T', ' ');
 }
 const clockOf = at => beijing(at).slice(11, 16);
 const midnight = ms => Math.floor((ms + 8 * HOUR) / DAY) * DAY - 8 * HOUR;
@@ -271,13 +272,16 @@ function chart(history, line) {
 export function addressHTML(a, now) {
   const v = a.latest, line = a.line ?? 60, last = a.history?.[0], big = (name, n, extra = '', cls = '') => `<div><div class="ip-mode">${name}</div><div class="ip-big ${cls}">${n ?? '—'}${extra}</div></div>`;
   const n = v?.network || {}, l = v?.location || {}, risk = v?.risk || {}, bars = v?.scenario_scores || {}, by = v?.scenario_limited_by || {};
-  const names = [...Object.keys(uses), ...Object.keys(bars).filter(k => !uses[k])].filter(k => bars[k] != null);
+  // The latest answer is raw. Match the score columns used in the list.
+  const percent = n => Number.isFinite(n) && n >= 0 && n <= 100 ? Math.trunc(n) : undefined;
+  const total = percent(v?.cleanip_score);
+  const names = [...Object.keys(uses), ...Object.keys(bars).filter(k => !uses[k])].filter(k => percent(bars[k]) != null);
   const level = String(risk.level ?? '');
   const people = `<section><h2>谁在用</h2>${a.users.length ? a.users.map(u => `<div class="ip-user"><b>${esc(u.tenant)}</b><span>${esc(u.device)}</span><span>${beijing(u.from).slice(5, 16)} 到${u.open ? '现在' : ` ${beijing(u.to).slice(5, 16)}`}</span></div>`).join('') : '<div class="muted">没有记录</div>'}</section>`;
   if (!v) return `<div class="ip-top">${big('评分', null)}</div><div class="ip-cols"><section><h2>网络</h2>${kv('地区库', esc(placeText(a.place)) || '未知')}</section>${people}</div>`;
-  return `<div class="ip-top">${big('评分', v.cleanip_score, v.grade ? `<small>${esc(v.grade)}</small>` : '', v.cleanip_score < line ? 'is-wrong' : '')}${big('AI 订阅', bars.ai_subscription)}${chart(a.history || [], line)}</div>
+  return `<div class="ip-top">${big('评分', total, v.grade ? `<small>${esc(v.grade)}</small>` : '', total < line ? 'is-wrong' : '')}${big('AI 订阅', percent(bars.ai_subscription))}${chart(a.history || [], line)}</div>
     <div class="ip-cols"><section><h2>风险</h2>${kv('等级', esc(levels[level.toLowerCase()] || level), /high|critical/i.test(level) ? 'is-wrong' : '')}${kv('举报', risk.abuse_reports != null ? `${esc(risk.abuse_reports)} 次` : '')}${Object.entries(flags).filter(([k]) => typeof risk[k] === 'boolean').map(([k, name]) => kv(name, risk[k] ? '是' : '否', risk[k] ? calm.includes(k) ? '' : 'is-wrong' : 'muted')).join('')}</section>
-      <section><h2>用途<small>受限于</small></h2>${names.map(k => `<div class="ip-use${k === 'ai_subscription' ? ' is-main' : ''}"><span>${esc(uses[k] || k)}</span><i><i style="width:${Math.min(100, Math.max(0, Number(bars[k]) || 0))}%"></i></i><b class="num">${esc(bars[k])}</b><small>${esc(limits[by[k]] || by[k] || '')}</small></div>`).join('')}</section>
+      <section><h2>用途<small>受限于</small></h2>${names.map(k => `<div class="ip-use${k === 'ai_subscription' ? ' is-main' : ''}"><span>${esc(uses[k] || k)}</span><i><i style="width:${percent(bars[k])}%"></i></i><b class="num">${percent(bars[k])}</b><small>${esc(limits[by[k]] || by[k] || '')}</small></div>`).join('')}</section>
       <section><h2>网络</h2>${kv('类型', esc([last?.type, natures[v.native_or_broadcast] || v.native_or_broadcast].filter(Boolean).join('，')))}${kv('地区', esc([l.country, l.region, l.city].filter(Boolean).join(' · ')))}${kv('地区库', esc(placeText(a.place)))}${kv('时区', esc(l.timezone))}${kv('ASN', n.asn ? `AS${esc(n.asn)}` : '')}${kv('运营方', esc(n.organization || n.as_name))}${kv('运营商', esc(n.isp))}${kv('公司', esc(n.company))}${kv('号段', esc(n.prefix), 'ip-mono')}${kv('注册机构', esc(n.rir))}${kv('主机名', esc(n.hostname), 'ip-mono')}${kv('数据时间', beijing(v.data_as_of).slice(5, 16))}${kv('查询时间', beijing(a.at).slice(5, 16))}</section></div>
     <div class="ip-cols ip-cols--end">${people}<section><h2>原始返回</h2><div class="fact"><span>${a.history.length} 次查询</span><button type="button" class="fact__go" data-ip-raw>查看${icon('i-chevron')}</button></div></section></div>`;
 }

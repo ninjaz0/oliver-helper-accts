@@ -143,3 +143,13 @@ test('a quota warning does not claim that score decisions have stopped', () => {
   assert.doesNotMatch(warning, /暂时不判断/);
   assert.match(notesHTML(data([], rules(), { used: 500, lookups: 'CleanIP 额度已用完' })), /评分规则暂时不判断/);
 });
+
+test('address headings use only numeric percentages, as in the overview', () => {
+  const render = (score, ai, time = at) => addressHTML({ users: [], history: [], latest: {
+    cleanip_score: score, scenario_scores: { ai_subscription: ai }, data_as_of: time,
+  } });
+  const top = render('unavailable', 'unknown').split('ip-cols')[0];
+  assert.doesNotMatch(top, /unavailable|unknown/);
+  assert.match(render(0, 100), />0<.*>100</s);
+  assert.doesNotMatch(render(-1, 101, 1e20), /RangeError|>101<|>-1</);
+});
