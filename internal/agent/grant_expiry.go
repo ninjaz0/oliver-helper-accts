@@ -84,5 +84,5 @@ func (c *Core) usageCheckPending(s *LocalSnapshot) bool {
 	// Let the first two coverage probes finish. Checking a copy keeps a UI
 	// read from changing the monotonic clock guard used by the stream.
 	a, now := *c.confirm, c.clock()
-	return now.wall.Sub(ev.StartedAt) >= 30*time.Second && a.valid(now) && exp.after(a.serverEndsAt)
+	return c.Now().Sub(ev.StartedAt) >= 30*time.Second && a.valid(now) && exp.after(a.serverEndsAt)
 }

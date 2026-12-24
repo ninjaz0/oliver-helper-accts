@@ -177,7 +177,7 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		c.mu.Unlock()
 		saved := c.promoteEpoch == 0 && c.life.Intent == "auto" && c.life.TargetGrant.belongs(cfg)
 		promote := c.HostMode == "session" && c.parent.Load() && p.Intent == "auto" &&
-			(saved || c.life.Intent == "session" && c.confirm != nil || c.promoteEpoch != 0 && c.promoteEpoch == c.life.Epoch && c.life.TargetGrant != nil)
+			(saved || c.life.Intent == "session" && (c.confirm != nil || c.asking != nil) || c.promoteEpoch != 0 && c.promoteEpoch == c.life.Epoch && c.life.TargetGrant != nil)
 		c.life.Epoch++
 		c.promoteEpoch = 0
 		if promote {

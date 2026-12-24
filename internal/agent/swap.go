@@ -48,6 +48,8 @@ type RemoteDeviceState struct {
 	Pause          *AddressPause           `json:"ipPause"`
 	RemoteDeviceProfile
 	RemoteSwapState
+	// revoked: a refusal is the server's own word, not one of something in between.
+	revoked bool
 }
 
 func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client, local string) (RemoteDeviceState, error) {
@@ -70,6 +72,8 @@ func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Clie
 		return out, err
 	}
 	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		res.Body = io.NopCloser(bytes.NewReader(body))
+		out.revoked = saysRevoked(res)
 		return out, errStateUnauthorized
 	}
 	if len(body) > 2<<20 {

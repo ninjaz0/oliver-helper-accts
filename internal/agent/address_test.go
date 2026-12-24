@@ -147,6 +147,7 @@ func TestAddressExpiryAcrossSleep(t *testing.T) {
 	c, _ := newTestCore(t)
 	wall, mono := time.Now(), time.Now()
 	c.Now = func() time.Time { return wall }
+	c.Steady = c.Now
 	c.NowMono = func() time.Time { return mono }
 	c.cfg.DeviceID = "dev"
 	c.cfg.ServerURL = "https://example.test"

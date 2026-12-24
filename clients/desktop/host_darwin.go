@@ -409,10 +409,14 @@ func (h *macHost) ownsSession() bool {
 }
 
 func (h *macHost) startSession(ctx context.Context) error {
+	return h.startSessionWithin(ctx, 6*time.Second)
+}
+
+func (h *macHost) startSessionWithin(ctx context.Context, limit time.Duration) error {
 	if h.client != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	if err := h.waitChild(ctx); err != nil {
 		return err

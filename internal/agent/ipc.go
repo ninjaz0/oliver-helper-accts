@@ -507,7 +507,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 					changed = true
 				}
 			}
-			if c.escalateWaitingCleanup(ctx, read) {
+			if c.escalateWaitingCleanup(ctx, read) || c.keepWaitingLogin(ctx, read) {
 				changed = true
 			}
 			if !retry {
@@ -593,6 +593,8 @@ type grantRead struct {
 	answer grantAnswer
 	gen    uint64 // the identity that asked
 	seq    uint64 // the last accepted read then, a newer one replaces this answer
+	// certain: it is an answer of the server itself. A proxy can refuse as well.
+	certain bool
 }
 type grantAnswer int
 
@@ -625,7 +627,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 		return false, none, err
 	}
 	defer hc.CloseIdleConnections()
-	reqSent := c.clock()
+	reqSent, asked := c.clock(), c.Now().Round(0)
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	remote, err := fetchRemoteDeviceState(rctx, srvURL, hc, c.localExecutionState())
 	cancel()
@@ -649,7 +651,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			changed = true
 		}
 		c.cards.nudge()
-		read := grantRead{grantsRefused, gen, c.appliedStateRefreshSeq}
+		read := grantRead{grantsRefused, gen, c.appliedStateRefreshSeq, remote.revoked}
 		c.mu.Unlock()
 		return changed, read, err
 	}
@@ -689,7 +691,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	}
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState) || c.shopOpen != remote.Shop || !maps.Equal(c.renewOrders, remote.RenewOrders)
 	c.shopOpen, c.renewOrders = remote.Shop, remote.RenewOrders
-	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
+	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, asked
 	c.cards.nudge()
 	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
@@ -715,7 +717,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			log.Printf("保存本地配置失败: %s", localError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged || addressChanged, grantRead{grantsListed, gen, reqSeq}, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged || addressChanged, grantRead{grantsListed, gen, reqSeq, true}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
@@ -1131,7 +1133,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 	pauseOver := c.pauseOver && c.addressFreshLocked()
 	var addressUntil int64
 	if address != nil || pause != nil || pauseOver {
-		addressUntil = c.addressRead.wall.Add(addressAge).UnixMilli()
+		addressUntil = c.addressEnds.UnixMilli()
 	}
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)

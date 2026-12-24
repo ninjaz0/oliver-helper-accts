@@ -303,9 +303,26 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.app.running.Store(true)
 			p.signIn(t, p.ids[0])
 			p.until(t, "start", "hosted", 15*time.Second)
+			restarts := func(what string, want int32) {
+				t.Helper()
+				for until := time.Now().Add(15 * time.Second); p.app.opens.Load() < want || !p.app.running.Load(); time.Sleep(20 * time.Millisecond) {
+					if time.Now().After(until) {
+						t.Fatalf("%s: ChatGPT was opened %d times, want %d", what, p.app.opens.Load(), want)
+					}
+				}
+				time.Sleep(2 * time.Second)
+				if quits, opens := p.app.quits.Load(), p.app.opens.Load(); quits != want || opens != want {
+					t.Fatalf("%s: closed ChatGPT %d times and opened it %d times, want %d", what, quits, opens, want)
+				}
+			}
+			restarts("start", 1)
 			p.pausedByAddress(t)
+			restarts("paused", 2)
+			p.stays(t, "still paused", "own", 12*time.Second)
+			restarts("still paused", 2)
 			p.entry.source.Store(goodExit)
 			p.until(t, "good address", "hosted", 30*time.Second)
+			restarts("good address", 3)
 		}},
 		{"ChatGPT for Windows is open", func(t *testing.T, p *ipTrial) {
 			p.app.running.Store(true)

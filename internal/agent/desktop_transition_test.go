@@ -642,7 +642,7 @@ func TestStreamV2PreservesConfirmExpiredAcrossChecks(t *testing.T) {
 		base := time.Now().UTC().Truncate(time.Second)
 		var skewSec atomic.Int64
 		c.Now = func() time.Time { return base.Add(time.Duration(skewSec.Load()) * time.Second) }
-		c.NowMono = func() time.Time { return base.Add(time.Duration(skewSec.Load()) * time.Second) }
+		c.NowMono, c.Steady = c.Now, c.Now
 		msg := hub.ServerMessage{
 			Type: "activated", Decision: "active", ReqID: "r", ConnID: 7,
 			DeviceID: "dev", TenantID: "ten",
@@ -758,7 +758,7 @@ func TestRenewalMovesTheDeadlineOfAWaitingCleanup(t *testing.T) {
 			managed := readTestFile(t, filepath.Join(h, "auth.json"))
 			now := time.Now().Truncate(time.Second)
 			c.Now = func() time.Time { return now }
-			c.NowMono = c.Now
+			c.NowMono, c.Steady = c.Now, c.Now
 			c.runCtx, c.ready = t.Context(), true
 			server := now.Add(tc.skew)
 			at := func(d time.Duration) string {
@@ -892,7 +892,7 @@ func TestLateAnswerDuringCleanupBringsTheDeadlineForward(t *testing.T) {
 	base := time.Now().Truncate(time.Second)
 	var skew atomic.Int64
 	c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
-	c.NowMono = c.Now
+	c.NowMono, c.Steady = c.Now, c.Now
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c.runCtx, c.ready = ctx, true
@@ -917,6 +917,7 @@ func TestLateAnswerDuringCleanupBringsTheDeadlineForward(t *testing.T) {
 		}
 	})
 	skew.Store(int64(121 * time.Second))
+	c.AskFirst = 0
 	loop := make(chan struct{})
 	go func() { c.deadlineLoop(ctx); close(loop) }()
 	lifeWait(t, func() bool {
@@ -948,10 +949,11 @@ func TestRenewalBeforeTheWaitSparesTheTask(t *testing.T) {
 				var skew atomic.Int64
 				base := time.Now().Truncate(time.Second)
 				c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
-				c.NowMono = c.Now
+				c.NowMono, c.Steady = c.Now, c.Now
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				c.runCtx, c.ready = ctx, true
+				c.AskFirst = 0
 				never := ""
 				var err error
 				c.confirm, err = confirmed(hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, GrantID: "g", Mode: "share", VerifyBy: &never,
@@ -1031,8 +1033,9 @@ func TestWaitingCleanupNeedsAnAcceptedAnswer(t *testing.T) {
 		{name: "overtaken", status: 200, login: true, prepare: func(c *Core) { c.supersedeGrantReadsLocked(); c.stateRefreshSeq++; c.appliedStateRefreshSeq++ }},
 		{name: "other login", status: 200, login: true, prepare: func(c *Core) { c.identityGen++ }},
 		{name: "other login refused", status: 401, login: true, prepare: func(c *Core) { c.identityGen++ }},
-		{name: "refused", status: 401, login: true, ends: true},
-		{name: "forbidden", status: 403, login: true, ends: true},
+		{name: "refused", status: 401, login: true, ends: true, body: `{"error":"设备未登录或已被吊销"}`},
+		{name: "refused by a proxy", status: 401, login: true, body: `{"error":"unauthorized"}`},
+		{name: "forbidden by a proxy", status: 403, login: true},
 		{name: "gone", status: 200, login: true, ends: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1055,7 +1058,10 @@ func TestWaitingCleanupNeedsAnAcceptedAnswer(t *testing.T) {
 					c.mu.Unlock()
 				}
 				if tc.status != 200 {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store")
 					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
 					return
 				}
 				if tc.body != "" {
@@ -1398,7 +1404,7 @@ func TestLateHeartbeatAnswerKeepsItsDeadline(t *testing.T) {
 			base := time.Now().UTC().Truncate(time.Second)
 			var skew atomic.Int64
 			c.Now = func() time.Time { return base.Add(time.Duration(skew.Load())) }
-			c.NowMono = c.Now
+			c.NowMono, c.Steady = c.Now, c.Now
 			v := hub.ServerMessage{Type: "activated", Decision: "active", ReqID: "r", ConnID: 7, DeviceID: "dev", TenantID: "ten",
 				GrantID: "g", AccountID: "account", Mode: "share", Generation: 42, DeviceSeq: 1,
 				ServerTime: base.Format(time.RFC3339), EndsAt: base.Add(time.Hour).Format(time.RFC3339)}
@@ -1545,7 +1551,7 @@ func TestEscalateWaitingCleanupReturnsDeletedModeBLease(t *testing.T) {
 			c.cloudGrants = nil // deleted account's grant absent from open grants list
 			c.mu.Unlock()
 
-			if !c.escalateWaitingCleanup(t.Context(), grantRead{grantsListed, c.identityGen, c.appliedStateRefreshSeq}) {
+			if !c.escalateWaitingCleanup(t.Context(), grantRead{grantsListed, c.identityGen, c.appliedStateRefreshSeq, true}) {
 				t.Fatal("expected escalation for missing deleted lease")
 			}
 			auth := filepath.Join(h, "auth.json")

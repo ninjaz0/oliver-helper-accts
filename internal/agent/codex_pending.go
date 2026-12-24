@@ -263,6 +263,24 @@ func (w CodexWriter) applyPush(st LocalState, tokens CodexAuthTokens, saveState 
 	return errors.Join(err, w.undoPush())
 }
 
+// holds reports that every login folder already has exactly these tokens for
+// this grant.
+func (w *CodexWriter) holds(st LocalState, tokens CodexAuthTokens) bool {
+	if w.checkPendingPush() != nil {
+		return false
+	}
+	for _, h := range w.TargetHomes(st.Mode) {
+		auth, cfg, err := readHome(h)
+		m, e := ReadMarker(h)
+		var doc CodexAuthFile
+		if err != nil || e != nil || m.Phase != phaseManaged || m.Generation != st.Generation || !isProvenOwnedByGrant(m, auth, st) || !m.acceptsConfig(cfg) ||
+			json.Unmarshal(auth, &doc) != nil || doc.Tokens != tokens {
+			return false
+		}
+	}
+	return true
+}
+
 func (w *CodexWriter) checkPendingPush() error {
 	if _, err := os.Lstat(w.pendingWritePath()); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("上次写入未完成，请重启恢复")

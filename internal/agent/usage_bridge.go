@@ -72,11 +72,17 @@ func (s *v2Stream) activateUsage(st LocalState) {
 		RunID: c.usageRunID, Revision: c.usageRev.Add(1), Epoch: s.epoch, DeviceSeq: v.DeviceSeq,
 		ServerURL: s.cfg.ServerURL, TenantID: v.TenantID, DeviceID: v.DeviceID,
 		GrantID: st.GrantID, AccountID: st.AccountID, ChatGPTAccountID: st.ChatGPTAccountID,
-		ChatGPTUserID: st.ChatGPTUserID, Mode: st.Mode, Active: true, StartedAt: now.wall,
-		DeadlineWall: c.confirm.deadlineWall, DeadlineMono: c.confirm.deadlineMono,
+		ChatGPTUserID: st.ChatGPTUserID, Mode: st.Mode, Active: true, StartedAt: c.Now().Round(0),
+		DeadlineWall: c.usageDeadline(), DeadlineMono: c.confirm.deadlineMono,
 		Homes: slices.Clone(s.d.Writer.TargetHomes(st.Mode)),
 	}
 	c.usage.PublishEvidence(c.usageEvidence)
+}
+
+// usageDeadline is the end of the confirmation on the clock of the computer. The
+// collector compares it with the times that Codex has written.
+func (c *Core) usageDeadline() time.Time {
+	return c.Now().Round(0).Add(c.confirm.deadlineWall.Sub(c.clock().wall))
 }
 
 func (s *v2Stream) extendUsage() {
@@ -87,7 +93,7 @@ func (s *v2Stream) extendUsage() {
 		return
 	}
 	// A heartbeat cannot activate a grant or bridge an intervening freeze.
-	e.DeadlineWall, e.DeadlineMono = c.confirm.deadlineWall, c.confirm.deadlineMono
+	e.DeadlineWall, e.DeadlineMono = c.usageDeadline(), c.confirm.deadlineMono
 	c.usage.PublishEvidence(*e)
 }
 

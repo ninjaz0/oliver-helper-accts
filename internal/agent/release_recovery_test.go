@@ -239,6 +239,7 @@ func TestReleaseDeferredVerificationKeepsChangedLogin(t *testing.T) {
 	changed := readTestFile(t, path) + " "
 	writeTestFile(t, path, changed)
 	c.Now = func() time.Time { return now.wall.Add(2 * time.Minute) }
+	c.Steady = c.Now
 	done := make(chan struct{})
 	go func() { c.deadlineLoop(ctx); close(done) }()
 	lifeWait(t, func() bool {

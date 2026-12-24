@@ -47,6 +47,8 @@ type exclusiveGateway struct {
 	waiting atomic.Int64
 	// tamper, when set, stands between the computer and the server.
 	tamper atomic.Pointer[func(http.ResponseWriter, *http.Request, http.Handler)]
+	// between, when set, answers instead of the server, like a proxy.
+	between atomic.Pointer[http.HandlerFunc]
 }
 
 // holdStreams keeps the computer in its connection attempt until release.
@@ -216,6 +218,10 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 		}
 		if f := g.tamper.Load(); f != nil {
 			(*f)(w, r, handler)
+			return
+		}
+		if other := g.between.Load(); other != nil {
+			(*other)(w, r)
 			return
 		}
 		handler.ServeHTTP(w, r)

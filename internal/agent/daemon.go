@@ -833,7 +833,14 @@ func (d *Daemon) applyPush(msg hub.ServerMessage) (hub.AgentMessage, error) {
 	var writeErr error
 	if sameIdentity {
 		d.preservePersonalLocked()
-		writeErr = d.Writer.applyPush(st, tokens, true)
+		if d.Writer.holds(st, tokens) {
+			// Every new connection brings the same login again. Leave the file alone
+			// that Codex reads, only the terms may have changed.
+			d.state = st
+			writeErr = d.saveLocalStateLocked()
+		} else {
+			writeErr = d.Writer.applyPush(st, tokens, true)
+		}
 	} else {
 		writeErr = d.desktopRun(false, func() error {
 			// Desktop apps are stopped here, so the personal login cannot rotate between save and overwrite.
