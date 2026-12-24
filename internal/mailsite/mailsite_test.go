@@ -206,6 +206,21 @@ func TestOldMailIsNotTaken(t *testing.T) {
 	}
 }
 
+// A time that is read wrong, or by the clock of another zone, must not make an
+// old mail a new one.
+func TestTimeOfAnotherKindIsNotTrusted(t *testing.T) {
+	zone := time.FixedZone("", 8*3600)
+	now := time.Date(2026, 12, 24, 18, 0, 0, 0, zone)
+	v := &Visitor{Job: Job{Site: rules}, Since: now.Add(-time.Minute), clock: func() time.Time { return now }}
+	v.Job.Site.Time = "#time"
+	for text, want := range map[string]bool{"12-24 17:59:30": true, "12-24 18:04:00": true, // the clock here is slow
+		"12-24 17:20:00": false, "12-25 02:00:00": false, "Dec 24, 2026 17:20:00": false, "24/12/2026 17:20:00": false, "Thu, 24 Dec 2026 17:20:00 +0800": false} {
+		if v.fresh(Page{Time: text}) != want {
+			t.Error(text, !want)
+		}
+	}
+}
+
 // A website can want everything in one field, and take its check away once that
 // has passed.
 func TestOneLineForEverything(t *testing.T) {
