@@ -999,6 +999,10 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 	if strings.Contains(string(raw), ipUS) {
 		t.Fatal("the portal has the address")
 	}
+	q := state["ipQuality"].(map[string]any)
+	if got := q[d.id].(map[string]any); len(q) != 1 || got["score"] != 41.0 || got["low"] != true || got["type"] != "机房" || got["place"] != "美国 Mountain View" {
+		t.Fatal(q)
+	}
 	p := state["ipPaused"].(map[string]any)[d.id].(map[string]any)
 	if p["text"] != "当前 IP 评分 41，低于 60。换个 IP后自动恢复" && p["text"] != "当前 IP 评分 41，低于 60。换 IP 后自动恢复" || p["restart"] != true || p["canContinue"] != true ||
 		p["title"] != "IP 评分 41，低于 60" || p["notice"] != "继续使用后，如果账号被封，不补发、不退款。" {
@@ -1007,6 +1011,10 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 	other := e.computer("other")
 	body, _ := json.Marshal(map[string]any{"deviceId": d.id, "cardId": d.card, "heldAt": p["heldAt"]})
 	e.user(other, "POST", "/api/ip/continue", string(body), 404)
+	e.run(5 * time.Second)
+	if q, _ := e.user(other, "GET", "/api/state", "", 200)["ipQuality"].(map[string]any); len(q) != 1 || q[other.id] == nil {
+		t.Fatal("the computers of others are shown", q)
+	}
 	e.want(d, "score")
 	e.user(d, "POST", "/api/ip/continue", string(body), 200)
 	e.want(d, "")

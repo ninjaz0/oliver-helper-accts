@@ -831,7 +831,7 @@ function drawContent(s) {
     const saved = s.savedExclusive || ctx;
     const shown = exclusiveWithChange(saved.tenant, saved.devices, s.change);
     html = (uncertain ? '<div class="notice-line" role="status">账号临近到期，正在核对有效期。</div>' : '') +
-      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, customer: state.snap.role !== 'platform', week: week(s), extra: d => lastSwitch(d, s), paused: state.snap.ipPaused });
+      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, customer: state.snap.role !== 'platform', week: week(s), extra: d => lastSwitch(d, s), paused: state.snap.ipPaused, quality: state.snap.ipQuality });
   } else html = poolHome(ctx, s);
   replacePanel($('#portal-content'), html);
   $('#portal-content').setAttribute('aria-busy', String(!!s.change));
@@ -870,7 +870,7 @@ function poolHome(ctx, s) {
     return (a ? hero({ title: a.email || a.label, plan: accountAbout(a), note: accountHealth(a) && `<span class="is-wrong">${esc(accountHealth(a))}</span>`, windows: poolWindows(a, clock), now, side,
       actions: managed ? `<button type="button" class="btn btn--primary btn--lg" data-p-action="swap" ${reason ? 'disabled' : ''}>${esc(reason || '申请换号')}</button>` : '' })
       : hero({ title: none, note: managed && !ctx.activePools.length ? '请联系管理员' : '', now, side })) +
-      `<div class="wrap home"><div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, paused, detail: d => esc(grantOf(ctx, d)?.accountEmail || '') })}${week(s)}</div></div>`;
+      `<div class="wrap home"><div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, paused, quality: state.snap.ipQuality, detail: d => esc(grantOf(ctx, d)?.accountEmail || '') })}${week(s)}</div></div>`;
   }
   const choices = s.choices = new Map();
   for (const a of grantDraft({ eligibility: rules }).accountOptions) {
@@ -894,7 +894,7 @@ function poolHome(ctx, s) {
   const below = d => ctx.grants.filter(g => g.deviceId === d.id && g.id !== grant?.id).map(g => `<div class="computer__grant" data-key="${esc(g.id)}"><div class="row-title">${esc(g.accountEmail || g.accountLabel)}</div>
     <div class="row-note">${g.pending ? '<span class="badge badge--warn">待核对</span>' : esc({ active: '使用中', standby: '备用', returning: '归还中' }[g.status] || grantStatusMeta(g.status).label)}，${g.pending || !g.endsAt ? g.endsAt ? '有效期待核对' : '长期有效' : '还剩 ' + left(g.endsAt, clock)}${g.followPoolExpiry ? '，跟随号池' : ''}</div>
     <div class="row-actions">${grantActions(g, rules, 'btn btn--sm')}</div></div>`).join('');
-  return top + `<div class="wrap home">${list}<div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, below, paused })}${week(s)}</div></div>`;
+  return top + `<div class="wrap home">${list}<div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, below, paused, quality: state.snap.ipQuality })}${week(s)}</div></div>`;
 }
 
 const grantOf = (ctx, d) => { const open = ctx.grants.filter(g => g.deviceId === d.id && !g.pending && ['active', 'returning', 'standby'].includes(g.status)); return open.find(g => g.status !== 'standby') || open[0]; };

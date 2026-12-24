@@ -582,6 +582,48 @@ func ipCustomerLabel(value string) string {
 	return value
 }
 
+// ipQuality is what a user learns about the address of a computer of theirs. It
+// never has the address itself.
+type ipQuality struct {
+	Place string `json:"place,omitempty"`
+	Score *int   `json:"score,omitempty"`
+	Grade string `json:"grade,omitempty"`
+	Type  string `json:"type,omitempty"`
+	Low   bool   `json:"low,omitempty"`
+}
+
+func ipQualityOf(c *ipComputer, line int) ipQuality {
+	v := ipQuality{Place: ipCustomerLabel(ipPlaceText(c))}
+	if l := c.Lookup; l != nil {
+		v.Score, v.Grade, v.Type = l.Score, ipCustomerLabel(l.Grade), ipCustomerLabel(ipTypeName(l.Type))
+		v.Low = l.Score != nil && *l.Score < line
+	}
+	return v
+}
+
+// ipQualitiesOf returns that for the computers of a user that report now.
+func (s *Server) ipQualitiesOf(tenant string) (map[string]ipQuality, error) {
+	s.ip.mu.Lock()
+	now := s.ip.now // a look replaces it as a whole
+	s.ip.mu.Unlock()
+	var out map[string]ipQuality
+	line := 0
+	for id, c := range now {
+		if c.TenantID != tenant || !c.Fresh {
+			continue
+		}
+		if out == nil {
+			rules, err := s.store.IPRules()
+			if err != nil {
+				return nil, err
+			}
+			out, line = map[string]ipQuality{}, rules.Line
+		}
+		out[id] = ipQualityOf(c, line)
+	}
+	return out, nil
+}
+
 // addAgentIP tells a client about its address. Clients that know nothing of
 // this leave it alone.
 func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Device) error {
@@ -596,12 +638,7 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 		return err
 	}
 	if c != nil && c.Fresh {
-		v := map[string]any{"place": ipCustomerLabel(ipPlaceText(c))}
-		if l := c.Lookup; l != nil {
-			v["score"], v["grade"], v["type"] = l.Score, ipCustomerLabel(l.Grade), ipCustomerLabel(ipTypeName(l.Type))
-			v["low"] = l.Score != nil && *l.Score < rules.Line
-		}
-		resp["ip"] = v
+		resp["ip"] = ipQualityOf(c, rules.Line)
 	}
 	held, err := s.store.IPHoldsOf(dev.ID)
 	if err != nil || len(held) == 0 {
