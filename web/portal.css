@@ -711,6 +711,9 @@ dialog.modal.modal--compact {
 }
 .toast { overflow-wrap: anywhere; }
 
-/* What a tab showed last fades only if the answer takes a moment. */
-#portal-shop { transition: opacity var(--dur-2) var(--ease-standard); }
-#portal-shop.is-stale { transition-delay: 300ms; }
+/* What a tab showed last fades only if the answer takes a moment. The parts
+   fade, the page itself is still coming in. */
+#portal-shop.is-stale { opacity: 1; }
+#portal-shop.is-stale > * { animation: stale var(--dur-2) var(--ease-standard) 300ms forwards; }
+#portal-shop > * { transition: opacity var(--dur-2) var(--ease-standard); }
+@keyframes stale { to { opacity: 0.55; } }
