@@ -1069,7 +1069,7 @@ test('single and manual products keep their whole description without a comparis
     createShop({ root, toast() {} }).show('shop');
     await new Promise(resolve => setTimeout(resolve, 0));
     return [...root.querySelectorAll('.product')].map(el =>
-      el.textContent.includes('内容：<测试>'));
+      [el.textContent.includes('内容：<测试>'), el.scrollWidth <= el.clientWidth]);
   });
-  assert.deepEqual(result, [true, true]);
+  assert.deepEqual(result, [[true, true], [true, true]]);
 });
