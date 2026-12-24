@@ -34,6 +34,7 @@ import "C"
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"time"
 	"unsafe"
@@ -50,6 +51,11 @@ func verify(ctx context.Context, app string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute) // it reads every file
 	defer cancel()
+	// The ticket comes with the application. If this cannot be confirmed, the image
+	// stays: OpenAI has signed it, so another try may do.
+	if err := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "-R=notarized", app).Run(); err != nil {
+		return fmt.Errorf("cannot confirm the notarization: %w", err)
+	}
 	out, err := exec.CommandContext(ctx, "/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=4", app).CombinedOutput()
 	if ctx.Err() != nil {
 		return ctx.Err()

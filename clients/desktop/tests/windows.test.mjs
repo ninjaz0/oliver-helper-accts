@@ -862,8 +862,11 @@ test('the environment page installs ChatGPT and looks again afterwards', async (
   const buttons = () => app.componentsCard.all().filter(n => n.dataset.fkey?.startsWith('install:'));
   assert.deepEqual(buttons().map(b => b.textContent), ['安装'], 'only for ChatGPT, also if another Codex is there');
   p.emit('core:push', { event: 'install_state', data: running });
-  assert.match(app.componentsCard.textContent, /下载中 38%/);
-  assert.equal(buttons().length, 0);
+  assert.match(app.componentsCard.textContent, /正在下载 ChatGPT38%/);
+  assert.deepEqual(buttons().map(b => b.textContent), ['取消'], 'there may be no account and so no other place for it');
+  p.emit('core:push', { event: 'install_state', data: { wanted: true, phase: 'waiting', title: '正在安装 ChatGPT', text: '请打开浏览器下载的 ChatGPT Installer', other: '打开微软商店', percent: 0 } });
+  assert.match(app.componentsCard.textContent, /请打开浏览器下载的/);
+  assert.deepEqual(buttons().map(b => b.textContent), ['取消', '打开微软商店']);
   state = 'ok';
   const before = probes;
   p.emit('core:push', { event: 'install_state', data: { phase: 'done', title: 'ChatGPT 已装好', percent: 0 } });

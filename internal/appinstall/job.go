@@ -44,7 +44,10 @@ const (
 	firstStart = 20 * time.Second
 )
 
-var errRunning = errors.New("正在安装 ChatGPT")
+var (
+	errRunning = errors.New("正在安装 ChatGPT")
+	errLeaving = errors.New("Oliver ACCTS 正在更新或退出")
+)
 
 // Job installs ChatGPT once somebody has asked for it. Nothing here starts by
 // itself, and nothing goes on by itself after the program was closed.
@@ -66,8 +69,10 @@ type Job struct {
 	now      func() time.Time
 	firstRun time.Duration
 
-	turn sync.Mutex // one look at this computer at a time
-	tell sync.Mutex
+	first sync.Once  // Prepare
+	life  sync.Mutex // Start and Cancel, one after the other
+	turn  sync.Mutex // one look at this computer at a time
+	tell  sync.Mutex
 
 	mu      sync.Mutex
 	st      State
@@ -78,6 +83,7 @@ type Job struct {
 	cancel  context.CancelFunc
 	ended   chan struct{}
 	placing bool
+	held    bool // an update or the end of this program is near
 }
 
 // NewJob keeps unfinished downloads in dir, which belongs to it alone.
@@ -124,7 +130,9 @@ func (j *Job) log(format string, args ...any) {
 
 // Prepare clears up after a program that ended in the middle and offers to go on
 // with its download. It runs once, before anything else.
-func (j *Job) Prepare() {
+func (j *Job) Prepare() { j.first.Do(j.prepare) }
+
+func (j *Job) prepare() {
 	if j.system != "darwin" {
 		return
 	}
@@ -176,7 +184,7 @@ func (j *Job) seen(f Found, mine bool) {
 	j.mu.Lock()
 	arrived := mine || f.State == Installed && j.looked && j.found.State == Missing
 	j.found, j.looked = f, true
-	busy := j.cancel != nil
+	busy := j.cancel != nil && !mine
 	if arrived {
 		j.appears = j.now()
 	}
@@ -198,8 +206,23 @@ func (j *Job) seen(f Found, mine bool) {
 	})
 }
 
-// Start does what the button 安装 ChatGPT says.
+// Start does what the button 安装 ChatGPT says. A second click, or one in another
+// window, changes nothing.
 func (j *Job) Start() error {
+	j.Prepare()
+	j.life.Lock()
+	defer j.life.Unlock()
+	j.mu.Lock()
+	phase, ended, held := j.st.Phase, j.ended, j.held
+	j.mu.Unlock()
+	switch {
+	case held:
+		return errLeaving
+	case phase == Downloading || phase == Installing || phase == Waiting:
+		return nil
+	case ended != nil:
+		<-ended // The last one has said how it went and is about to be gone.
+	}
 	f := j.find()
 	if f.State == Unknown {
 		return errors.New("暂时无法确认这台电脑有没有 ChatGPT，请稍后再试")
@@ -226,23 +249,21 @@ func (j *Job) Start() error {
 		return j.browse(downloadPage)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	ended = make(chan struct{})
 	j.mu.Lock()
-	if j.cancel != nil {
-		j.mu.Unlock()
-		cancel()
-		return errRunning
-	}
-	ended := make(chan struct{})
 	j.cancel, j.ended = cancel, ended
 	j.mu.Unlock()
 	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Downloading, Title: "正在下载 ChatGPT"} })
 	go func() {
 		defer close(ended)
 		defer cancel()
+		// The next one waits for ended, so nothing here can hit it.
+		defer func() {
+			j.mu.Lock()
+			j.cancel, j.placing = nil, false
+			j.mu.Unlock()
+		}()
 		found, err := j.install(ctx)
-		j.mu.Lock()
-		j.cancel, j.placing = nil, false
-		j.mu.Unlock()
 		if err == nil {
 			j.turn.Lock()
 			j.seen(found, true)
@@ -274,9 +295,9 @@ func (j *Job) install(ctx context.Context) (Found, error) {
 	if err != nil {
 		return Found{}, err
 	}
-	j.mu.Lock()
-	j.placing = true
-	j.mu.Unlock()
+	if err := j.beginPlacing(ctx); err != nil {
+		return Found{}, err
+	}
 	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Installing, Title: "正在安装 ChatGPT"} })
 	found, err := j.place(ctx, image)
 	if err == nil || errors.Is(err, errBroken) {
@@ -285,6 +306,24 @@ func (j *Job) install(ctx context.Context) (Found, error) {
 		}
 	}
 	return found, err
+}
+
+// beginPlacing waits while an update of this program is being handed over.
+func (j *Job) beginPlacing(ctx context.Context) error {
+	for {
+		j.mu.Lock()
+		held := j.held
+		j.placing = !held
+		j.mu.Unlock()
+		if !held {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // explain says what went wrong and what can be done now.
@@ -312,6 +351,8 @@ func (j *Job) explain(s *State, err error) {
 // Cancel ends a download and deletes it. It also stops waiting for Microsoft's
 // installer, which goes on by itself, and puts a failure away.
 func (j *Job) Cancel() error {
+	j.life.Lock()
+	defer j.life.Unlock()
 	j.stop(10 * time.Second)
 	if j.busy() {
 		return errRunning
@@ -341,21 +382,35 @@ func (j *Job) stop(patience time.Duration) {
 	}
 }
 
-// Close ends whatever runs. A download stays for the next time.
-func (j *Job) Close() { j.stop(5 * time.Second) }
+// Close ends whatever runs, for good. A download stays for the next time.
+func (j *Job) Close() {
+	j.hold(true)
+	j.stop(5 * time.Second)
+}
+
+func (j *Job) hold(on bool) {
+	j.mu.Lock()
+	j.held = on
+	j.mu.Unlock()
+}
 
 // MakeWay reports whether an update may replace this program. Only the copy is
-// worth waiting for, a download goes on later. With force it ends the copy.
+// worth waiting for, a download goes on later. With force it ends the copy. After
+// it has agreed, nothing new begins until GoOn.
 func (j *Job) MakeWay(force bool) bool {
 	j.mu.Lock()
 	placing := j.placing
+	j.held = !placing || force
 	j.mu.Unlock()
 	if placing && force {
-		j.Close()
+		j.stop(5 * time.Second)
 		return !j.busy()
 	}
 	return !placing
 }
+
+// GoOn says that the update does not happen now.
+func (j *Job) GoOn() { j.hold(false) }
 
 // Elsewhere opens the way that the second button offers.
 func (j *Job) Elsewhere() error {
@@ -408,8 +463,11 @@ func (j *Job) Settle(ctx context.Context) error {
 	}
 	for {
 		j.mu.Lock()
-		appears := j.appears
+		appears, held := j.appears, j.held
 		j.mu.Unlock()
+		if held {
+			return errLeaving // a sign-in that has been given up must not go on behind it
+		}
 		if appears.IsZero() || j.now().Sub(appears) >= j.firstRun || j.Running() {
 			return nil
 		}

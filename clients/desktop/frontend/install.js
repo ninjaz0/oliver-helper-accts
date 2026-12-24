@@ -42,14 +42,11 @@ export function createInstaller({ session, redraw, onError }) {
       if (s.phase === 'done') return active ? { leads: true, nodes: [first('打开 ChatGPT', 'open')] } : { leads: false, nodes: [box(s)] };
       return { leads: true, nodes: [box(s)] };
     },
-    /** The end of the row of ChatGPT on the environment page. */
+    /** For the row of ChatGPT on the environment page: its button, and what goes below it. */
     row(missing) {
       const s = session.install;
-      if (!s) return null;
-      if (s.phase === 'downloading') return { text: '下载中 ' + s.percent + '%' };
-      if (s.phase === 'installing' || s.phase === 'waiting') return { text: '安装中' };
-      if (s.phase === 'failed') return { text: s.title, button: act(s.retry, 'start', { size: 'sm', variant: 'tonal' }) };
-      return missing ? { button: act('安装', 'start', { size: 'sm', variant: 'tonal' }) } : null;
+      if (s?.phase && s.phase !== 'done') return { below: box(s) };
+      return s && missing ? { button: act('安装', 'start', { size: 'sm', variant: 'tonal' }) } : {};
     },
   };
 }

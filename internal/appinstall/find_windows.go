@@ -71,7 +71,8 @@ func packagesOf(family string) (names []string, ok bool) {
 	return names, r == 0
 }
 
-// packageThere leaves out a package whose files are gone.
+// packageThere leaves out a package whose files are certainly gone. It is
+// registered, so any doubt counts for it.
 func packageThere(full string) bool {
 	name, err := windows.UTF16PtrFromString(full)
 	if err != nil {
@@ -81,8 +82,8 @@ func packageThere(full string) bool {
 	n := uint32(len(path))
 	r, _, _ := getPackagePathByName.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&path[0])))
 	if r != 0 {
-		return false
+		return windows.Errno(r) != windows.ERROR_NOT_FOUND
 	}
 	_, err = os.Stat(windows.UTF16ToString(path[:]))
-	return err == nil || !os.IsNotExist(err) // Not being allowed to look is no sign that it is gone.
+	return err == nil || !os.IsNotExist(err)
 }

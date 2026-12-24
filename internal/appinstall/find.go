@@ -4,6 +4,7 @@
 package appinstall
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,11 +48,18 @@ func macPlaces(home string) []string {
 // system knows. usable leaves out copies nobody works with, for example on the
 // disk image they came on.
 func findBundle(places, system []string, usable func(string) bool) Found {
+	missing := Found{State: Missing}
 	for i, app := range append(append([]string{}, places...), system...) {
-		info, err := readBundle(app)
+		if !exists(app) || !usable(app) {
+			continue
+		}
+		info := readBundle(app)
 		// The system has already compared the identifier of what it lists.
-		known := i >= len(places) && err != nil && exists(app)
-		if info.id != BundleID && !known || !usable(app) {
+		listed := i >= len(places) && info.id == ""
+		if info.id == "" && !listed {
+			missing.State = Unknown // It may well be ChatGPT.
+		}
+		if info.id != BundleID && !listed {
 			continue
 		}
 		name := info.name
@@ -60,7 +68,7 @@ func findBundle(places, system []string, usable func(string) bool) Found {
 		}
 		return Found{State: Installed, Name: name, Version: info.version, Path: app}
 	}
-	return Found{State: Missing}
+	return missing
 }
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -79,27 +87,17 @@ type bundle struct{ id, name, version string }
 
 var plistString = regexp.MustCompile(`(?s)<key>([^<]+)</key>\s*<string>([^<]*)</string>`)
 
-func readBundle(app string) (b bundle, err error) {
-	raw, err := os.ReadFile(filepath.Join(app, "Contents", "Info.plist"))
-	if err != nil {
-		return b, err
-	}
+// plainBundle reads the usual kind of Info.plist without help from the system.
+func plainBundle(app string) bundle {
+	raw, _ := os.ReadFile(filepath.Join(app, "Contents", "Info.plist"))
 	kv := map[string]string{}
 	for _, m := range plistString.FindAllStringSubmatch(string(raw), -1) {
 		if _, twice := kv[m[1]]; !twice { // nested ones come later
 			kv[m[1]] = strings.TrimSpace(m[2])
 		}
 	}
-	first := func(keys ...string) string {
-		for _, k := range keys {
-			if kv[k] != "" {
-				return kv[k]
-			}
-		}
-		return ""
-	}
-	return bundle{kv["CFBundleIdentifier"], first("CFBundleDisplayName", "CFBundleName"),
-		first("CFBundleShortVersionString", "CFBundleVersion")}, nil
+	return bundle{kv["CFBundleIdentifier"], cmp.Or(kv["CFBundleDisplayName"], kv["CFBundleName"]),
+		cmp.Or(kv["CFBundleShortVersionString"], kv["CFBundleVersion"])}
 }
 
 // Families are the Store packages of ChatGPT, see desktopPackages in

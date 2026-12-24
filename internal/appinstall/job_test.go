@@ -2,7 +2,7 @@ package appinstall
 
 import (
 	"context"
-	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -237,8 +237,15 @@ func TestCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.phase(t, Downloading)
-	if err := d.Start(); !errors.Is(err, errRunning) {
-		t.Fatal("a second one began:", err)
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	o.mu.Lock()
+	n := len(o.ranges)
+	o.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d downloads at once", n)
 	}
 	if err := d.Cancel(); err != nil {
 		t.Fatal(err)
@@ -260,6 +267,7 @@ func TestMakeWay(t *testing.T) {
 	if !d.MakeWay(false) {
 		t.Fatal("nothing runs")
 	}
+	d.GoOn()
 	if err := d.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +279,10 @@ func TestMakeWay(t *testing.T) {
 		t.Fatal("still running")
 	}
 	d.phase(t, "")
+	if d.Start() == nil || d.Settle(t.Context()) == nil && d.system == "windows" {
+		t.Fatal("begins again before the update")
+	}
+	d.GoOn()
 	if !exists(d.image.image()) {
 		t.Fatal("the image is gone")
 	}
@@ -356,6 +368,15 @@ func TestSettle(t *testing.T) {
 	if !settled(d) {
 		t.Fatal("it was there before")
 	}
+
+	// A sign-in that waits is given up when this program leaves.
+	d = newDesk(t, "windows", nil)
+	_ = d.Start()
+	d.with(func() { d.app = there })
+	time.AfterFunc(50*time.Millisecond, d.Close)
+	if d.Settle(context.WithoutCancel(t.Context())) == nil {
+		t.Fatal("goes on behind the back")
+	}
 }
 
 func TestMeter(t *testing.T) {
@@ -388,4 +409,99 @@ func TestLookBeforeTheEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.phase(t, Done)
+}
+
+// The last one still writes down why it failed when somebody tries again.
+func TestStartWaitsForTheLastOne(t *testing.T) {
+	o := newOrigin(t, 50_000)
+	d := newDesk(t, "darwin", o)
+	d.placing = func(context.Context) (Found, error) { return Found{}, os.ErrPermission }
+	goOn, writing := make(chan struct{}), make(chan struct{}, 9)
+	d.Log = func(string) { writing <- struct{}{}; <-goOn }
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	<-writing
+	// Two windows and a change of mind, all at once.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { _ = d.Start() })
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(goOn)
+	wg.Wait()
+	d.phase(t, Failed)
+	d.placing = func(context.Context) (Found, error) { d.with(func() { d.app = there }); return there, nil }
+	for range 4 {
+		wg.Go(func() { _ = d.Start() })
+	}
+	wg.Wait()
+	d.phase(t, Done)
+}
+
+func TestStartAndCancelInAnyOrder(t *testing.T) {
+	o := newOrigin(t, 200_000)
+	d := newDesk(t, "darwin", o)
+	var wg sync.WaitGroup
+	for i := range 40 {
+		wg.Go(func() {
+			switch i % 4 {
+			case 0, 1:
+				_ = d.Start()
+			case 2:
+				_ = d.Cancel()
+			default:
+				d.Look()
+			}
+		})
+	}
+	wg.Wait()
+	_ = d.Start()
+	d.phase(t, Done)
+	if exists(d.image.image()) || d.busy() {
+		t.Fatal("something is left")
+	}
+}
+
+// The download ends while an update of this program is being handed over.
+func TestNoCopyDuringAnUpdate(t *testing.T) {
+	o := newOrigin(t, 50_000)
+	arrive, placed := make(chan struct{}), make(chan struct{}, 1)
+	o.reply = func(http.ResponseWriter, *http.Request) bool { <-arrive; return false }
+	d := newDesk(t, "darwin", o)
+	d.image.stall = time.Minute
+	d.placing = func(context.Context) (Found, error) {
+		placed <- struct{}{}
+		d.with(func() { d.app = there })
+		return there, nil
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if !d.MakeWay(false) {
+		t.Fatal("waits for a download")
+	}
+	close(arrive)
+	select {
+	case <-placed:
+		t.Fatal("began to copy")
+	case <-time.After(300 * time.Millisecond):
+	}
+	d.GoOn() // no update after all
+	d.phase(t, Done)
+}
+
+// A window can ask before the clean-up of the start has run.
+func TestStartPreparesFirst(t *testing.T) {
+	d := newDesk(t, "darwin", newOrigin(t, 50_000))
+	swept := 0
+	d.sweep = func() { swept++ }
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	d.Prepare()
+	d.phase(t, Done)
+	if swept != 1 {
+		t.Fatal(swept)
+	}
 }

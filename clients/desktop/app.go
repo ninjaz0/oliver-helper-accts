@@ -1091,8 +1091,8 @@ func (s *Shell) shutdownCore() {
 		s.quitting.Store(true)
 		s.updates.left()
 		s.bridge.clip.flush()
-		s.bridge.signin.stop() // the core still has to hear about it
 		s.bridge.install.Close()
+		s.bridge.signin.stop() // the core still has to hear about it
 		s.coreCancel()
 		select {
 		case <-s.coreDone:

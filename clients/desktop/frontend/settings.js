@@ -385,16 +385,16 @@ function renderEnv(snap, v) {
   const phase = session.install?.phase || '';
   if (phase !== installPhase && (!phase || phase === 'done')) probeComponents();
   installPhase = phase;
-  preserveFocus(componentsCard, () => fill(componentsCard, ...comps.map((c) => {
-    const setup = c.id === 'desktop_app' && installer.row(c.state === 'missing');
-    return h('div', { class: 'row env-row' },
+  preserveFocus(componentsCard, () => fill(componentsCard, ...comps.flatMap((c) => {
+    const setup = c.id === 'desktop_app' ? installer.row(c.state === 'missing') : {};
+    return [h('div', { class: 'row env-row' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon(COMPONENT_ICONS[c.id] || 'package', 'icon--15')),
     h('div', { class: 'env-row__text' }, h('div', { class: 'env-row__title' }, c.title)),
     h('div', { class: 'env-row__end' },
       c.version ? h('span', { class: 'env-row__ver', title: c.version }, c.version) : null,
       h('span', { class: 'env-state env-state--' + c.state },
-        h('span', { class: 'env-state__dot', 'aria-hidden': 'true' }), setup?.text || c.stateText),
-      setup?.button || null));
+        h('span', { class: 'env-state__dot', 'aria-hidden': 'true' }), c.stateText),
+      setup.button)), setup.below];
   })));
 
   const homes = (v && v.homeItems) || [];

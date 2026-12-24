@@ -59,6 +59,17 @@ func TestFindBundle(t *testing.T) {
 	if f := findBundle(places, []string{other}, func(string) bool { return false }); f.State != Missing {
 		t.Fatal(f)
 	}
+	// Something is there under its name and cannot be read: do not install another.
+	odd := filepath.Join(dir, "Odd", "ChatGPT.app")
+	if err := os.MkdirAll(odd, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if f := findBundle([]string{odd}, nil, anywhere); f != (Found{State: Unknown}) {
+		t.Fatalf("%+v", f)
+	}
+	if f := findBundle([]string{odd, old}, nil, anywhere); f != want {
+		t.Fatalf("%+v", f)
+	}
 	// The system lists an application whose details cannot be read, or one that is gone.
 	if err := os.Remove(filepath.Join(other, "Contents", "Info.plist")); err != nil {
 		t.Fatal(err)

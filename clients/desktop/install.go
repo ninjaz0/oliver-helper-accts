@@ -20,6 +20,7 @@ type chatgptJob interface {
 	OpenApp() error
 	Settle(context.Context) error
 	MakeWay(force bool) bool
+	GoOn()
 	Close()
 }
 

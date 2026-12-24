@@ -153,7 +153,7 @@ func installFake(t *testing.T, ctx context.Context, m *placer) (Found, error) {
 		}
 		return f, err
 	}
-	b, err := readBundle(f.Path)
+	b := readBundle(f.Path)
 	if err != nil || b.id != BundleID || f.State != Installed || f.Name != "ChatGPT" || f.Version != b.version {
 		t.Fatalf("bad result %+v, %+v, %v", f, b, err)
 	}

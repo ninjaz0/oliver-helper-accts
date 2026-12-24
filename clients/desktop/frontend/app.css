@@ -803,3 +803,5 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .in-box progress::-webkit-progress-value { background: var(--accent); border-radius: 99px; }
 .in-box__acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .in-box:not(.is-bad) .in-box__acts { margin: 4px 0 -4px -8px; }
+.env-row + .in-box { margin: 0 8px 8px; background: var(--surface-2); box-shadow: none; }
+.env-row + .in-box.is-bad { background: var(--warn-container); }

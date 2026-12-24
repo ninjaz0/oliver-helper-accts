@@ -145,13 +145,20 @@ func (w shellWorld) handOver(ctx context.Context, r agent.UpdateRecord, force bo
 	if !w.s.bridge.install.MakeWay(force) && !force {
 		return agent.ErrUpdateBusy
 	}
-	if !w.s.bridge.signin.makeWay(force) && !force {
-		return agent.ErrUpdateBusy
+	err := agent.ErrUpdateBusy
+	if w.s.bridge.signin.makeWay(force) || force {
+		err = w.s.core.handOver(ctx, r, force)
 	}
-	return w.s.core.handOver(ctx, r, force)
+	if err != nil {
+		w.s.bridge.install.GoOn()
+	}
+	return err
 }
 
-func (w shellWorld) abandon()                                { w.s.core.abandonHandOver() }
+func (w shellWorld) abandon() {
+	w.s.bridge.install.GoOn()
+	w.s.core.abandonHandOver()
+}
 func (w shellWorld) startInstaller() error                   { return w.s.updates.in.start() }
 func (w shellWorld) locked() bool                            { return w.s.core.Snapshot().UpdateLocked }
 func (w shellWorld) lock(ctx context.Context, on bool) error { return w.s.core.lockForUpdate(ctx, on) }
