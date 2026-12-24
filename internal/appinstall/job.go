@@ -83,7 +83,8 @@ type Job struct {
 	cancel  context.CancelFunc
 	ended   chan struct{}
 	placing bool
-	held    bool // an update or the end of this program is near
+	held    bool          // an update or the end of this program is near
+	left    chan struct{} // closed as soon as that is so, a new one afterwards
 }
 
 // NewJob keeps unfinished downloads in dir, which belongs to it alone.
@@ -212,12 +213,11 @@ func (j *Job) Start() error {
 	j.Prepare()
 	j.life.Lock()
 	defer j.life.Unlock()
+	leaving := j.leaving()
 	j.mu.Lock()
-	phase, ended, held := j.st.Phase, j.ended, j.held
+	phase, ended := j.st.Phase, j.ended
 	j.mu.Unlock()
 	switch {
-	case held:
-		return errLeaving
 	case phase == Downloading || phase == Installing || phase == Waiting:
 		return nil
 	case ended != nil:
@@ -235,6 +235,11 @@ func (j *Job) Start() error {
 	}
 	switch {
 	case j.system == "windows":
+		select {
+		case <-leaving:
+			return errLeaving
+		default:
+		}
 		if err := j.Open(windowsInstaller); err != nil {
 			return errors.New("无法打开浏览器")
 		}
@@ -251,6 +256,12 @@ func (j *Job) Start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	ended = make(chan struct{})
 	j.mu.Lock()
+	// Whoever leaves after this finds something to cancel.
+	if j.held {
+		j.mu.Unlock()
+		cancel()
+		return errLeaving
+	}
 	j.cancel, j.ended = cancel, ended
 	j.mu.Unlock()
 	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Downloading, Title: "正在下载 ChatGPT"} })
@@ -390,8 +401,32 @@ func (j *Job) Close() {
 
 func (j *Job) hold(on bool) {
 	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.holdLocked(on)
+}
+
+func (j *Job) holdLocked(on bool) {
+	if on && !j.held && j.left != nil {
+		close(j.left)
+		j.left = nil
+	}
 	j.held = on
-	j.mu.Unlock()
+}
+
+// leaving is closed for good once this program is about to go, even if it stays
+// after all. Whoever waited until then has been given up.
+func (j *Job) leaving() <-chan struct{} {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.held {
+		gone := make(chan struct{})
+		close(gone)
+		return gone
+	}
+	if j.left == nil {
+		j.left = make(chan struct{})
+	}
+	return j.left
 }
 
 // MakeWay reports whether an update may replace this program. Only the copy is
@@ -400,7 +435,7 @@ func (j *Job) hold(on bool) {
 func (j *Job) MakeWay(force bool) bool {
 	j.mu.Lock()
 	placing := j.placing
-	j.held = !placing || force
+	j.holdLocked(!placing || force)
 	j.mu.Unlock()
 	if placing && force {
 		j.stop(5 * time.Second)
@@ -458,22 +493,26 @@ func (j *Job) Settle(ctx context.Context) error {
 	if j.system != "windows" {
 		return nil
 	}
+	leaving := j.leaving()
 	if j.State().Phase == Waiting {
 		j.Look()
 	}
 	for {
-		j.mu.Lock()
-		appears, held := j.appears, j.held
-		j.mu.Unlock()
-		if held {
+		select {
+		case <-leaving:
 			return errLeaving // a sign-in that has been given up must not go on behind it
+		default:
 		}
+		j.mu.Lock()
+		appears := j.appears
+		j.mu.Unlock()
 		if appears.IsZero() || j.now().Sub(appears) >= j.firstRun || j.Running() {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-leaving:
 		case <-time.After(min(j.firstRun, 250*time.Millisecond)):
 		}
 	}
