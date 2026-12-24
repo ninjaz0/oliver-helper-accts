@@ -785,7 +785,12 @@ func (s *Store) OpenIPHits() (map[[2]string]bool, error) {
 
 // IPPausesToday counts how often each computer was paused within a day.
 func (s *Store) IPPausesToday() (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT device_id,count(*) FROM ip_changes WHERE kind='pause' AND at>? GROUP BY device_id`, s.now().Unix()-ipDay)
+	// A second reason while the other rule is holding the same device is
+	// still the same pause. IDs order events even within one second.
+	rows, err := s.db.Query(`SELECT c.device_id,count(*) FROM ip_changes c WHERE c.kind='pause' AND c.at>?
+ AND COALESCE((SELECT p.kind FROM ip_changes p WHERE p.device_id=c.device_id AND p.rule<>c.rule
+ AND p.kind IN ('pause','resume') AND p.id<c.id ORDER BY p.id DESC LIMIT 1),'')<>'pause'
+ GROUP BY c.device_id`, s.now().Unix()-ipDay)
 	if err != nil {
 		return nil, err
 	}

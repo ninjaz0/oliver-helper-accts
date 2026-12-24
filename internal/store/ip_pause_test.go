@@ -487,3 +487,20 @@ func TestIPOwnLoginBecomesActiveDuringPause(t *testing.T) {
 		}
 	}
 }
+
+func TestIPPausesCountEpisodesAcrossRules(t *testing.T) {
+	f, u, d, _ := ipShop(t)
+	for n := 1; n <= 3; n++ {
+		f.pause(u, d, IPRegion)
+		f.pause(u, d, IPScore)
+		counts, err := f.st.IPPausesToday()
+		exclusiveOK(t, err)
+		if counts[d] != n {
+			t.Fatalf("pause %d with two causes counted %d times", n, counts[d])
+		}
+		_, err = f.st.ResumeIP(d, IPScore, "ok")
+		exclusiveOK(t, err)
+		_, err = f.st.ResumeIP(d, IPRegion, "ok")
+		exclusiveOK(t, err)
+	}
+}
