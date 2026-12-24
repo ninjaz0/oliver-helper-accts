@@ -24,14 +24,18 @@ test('money is whole cents and never passes through a float', () => {
 
 test('a product says whether it can be had now, later or not at all', () => {
   assert.deepEqual(availability(card), ['有货 · 立即交付', true]);
-  assert.deepEqual(availability({ ...card, stock: 0, waiting: 2 }), ['暂时无货 · 2 人排队', true]);
+  assert.deepEqual(availability({ ...card, stock: 0, waiting: 2 }), ['补货后交付', true]);
   assert.deepEqual(availability({ ...card, stock: 0, allowQueue: false }), ['暂时无货', false]);
   const renew = { ...card, effect: 'exclusive_renew' };
   assert.equal(availability(renew, [])[1], false);
   assert.equal(availability(renew, [order])[1], true);
   assert.equal(availability({ ...renew, plan: 'pro' }, [order])[1], false);
   assert.match(productCard(card, {}, []), /data-buy="p1" >购买/);
-  assert.match(productCard({ ...card, stock: 0 }, {}, []), /付款排队/);
+  // What waits for new stock is bought like the rest. Only the delivery differs.
+  const later = productCard({ ...card, stock: 0, waiting: 2 }, {}, []);
+  assert.match(later, /补货后交付[^]*btn--primary" data-buy="p1" >购买/);
+  assert.doesNotMatch(later, /排队|无货|2 人/);
+  assert.match(productCard({ ...card, stock: 0, allowQueue: false }, {}, []), /暂时无货[^]*data-buy="p1" disabled/);
   assert.match(productCard(card, { paused: true }, []), /data-buy="p1" disabled/);
   assert.match(productCard({ ...card, special: true }, {}, []), /老用户价/);
   assert.doesNotMatch(productCard({ ...card, name: '<img src=x>', description: '<b>' }, {}, []), /<img|<b>/);
@@ -312,7 +316,7 @@ test('the description of a product fills the comparison, and nothing is made up'
   assert.deepEqual(describe(''), { rows: [], line: '', more: '' });
   const pro = { ...card, id: 'p2', plan: 'pro', stock: 0, waiting: 1, description: '代码审查：<b>' };
   const html = compare([card, pro]);
-  assert.match(html, /有效期[^]*28 天[^]*28 天[^]*交付[^]*立即交付[^]*排队，前面 1 人/);
+  assert.match(html, /有效期[^]*28 天[^]*28 天[^]*交付[^]*立即交付[^]*补货后交付/);
   assert.match(html, /代码审查[^]*<td>—<\/td><td>&lt;b&gt;<\/td>/);
   assert.doesNotMatch(html, /5 小时|限额/);
   assert.equal(compare([card]), '');

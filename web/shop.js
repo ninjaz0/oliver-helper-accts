@@ -56,12 +56,12 @@ export function availability(p, orders = []) {
   if (p.effect === 'exclusive_renew') return renewable(orders, p.plan).length ? ['可续费', true] : ['没有可续费的订单', false];
   if (p.effect === 'manual') return ['下单后由管理员处理', true];
   if (p.stock > 0) return ['有货 · 立即交付', true];
-  return p.allowQueue ? [p.waiting ? `暂时无货 · ${p.waiting} 人排队` : '暂时无货 · 可排队', true] : ['暂时无货', false];
+  return p.allowQueue ? ['补货后交付', true] : ['暂时无货', false];
 }
 
 const price = cents => yuan(cents).replace(/\.00$/, '');
 /** What the page itself knows about a product. The rest is up to its description. */
-const facts = p => [['有效期', p.days ? `${p.days} 天` : '—'], ['交付', p.effect === 'manual' ? '管理员处理' : p.stock > 0 ? '立即交付' : p.allowQueue ? p.waiting ? `排队，前面 ${p.waiting} 人` : '排队，补货后交付' : '暂时无货']];
+const facts = p => [['有效期', p.days ? `${p.days} 天` : '—'], ['交付', p.effect === 'manual' ? '管理员处理' : p.stock > 0 ? '立即交付' : p.allowQueue ? '补货后交付' : '暂时无货']];
 /** A line like "代码审查：不限" belongs into the comparison, other lines are text. */
 export function describe(text = '') {
   const lines = String(text || '').split('\n').map(line => line.trim()).filter(Boolean), rows = [], rest = [];
@@ -76,12 +76,12 @@ export function productCard(p, shop, orders) {
   const [stock, can] = availability(p, orders), big = p.effect === 'exclusive', text = describe(p.description);
   return `<article class="product${p.plan === 'pro' ? ' product--pro' : ''}${big ? '' : ' product--small'}" data-key="${esc(p.id)}">
     <div class="product__top"><span class="product__line">${esc(text.line)}</span>
-      ${big ? `<span class="product__stock"><span class="dot ${p.stock > 0 ? 'dot--online' : 'dot--offline'}"></span>${p.stock > 0 ? '有货' : '暂时无货'}</span>` : ''}</div>
+      ${big && (p.stock > 0 || !p.allowQueue) ? `<span class="product__stock"><span class="dot ${p.stock > 0 ? 'dot--online' : 'dot--offline'}"></span>${p.stock > 0 ? '有货' : '暂时无货'}</span>` : ''}</div>
     <h2 class="product__name">${esc(big && plans[p.plan] || p.name)}</h2>
     ${text.more ? `<p class="product__text">${esc(text.more)}</p>` : ''}
     <div class="product__foot"><div>${p.special ? '<div class="product__special">老用户价</div>' : ''}<div class="product__give">${esc(big ? facts(p)[1][1] : stock.replace(' · ', '，'))}${p.maxPerUser ? `，每人限购 ${p.maxPerUser} 件` : ''}</div>
       <div class="product__price"><strong class="num">${price(p.price)}</strong>${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
-      <button type="button" class="btn btn--lg${p.stock > 0 || !big ? ' btn--primary' : ''}" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : big && !p.stock && p.allowQueue ? '付款排队' : '购买'}</button></div></article>`;
+      <button type="button" class="btn btn--lg btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button></div></article>`;
 }
 
 /** Two products or more side by side, only with what is really known. */
@@ -391,15 +391,15 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     const pay = directPay(p.price, shop);
     const waits = p.effect === 'exclusive' && !p.stock;
     const trigger = $(`[data-buy="${CSS.escape(p.id)}"]`) || undefined;
-    open(p.effect === 'exclusive_renew' ? '续费' : waits ? '付款排队' : '确认购买', `<form class="form-stack" id="buy-form">
+    open(p.effect === 'exclusive_renew' ? '续费' : '确认购买', `<form class="form-stack" id="buy-form">
       <div class="shop-what"><strong>${esc(p.name)}</strong>${p.days ? `<span>${p.days} 天</span>` : ''}</div>
       ${choices.length ? `<div class="field"><label class="field__label" for="buy-parent">续费的账号</label><select class="select" id="buy-parent">${choices.map(o =>
         `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select></div>` : ''}
-      <dl class="shop-sum">${waits ? `<div><dt>排队</dt><dd>${p.waiting ? `前面 ${p.waiting} 人` : '下一个'}</dd></div>` : ''}<div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
+      <dl class="shop-sum">${waits ? `<div><dt>交付</dt><dd>补货后交付</dd></div>` : ''}<div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
         <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div>${pay > short && short > 0 ? `<div><dt>多付的进余额</dt><dd class="num">${yuan(pay - short)}</dd></div>` : ''}</dl></form>`,
     `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
-      ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">${waits ? '付款排队' : '支付宝支付'} ${yuan(pay)}</button>` : ''}`
-      : `<button type="submit" form="buy-form" class="btn btn--primary">${waits ? '付款排队' : '付款'} ${yuan(p.price)}</button>`}`, trigger);
+      ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">支付宝支付 ${yuan(pay)}</button>` : ''}`
+      : `<button type="submit" form="buy-form" class="btn btn--primary">付款 ${yuan(p.price)}</button>`}`, trigger);
     const form = document.querySelector('#buy-form');
     if (!form) return;
     const body = { productId: p.id, parentId: '', price: p.price, idem: newIdem() };
