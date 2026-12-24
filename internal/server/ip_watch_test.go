@@ -835,8 +835,8 @@ func TestLookupsKeepWithinTheQuota(t *testing.T) {
 	}
 	next(on)
 	e.run(12 * time.Minute)
-	if len(e.src.calls) != 10 || e.s.ip.lookupState() == "" {
-		t.Fatal("beyond the quota", e.src.calls, e.s.ip.lookupState())
+	if len(e.src.calls) != 10 || e.s.ip.lookupState(e.now()) == "" {
+		t.Fatal("beyond the quota", e.src.calls, e.s.ip.lookupState(e.now()))
 	}
 	// One that was looked up before costs nothing.
 	on.ip = "8.8.8.21"
@@ -1332,5 +1332,22 @@ func TestIPUseStartsWithFirstSampleAfterChoice(t *testing.T) {
 	e.run(time.Minute)
 	if e.uses() != 1 {
 		t.Fatal("the old sample prevented all subsequent evidence")
+	}
+}
+
+func TestIPOverviewKeepsQuotaRestAfterAFreeLookup(t *testing.T) {
+	e := newIPEnv(t)
+	i := e.s.ip
+	i.quotaOut = e.now().Add(time.Hour)
+	// A repeat lookup can succeed without making the score rule available.
+	if i.canScore(e.now(), 1) {
+		t.Fatal("unexpected score decision")
+	}
+	if got := e.admin("GET", "/api/admin/ip/overview", "", 200)["lookups"]; got != "CleanIP 额度已用完" {
+		t.Fatalf("quota rest missing from overview: %v", got)
+	}
+	e.later(2 * time.Hour)
+	if got := e.admin("GET", "/api/admin/ip/overview", "", 200)["lookups"]; got != nil {
+		t.Fatalf("stale quota warning: %v", got)
 	}
 }

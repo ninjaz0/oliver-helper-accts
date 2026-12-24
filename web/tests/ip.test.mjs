@@ -136,3 +136,10 @@ test('an account that is not covered has no after-sales, and the console shows w
   assert.match(why, /被封，不在质保内.*确认继续使用.*PC.*44 分.*低分使用.*41 分.*当时的提示.*不补发、不退款/s);
   assert.equal(exclusionHTML(null), '');
 });
+
+test('a quota warning does not claim that score decisions have stopped', () => {
+  const warning = notesHTML(data([], rules('observe', 'pause'), { used: 400, lookups: 'CleanIP 额度快用完' }));
+  assert.match(warning, /额度快用完/);
+  assert.doesNotMatch(warning, /暂时不判断/);
+  assert.match(notesHTML(data([], rules(), { used: 500, lookups: 'CleanIP 额度已用完' })), /评分规则暂时不判断/);
+});

@@ -136,7 +136,7 @@ export function notesHTML(data, failed) {
     if (rest.region) out.push(`${rest.region}，地区规则暂时不判断`);
     if (rest.score) out.push(`${rest.score}，评分规则暂时不判断`);
   }
-  if (data?.lookups && data.rules.score !== 'off') out.push(`${data.lookups}，评分规则暂时不判断`);
+  if (data?.lookups && data.rules.score !== 'off') out.push(data.lookups === 'CleanIP 额度快用完' ? data.lookups : `${data.lookups}，评分规则暂时不判断`);
   return out.map(warn).join('');
 }
 
