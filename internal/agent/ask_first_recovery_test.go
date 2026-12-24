@@ -127,6 +127,7 @@ func TestTimeToAskAfterSleep(t *testing.T) {
 		{name: "short wakes", sleep: time.Hour, awake: 2500 * time.Millisecond, steps: 24},
 		{name: "a long wake", sleep: time.Hour, awake: 10 * time.Second, steps: 6},
 		{name: "awake, Windows", awake: 100 * time.Millisecond, monoSleeps: true, steps: 100},
+		{name: "held up, Windows", awake: time.Hour, monoSleeps: true, steps: 30},
 		{name: "short wakes, Windows", sleep: time.Hour, awake: 2500 * time.Millisecond, monoSleeps: true, steps: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
