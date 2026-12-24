@@ -120,7 +120,7 @@ func (m *placer) install(ctx context.Context, image string) (found Found, err er
 	if err := m.checkApp(ctx, tmp); err != nil {
 		return Found{}, err
 	}
-	info, _ := readBundle(tmp)
+	info := readBundle(tmp)
 	if err := ctx.Err(); err != nil {
 		return Found{}, err
 	}

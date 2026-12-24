@@ -24,6 +24,7 @@ func (j *fakeJob) Elsewhere() error             { return j.did("elsewhere") }
 func (j *fakeJob) OpenApp() error               { return j.did("open") }
 func (j *fakeJob) Settle(context.Context) error { _ = j.did("settle"); return j.settle }
 func (j *fakeJob) MakeWay(bool) bool            { return true }
+func (j *fakeJob) GoOn()                        {}
 func (j *fakeJob) Close()                       {}
 
 func TestInstallChatGPT(t *testing.T) {
