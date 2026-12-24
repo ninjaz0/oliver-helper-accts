@@ -11,6 +11,9 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
+// saveWait is a tenth of the time that somebody gets to finish saving a login.
+var saveWait = 100 * time.Millisecond
+
 // releases reports that a home may be let go although its files are not what was
 // left there. ChatGPT signs out by itself once a login is revoked, or rewrites
 // the file, and nobody could sign out or in again after that. It takes the end
@@ -36,7 +39,7 @@ func (c *Core) releaseHome(h string, d *Daemon, st LocalState, probe bool) (touc
 	auth, err := readOptionalFile(authPath)
 	// Somebody may be saving a login right now. What stays unreadable is broken.
 	for try := 0; err == nil && !probe && auth != nil && !json.Valid(auth) && try < 10; try++ {
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(saveWait)
 		auth, err = readOptionalFile(authPath)
 	}
 	if err != nil {

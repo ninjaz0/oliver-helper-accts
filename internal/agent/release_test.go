@@ -190,20 +190,14 @@ func TestChangedLeaseStaysUntilItIsRevoked(t *testing.T) {
 
 func TestReleaseEveryInterruption(t *testing.T) {
 	besideEachOther(t)
-	// These take the same steps. Together they are interrupted at each of them.
-	alike := map[string]int{"other store": 0, "broken config": 1, "no config": 2, "broken marker": 0}
 	for _, d := range disturbances() {
 		if d.name == "nothing" || d.name == "no backup" {
 			continue
 		}
 		t.Run(d.name, func(t *testing.T) {
 			t.Parallel()
-			last, step := false, 1
-			first, some := alike[d.name]
-			if some {
-				step = 3
-			}
-			for n := first; !last; n += step {
+			last := false
+			for n := 0; !last; n++ {
 				h := hostingBeside(t, store.GrantShare)
 				h.status.Store(503)
 				d.do(t, h.home, h.dir)

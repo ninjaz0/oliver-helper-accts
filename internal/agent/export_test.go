@@ -41,6 +41,13 @@ func ShowsPage(c *Core, begin func() (*codexlogin.Attempt, error)) {
 	c.cards.begin = func(context.Context, *oauth.Client, codexlogin.Command) (*codexlogin.Attempt, error) { return begin() }
 }
 
+// SaveWait changes the wait for a login that is being saved.
+func SaveWait(d time.Duration) (undo func()) {
+	was := saveWait
+	saveWait = d
+	return func() { saveWait = was }
+}
+
 // ContinueResumed is what follows when the shell of a session has connected.
 func ContinueResumed(c *Core) { c.continueResumed() }
 

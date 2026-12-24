@@ -47,6 +47,8 @@ func besideEachOther(t *testing.T) {
 	t.Helper()
 	t.Setenv("OLIVER_ACCTS_SERVER_URL", "https://127.0.0.1:1")
 	t.Setenv("OLIVER_ACCTS_CA", "")
+	// All of them write under one lock, and would wait for each other there.
+	t.Cleanup(agent.SaveWait(5 * time.Millisecond))
 }
 
 func (h *hostedComputer) check(err error) {
@@ -106,7 +108,8 @@ func (h *hostedComputer) auth() string {
 
 func hosting(t *testing.T, kind string) *hostedComputer {
 	t.Helper()
-	besideEachOther(t)
+	t.Setenv("OLIVER_ACCTS_SERVER_URL", "https://127.0.0.1:1")
+	t.Setenv("OLIVER_ACCTS_CA", "")
 	return hostingBeside(t, kind)
 }
 
