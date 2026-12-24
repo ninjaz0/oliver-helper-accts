@@ -1351,3 +1351,47 @@ func TestIPOverviewKeepsQuotaRestAfterAFreeLookup(t *testing.T) {
 		t.Fatalf("stale quota warning: %v", got)
 	}
 }
+
+func TestIPContinuedScoreRecheckAndHistory(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score[ipUS] = 41
+	e.rules(store.IPObserve, store.IPPause)
+	e.run(6 * time.Minute)
+	e.want(d, "score")
+	if got := e.admin("GET", "/api/state", "", 200)["ipAttention"]; got != float64(1) {
+		t.Fatal("missing attention count", got)
+	}
+	e.goOn(d)
+	e.run(7 * time.Minute)
+	c := e.seen(d)
+	if c.useFrom.IsZero() || c.Lookup == nil || c.Lookup.At.Before(c.useFrom) {
+		t.Fatal("missing new check after continuation")
+	}
+	rules, err := e.st.IPRules()
+	e.must(err)
+	for _, tc := range []struct {
+		age  time.Duration
+		want int
+	}{{11 * time.Minute, 0}, {6 * time.Hour, 0}, {6*time.Hour + time.Second, 1}} {
+		got := e.s.ip.wanted(c.Lookup.At.Add(tc.age), rules, map[string]*ipComputer{d.id: c}, nil)
+		if len(got) != tc.want {
+			t.Fatalf("after %v: %d queries, want %d", tc.age, len(got), tc.want)
+		}
+	}
+	e.admin("PUT", "/api/admin/ip/passes/"+d.tenant, `{"days":1}`, 200)
+	out := e.admin("GET", "/api/admin/ip/changes?days=7&tenantId="+d.tenant, "", 200)
+	if out["pass"] != true || out["passEnds"] == nil || out["passEnds"] == "" || out["line"] != float64(60) || !slices.Contains(out["countries"].([]any), "CN") {
+		t.Fatal("missing pass or rules", out)
+	}
+	count := 0
+	for _, event := range out["changes"].([]any) {
+		v := event.(map[string]any)
+		if v["kind"] == "continue" && v["deviceId"] == d.id && v["score"] == float64(41) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatal("continuation events", count)
+	}
+}

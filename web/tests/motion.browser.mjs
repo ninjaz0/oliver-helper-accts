@@ -1638,3 +1638,28 @@ test('IP service failure dismisses an empty phone drawer and exposes the error',
   assert.equal(await page.locator('#ip-detail.is-open').count(), 0);
   assert.equal(await page.locator('#ip-detail').innerHTML(), '');
 });
+
+test('IP evidence stays in the order dialog and cover sends just one confirmed action', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const calls = [], flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    api.shopAdmin = async () => ({ events: [], exclusion: { device: '电脑 & 平板', waivedIp: '192.0.2.1', usedIp: '192.0.2.2',
+      closedAt: 5000, waivedAt: 100, usedFrom: 400, usedTo: 800, waivedScore: 36, usedScore: 40, notice: '确认' } });
+    api.shopChange = async (...args) => { calls.push(args); return { ok: true }; };
+    const admin = createShopAdmin({ workspace: () => root, dialogs: controller, toast() {}, snapshot: () => ({}),
+      openModal: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    admin.order({ id: 'order', effect: 'exclusive', status: 'active', name: 'Plus', tenantName: '测试', excluded: true, cash: 1, bonus: 0 });
+    await flush();
+    const evidence = document.querySelector('.shop-out').textContent;
+    document.querySelector('[data-order-action=cover]').click();
+    const before = [calls.length, document.body.textContent.includes('192.0.2.')];
+    const confirm = document.querySelector('[form=shop-edit]');
+    confirm.click();
+    confirm.click();
+    await flush();
+    return { evidence, before, calls };
+  });
+  assert.match(result.evidence, /电脑 & 平板.*192\.0\.2\.1.*192\.0\.2\.2/s);
+  assert.deepEqual(result.before, [0, false]);
+  assert.deepEqual(result.calls, [['POST', '/orders/order/cover', {}]]);
+});
