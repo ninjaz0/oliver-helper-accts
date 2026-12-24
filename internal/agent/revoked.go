@@ -69,9 +69,9 @@ func (c *Core) settleRevoked(ctx context.Context) {
 		}
 		grant = p.GrantID
 	}
-	blocked := c.invalidLife
+	blocked := c.invalidLife || grant == "" && len(c.life.Conflicts) == 0
 	c.lifeMu.Unlock()
-	if grant == "" || blocked || !c.deviceRevoked(ctx, grant) {
+	if blocked || !c.deviceRevoked(ctx, grant) {
 		return
 	}
 	c.stopDaemonLocked()
@@ -86,12 +86,12 @@ func (c *Core) settleRevoked(ctx context.Context) {
 	// Journal the verdict before detaching a marker or retiring private files.
 	// Restart can then finish even if the last state write failed.
 	c.queueReturn(st, "stop")
-	p := c.life.PendingReturn
-	if p == nil || p.DeviceID != device || p.GrantID != grant || st.GrantID != "" && st.AccountID != p.AccountID {
-		return
+	if p := c.life.PendingReturn; p != nil {
+		if p.DeviceID != device || p.GrantID != grant || st.GrantID != "" && st.AccountID != p.AccountID {
+			return
+		}
+		p.ReceiptStatus = "revoked"
 	}
-	p.ReceiptStatus = "revoked"
-	c.dropSolvedConflicts(st)
 	if c.saveLife() != nil || c.cleanup(d, true) != nil || len(c.life.Conflicts) != 0 || c.life.Op != nil || d.keepPark() != nil || d.ClearLocalState() != nil {
 		return // whatever is in the way shows itself, and the next time goes on
 	}

@@ -74,7 +74,8 @@ func (c *Core) allowChange(method string) error {
 	case "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent", "prepare_shutdown", "disconnect", "update_preferences":
 		return nil
 	}
-	if len(c.life.Conflicts) > 0 {
+	// Signing out ends hosting, and that settles a conflict, see releases.
+	if len(c.life.Conflicts) > 0 && method != "logout" && method != "reset_identity" {
 		return errors.New(changedLogin)
 	}
 	if c.life.PendingReturn != nil {
@@ -124,7 +125,7 @@ func (c *Core) selectCloud(id string) (any, error) {
 	if st.GrantID == "" || st.OfflineWiped {
 		// An explicit choice may follow a personal login made since startup.
 		// Capture that login before the network round trip, never afterwards.
-		err = c.cleanup(c.daemon, true)
+		err = c.cleanupFor(c.daemon, true, false)
 		if err == nil && !c.permitted() {
 			err = errors.New(changedLogin)
 		}

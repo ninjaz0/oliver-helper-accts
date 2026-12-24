@@ -473,7 +473,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			retry = err != nil
 			if errors.Is(err, errStateUnauthorized) {
 				c.lifeMu.Lock()
-				pending := c.life.PendingReturn != nil
+				pending := c.life.PendingReturn != nil || len(c.life.Conflicts) != 0
 				c.lifeMu.Unlock()
 				if pending {
 					c.opMu.Lock()
@@ -1287,7 +1287,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}[method]
 	}
 	switch method {
-	case "login", "logout", "reset_identity", "retry_pending_return":
+	case "login", "logout", "reset_identity", "retry_pending_return", "resolve_conflict", "stop_hosting":
 		c.settleRevoked(ctx)
 	}
 	if err := c.allowChange(method); err != nil {

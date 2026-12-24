@@ -564,7 +564,7 @@ func TestVoluntaryReturnRequiresLocalCleanup(t *testing.T) {
 	defer srv.Close()
 	configureLife(t, c, srv.URL)
 	startCore(t, c)
-	writeTestFile(t, filepath.Join(home, managedMarkerFile), "unknown")
+	writeTestFile(t, filepath.Join(home, managedMarkerFile), `{"managedBy":"oliver-accts","version":9}`)
 	if _, err := c.Call(t.Context(), "voluntary_return", nil); err == nil || !stopped.Load() || len(c.Snapshot().Lifecycle.Conflicts) == 0 {
 		t.Fatalf("cloud acknowledgement must not mask a local conflict: %v", err)
 	}
@@ -710,7 +710,8 @@ func TestUnfinishedRestoreGoesOnAtTheNextStart(t *testing.T) {
 }
 
 // Without auth.json nobody can tell a sign-out from a lost file. It stays like
-// that until the person signs in, and then every way out works.
+// that until the person signs in or presses a button. A button ends hosting:
+// the original goes back, unless hosting had not begun.
 func TestPersonSignsInAfterAConflict(t *testing.T) {
 	const mine = `{"tokens":{"account_id":"other","refresh_token":"new"}}`
 	for _, phase := range []string{phasePreparing, phaseManaged} {
@@ -733,11 +734,19 @@ func TestPersonSignsInAfterAConflict(t *testing.T) {
 					c, stop = next, startCore(t, next)
 				}
 				again()
-				if n := len(c.Snapshot().Lifecycle.Conflicts); n != 1 {
-					t.Fatal(phase, way, "took a side", n)
+				waits := 0
+				if way == "restart" {
+					waits = 1
+					wantFile(t, backup, personalLogin)
 				}
-				wantAbsent(t, auth)
-				wantFile(t, backup, personalLogin)
+				if n := len(c.Snapshot().Lifecycle.Conflicts); n != waits {
+					t.Fatal(phase, way, "conflicts", n)
+				}
+				if way != "restart" && phase == phaseManaged {
+					wantFile(t, auth, personalLogin)
+				} else {
+					wantAbsent(t, auth)
+				}
 
 				writeTestFile(t, auth, login)
 				again()

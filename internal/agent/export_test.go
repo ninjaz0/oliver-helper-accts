@@ -70,4 +70,7 @@ func RefusesWrites(c *Core, refuse func(path string) error) {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
 	c.beforeWrite = refuse
+	c.mu.Lock()
+	c.daemon.Writer.beforeWrite = refuse
+	c.mu.Unlock()
 }

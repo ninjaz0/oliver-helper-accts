@@ -1139,7 +1139,7 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 			return ack, errVerdict
 		}
 		if st.GrantID != "" && st.GrantID != m.GrantID && !st.OfflineWiped {
-			if err = c.restoreHomes(d, true, true); err != nil || !s.current(ctx) {
+			if err = c.restoreHomes(d, true, true, false); err != nil || !s.current(ctx) {
 				return ack, errVerdict
 			}
 			if !c.confirm.valid(c.clock()) {
