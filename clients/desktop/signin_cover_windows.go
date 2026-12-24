@@ -2,7 +2,7 @@ package main
 
 import (
 	"runtime"
-
+	"slices"
 	"time"
 	"unsafe"
 
@@ -20,6 +20,7 @@ type signinCover struct {
 	title, clock, detail, up uintptr // texts, the last one above the page
 	texts                    map[uintptr]string
 	buttons                  map[string]uintptr
+	proc                     uintptr // of every button
 	send                     func(event string)
 	dpi                      uint32
 	colours                  coverColours
@@ -31,6 +32,8 @@ type signinCover struct {
 	from                     float64
 	since                    time.Time // when the bar began to move from there
 	shown                    bool
+	folded                   bool // it was minimized when its size changed
+	keys                     bool // somebody uses the keyboard, so show where it is
 	pageWidth, pageHight     int
 }
 
@@ -49,6 +52,7 @@ const (
 	bsOwnerDraw                                   = 0xB
 	wmDestroy, wmPaint, wmEraseBkgnd, wmSetFont   = 0x2, 0xF, 0x14, 0x30
 	wmDrawItem, wmTimer, wmCommand, wmCtlStatic   = 0x2B, 0x113, 0x111, 0x138
+	wmActivate, wmSetFocus, wmKeyDown, bmClick    = 0x6, 0x7, 0x100, 0xF5
 	swpNoSize, swpNoMove, swpNoZOrder, swpNoAct   = 0x1, 0x2, 0x4, 0x10
 	dtCentre, dtMiddle, dtSingle, dtWrap, dtMeas  = 0x1, 0x4, 0x20, 0x10, 0x400
 	odsSelected, odsFocus                         = 0x1, 0x10
@@ -81,6 +85,15 @@ var (
 	uDPI           = user32.NewProc("GetDpiForWindow")
 	uSetProp       = user32.NewProc("SetPropW")
 	uZoomed        = user32.NewProc("IsZoomed")
+	uIconic        = user32.NewProc("IsIconic")
+	uFront         = user32.NewProc("GetForegroundWindow")
+	uToFront       = user32.NewProc("SetForegroundWindow")
+	uFocused       = user32.NewProc("GetFocus")
+	uInside        = user32.NewProc("IsChild")
+	uSeen          = user32.NewProc("IsWindowVisible")
+	uKey           = user32.NewProc("GetKeyState")
+	uSetLong       = user32.NewProc("SetWindowLongPtrW")
+	uCallProc      = user32.NewProc("CallWindowProcW")
 	uStyle         = user32.NewProc("GetWindowLongW")
 	uSetStyle      = user32.NewProc("SetWindowLongW")
 	uSystem        = user32.NewProc("SystemParametersInfoW")
@@ -151,8 +164,11 @@ func newSigninCover(main uintptr, pageHeight int, send func(string)) *signinCove
 	const right, noPrefix = 0x2, 0x80
 	c.title, c.clock = c.child(c.plate, "STATIC", "", noPrefix, 0), c.child(c.plate, "STATIC", "", right|noPrefix, 0)
 	c.detail, c.up = c.child(c.plate, "STATIC", "", noPrefix, 0), c.child(c.plate, "STATIC", "", noPrefix, 0)
+	keys := windows.NewCallback(buttonProc)
 	for i, b := range coverButtons {
-		c.buttons[b.event] = c.child(c.plate, "BUTTON", b.label, bsOwnerDraw|wsTabStop, i+1)
+		h := c.child(c.plate, "BUTTON", b.label, bsOwnerDraw|wsTabStop, i+1)
+		c.buttons[b.event] = h
+		c.proc, _, _ = uSetLong.Call(h, ^uintptr(3) /* its procedure */, keys)
 	}
 	c.scale()
 	uTimer.Call(c.plate, 1, coverTick, 0)
@@ -242,6 +258,9 @@ func (c *signinCover) show(s signin.Status) {
 	if turned || was.Alert != c.text.Alert || (was.Time == "") != (c.text.Time == "") || was.Detail != c.text.Detail || was.Strip != c.text.Strip && !c.covered() {
 		c.layout()
 	}
+	if turned {
+		c.focus()
+	}
 }
 
 // write puts the texts into their places, and says whether anything changed.
@@ -311,6 +330,9 @@ func (c *signinCover) client() (w, h int) {
 // enlarge about the cover, so only the page can fill the screen.
 func (c *signinCover) resize() {
 	const styleIndex, maximizeBox, restore, frameChanged = ^uintptr(15), 0x00010000, 9, 0x20
+	if c.folded = c.iconic(); c.folded {
+		return // it has no size to speak of, see wmTimer
+	}
 	if zoomed, _, _ := uZoomed.Call(c.main); zoomed != 0 {
 		uShow.Call(c.main, restore)
 	}
@@ -481,7 +503,7 @@ func (c *signinCover) drawButton(d *drawItem) {
 	t, _ := windows.UTF16FromString(b.label)
 	uDraw.Call(d.dc, uintptr(unsafe.Pointer(&t[0])), uintptr(len(t)-1), uintptr(unsafe.Pointer(&d.area)), dtCentre|dtMiddle|dtSingle)
 	gSelect.Call(d.dc, old)
-	if d.state&odsFocus != 0 {
+	if d.state&odsFocus != 0 && c.keys {
 		in := winRect{d.area.Left + 4, d.area.Top + 4, d.area.Right - 4, d.area.Bottom - 4}
 		uFocusRect.Call(d.dc, uintptr(unsafe.Pointer(&in)))
 	}
@@ -508,6 +530,13 @@ func coverProc(h, msg, wp, lp uintptr) uintptr {
 		if above, _, _ := uAbove.Call(h, 3); above != 0 {
 			uPlace.Call(h, 0, 0, 0, 0, 0, swpNoSize|swpNoMove|swpNoAct)
 		}
+		if c.folded && !c.iconic() {
+			c.resize()
+			c.layout()
+		}
+		if c.covered() && !c.holdsKeys() {
+			c.focus()
+		}
 		// Once more after the bar has arrived, to have it there exactly.
 		if c.write() || !c.since.IsZero() {
 			if time.Since(c.since) > barTime {
@@ -531,6 +560,9 @@ func coverProc(h, msg, wp, lp uintptr) uintptr {
 	case wmDrawItem:
 		c.drawButton(drawItemAt(lp))
 		return 1
+	case wmKeyDown:
+		c.key(h, wp)
+		return 0
 	case wmCommand:
 		if id := int(wp & 0xFFFF); wp>>16 == 0 && id > 0 && id <= len(coverButtons) {
 			event := coverButtons[id-1].event
@@ -550,13 +582,103 @@ func drawItemAt(address uintptr) *drawItem {
 	return *(**drawItem)(unsafe.Pointer(&address))
 }
 
-// watch follows the size of the main window. It sees every message first.
-func (c *signinCover) watch(h uintptr, msg uint32) {
-	const wmSize, wmDPIChanged = 0x5, 0x2E0
-	if h != c.main {
+func (c *signinCover) iconic() bool {
+	yes, _, _ := uIconic.Call(c.main)
+	return yes != 0
+}
+
+// While the page is covered, no key may reach it: one that is typed into a
+// password makes that wrong. Wails and WebView2 like to give it the focus.
+func (c *signinCover) focus() {
+	if front, _, _ := uFront.Call(); front != c.main {
 		return
 	}
+	to := c.main // Wails hands it on to the page
+	if c.covered() {
+		// A key that is meant for something else must not press "取消".
+		if to = c.plate; c.status.failed() {
+			to = c.buttons[signinRetry]
+		}
+	}
+	uFocus.Call(to)
+}
+
+func (c *signinCover) holdsKeys() bool {
+	at, _, _ := uFocused.Call()
+	inside, _, _ := uInside.Call(c.plate, at)
+	seen, _, _ := uSeen.Call(at)
+	front, _, _ := uFront.Call()
+	return front != c.main || at == c.plate || inside != 0 && seen != 0
+}
+
+// bring puts the window in front of the others.
+func (c *signinCover) bring() {
+	const restore = 9
+	if c.iconic() {
+		uShow.Call(c.main, restore)
+	}
+	uToFront.Call(c.main)
+	c.focus()
+}
+
+// key does what a dialog of Windows does with these keys.
+func (c *signinCover) key(at, key uintptr) (done bool) {
+	const tab, enter, shift = 0x9, 0xD, 0x10
+	switch key {
+	case enter:
+		if at != c.plate {
+			uSend.Call(at, bmClick, 0, 0)
+		}
+		return true
+	case tab:
+		var seen []uintptr
+		for _, b := range coverButtons {
+			if yes, _, _ := uSeen.Call(c.buttons[b.event]); yes != 0 {
+				seen = append(seen, c.buttons[b.event])
+			}
+		}
+		if len(seen) == 0 {
+			return true
+		}
+		step, i := 1, slices.Index(seen, at)
+		if held, _, _ := uKey.Call(shift); held&0x8000 != 0 {
+			step, i = len(seen)-1, max(i, 0)
+		}
+		c.keys = true
+		uFocus.Call(seen[(i+step)%len(seen)])
+		return true
+	}
+	return false
+}
+
+func buttonProc(h, msg, wp, lp uintptr) uintptr {
+	c := coverOfProcess
+	if msg == wmKeyDown && c.key(h, wp) {
+		return 0
+	}
+	r, _, _ := uCallProc.Call(c.proc, h, msg, wp, lp)
+	return r
+}
+
+// watch follows the main window. It sees every message first, and may keep it.
+func (c *signinCover) watch(h uintptr, msg uint32, wp uintptr) (taken bool) {
+	const wmSize, wmDPIChanged = 0x5, 0x2E0
+	if h != c.main {
+		return false
+	}
 	switch msg {
+	case wmActivate:
+		if wp&0xFFFF == 0 || !c.covered() {
+			return false
+		}
+		c.focus()
+		return true
+	case wmSetFocus:
+		if !c.covered() {
+			return false
+		}
+		c.focus()
+		return true
 	case wmSize:
 		c.props()
 		c.layout()
@@ -565,4 +687,5 @@ func (c *signinCover) watch(h uintptr, msg uint32) {
 		c.props()
 		c.layout()
 	}
+	return false
 }

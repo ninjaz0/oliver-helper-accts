@@ -79,11 +79,8 @@ func runSigninWindow(dir string) int {
 			p.send(m)
 		},
 		Windows: application.WindowsOptions{WebviewUserDataPath: dir,
-			WndProcInterceptor: func(h uintptr, msg uint32, _, _ uintptr) (uintptr, bool) {
-				if p.cover != nil {
-					p.cover.watch(h, msg)
-				}
-				return 0, false
+			WndProcInterceptor: func(h uintptr, msg uint32, wp, _ uintptr) (uintptr, bool) {
+				return 0, p.cover != nil && p.cover.watch(h, msg, wp)
 			}},
 	})
 	// Wails puts it in the middle of the main screen, which begins at 0,0.
@@ -157,8 +154,11 @@ func (p *signinProcess) do(m signinMessage) {
 			}
 		})
 	case "show":
-		p.window.Restore()
-		p.window.Focus()
+		application.InvokeSync(func() {
+			if p.cover != nil {
+				p.cover.bring()
+			}
+		})
 	}
 }
 

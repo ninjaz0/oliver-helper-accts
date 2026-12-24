@@ -18,9 +18,18 @@ static void onMain(void (^block)(void)) {
 
 // An app without a menu bar gets no shortcuts for editing by itself.
 @interface AcctsSigninPanel : NSWindow
+@property(weak) NSView *coveredPage; // the page while it is covered
 @end
 
 @implementation AcctsSigninPanel
+// No key may reach a covered page: one that is typed into a password makes that
+// wrong. AppKit gives it the focus by itself, for example when the window opens.
+- (BOOL)makeFirstResponder:(NSResponder *)to {
+	if (self.coveredPage != nil && [to isKindOfClass:NSView.class] && [(NSView *)to isDescendantOf:self.coveredPage]) {
+		return NO;
+	}
+	return [super makeFirstResponder:to];
+}
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
 	NSEventModifierFlags held = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
 	if (held == NSEventModifierFlagCommand) {
@@ -333,7 +342,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 
 @interface AcctsSignin : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
 @property uintptr_t handle;
-@property(strong) NSWindow *window;
+@property(strong) AcctsSigninPanel *window;
 @property(strong) WKWebView *web;
 @property(strong) NSURL *link;
 @property(strong) AcctsStage *stage;
@@ -443,6 +452,8 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	_window.tabbingMode = NSWindowTabbingModeDisallowed;
 	_window.contentView = _stage;
 	_window.delegate = self;
+	_window.autorecalculatesKeyViewLoop = NO;
+	_window.coveredPage = _web;
 	[_window center];
 	[self show:@"" title:@"正在登录" detail:@"" time:@"" strip:@"" fill:0 counting:NO urgent:NO alert:NO];
 	[_web loadRequest:[NSURLRequest requestWithURL:link]];
@@ -503,6 +514,11 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	} else {
 		c.buttons = @[ cancel ];
 	}
+	// From one button to the next, and never into the page below.
+	[c.buttons enumerateObjectsUsingBlock:^(NSView *b, NSUInteger i, BOOL *stop) {
+		b.nextKeyView = c.buttons[(i + 1) % c.buttons.count];
+	}];
+	self.window.coveredPage = covered ? self.web : nil;
 	self.stage.covered = covered;
 	NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView;
 	self.window.styleMask = covered ? style : style | NSWindowStyleMaskResizable;
