@@ -71,7 +71,7 @@ func newIPTrial(t *testing.T) *ipTrial {
 		c.Egress = &server.EgressConfig{Store: history, Geo: places, Source: source, Entries: map[egress.Family]string{egress.V4: p.entry.URL},
 			CheckTLS: &tls.Config{RootCAs: p.entry.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}}
 		// Two samples make a series.
-		c.IP = &server.IPConfig{Timing: ipwatch.Timing{Region: time.Second, Score: time.Second, Resume: time.Second, ResumeAgain: time.Second}}
+		c.IP = &server.IPConfig{Timing: ipwatch.Timing{Region: time.Second, Score: time.Second, Use: time.Second, Resume: time.Second, ResumeAgain: time.Second}}
 	}
 	defer func() { gatewayConfig = nil }()
 	p.exclusiveGateway, p.ids = newIdleGateway(t, "first")

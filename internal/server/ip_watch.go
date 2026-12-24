@@ -62,6 +62,7 @@ const (
 
 	// Lookups.
 	ipSettled     = 2 * time.Minute  // how long an address is in use before it is looked up
+	ipChanging    = 4                // addresses within ipSpan, more have to settle anyway
 	ipRecheck     = 24 * time.Hour   // an address in use
 	ipRecheckHeld = 6 * time.Hour    // the address of a paused computer
 	ipConfirmAge  = 10 * time.Minute // the answer that a pause rests on
@@ -71,6 +72,7 @@ const (
 type ipServer struct {
 	cfg  IPConfig
 	wake chan struct{}
+	ask  chan struct{} // a login waits for a lookup
 
 	mu sync.Mutex
 	// now is what the last look found, by device.
@@ -115,6 +117,7 @@ type ipComputer struct {
 	Lookup   *egressstore.Lookup
 	Asking   bool // nothing is known about the address yet, but it will be looked up
 	Soon     bool // within seconds
+	recent   int  // how many addresses it had within ipSpan
 	ISO      string
 	Region   ipwatch.Verdict
 	Score    ipwatch.Verdict
@@ -143,7 +146,7 @@ type ipBack struct {
 }
 
 func newIPServer(cfg *IPConfig) *ipServer {
-	i := &ipServer{wake: make(chan struct{}, 1), now: map[string]*ipComputer{}, back: map[string]ipBack{}, problems: map[string]string{}, switches: map[string]int{}}
+	i := &ipServer{wake: make(chan struct{}, 1), ask: make(chan struct{}, 1), now: map[string]*ipComputer{}, back: map[string]ipBack{}, problems: map[string]string{}, switches: map[string]int{}}
 	if cfg != nil {
 		i.cfg = *cfg
 	}
@@ -311,7 +314,14 @@ func (s *Server) watchIP(ctx context.Context) error {
 	}
 	i.now, i.looked, i.problems, i.used = computers, now, blocked, len(seen.charged)
 	i.want = i.wanted(now, rules, computers, seen.charged)
+	urgent := len(i.want) > 0 && i.want[0].rank < 0
 	i.mu.Unlock()
+	if urgent {
+		select {
+		case i.ask <- struct{}{}:
+		default:
+		}
+	}
 	s.releaseIP()
 	return nil
 }
@@ -437,6 +447,11 @@ func (j ipJudge) judge(c *ipComputer, reports []egressstore.Stretch) {
 	if l, ok := j.answers[last.Addr]; ok {
 		c.Lookup = &l
 	}
+	addrs := map[netip.Addr]bool{}
+	for _, st := range reports {
+		addrs[st.Addr] = true
+	}
+	c.recent = len(addrs)
 	region, score := make([]ipwatch.Stretch, len(reports)), make([]ipwatch.Stretch, len(reports))
 	for n, st := range reports {
 		iso, kind, why := j.region(st)
@@ -653,7 +668,7 @@ func (c *ipComputer) proven(now time.Time) bool {
 // computer that has not said that it has the login.
 func (s *Server) useIP(j ipJudge, c *ipComputer) error {
 	from, to := c.useFrom, c.Seen
-	if !c.proven(j.now) || to.Sub(from) < s.ip.cfg.Timing.Score {
+	if !c.proven(j.now) || to.Sub(from) < s.ip.cfg.Timing.Use {
 		return nil
 	}
 	defer s.lockDevice(c.ID)()
@@ -776,7 +791,8 @@ func (s *Server) pauseIP(j ipJudge, c *ipComputer, rule string, limit int) error
 // holdBackIP reports whether a login must wait. A computer without one that
 // comes on line from a listed country gets it as soon as it has another
 // address, for example once its proxy is up. That spares its user a restart of
-// ChatGPT two minutes later.
+// ChatGPT two minutes later. For the same reason a login waits for the score of
+// an address, but only for seconds.
 func (s *Server) holdBackIP(device string, conn uint64) bool {
 	i := s.ip
 	i.mu.Lock()
@@ -790,6 +806,7 @@ func (s *Server) holdBackIP(device string, conn uint64) bool {
 	defer i.mu.Unlock()
 	if back {
 		i.back[device] = b
+		i.nudge()
 	} else {
 		delete(i.back, device)
 	}
@@ -801,11 +818,14 @@ func (s *Server) waitsForIP(device string, b ipBack) bool {
 		return false
 	}
 	now := s.store.Now()
-	if s.ipBlocked(now)[store.IPRegion] != "" {
+	rules, err := s.store.IPRules()
+	if err != nil {
 		return false
 	}
-	rules, err := s.store.IPRules()
-	if err != nil || rules.Region != store.IPPause {
+	blocked := s.ipBlocked(now)
+	region := rules.Region == store.IPPause && blocked[store.IPRegion] == ""
+	score := rules.Score == store.IPPause && blocked[store.IPScore] == ""
+	if !region && !score {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressControlDeadline)
@@ -833,7 +853,65 @@ func (s *Server) waitsForIP(device string, b ipBack) bool {
 	if waited < ipHoldBackWait && (!reported || !c.Fresh) {
 		return true
 	}
-	return reported && d.Local == "clean" && c.Fresh && c.Region.Now == ipwatch.Hit
+	if !reported || d.Local != "clean" || !c.Fresh {
+		return false
+	}
+	return region && c.Region.Now == ipwatch.Hit || score && s.waitsForScore(ctx, c, rules, now, waited)
+}
+
+// waitsForScore reports whether a login waits for the score of an address, or is
+// not handed out at all because that is low. What cannot be found out in time
+// keeps nothing from somebody who has paid: the rule decides later.
+func (s *Server) waitsForScore(ctx context.Context, c *ipComputer, rules store.IPRules, now time.Time, waited time.Duration) bool {
+	i := s.ip
+	if c.WaivedAt > 0 || c.Lookup != nil && c.Score.Now != ipwatch.Hit {
+		return false
+	}
+	charged, err := s.egress.store.Charged(ctx)
+	if err != nil {
+		return false
+	}
+	i.mu.Lock()
+	known, may := i.canScore(now, len(charged)), i.atOnce(c, charged)
+	i.mu.Unlock()
+	switch {
+	case !known:
+		return false
+	case c.confirmedScore(now):
+		return s.pauseFirst(c, rules, now)
+	case !may || waited >= ipHoldBackWait:
+		return false
+	}
+	i.nudge()
+	return true
+}
+
+// pauseFirst pauses a computer before it has the login, so that nothing has to
+// be taken back, and its user learns at once why and what to do.
+func (s *Server) pauseFirst(c *ipComputer, rules store.IPRules, now time.Time) bool {
+	if s.hub == nil {
+		return false
+	}
+	c.session = s.hub.Current(c.ID)
+	if c.Hosting = c.session.Activated; !c.Hosting {
+		return false
+	}
+	if err := s.pauseIP(ipJudge{Server: s, now: now, rules: rules}, c, store.IPScore, ipwatch.Limit(len(s.hub.Hosting()))); err != nil {
+		log.Printf("上号前停用失败，照常下发: %s", oauth.SanitizeError(err))
+		return false
+	}
+	if c.heldFor(store.IPScore) == nil {
+		return false
+	}
+	s.hub.Send(c.ID, hub.ServerMessage{Type: "grants_updated"})
+	return true
+}
+
+// atOnce reports whether an address may be looked up before it has settled. Not
+// so for a computer that keeps changing it, and not when the quota runs short.
+// Called with mu held.
+func (i *ipServer) atOnce(c *ipComputer, charged map[netip.Addr]bool) bool {
+	return charged[c.Addr] || c.recent < ipChanging && len(charged)*100 < i.cfg.Quota*80
 }
 
 // heldBackIP lists the computers that are connected and get no login because of
@@ -854,7 +932,7 @@ func (s *Server) heldBackIP() []store.IPHold {
 // lookAtIP judges one computer right now.
 func (s *Server) lookAtIP(ctx context.Context, d store.IPDevice, rules store.IPRules, now time.Time) (*ipComputer, error) {
 	c := &ipComputer{IPDevice: d}
-	found, err := s.egress.store.Watch(ctx, now.Add(-10*time.Minute), d.ID)
+	found, err := s.egress.store.Watch(ctx, now.Add(-ipSpan), d.ID)
 	if err != nil || len(found) == 0 {
 		return c, err
 	}
@@ -961,7 +1039,11 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		if c.WaivedAt > 0 {
 			stale = !c.useFrom.IsZero() && (age > ipRecheckHeld || c.Lookup.At.Before(c.useFrom) || c.Lookup.At.Unix() <= c.WaivedAt)
 		}
+		_, waiting := i.back[c.ID]
+		urgent := rules.Score == store.IPPause && (waiting || c.Hosting && c.Local == "installed") && i.atOnce(c, charged)
 		switch {
+		case waiting && urgent && (c.Lookup == nil || c.Score.Now == ipwatch.Hit && !c.confirmedScore(now)):
+			w.rank = -1 // a login waits for it
 		case stale && !c.OwnLogin && c.Score.Now == ipwatch.Hit && c.eligible() && c.Score.For >= i.cfg.Timing.Score && rules.Score == store.IPPause && c.heldFor(store.IPScore) == nil:
 			w.rank = 0 // a pause, or what counts as one, waits for it
 		case c.heldFor(store.IPScore) != nil && (age > ipRecheckHeld || i.lookupProblem != ""):
@@ -988,8 +1070,8 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		}
 		used := now.Sub(c.Since)
 		c.Asking = c.Lookup == nil && i.canScore(now, len(charged))
-		c.Soon = c.Asking && used >= ipSettled-2*ipTick
-		if used < ipSettled {
+		c.Soon = c.Asking && (urgent || used >= ipSettled-2*ipTick)
+		if used < ipSettled && !urgent {
 			continue
 		}
 		if was, ok := best[c.Addr]; ok {
@@ -1010,11 +1092,12 @@ func (s *Server) runIPLookups(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			func() {
-				defer s.errors.RecoverGo("ip_lookup")
-				s.nextIPLookup(ctx)
-			}()
+		case <-s.ip.ask:
 		}
+		func() {
+			defer s.errors.RecoverGo("ip_lookup")
+			s.nextIPLookup(ctx)
+		}()
 	}
 }
 
