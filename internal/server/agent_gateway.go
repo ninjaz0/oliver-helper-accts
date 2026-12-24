@@ -48,6 +48,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/exclusive/current", wrap(s.handleAgentExclusive))
 	mux.HandleFunc("PUT /agent/v1/exclusive/auto-switch", wrap(s.handleAgentExclusive))
 	mux.HandleFunc("POST /agent/v1/exclusive/secret", wrap(s.handleAgentExclusiveSecret))
+	mux.HandleFunc("POST /agent/v1/ip/continue", wrap(s.handleAgentIPContinue))
 	mux.HandleFunc("POST /agent/v1/exclusive/refresh", wrap(s.handleAgentExclusiveRefresh))
 	mux.HandleFunc("POST /agent/v1/exclusive/login/start", wrap(s.handleLoginStart))
 	mux.HandleFunc("POST /agent/v1/exclusive/login/result", wrap(s.handleLoginResult))
@@ -202,6 +203,10 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		if wanted := s.coord.WantedQuotas(state); len(wanted) > 0 {
 			resp["exclusiveQuotaWanted"] = wanted
 		}
+	}
+	if err := s.addAgentIP(resp, r, dev); err != nil {
+		writeStoreErr(w, err)
+		return
 	}
 	if err := s.addAgentBudgets(resp, dev); err != nil {
 		writeStoreErr(w, err)
@@ -549,6 +554,9 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 			}
 			if msg.Type == "token_push" || msg.Type == "grant_state" {
 				if !session.Activated || session.GrantID != msg.GrantID || session.Seq != msg.DeviceSeq {
+					continue
+				}
+				if msg.Mode == store.GrantShare && s.holdBackIP(dev.ID, connID) {
 					continue
 				}
 				ends, err := s.store.CheckDelivery(dev.ID, msg.GrantID, msg.DeviceSeq, msg.Generation, msg.Type == "grant_state")

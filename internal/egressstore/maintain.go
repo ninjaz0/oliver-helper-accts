@@ -17,6 +17,7 @@ func (s *Store) Maintain(ctx context.Context) error {
 		s.findDeletedTenants(ctx),
 		s.erase(ctx),
 		s.expire(ctx),
+		s.expireLookups(ctx),
 		s.compact(ctx),
 	)
 }

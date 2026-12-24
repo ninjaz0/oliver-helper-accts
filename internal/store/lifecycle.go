@@ -185,6 +185,7 @@ type Verdict struct {
 	ServerTime               time.Time // when this was decided
 	VerifyBy                 int64     // The part of EndsAt that is a usage check, not the grant's term.
 	OwnLogin                 bool      // The computer keeps the login, Generation is its version.
+	IPPaused                 bool      // It may not use the account now, see ip_pause.go.
 }
 
 // RecordClientPresence is only for display. Reading the account list cannot
@@ -251,6 +252,18 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 			v.EndsAt, v.VerifyBy = earlier(v.EndsAt, until), until
 		}
 	}
+	if v.Decision == "active" && v.Mode == GrantShare {
+		var clean bool
+		if v.IPPaused, clean, err = ipGateTx(tx, id); err != nil {
+			return v, err
+		}
+		if v.IPPaused && !clean {
+			// Both, or the client may take this for a mere loss of contact and
+			// leave the login in place for as long as ChatGPT runs.
+			v.VerifyBy = earlier(now+ipShortTerm, v.VerifyBy)
+			v.EndsAt = earlier(v.EndsAt, v.VerifyBy)
+		}
+	}
 	matched := (c.AccountID == "" || c.AccountID == v.AccountID) && (c.Mode == "" || c.Mode == v.Mode)
 	touch := false
 	switch c.Type {
@@ -312,6 +325,11 @@ func (s *Store) CheckDelivery(id, gid string, seq, gen int64, stateOnly bool) (i
 	}
 	if err != nil {
 		return 0, err
+	}
+	if paused, _, err := ipGateTx(tx, id); err != nil {
+		return 0, err
+	} else if paused {
+		return 0, s.rejectContact(tx, ErrIPPaused)
 	}
 	applies, until, check := grantBudgetGate(tx, gid, id, now, false)
 	if check != nil {

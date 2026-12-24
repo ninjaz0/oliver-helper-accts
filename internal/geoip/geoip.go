@@ -148,6 +148,30 @@ func (d *DB) Lookup(addr netip.Addr) Place {
 	return p
 }
 
+// Country returns the ISO code of the country that addr is registered in, or "".
+// Hong Kong, Macau and Taiwan have codes of their own, unlike in a Place.
+func (d *DB) Country(addr netip.Addr) string {
+	if d == nil {
+		return ""
+	}
+	d.refreshIfDue()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.cur == nil {
+		return ""
+	}
+	rec, err := d.cur.lookup(addr)
+	if err != nil {
+		return ""
+	}
+	country, _ := rec["country"].(map[string]any)
+	iso, _ := country["iso_code"].(string)
+	if len(iso) != 2 {
+		return ""
+	}
+	return strings.ToUpper(iso)
+}
+
 func (d *DB) Status() Status {
 	if d == nil {
 		return Status{Problem: "尚未安装地区库"}

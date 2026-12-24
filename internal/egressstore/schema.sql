@@ -80,3 +80,51 @@ CREATE INDEX IF NOT EXISTS idx_span_device ON span(device, family, start_at DESC
 -- not touch this index.
 CREATE INDEX IF NOT EXISTS idx_span_end ON span(end_at) WHERE open = 0;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_span_open ON span(device, family) WHERE open = 1;
+
+-- What a lookup service said about an address, see docs/ip-quality. An address
+-- stays here for as long as a record above has it, 180 days at most. Nothing
+-- in these tables says who used it.
+CREATE INDEX IF NOT EXISTS idx_span_ip ON span(ip) WHERE ip IS NOT NULL;
+
+-- One row per answer. The columns are for sorting and for the rules. NULL and
+-- '' mean that the answer did not say.
+CREATE TABLE IF NOT EXISTS ip_lookup (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    score INTEGER,
+    grade TEXT NOT NULL DEFAULT '',
+    ip_type TEXT NOT NULL DEFAULT '',
+    nature TEXT NOT NULL DEFAULT '',
+    ai_score INTEGER,
+    iso TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    vpn INTEGER, proxy INTEGER, residential_proxy INTEGER, tor INTEGER, relay INTEGER,
+    hosting INTEGER, abuser INTEGER, mobile INTEGER, anycast INTEGER,
+    abuse_reports INTEGER,
+    level TEXT NOT NULL DEFAULT '',
+    asn INTEGER,
+    organization TEXT NOT NULL DEFAULT '',
+    -- When the service last examined the address, 0 if it did not say.
+    data_at INTEGER NOT NULL DEFAULT 0,
+    raw INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ip_lookup_ip ON ip_lookup(ip, at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ip_lookup_at ON ip_lookup(at);
+CREATE INDEX IF NOT EXISTS idx_ip_lookup_raw ON ip_lookup(raw);
+
+-- The whole answer, compressed. The same answer is kept once, until the last
+-- lookup that refers to it is gone.
+CREATE TABLE IF NOT EXISTS ip_raw (
+    id INTEGER PRIMARY KEY,
+    hash BLOB NOT NULL UNIQUE,
+    data BLOB NOT NULL
+);
+
+-- When an address last counted against the quota of the service.
+CREATE TABLE IF NOT EXISTS ip_quota (
+    ip BLOB PRIMARY KEY,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_ip_quota_at ON ip_quota(at);
