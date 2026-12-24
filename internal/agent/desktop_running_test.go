@@ -3,21 +3,25 @@ package agent
 import (
 	"context"
 	"testing"
-	"time"
 )
+
+// These tests share the process cache and must not run in parallel.
+func stubDesktopRunning(t *testing.T, probe func() bool) {
+	t.Helper()
+	original := desktopRunningProbe
+	desktopRunningProbe = probe
+	invalidateDesktopRunningCache()
+	t.Cleanup(func() {
+		desktopRunningProbe = original
+		invalidateDesktopRunningCache()
+	})
+}
 
 // ChatGPT may be started a moment before an account is switched. A window that
 // reads the state then must not be told what was true three seconds ago.
 func TestSnapshotSeesDesktopStartedJustNow(t *testing.T) {
-	probe, running, asked := desktopRunningProbe, false, 0
-	desktopRunningProbe = func() bool { asked++; return running }
-	expire := func() {
-		desktopRunningCache.Lock()
-		desktopRunningCache.expires = time.Time{}
-		desktopRunningCache.Unlock()
-	}
-	expire()
-	t.Cleanup(func() { desktopRunningProbe = probe; expire() })
+	running, asked := false, 0
+	stubDesktopRunning(t, func() bool { asked++; return running })
 	c, _ := newTestCore(t)
 	read := func() bool {
 		t.Helper()
@@ -41,5 +45,30 @@ func TestSnapshotSeesDesktopStartedJustNow(t *testing.T) {
 	before := asked
 	if !read() || asked != before {
 		t.Fatalf("asked %d more times", asked-before)
+	}
+}
+
+// A window's process query starts first and sees no app. Before it returns,
+// another reader sees ChatGPT start and publishes that result.
+func TestSnapshotKeepsConcurrentDesktopStart(t *testing.T) {
+	c, _ := newTestCore(t)
+	first := true
+	stubDesktopRunning(t, func() bool {
+		if !first {
+			return true
+		}
+		first = false
+		if !IsDesktopAppRunning() {
+			t.Fatal("concurrent read missed the start")
+		}
+		return false
+	})
+	v, err := c.dispatch(context.Background(), "get_snapshot", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := v.(LocalSnapshot)
+	if !snap.DesktopRunning || !snap.AppInfo.DesktopAppRunning || !IsDesktopAppRunning() {
+		t.Fatal("late stopped result replaced a newer running result")
 	}
 }

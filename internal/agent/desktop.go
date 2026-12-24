@@ -216,12 +216,13 @@ func IsDesktopAppRunning() bool { return desktopRunning(false) }
 // A window reads the state right before it switches an account, and asks first
 // only if that restarts ChatGPT. "Not running" therefore has to be true now. A
 // remembered "running" costs at most a needless question.
-func confirmDesktopStopped() { desktopRunning(true) }
+func desktopRunningForWindow() bool { return desktopRunning(true) }
 
 func desktopRunning(distrustStopped bool) bool {
 	c := &desktopRunningCache
 	c.Lock()
-	if time.Now().Before(c.expires) && (c.running || !distrustStopped) {
+	started := time.Now()
+	if started.Before(c.expires) && (c.running || !distrustStopped) {
 		defer c.Unlock()
 		return c.running
 	}
@@ -230,6 +231,11 @@ func desktopRunning(distrustStopped bool) bool {
 	running := desktopRunningProbe()
 	c.Lock()
 	defer c.Unlock()
+	// Another reader may have seen the app start while our query was in
+	// flight. Keep that warning without extending its lifetime.
+	if !running && c.running && started.Before(c.expires) {
+		return true
+	}
 	c.running = running
 	c.expires = time.Now().Add(3 * time.Second)
 	return running
