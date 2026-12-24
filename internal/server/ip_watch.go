@@ -58,6 +58,8 @@ const (
 	ipGeoSettle    = 24 * time.Hour
 	ipSilent       = time.Hour
 
+	ipStarting = time.Minute // how long the first check of the entry may take
+
 	// Lookups.
 	ipSettled     = 2 * time.Minute  // how long an address is in use before it is looked up
 	ipRecheck     = 24 * time.Hour   // an address in use
@@ -80,6 +82,7 @@ type ipServer struct {
 	hits map[[2]string]bool
 	// problems say why a rule rests, by rule.
 	problems map[string]string
+	started  time.Time // the first look
 	looked   time.Time
 	switches map[string]int
 	counted  time.Time
@@ -225,6 +228,9 @@ func (s *Server) ipBlocked(now time.Time) map[string]string {
 	return out
 }
 
+// ipUnchecked is said before the first self-check, and after too long without.
+const ipUnchecked = "观测入口还没有通过自检"
+
 // untrusted says why the samples of a family may be wrong. Unlike state it does
 // not take samples as proof that the entry works: a wrong entry delivers some.
 func (h *egressHealth) untrusted(fam egress.Family, now time.Time) string {
@@ -235,7 +241,7 @@ func (h *egressHealth) untrusted(fam egress.Family, now time.Time) string {
 	case !f.faulty.IsZero() && now.Sub(f.faulty) < ipCheckFresh:
 		return "观测入口异常"
 	case f.checked.IsZero() || now.Sub(f.checked) > ipCheckFresh:
-		return "观测入口还没有通过自检"
+		return ipUnchecked
 	case f.problem != "":
 		return "观测入口自检没有通过"
 	}
@@ -292,6 +298,15 @@ func (s *Server) watchIP(ctx context.Context) error {
 		return err
 	}
 	i.mu.Lock()
+	if i.started.IsZero() {
+		i.started = now
+	}
+	if now.Sub(i.started) < ipStarting {
+		// The first check comes a few seconds after the start. Nothing is judged
+		// before it, but nothing is wrong either.
+		blocked = maps.Clone(blocked)
+		maps.DeleteFunc(blocked, func(_, why string) bool { return why == ipUnchecked })
+	}
 	i.now, i.looked, i.problems, i.used = computers, now, blocked, len(seen.charged)
 	i.want = i.wanted(now, rules, computers, seen.charged)
 	i.mu.Unlock()

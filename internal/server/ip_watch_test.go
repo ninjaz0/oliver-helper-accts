@@ -592,6 +592,40 @@ func TestNothingIsJudgedWhileTheEntryIsInDoubt(t *testing.T) {
 	e.want(d, "")
 }
 
+// The first self-check comes some seconds after a start. The page does not warn
+// about that, but it does if the check is still missing after a minute.
+func TestStartIsNoWarning(t *testing.T) {
+	t.Parallel()
+	const why = "观测入口还没有通过自检"
+	e := newIPEnv(t)
+	d := e.computer("one")
+	d.ip = ipCN
+	h := &e.s.egress.health
+	h.mu.Lock()
+	h.of(egress.V4).checked = time.Time{}
+	h.mu.Unlock()
+	resting := func() map[string]any {
+		t.Helper()
+		e.report(d)
+		e.look()
+		got, _ := e.admin("GET", "/api/admin/ip/overview", "", 200)["resting"].(map[string]any)
+		return got
+	}
+	for range 12 {
+		if got := resting(); got != nil || e.s.ipBlocked(e.now())[store.IPRegion] != why {
+			t.Fatal("warns right after the start, or judges without a check", got)
+		}
+		e.clock.Add(5000)
+	}
+	if got := resting(); got[store.IPRegion] != why || got[store.IPScore] != why {
+		t.Fatal("does not say that the check is missing", got)
+	}
+	e.checked("")
+	if got := resting(); got != nil {
+		t.Fatal("still warns after the check", got)
+	}
+}
+
 func TestRegionFileIsMissingOrOld(t *testing.T) {
 	t.Parallel()
 	e := newIPEnv(t)
