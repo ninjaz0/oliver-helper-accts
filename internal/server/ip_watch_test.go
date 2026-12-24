@@ -1289,6 +1289,195 @@ func TestScoreIsOnItsWay(t *testing.T) {
 	waits("a service that is down", false, false)
 }
 
+// Somebody signs in from an address that nobody has asked about. The login waits
+// for the score, and a low one means that it is never handed out.
+func TestLoginWaitsForTheScore(t *testing.T) {
+	t.Parallel()
+	begin := func(t *testing.T, region, score string) (*ipEnv, *ipDev) {
+		e := newIPEnv(t)
+		d := e.computer("one")
+		e.rules(region, score)
+		e.clock.Add(5000)
+		e.report(d)
+		e.must(e.st.RecordClientPresence(d.id, "clean"))
+		for len(d.send) > 0 {
+			<-d.send
+		}
+		return e, d
+	}
+	round := func(e *ipEnv) {
+		e.must(e.s.watchIP(e.Context()))
+		e.s.nextIPLookup(e.Context())
+		e.s.releaseIP()
+	}
+	delivered := func(d *ipDev) (login, news bool) {
+		for len(d.send) > 0 {
+			m := <-d.send
+			login, news = login || m.Type == "token_push", news || m.Type == "grants_updated"
+		}
+		return login, news
+	}
+	late := func(e *ipEnv, d *ipDev) {
+		e.s.ip.mu.Lock()
+		b := e.s.ip.back[d.id]
+		b.since = b.since.Add(-ipHoldBackWait)
+		e.s.ip.back[d.id] = b
+		e.s.ip.mu.Unlock()
+	}
+	for name, score := range map[string]int{"low": 41, "good": 71} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e, d := begin(t, store.IPOff, store.IPPause)
+			e.src.score = map[string]int{ipUS: score}
+			if !e.s.holdBackIP(d.id, d.conn) {
+				t.Fatal("handed out before the score is known")
+			}
+			round(e)
+			if len(e.src.calls) != 1 {
+				t.Fatal("not asked at once", e.src.calls)
+			}
+			login, news := delivered(d)
+			if score > 60 {
+				if e.want(d, ""); !login || e.s.holdBackIP(d.id, d.conn) {
+					t.Fatal("a good score is not enough")
+				}
+				return
+			}
+			if e.want(d, "score"); !news {
+				t.Fatal("the client does not hear of it")
+			}
+			p := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any)
+			if p["canContinue"] != true || p["title"] != "IP 评分 41，低于 60" {
+				t.Fatal(p)
+			}
+			// Going on is a matter of one click, and nobody asks twice.
+			body, _ := json.Marshal(map[string]any{"deviceId": d.id, "cardId": d.card, "heldAt": p["heldAt"]})
+			e.user(d, "POST", "/api/ip/continue", string(body), 200)
+			if e.want(d, ""); e.s.holdBackIP(d.id, d.conn) || len(e.src.calls) != 1 {
+				t.Fatal("asks somebody who goes on", e.src.calls)
+			}
+		})
+	}
+	t.Run("known", func(t *testing.T) {
+		t.Parallel()
+		e, d := begin(t, store.IPOff, store.IPPause)
+		e.src.score = map[string]int{ipUS: 41}
+		if _, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(ipUS)); err != nil {
+			t.Fatal(err)
+		}
+		if !e.s.holdBackIP(d.id, d.conn) {
+			t.Fatal("handed out")
+		}
+		e.want(d, "score") // without another round
+	})
+	t.Run("observing", func(t *testing.T) {
+		t.Parallel()
+		e, d := begin(t, store.IPObserve, store.IPObserve)
+		e.src.score = map[string]int{ipUS: 41}
+		if e.s.holdBackIP(d.id, d.conn) {
+			t.Fatal("waits while only observing")
+		}
+		if round(e); len(e.src.calls) != 0 {
+			t.Fatal("asked sooner while only observing", e.src.calls)
+		}
+	})
+	// Nothing about the service keeps the login from somebody who has paid.
+	for name, prepare := range map[string]func(*ipEnv){
+		"no key":   func(e *ipEnv) { e.src.off = true },
+		"no quota": func(e *ipEnv) { e.s.ip.cfg.Quota = 0 },
+		"quota running short": func(e *ipEnv) {
+			e.s.ip.cfg.Quota = 5
+			for n := range 4 {
+				if ok, err := e.es.Charge(t.Context(), netip.AddrFrom4([4]byte{8, 8, 4, byte(n)}), 5); err != nil || !ok {
+					t.Error(ok, err)
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e, d := begin(t, store.IPOff, store.IPPause)
+			if prepare(e); e.s.holdBackIP(d.id, d.conn) {
+				t.Fatal("waits for nothing")
+			}
+		})
+	}
+	t.Run("the service fails", func(t *testing.T) {
+		t.Parallel()
+		e, d := begin(t, store.IPOff, store.IPPause)
+		e.src.err = errors.New("down")
+		if !e.s.holdBackIP(d.id, d.conn) {
+			t.Fatal("did not wait")
+		}
+		round(e)
+		if login, _ := delivered(d); !login || e.s.holdBackIP(d.id, d.conn) {
+			t.Fatal("waits for a service that is down")
+		}
+		e.want(d, "")
+	})
+	t.Run("the service never answers", func(t *testing.T) {
+		t.Parallel()
+		e, d := begin(t, store.IPOff, store.IPPause)
+		e.src.score = map[string]int{ipUS: 41}
+		asked, answer := make(chan struct{}), make(chan struct{})
+		e.src.during = func() { close(asked); <-answer }
+		if !e.s.holdBackIP(d.id, d.conn) {
+			t.Fatal("did not wait")
+		}
+		e.must(e.s.watchIP(t.Context()))
+		done := make(chan struct{})
+		go func() { defer close(done); e.s.nextIPLookup(t.Context()) }()
+		<-asked
+		e.s.releaseIP()
+		if login, _ := delivered(d); login {
+			t.Fatal("handed out too early")
+		}
+		late(e, d)
+		e.s.releaseIP()
+		if login, _ := delivered(d); !login || e.s.holdBackIP(d.id, d.conn) && time.Since(e.s.ip.back[d.id].since) >= ipHoldBackWait {
+			t.Fatal("still waits after five seconds")
+		}
+		// The answer comes when the login is in use: from then on it is the rule.
+		e.must(e.st.RecordClientPresence(d.id, "installed"))
+		close(answer)
+		<-done
+		e.src.during = nil
+		e.run(40 * time.Second)
+		e.want(d, "")
+		e.run(30 * time.Second)
+		e.want(d, "score")
+	})
+}
+
+// A computer in use changes to an address that nobody has asked about. It keeps
+// the login until that has been low for a minute.
+func TestScoreOfAChangeWhileInUse(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 90, ipUS2: 41}
+	e.rules(store.IPOff, store.IPPause)
+	e.run(3 * time.Minute)
+	d.ip = ipUS2
+	e.run(10 * time.Second)
+	if n := len(e.src.calls); n != 2 {
+		t.Fatal("not asked at once", e.src.calls)
+	}
+	e.run(40 * time.Second)
+	e.want(d, "")
+	e.run(20 * time.Second)
+	e.want(d, "score")
+	// Only a jump of the proxy: nothing happens.
+	other := e.computer("two")
+	other.ip = ipUS
+	e.run(3 * time.Minute)
+	other.ip = ipUS2
+	e.run(40 * time.Second)
+	other.ip = ipUS
+	e.run(3 * time.Minute)
+	e.want(other, "")
+}
+
 // Without a sample the login waits for seconds, not for ever.
 func TestLoginDoesNotWaitForAMissingSample(t *testing.T) {
 	t.Parallel()
