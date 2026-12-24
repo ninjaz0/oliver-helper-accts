@@ -178,6 +178,16 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		s.hub.Deactivate(dev.ID, stream.id)
 		return refuse(err)
 	}
+	if s.ip.confirms(dev.ID, stream.id, v.IPShort) {
+		// The end of the pause may just have missed that.
+		if held, err := s.store.IPHoldsOf(dev.ID); err == nil && len(held) == 0 {
+			if v, err = s.store.CheckContact(dev.ID, contact); err != nil {
+				s.hub.Deactivate(dev.ID, stream.id)
+				return refuse(err)
+			}
+			s.ip.confirms(dev.ID, stream.id, v.IPShort)
+		}
+	}
 	if stream.budgetResumeID != "" && v.Decision == "active" && (v.Mode != store.GrantShare || !s.store.CanResumeBudget(dev.TenantID, dev.ID, stream.budgetResumeID)) {
 		return fail()
 	}

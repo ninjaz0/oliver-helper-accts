@@ -186,6 +186,7 @@ type Verdict struct {
 	VerifyBy                 int64     // The part of EndsAt that is a usage check, not the grant's term.
 	OwnLogin                 bool      // The computer keeps the login, Generation is its version.
 	IPPaused                 bool      // It may not use the account now, see ip_pause.go.
+	IPShort                  bool      // Only for seconds, because it is paused and may still have the login.
 	Rental                   bool      // Nobody else may have the account meanwhile.
 }
 
@@ -264,7 +265,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		if v.IPPaused && !clean {
 			// Both, or the client may take this for a mere loss of contact and
 			// leave the login in place for as long as ChatGPT runs.
-			v.VerifyBy = earlier(now+ipShortTerm, v.VerifyBy)
+			v.IPShort, v.VerifyBy = true, earlier(now+ipShortTerm, v.VerifyBy)
 			v.EndsAt = earlier(v.EndsAt, v.VerifyBy)
 		}
 	}

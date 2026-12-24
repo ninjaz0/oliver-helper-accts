@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
@@ -38,11 +40,12 @@ const (
 // address that the entry sees.
 type ipTrial struct {
 	*exclusiveGateway
-	entry *egressEntry
-	ids   []string
-	score atomic.Int64  // of every address
-	mute  chan struct{} // the service that knows it answers once this is closed
-	own   string        // the login of the user, as it was last written
+	entry   *egressEntry
+	ids     []string
+	score   atomic.Int64 // of every address
+	console *http.Client
+	mute    chan struct{} // the service that knows it answers once this is closed
+	own     string        // the login of the user, as it was last written
 }
 
 // newIPTrial builds one. It must not run in parallel, what follows may.
@@ -166,6 +169,53 @@ func (p *ipTrial) pool(t *testing.T, single bool) {
 		params = `{"grantId":"` + grant.ID + `"}`
 	}
 	p.call(t, "connect", params)
+}
+
+// admin does what the console does.
+func (p *ipTrial) admin(t *testing.T, method, path, body string) {
+	t.Helper()
+	if p.console == nil {
+		p.console = p.server.Client()
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.console = &http.Client{Transport: p.console.Transport, Jar: jar}
+		p.admin(t, "POST", "/api/auth/login", `{"key":"admin-fixture-12345678901234567"}`)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, p.server.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := p.console.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(res.Body)
+		t.Fatal(method, path, res.StatusCode, string(raw))
+	}
+}
+
+// briefly has a paused computer connect again while the server takes it for one
+// that still has the login, so that it is confirmed for ten seconds only.
+func (p *ipTrial) briefly(t *testing.T) {
+	t.Helper()
+	was := p.hub.Current(p.device()).ID
+	p.hub.DisconnectWithCode(p.device(), 1013, "trial", nil)
+	for until := time.Now().Add(15 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if err := p.db.RecordClientPresence(p.device(), "installed"); err != nil {
+			t.Fatal(err)
+		}
+		if now := p.hub.Current(p.device()); now.ID != was && now.Activated {
+			return
+		}
+		if time.Now().After(until) {
+			t.Fatal("does not connect again")
+		}
+	}
 }
 
 func (p *ipTrial) device() string { return p.core.Snapshot().Config.DeviceID }
@@ -309,16 +359,10 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.until(t, "start", "hosted", 15*time.Second)
 			p.pausedByAddress(t)
 			// Let through by hand, then not any more.
-			free, err := p.db.SetIPPass(p.tenant, 1, "platform")
-			if err != nil || len(free) != 1 {
-				t.Fatal(free, err)
-			}
-			p.sched.SyncGrantTerms(free)
+			p.admin(t, "PUT", "/api/admin/ip/passes/"+p.tenant, `{"days":1}`)
 			p.until(t, "let through", "hosted", 5*time.Second)
 			p.stays(t, "let through", "hosted", 12*time.Second)
-			if err := p.db.EndIPPass(p.tenant, "platform"); err != nil {
-				t.Fatal(err)
-			}
+			p.admin(t, "DELETE", "/api/admin/ip/passes/"+p.tenant, "")
 			p.pausedByAddress(t)
 			// The rule is switched off.
 			rules, err := p.db.IPRules()
@@ -326,12 +370,35 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 				t.Fatal(err)
 			}
 			rules.Region = store.IPObserve
-			if _, free, err = p.db.SetIPRules(rules, nil, "platform"); err != nil || len(free) != 1 {
-				t.Fatal(free, err)
-			}
-			p.sched.SyncGrantTerms(free)
+			raw, _ := json.Marshal(rules)
+			p.admin(t, "PUT", "/api/admin/ip/rules", string(raw))
 			p.until(t, "rule off", "hosted", 5*time.Second)
 			p.stays(t, "rule off", "hosted", 12*time.Second)
+		}},
+		// A confirmation of seconds is still running when the pause ends. It must
+		// not take the login away once more.
+		{"let through before it rests", func(t *testing.T, p *ipTrial) {
+			p.app.running.Store(true)
+			p.signIn(t, p.ids[0])
+			p.until(t, "start", "hosted", 15*time.Second)
+			quits := p.app.quits.Load()
+			p.entry.source.Store(badExit)
+			p.waitHold(t, true)
+			p.briefly(t)
+			p.admin(t, "PUT", "/api/admin/ip/passes/"+p.tenant, `{"days":1}`)
+			p.stays(t, "let through", "hosted", 14*time.Second)
+			if n := p.app.quits.Load() - quits; n != 0 {
+				t.Fatal("closed ChatGPT", n, "times")
+			}
+		}},
+		{"let through as soon as it rests", func(t *testing.T, p *ipTrial) {
+			p.signIn(t, p.ids[0])
+			p.until(t, "start", "hosted", 15*time.Second)
+			p.pausedByAddress(t)
+			p.briefly(t)
+			p.admin(t, "PUT", "/api/admin/ip/passes/"+p.tenant, `{"days":1}`)
+			p.until(t, "let through", "hosted", 8*time.Second)
+			p.stays(t, "let through", "hosted", 14*time.Second)
 		}},
 		{"ChatGPT is open", func(t *testing.T, p *ipTrial) {
 			p.app.running.Store(true)

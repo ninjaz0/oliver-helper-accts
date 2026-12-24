@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/ninjaz0/oliver-helper-accts/internal/cleanip"
 	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
 	"github.com/ninjaz0/oliver-helper-accts/internal/egressstore"
@@ -81,6 +82,8 @@ type ipServer struct {
 	want []ipWant
 	// back are the computers whose login waits for a good address.
 	back map[string]ipBack
+	// short are the connections whose latest confirmation is only for seconds.
+	short map[string]uint64
 	// signing are the computers whose sign-in to a card waits for a score, asked
 	// those that were refused for one, see ip_signin.go.
 	signing map[string]bool
@@ -152,7 +155,7 @@ type ipBack struct {
 }
 
 func newIPServer(cfg *IPConfig) *ipServer {
-	i := &ipServer{wake: make(chan struct{}, 1), ask: make(chan struct{}, 1), now: map[string]*ipComputer{}, back: map[string]ipBack{}, signing: map[string]bool{}, asked: map[string]ipSigninAsk{}, problems: map[string]string{}, switches: map[string]int{}}
+	i := &ipServer{wake: make(chan struct{}, 1), ask: make(chan struct{}, 1), now: map[string]*ipComputer{}, back: map[string]ipBack{}, short: map[string]uint64{}, signing: map[string]bool{}, asked: map[string]ipSigninAsk{}, problems: map[string]string{}, switches: map[string]int{}}
 	if cfg != nil {
 		i.cfg = *cfg
 	}
@@ -225,10 +228,36 @@ func (s *Server) freeIP(devices []string, err error) {
 	}
 }
 
-func (s *Server) pushIP(device string) {
-	if s.coord != nil && s.hub != nil {
-		s.coord.SyncGrantTerms([]string{device})
+// confirms notes what a computer is told about its grant, and returns short.
+func (i *ipServer) confirms(device string, conn uint64, short bool) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if short {
+		i.short[device] = conn
+	} else {
+		delete(i.short, device)
 	}
+	return short
+}
+
+// pushIP hands the login back to a computer after a pause. A client that has
+// been confirmed for seconds only would install it, and take it away again when
+// they are over: nothing but an answer to a question of its own is longer. So
+// that one has to connect again, and gets the login with the new confirmation.
+func (s *Server) pushIP(device string) {
+	if s.coord == nil || s.hub == nil {
+		return
+	}
+	i := s.ip
+	i.mu.Lock()
+	conn, short := i.short[device]
+	delete(i.short, device)
+	i.mu.Unlock()
+	if short && s.hub.Current(device).ID == conn {
+		s.hub.DisconnectWithCode(device, websocket.StatusTryAgainLater, "the pause is over", nil)
+		return
+	}
+	s.coord.SyncGrantTerms([]string{device})
 }
 
 // ipBlocked says why a rule cannot be judged at all right now.
