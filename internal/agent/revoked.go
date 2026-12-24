@@ -62,16 +62,18 @@ func (c *Core) settleRevoked(ctx context.Context) {
 	}
 	c.lifeMu.Lock()
 	grant := d.CurrentState().GrantID
+	recorded := false
 	if p := c.life.PendingReturn; p != nil {
 		if p.DeviceID != device {
 			c.lifeMu.Unlock()
 			return
 		}
 		grant = p.GrantID
+		recorded = p.ReceiptStatus == "revoked"
 	}
 	blocked := c.invalidLife || grant == "" && len(c.life.Conflicts) == 0
 	c.lifeMu.Unlock()
-	if blocked || !c.deviceRevoked(ctx, grant) {
+	if blocked || !recorded && !c.deviceRevoked(ctx, grant) {
 		return
 	}
 	c.stopDaemonLocked()

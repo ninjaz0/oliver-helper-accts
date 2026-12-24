@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,4 +65,24 @@ func TestRevokedConflictingLogin(t *testing.T) {
 			t.Fatal("archived the wrong login")
 		}
 	}
+}
+
+func TestRevokedResumesWithoutAnotherAnswer(t *testing.T) {
+	c, h := releaseFixture(t)
+	c.cfg.DeviceID = "dev"
+	c.queueReturn(c.daemon.state, "stop")
+	c.life.PendingReturn.ReceiptStatus = "revoked"
+	if err := c.saveLife(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(h, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	// The connection is gone after the verdict was journalled.
+	c.cfg.ServerURL = ""
+	c.settleRevoked(t.Context())
+	if c.life.PendingReturn != nil || c.daemon.CurrentState().GrantID != "" {
+		t.Fatal("asked again for a recorded revocation")
+	}
+	wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
 }
