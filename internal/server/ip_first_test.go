@@ -249,3 +249,29 @@ func TestSigninThatGoesThroughEndsTheQuestion(t *testing.T) {
 		t.Fatal("still asks", all)
 	}
 }
+
+// Regions pause and scores are only observed. A low score then neither delays a
+// login nor holds it back, whether it is known or not.
+func TestObservedScoreHoldsNoLoginBack(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.waiting("one")
+	e.src.score[ipUS] = 41
+	e.rules(store.IPPause, store.IPObserve)
+	e.sample(d)
+	for _, known := range []bool{false, true} {
+		if known {
+			if _, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(ipUS)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.must(e.st.RecordClientPresence(d.id, "clean"))
+		if e.s.holdBackIP(d.id, d.conn) {
+			t.Fatal("held back, known:", known)
+		}
+		if got, took := e.asksToSignIn(d, d.card); got != "" || took > 2*time.Second {
+			t.Fatal("refused or delayed, known:", known, got, took)
+		}
+	}
+	e.want(d, "")
+}
