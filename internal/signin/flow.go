@@ -562,7 +562,7 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 func (f *Flow) listen(p *Page, now time.Time) {
 	worked := p.Busy || now.Sub(f.lastAt) > answerIn
 	for text, complaint := range f.old {
-		if worked && complaint || !slices.Contains(p.Alerts, text) {
+		if complaint && (worked || !slices.Contains(p.Alerts, text)) {
 			delete(f.old, text)
 		}
 	}
