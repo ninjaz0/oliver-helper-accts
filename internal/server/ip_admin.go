@@ -705,6 +705,7 @@ type ipContinueRequest struct {
 	DeviceID string `json:"deviceId"`
 	CardID   string `json:"cardId"`
 	HeldAt   int64  `json:"heldAt"`
+	Signin   bool   `json:"signin,omitempty"` // the answer to a refused sign-in
 }
 
 func (s *Server) handleIPContinue(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -738,10 +739,11 @@ func (s *Server) continueIP(w http.ResponseWriter, r *http.Request, in ipContinu
 		return
 	}
 	defer s.lockDevice(in.DeviceID)()
-	if done, err := s.continueSignin(in, tenant, actor); err != nil {
-		writeStoreErr(w, err)
-		return
-	} else if done {
+	if in.Signin {
+		if err := s.continueSignin(in, tenant, actor); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}

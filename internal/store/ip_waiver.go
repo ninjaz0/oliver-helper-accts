@@ -22,6 +22,9 @@ func IPNotice(score, line int) string {
 	return fmt.Sprintf("IP 评分 %d，低于 %d。继续使用后，如果账号被封，不补发、不退款。", score, line)
 }
 
+// ErrIPChanged refuses an answer to a question that is not asked any more.
+var ErrIPChanged = conflict("ip_changed", "状态已变化，请刷新后重试")
+
 // IPContinue is the choice to go on.
 type IPContinue struct {
 	DeviceID, TenantID string
@@ -75,7 +78,7 @@ func (s *Store) ContinueIP(in IPContinue) error {
 		return nil
 	}
 	if card != in.CardID || hold.HeldAt != in.HeldAt {
-		return conflict("ip_changed", "状态已变化，请刷新后重试")
+		return ErrIPChanged
 	}
 	if err = s.waiveIPTx(tx, in, name, hold.Score, rules.Line, now); err != nil {
 		return err
@@ -101,7 +104,7 @@ func (s *Store) ContinueIPSignin(in IPContinue, score int) error {
 		return err
 	}
 	if rules.Score != IPPause || score >= rules.Line {
-		return conflict("ip_changed", "状态已变化，请刷新后重试")
+		return ErrIPChanged
 	}
 	var name string
 	err = tx.QueryRow(`SELECT d.name FROM devices d JOIN tenants t ON t.id=d.tenant_id JOIN exclusive_accounts x ON x.tenant_id=t.id

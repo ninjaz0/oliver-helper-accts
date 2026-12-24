@@ -203,23 +203,26 @@ func (s *Server) signinAsksOf(tenant string, out map[string]ipPauseView) map[str
 
 // continueSignin records that a user goes on with a sign-in, if that is what
 // they were asked. The score and the address are those of the question.
-func (s *Server) continueSignin(in ipContinueRequest, tenant, actor string) (bool, error) {
+func (s *Server) continueSignin(in ipContinueRequest, tenant, actor string) error {
 	rules, err := s.store.IPRules()
 	if err != nil {
-		return false, err
+		return err
 	}
 	a, ok := s.ip.signinAsk(in.DeviceID, rules, s.store.Now())
 	if !ok || a.tenant != tenant || a.card != in.CardID || a.at != in.HeldAt {
-		return false, nil
+		if waived, err := s.store.IPWaived(tenant, in.DeviceID, in.CardID); err != nil || waived {
+			return err // the second click
+		}
+		return store.ErrIPChanged
 	}
 	err = s.store.ContinueIPSignin(store.IPContinue{DeviceID: in.DeviceID, TenantID: tenant, CardID: a.card, HeldAt: a.at, Addr: a.addr, Actor: actor}, a.score)
 	if err != nil {
-		return true, err
+		return err
 	}
 	s.ip.mu.Lock()
 	if s.ip.asked[in.DeviceID] == a {
 		delete(s.ip.asked, in.DeviceID)
 	}
 	s.ip.mu.Unlock()
-	return true, nil
+	return nil
 }
