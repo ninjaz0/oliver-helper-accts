@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,9 +31,14 @@ type signinChild struct {
 	heard bool // a page has answered since the last one was opened
 }
 
-// A script gets lost if there is no page yet. The first one only looks at it, so
-// it can be sent again, and nobody has to wait until it is given up.
+// A script gets lost if there is no page yet. One that only looks can be sent
+// again, so that nobody has to wait until it is given up. Nothing else is ever
+// sent twice: it could fill in or press something a second time.
 const signinAsk = 500 * time.Millisecond
+
+// onlyLooks reads the order that page.js gets. Quotes inside of values are
+// escaped there, so no password can look like it.
+func onlyLooks(script string) bool { return strings.Contains(script, `{"do":"look"`) }
 
 // signinMessage is one line between the two processes, in either direction.
 type signinMessage struct {
@@ -145,7 +151,7 @@ func (w *signinChild) Eval(ctx context.Context, script string) (string, string, 
 	w.n++
 	id := w.n
 	w.calls[id] = ch
-	first := !w.heard
+	first := !w.heard && onlyLooks(script)
 	w.mu.Unlock()
 	w.send(signinMessage{Do: "eval", ID: id, Text: script})
 	var again <-chan time.Time

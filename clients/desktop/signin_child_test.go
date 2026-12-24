@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 )
 
@@ -33,7 +35,7 @@ func init() {
 			send(signinMessage{Do: "ready"})
 		case m.Do == "eval" && m.Text == "bad":
 			send(signinMessage{Do: "result", ID: m.ID, Problem: "SyntaxError"})
-		case m.Do == "eval" && m.Text == "too early" && !lost[m.ID]:
+		case m.Do == "eval" && strings.HasPrefix(m.Text, "too early") && !lost[m.ID]:
 			lost[m.ID] = true
 		case m.Do == "eval" && m.Text != "silence":
 			send(signinMessage{Do: "result", ID: m.ID + 1000}) // of nobody
@@ -133,20 +135,56 @@ func TestSigninWindowAsksAgainUntilThereIsAPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.close()
-	ask := func(limit time.Duration) (string, error) {
+	const look = `too early({"do":"look"})`
+	ask := func(script string, limit time.Duration) (string, error) {
 		ctx, cancel := context.WithTimeout(t.Context(), limit)
 		defer cancel()
-		text, _, err := w.Eval(ctx, "too early")
+		text, _, err := w.Eval(ctx, script)
 		return text, err
 	}
 	for range 2 {
-		if text, err := ask(4 * time.Second); err != nil || text != "ran too early" {
+		// Whatever does something is never sent twice, not even before any answer.
+		for _, act := range []string{`too early({"do":"click","i":0})`, `too early({"do":"fill","value":"{\"do\":\"look\""})`} {
+			if text, err := ask(act, 3*signinAsk); err == nil {
+				t.Fatal("sent again", text)
+			}
+		}
+		if text, err := ask(look, 4*time.Second); err != nil || text != "ran "+look {
 			t.Fatal(text, err)
 		}
-		// Once a page has answered, nothing is done twice.
-		if text, err := ask(3 * signinAsk); err == nil {
+		if text, err := ask(look, 3*signinAsk); err == nil {
 			t.Fatal("sent again", text)
 		}
 		w.load("y")
 	}
+}
+
+// The orders of both scripts are recognised as they are really sent.
+func TestOnlyLooksAreSentAgain(t *testing.T) {
+	w := &heardScripts{}
+	g := &signin.Guide{Window: w, Rules: signin.RulesOr(nil), Email: "a@example.test", Say: func(signin.Status) {}}
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	_ = g.Run(ctx)
+	_, _, _ = mailsite.Look(t.Context(), w, mailsite.Site{URL: "https://codes.example.test/"})
+	if len(w.all) < 2 {
+		t.Fatal(len(w.all))
+	}
+	for _, s := range w.all {
+		if !onlyLooks(s) {
+			t.Fatal(s[max(0, len(s)-200):])
+		}
+	}
+	w.all = nil
+	_ = mailsite.Centre(t.Context(), w)
+	if len(w.all) != 1 || onlyLooks(w.all[0]) {
+		t.Fatal("an act looks like a look")
+	}
+}
+
+type heardScripts struct{ all []string }
+
+func (w *heardScripts) Eval(_ context.Context, script string) (string, string, error) {
+	w.all = append(w.all, script)
+	return "", "", errors.New("no page")
 }
