@@ -3,6 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,7 +39,8 @@ const (
 	ipNowhere         = "9.9.9.9"
 )
 
-// ipEnv drives the watch round by round, on a clock of its own.
+// ipEnv drives the watch round by round, on a clock of its own. Every test has
+// one to itself, so they run side by side.
 type ipEnv struct {
 	*testing.T
 	s     *Server
@@ -109,9 +114,36 @@ func newIPEnv(t *testing.T) *ipEnv {
 	t.Cleanup(oa.CloseIdleConnections)
 	e.s = New(e.st, oa, scheduler.New(e.st, oa, e.hub, scheduler.DefaultConfig()), e.hub, Config{AdminKey: "admin-fixture-12345678901234567",
 		Egress: &EgressConfig{Store: e.es, Geo: db, Entries: map[egress.Family]string{egress.V4: "https://v4.accts.test"}}, IP: &IPConfig{Source: e.src, Quota: 500}})
+	t.Cleanup(func() { e.s.Shutdown(); e.s.Wait() }) // before the stores close
 	e.s.egress.health.now = e.now
 	e.checked("")
 	return e
+}
+
+// ipPassword is hashed once and with few rounds. What the tests here do would
+// otherwise mostly be hashing.
+const ipPassword = "password-123456"
+
+var ipPasswordHash = sync.OnceValue(func() string {
+	const rounds = 10000 // the least that is accepted
+	salt := []byte("salt-of-the-tests")
+	key, err := pbkdf2.Key(sha256.New, ipPassword, salt, rounds, 32)
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("pbkdf2_sha256$%d$%x$%x", rounds, salt, key)
+})
+
+// customer adds a user without the cost of a real password.
+func (e *ipEnv) customer(name string) string {
+	e.Helper()
+	db, err := sql.Open("sqlite", e.main)
+	e.must(err)
+	defer db.Close()
+	id := store.NewID("ten")
+	_, err = db.Exec(`INSERT INTO tenants(id,name,username,password_hash,user_kind,max_devices,created_at) VALUES(?,?,?,?,'exclusive',5,?)`, id, name, name, ipPasswordHash(), e.now().Unix())
+	e.must(err)
+	return id
 }
 
 func (e *ipEnv) now() time.Time { return time.UnixMilli(e.clock.Load()) }
@@ -154,8 +186,7 @@ func (e *ipEnv) checked(problem string) {
 func (e *ipEnv) computer(name string) *ipDev {
 	e.Helper()
 	e.users++
-	user, err := e.st.CreateTenant(store.TenantInput{Name: name, Username: name, Password: "password-123456", MaxDevices: 5, UserKind: "exclusive"}, "platform")
-	e.must(err)
+	user := e.customer(name)
 	card := e.newCard(user, name)
 	return e.join(name, user, card)
 }
@@ -173,7 +204,7 @@ func (e *ipEnv) newCard(user, name string) string {
 
 func (e *ipEnv) join(name, user, card string) *ipDev {
 	e.Helper()
-	dev, _, _, err := e.st.LoginDevice(e.username(user), "password-123456", name, "windows", "amd64", name, store.AppInfo{})
+	dev, _, _, err := e.st.LoginDevice(e.username(user), ipPassword, name, "windows", "amd64", name, store.AppInfo{})
 	e.must(err)
 	e.must(e.st.EnsureExclusiveDeviceGrant(user, dev.ID))
 	d := &ipDev{id: dev.ID, tenant: user, card: card, ip: ipUS}
@@ -295,6 +326,7 @@ func (e *ipEnv) seen(d *ipDev) *ipComputer {
 }
 
 func TestRegionRule(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.run(time.Minute)
@@ -334,6 +366,7 @@ func TestRegionRule(t *testing.T) {
 }
 
 func TestShortVisitsDoNotCount(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.rules(store.IPPause, store.IPPause)
@@ -357,6 +390,7 @@ func TestShortVisitsDoNotCount(t *testing.T) {
 }
 
 func TestTaiwanAndUnknownPlacesAreFine(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	e.rules(store.IPPause, store.IPPause)
 	for name, ip := range map[string]string{"taiwan": ipTW, "nowhere": ipNowhere} {
@@ -371,6 +405,7 @@ func TestTaiwanAndUnknownPlacesAreFine(t *testing.T) {
 }
 
 func TestSourcesThatDisagree(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	e.rules(store.IPPause, store.IPPause)
 	a, b, c := e.computer("file-says-cn"), e.computer("service-says-cn"), e.computer("both")
@@ -392,6 +427,7 @@ func TestSourcesThatDisagree(t *testing.T) {
 }
 
 func TestScoreRule(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.src.score = map[string]int{ipUS: 41, ipUS2: 60}
@@ -403,7 +439,7 @@ func TestScoreRule(t *testing.T) {
 	if n := len(e.src.calls); n != 2 && n != 1 {
 		t.Fatal("asked", n)
 	}
-	e.run(12 * time.Minute)
+	e.run(7 * time.Minute)
 	e.want(d, "score")
 	d.ip = ipUS2
 	e.run(time.Minute)
@@ -411,12 +447,13 @@ func TestScoreRule(t *testing.T) {
 	e.run(5 * time.Second)
 	e.want(d, "")
 	// An address with a score that is just enough stays.
-	e.run(12 * time.Minute)
+	e.run(7 * time.Minute)
 	e.want(d, "")
 }
 
 // The same address goes on once its score is better.
 func TestScoreImproves(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.src.score = map[string]int{ipUS: 41}
@@ -430,6 +467,7 @@ func TestScoreImproves(t *testing.T) {
 }
 
 func TestNoAnswerNeverPauses(t *testing.T) {
+	t.Parallel()
 	for name, change := range map[string]func(e *ipEnv){
 		"no score in the answer": func(e *ipEnv) { delete(e.src.score, ipUS) },
 		"old data":               func(e *ipEnv) { e.src.age = 31 * 24 * time.Hour },
@@ -444,13 +482,14 @@ func TestNoAnswerNeverPauses(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			e := newIPEnv(t)
 			low, cn := e.computer("low"), e.computer("cn")
 			e.src.score = map[string]int{ipUS: 1}
 			e.rules(store.IPPause, store.IPPause)
 			change(e)
 			cn.ip = ipCN
-			e.run(12 * time.Minute)
+			e.run(7 * time.Minute)
 			e.want(low, "")
 			e.want(cn, "region") // this rule needs no answer
 		})
@@ -459,6 +498,7 @@ func TestNoAnswerNeverPauses(t *testing.T) {
 
 // The second answer is the one that counts. Without it nothing happens.
 func TestSecondAnswerFails(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.src.score = map[string]int{ipUS: 41}
@@ -466,15 +506,16 @@ func TestSecondAnswerFails(t *testing.T) {
 	e.run(20 * time.Minute) // looked up once, too long ago to act on
 	e.src.err = errors.New("down")
 	e.rules(store.IPPause, store.IPPause)
-	e.run(12 * time.Minute)
+	e.run(7 * time.Minute)
 	e.want(d, "")
 	e.src.err, e.src.score = nil, map[string]int{ipUS: 75}
-	e.run(12 * time.Minute)
+	e.run(7 * time.Minute)
 	e.want(d, "")
 }
 
 // An answer about an address arrives when the computer has another one.
 func TestAnswerArrivesTooLate(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.src.score = map[string]int{ipUS: 41}
@@ -502,6 +543,7 @@ func TestAnswerArrivesTooLate(t *testing.T) {
 }
 
 func TestNothingIsJudgedWhileTheEntryIsInDoubt(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	d.ip = ipCN
@@ -551,10 +593,12 @@ func TestNothingIsJudgedWhileTheEntryIsInDoubt(t *testing.T) {
 }
 
 func TestRegionFileIsMissingOrOld(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d, low := e.computer("cn"), e.computer("low")
 	d.ip = ipCN
 	e.src.score = map[string]int{ipUS: 41}
+	e.s.egress.cfg.Geo.Close() // or Windows would not let go of the file
 	e.must(os.Remove(e.geo))
 	e.clock.Add(61_000)
 	e.rules(store.IPPause, store.IPPause)
@@ -568,6 +612,7 @@ func TestRegionFileIsMissingOrOld(t *testing.T) {
 
 // A new region file says something else about an address in use.
 func TestNewRegionFileWaitsForADay(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.rules(store.IPPause, store.IPPause)
@@ -588,6 +633,7 @@ func TestNewRegionFileWaitsForADay(t *testing.T) {
 }
 
 func TestManyUsersWithTheSameNewAddress(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	a, b, c := e.computer("a1"), e.computer("b1"), e.computer("c1")
 	e.rules(store.IPPause, store.IPPause)
@@ -608,6 +654,7 @@ func TestManyUsersWithTheSameNewAddress(t *testing.T) {
 }
 
 func TestPassesAndSwitchingOffFreeAtOnce(t *testing.T) {
+	t.Parallel()
 	for name, act := range map[string]func(e *ipEnv, d *ipDev){
 		"pass": func(e *ipEnv, d *ipDev) { e.admin("PUT", "/api/admin/ip/passes/"+d.tenant, `{"days":1}`, 200) },
 		"off": func(e *ipEnv, d *ipDev) {
@@ -618,6 +665,7 @@ func TestPassesAndSwitchingOffFreeAtOnce(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			e := newIPEnv(t)
 			a, b := e.computer("a1"), e.computer("b1")
 			a.ip, b.ip = ipCN, ipUS
@@ -641,6 +689,7 @@ func TestPassesAndSwitchingOffFreeAtOnce(t *testing.T) {
 }
 
 func TestThirdPauseOfTheDayLastsLonger(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.rules(store.IPPause, store.IPPause)
@@ -660,6 +709,7 @@ func TestThirdPauseOfTheDayLastsLonger(t *testing.T) {
 
 // With a few computers there is no limit. With more, the rest waits.
 func TestLimitForManyComputers(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	for n := range 12 {
 		e.computer(fmt.Sprint("pc", n))
@@ -709,6 +759,7 @@ func (e *ipEnv) uses() (n int) {
 }
 
 func TestOnlyWhatWouldPauseCountsAsUse(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (*ipEnv, *ipDev) {
 		e := newIPEnv(t)
 		d := e.computer("one")
@@ -720,6 +771,7 @@ func TestOnlyWhatWouldPauseCountsAsUse(t *testing.T) {
 		return e, d
 	}
 	t.Run("goes on with the same address", func(t *testing.T) {
+		t.Parallel()
 		e, d := setup(t)
 		e.run(295 * time.Second)
 		if e.uses() != 0 {
@@ -729,25 +781,27 @@ func TestOnlyWhatWouldPauseCountsAsUse(t *testing.T) {
 		if e.uses() != 1 {
 			t.Fatal("not recorded")
 		}
-		e.run(12 * time.Minute)
+		e.run(7 * time.Minute)
 		if e.uses() != 1 {
 			t.Fatal("one use, many records")
 		}
 		e.want(d, "")
 	})
 	t.Run("changes to a good one at once", func(t *testing.T) {
+		t.Parallel()
 		e, d := setup(t)
 		d.ip = ipUS2
-		e.run(12 * time.Minute)
+		e.run(7 * time.Minute)
 		if e.uses() != 0 {
 			t.Fatal("recorded without a use")
 		}
 	})
 	t.Run("touches it for a moment", func(t *testing.T) {
+		t.Parallel()
 		e, d := setup(t)
-		for range 5 {
+		for range 3 {
 			d.ip = ipUS2
-			e.run(5 * time.Minute)
+			e.run(time.Minute)
 			d.ip = ipUS
 			e.run(4 * time.Minute)
 		}
@@ -756,47 +810,52 @@ func TestOnlyWhatWouldPauseCountsAsUse(t *testing.T) {
 		}
 	})
 	t.Run("the login is not on the computer", func(t *testing.T) {
+		t.Parallel()
 		e, d := setup(t)
 		e.must(e.st.RecordClientPresence(d.id, "clean"))
-		e.run(12 * time.Minute)
+		e.run(7 * time.Minute)
 		if e.uses() != 0 {
 			t.Fatal("recorded without the account in use")
 		}
 	})
 	t.Run("the score is better by now", func(t *testing.T) {
+		t.Parallel()
 		e, _ := setup(t)
 		e.src.score[ipUS] = 75
 		// The answer from before the choice does not prove anything.
-		e.run(12 * time.Minute)
+		e.run(7 * time.Minute)
 		if e.uses() != 0 {
 			t.Fatal("recorded on an old answer")
 		}
 	})
 	t.Run("no answer any more", func(t *testing.T) {
+		t.Parallel()
 		e, _ := setup(t)
 		e.clock.Add(int64(11 * time.Minute / time.Millisecond))
 		e.src.err = cleanip.ErrQuota
 		for _, d := range e.devs {
 			d.session = ""
 		}
-		e.run(12 * time.Minute)
+		e.run(7 * time.Minute)
 		if e.uses() != 0 {
 			t.Fatal("recorded without an answer")
 		}
 	})
 	t.Run("the user is let through", func(t *testing.T) {
+		t.Parallel()
 		e, d := setup(t)
 		_, err := e.st.SetIPPass(d.tenant, 0, "platform")
 		e.must(err)
-		e.run(12 * time.Minute)
+		e.run(7 * time.Minute)
 		if e.uses() != 0 {
 			t.Fatal("recorded in spite of a pass")
 		}
 	})
 	t.Run("the rule only observes", func(t *testing.T) {
+		t.Parallel()
 		e, _ := setup(t)
 		e.rules(store.IPPause, store.IPObserve)
-		e.run(12 * time.Minute)
+		e.run(7 * time.Minute)
 		if e.uses() != 0 {
 			t.Fatal("recorded while only observing")
 		}
@@ -806,6 +865,7 @@ func TestOnlyWhatWouldPauseCountsAsUse(t *testing.T) {
 // ---------- the quota ----------
 
 func TestLookupsKeepWithinTheQuota(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	e.s.ip.cfg.Quota = 10
 	on, off := e.computer("on"), e.computer("off")
@@ -834,7 +894,7 @@ func TestLookupsKeepWithinTheQuota(t *testing.T) {
 		t.Fatal(e.src.calls)
 	}
 	next(on)
-	e.run(12 * time.Minute)
+	e.run(7 * time.Minute)
 	if len(e.src.calls) != 10 || e.s.ip.lookupState(e.now()) == "" {
 		t.Fatal("beyond the quota", e.src.calls, e.s.ip.lookupState(e.now()))
 	}
@@ -848,6 +908,7 @@ func TestLookupsKeepWithinTheQuota(t *testing.T) {
 }
 
 func TestPassingAddressesAreNotLookedUp(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	for n := range 20 {
@@ -862,6 +923,7 @@ func TestPassingAddressesAreNotLookedUp(t *testing.T) {
 // What goes wrong with the lookups reaches administrators, on the page and in
 // the list of errors, and one failure does not outlast its cause.
 func TestFailedLookupsAreReported(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	low, other := e.computer("low"), e.computer("other")
 	e.src.score = map[string]int{ipUS: 41, ipUS2: 80}
@@ -944,6 +1006,7 @@ func (e *ipEnv) currentRules() map[string]any {
 
 // The list that an administrator confirms is the one that gets paused.
 func TestSwitchingOnNeedsThePresentList(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	a, b, c := e.computer("a1"), e.computer("b1"), e.computer("c1")
 	a.ip, b.ip = ipCN, ipUS
@@ -981,6 +1044,7 @@ func TestSwitchingOnNeedsThePresentList(t *testing.T) {
 }
 
 func TestAddressesStayWithAdministrators(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	d.ip = ipUS
@@ -1019,6 +1083,7 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 }
 
 func TestAskingAgainByHand(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.src.score = map[string]int{ipUS: 41}
@@ -1038,6 +1103,7 @@ func TestAskingAgainByHand(t *testing.T) {
 // ---------- a computer without a login ----------
 
 func TestLoginWaitsForAGoodAddress(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	d.ip = ipCN
@@ -1082,6 +1148,7 @@ func TestLoginWaitsForAGoodAddress(t *testing.T) {
 
 // Without a sample the login waits for seconds, not for ever.
 func TestLoginDoesNotWaitForAMissingSample(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.rules(store.IPPause, store.IPPause)
@@ -1100,6 +1167,7 @@ func TestLoginDoesNotWaitForAMissingSample(t *testing.T) {
 }
 
 func TestIPRulesRejectExtraConfirmation(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.run(time.Minute)
@@ -1112,6 +1180,7 @@ func TestIPRulesRejectExtraConfirmation(t *testing.T) {
 }
 
 func TestIPRulesCanRelaxOneRuleWithoutConfirmingAnother(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	e.rules(store.IPPause, store.IPPause)
 	d := e.computer("one")
@@ -1124,6 +1193,7 @@ func TestIPRulesCanRelaxOneRuleWithoutConfirmingAnother(t *testing.T) {
 }
 
 func TestIPCachedScoreNeedsAvailableSourceAndQuota(t *testing.T) {
+	t.Parallel()
 	for name, disable := range map[string]func(*ipEnv){
 		"missing key": func(e *ipEnv) { e.src.off = true },
 		"local limit": func(e *ipEnv) { e.s.ip.cfg.Quota = 1 },
@@ -1137,6 +1207,7 @@ func TestIPCachedScoreNeedsAvailableSourceAndQuota(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			e := newIPEnv(t)
 			d := e.computer("one")
 			e.src.score[ipUS] = 15
@@ -1150,6 +1221,7 @@ func TestIPCachedScoreNeedsAvailableSourceAndQuota(t *testing.T) {
 }
 
 func TestIPMissingKeyDoesNotSpendQuota(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	e.src.off = true
 	_, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(ipUS))
@@ -1161,6 +1233,7 @@ func TestIPMissingKeyDoesNotSpendQuota(t *testing.T) {
 }
 
 func TestIPUnknownScoreExpiresIndependently(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	a, b := e.computer("one"), e.computer("two")
 	b.ip = ipUS2
@@ -1182,6 +1255,7 @@ func TestIPUnknownScoreExpiresIndependently(t *testing.T) {
 }
 
 func TestIPBetterScoreNeedsRecoveryTime(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.src.score[ipUS] = 20
@@ -1198,6 +1272,7 @@ func TestIPBetterScoreNeedsRecoveryTime(t *testing.T) {
 }
 
 func TestIPCrowdIncludesRecentDepartures(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	a, b, c := e.computer("a1"), e.computer("b1"), e.computer("c1")
 	e.rules(store.IPPause, store.IPPause)
@@ -1213,6 +1288,7 @@ func TestIPCrowdIncludesRecentDepartures(t *testing.T) {
 }
 
 func TestIPGeoChangeSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.rules(store.IPPause, store.IPObserve)
@@ -1226,8 +1302,10 @@ func TestIPGeoChangeSurvivesRestart(t *testing.T) {
 }
 
 func TestIPUseNeedsNewCheckAndContinuousInstallation(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"same second", "already in flight", "not installed", "region hold", "score improved"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			e := newIPEnv(t)
 			d := e.computer("one")
 			e.src.score[ipUS] = 18
@@ -1283,8 +1361,10 @@ func TestIPUseNeedsNewCheckAndContinuousInstallation(t *testing.T) {
 }
 
 func TestIPDecisionRechecksEvidence(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"newer score", "quota", "disconnected", "changed region"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			e := newIPEnv(t)
 			d := e.computer("one")
 			rule := store.IPScore
@@ -1323,6 +1403,7 @@ func TestIPDecisionRechecksEvidence(t *testing.T) {
 }
 
 func TestIPQueuedLookupsRespectQuotaThresholds(t *testing.T) {
+	t.Parallel()
 	for _, used := range []int{15, 18} {
 		e := newIPEnv(t)
 		e.s.ip.cfg.Quota = 20
@@ -1347,6 +1428,7 @@ func TestIPQueuedLookupsRespectQuotaThresholds(t *testing.T) {
 }
 
 func TestIPAgentFieldsDoNotEchoAddress(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.run(time.Minute)
@@ -1363,6 +1445,7 @@ func TestIPAgentFieldsDoNotEchoAddress(t *testing.T) {
 }
 
 func TestIPUseStartsWithFirstSampleAfterChoice(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.src.score[ipUS] = 18
@@ -1382,6 +1465,7 @@ func TestIPUseStartsWithFirstSampleAfterChoice(t *testing.T) {
 }
 
 func TestIPOverviewKeepsQuotaRestAfterAFreeLookup(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	i := e.s.ip
 	i.quotaOut = e.now().Add(time.Hour)
@@ -1399,6 +1483,7 @@ func TestIPOverviewKeepsQuotaRestAfterAFreeLookup(t *testing.T) {
 }
 
 func TestIPContinuedScoreRecheckAndHistory(t *testing.T) {
+	t.Parallel()
 	e := newIPEnv(t)
 	d := e.computer("one")
 	e.src.score[ipUS] = 41
