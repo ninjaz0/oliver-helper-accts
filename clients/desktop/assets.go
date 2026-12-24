@@ -32,6 +32,7 @@ var servedFiles = map[string]string{
 	"popover.js":    "text/javascript; charset=utf-8",
 	"settings.js":   "text/javascript; charset=utf-8",
 	"shop.js":       "text/javascript; charset=utf-8",
+	"install.js":    "text/javascript; charset=utf-8",
 	"login.js":      "text/javascript; charset=utf-8",
 	"app.css":       "text/css; charset=utf-8",
 	"icons.svg":     "image/svg+xml",

@@ -7,6 +7,7 @@ import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog, viewNow,
 } from './ui.js';
 import { createAutoSwitch, createExclusiveCard } from './exclusive.js';
+import { createInstaller } from './install.js';
 import { createShop, emptyShop } from './shop.js';
 
 const TABS = [
@@ -38,7 +39,8 @@ session.onLogout = exit => notices.info(exitText(exit, true), { action: 'logout'
 const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
 const op = createOperation(S, session, notices, render, () => quitLocked() || !!S.bgBusy);
 
-const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, openShop: (order) => setTab('shop', order ? 'renew:' + order : ''), held: () => !!session.update?.locked });
+const installer = createInstaller({ session, redraw: render, onError: (text) => notices.error(text) });
+const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, install: installer.render, openShop: (order) => setTab('shop', order ? 'renew:' + order : ''), held: () => !!session.update?.locked });
 
 const $ = (id) => document.getElementById(id);
 const tabsEl = $('tabs');
@@ -365,7 +367,7 @@ pages.env.append(slots.env,
 
 const COMPONENT_ICONS = { codex_cli: 'terminal', desktop_app: 'app-window', embedded_cli: 'package' };
 
-let probeSeq = 0, localInventory;
+let probeSeq = 0, localInventory, installPhase = '';
 async function probeComponents() {
   const seq = ++probeSeq;
   try {
@@ -379,13 +381,21 @@ async function probeComponents() {
 function renderEnv(snap, v) {
   const local = localInventory && (!snap?.inventoryAt || Date.parse(localInventory.inventoryAt) >= Date.parse(snap.inventoryAt));
   const comps = local ? localInventory.components : v?.components || [];
-  fill(componentsCard, ...comps.map((c) => h('div', { class: 'row env-row' },
+  // Look again once an installation has ended.
+  const phase = session.install?.phase || '';
+  if (phase !== installPhase && (!phase || phase === 'done')) probeComponents();
+  installPhase = phase;
+  preserveFocus(componentsCard, () => fill(componentsCard, ...comps.flatMap((c) => {
+    const setup = c.id === 'desktop_app' ? installer.row(c.state === 'missing') : {};
+    return [h('div', { class: 'row env-row' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon(COMPONENT_ICONS[c.id] || 'package', 'icon--15')),
     h('div', { class: 'env-row__text' }, h('div', { class: 'env-row__title' }, c.title)),
     h('div', { class: 'env-row__end' },
       c.version ? h('span', { class: 'env-row__ver', title: c.version }, c.version) : null,
       h('span', { class: 'env-state env-state--' + c.state },
-        h('span', { class: 'env-state__dot', 'aria-hidden': 'true' }), c.stateText)))));
+        h('span', { class: 'env-state__dot', 'aria-hidden': 'true' }), c.stateText),
+      setup.button)), setup.below];
+  })));
 
   const homes = (v && v.homeItems) || [];
   const paths = homes.map((x) => x.path);

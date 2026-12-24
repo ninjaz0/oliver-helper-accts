@@ -623,3 +623,20 @@ func TestNoExpiryNoticeForARenewedAccount(t *testing.T) {
 		t.Fatal("no warning")
 	}
 }
+
+// "Not found" would ask somebody to install ChatGPT a second time.
+func TestComponentsSayWhenDesktopIsUnknown(t *testing.T) {
+	desktop := func(s LocalSnapshot) ComponentView {
+		s.InventoryStatus = "probed"
+		return components(s)[1]
+	}
+	if c := desktop(LocalSnapshot{DesktopUnknown: true}); c.State != "warn" || c.StateText != "探测失败" {
+		t.Error(c)
+	}
+	if c := desktop(LocalSnapshot{}); c.State != "missing" || c.StateText != "未检测到" {
+		t.Error(c)
+	}
+	if c := desktop(LocalSnapshot{DesktopUnknown: true, DesktopRunning: true}); c.State != "ok" || c.StateText != "运行中" {
+		t.Error(c)
+	}
+}

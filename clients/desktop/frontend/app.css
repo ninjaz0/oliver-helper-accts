@@ -440,7 +440,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 /* ---------- 6.1 托盘弹窗 ---------- */
 [data-window="popover"] body { background: transparent; }
 .popover {
-  width: 336px; max-height: 640px; box-sizing: border-box; padding: 12px;
+  width: 336px; max-height: 820px; box-sizing: border-box; padding: 12px;
   display: flex; flex-direction: column; gap: 12px; --slot-gap: 12px;
   background: var(--shell-bg); border-radius: var(--r-window); overflow: hidden;
 }
@@ -454,7 +454,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .pop-head .pill { margin-left: auto; }
 
 .pop-card { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-/* 生命周期卡片很多时（只读 + 冲突 + 待归还…）面板自身滚动，底栏与电源按钮始终留在 640 内 */
+/* 生命周期卡片很多时（只读 + 冲突 + 待归还…）面板自身滚动，底栏与电源按钮始终看得见 */
 .popover > .life-panel { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .popover > .life-panel > .life-card { flex-shrink: 0; }
 .pop-card .group-h { position: sticky; top: -4px; background: var(--surface-1); z-index: 1; }
@@ -792,3 +792,24 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 /* 注册多一个输入框，用图标的位置换 */
 .login.is-register .login__brand { display: none; }
 .login.is-register, [data-platform="windows"] .login.is-register { padding-block: 16px; }
+
+/* ---------- installing ChatGPT (install.js) ---------- */
+.in-first, .in-box { margin-bottom: 8px; }
+.pop-actions > .in-first, .pop-actions > .in-box { grid-column: 1 / -1; margin-bottom: 0; }
+.in-box { padding: 10px 12px; border-radius: var(--r-md); background: var(--surface-1); box-shadow: var(--ring-card); color: var(--ink-1);
+  font-size: var(--fs-label); line-height: 18px; }
+.in-box__head { display: flex; align-items: center; gap: 8px; }
+.in-box__head > .num { margin-left: auto; color: var(--ink-2); }
+.in-box.is-ok .icon { color: var(--success); }
+.in-box.is-bad { background: var(--warn-container); color: var(--warn-ink); box-shadow: none; }
+.in-box__text { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; color: var(--ink-2); }
+.in-box__text .btn { margin: 0 -8px -4px 0; }
+.in-box.is-bad .in-box__text { color: inherit; }
+.in-box progress { display: block; width: 100%; height: 6px; margin-top: 8px; -webkit-appearance: none; appearance: none; border: 0;
+  background: var(--surface-3); border-radius: 99px; overflow: hidden; }
+.in-box progress::-webkit-progress-bar { background: var(--surface-3); }
+.in-box progress::-webkit-progress-value { background: var(--accent); border-radius: 99px; }
+.in-box__acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.in-box:not(.is-bad) .in-box__acts { margin: 4px 0 -4px -8px; }
+.env-row + .in-box { margin: 0 8px 8px; background: var(--surface-2); box-shadow: none; }
+.env-row + .in-box.is-bad { background: var(--warn-container); }
