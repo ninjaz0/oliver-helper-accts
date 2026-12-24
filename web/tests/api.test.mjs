@@ -154,7 +154,7 @@ test('silent failures publish health, preserve last success and recover', async 
 async function watched(t) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1e12 });
   const reads = [], page = { hidden: false, banner: '', reads };
-  const poller = createStatePoller({ canPoll: () => !page.hidden, onSnapshot() {},
+  const poller = createStatePoller({ canPoll: () => !page.hidden && !page.dialog, onSnapshot() {},
     onStatusChange: (s) => { page.banner = snapshotFreshness(s, Date.now()).banner; },
     loadState: ({ signal }) => new Promise((resolve, reject) => {
       reads.push({ signal, ok: () => resolve({}), fail: () => reject(new APIError('offline', 0)) });
@@ -172,6 +172,7 @@ async function watched(t) {
     async back() { page.hidden = false; poller.wake(); await settle(); return page.banner; },
     // The clock goes on while the computer sleeps, timers do not.
     sleep(ms) { t.mock.timers.setTime(Date.now() + ms); },
+    async late(ms) { await page.after(ms - 1); page.sleep(6000); return page.after(1); },
   });
   poller.start();
   poller.refresh();
@@ -241,6 +242,51 @@ test('a read cut off by leaving is asked again, not waited for', async t => {
   assert.equal(cut.signal.aborted, true);
   assert.equal(page.reads.length, 3);
   assert.equal(await page.answer('ok'), '');
+});
+
+test('whoever waits for a read gets the answer to the one asked again', async t => {
+  const page = await watched(t);
+  const waiting = page.poller.refresh();
+  page.hidden = true;
+  await page.after(5000);
+  await page.back();
+  await page.answer('ok');
+  assert.deepEqual(await waiting, { adopted: true, version: 2, ok: true, error: null });
+  const asleep = page.poller.refresh();
+  page.sleep(3600000);
+  await page.after(10000);
+  assert.equal(page.reads.length, 5);
+  await page.answer('ok');
+  assert.equal((await asleep).adopted, true);
+});
+
+test('timers that are always late neither hide an outage nor keep asking', async t => {
+  const page = await watched(t);
+  for (let i = 0; i < 4; i++) {
+    await page.late(8000);
+    await page.answer('fail');
+  }
+  assert.match(page.banner, /正在自动重试/);
+  await page.after(8000);
+  await page.answer('ok');
+  assert.equal(page.banner, '');
+  await page.after(8000);
+  const asked = page.reads.length;
+  for (let i = 0; i < 3; i++) await page.late(10000);
+  assert.match(page.banner, /暂时连不上服务器/);
+  assert.equal(page.reads.length, asked + 1, 'asked again once');
+});
+
+test('nothing is asked again under a dialog, and what was asked still counts from the return', async t => {
+  const page = await watched(t);
+  await page.after(8000);
+  await page.after(6000);
+  page.dialog = true;
+  await page.back();
+  assert.equal(page.reads.length, 2);
+  assert.equal(page.reads[1].signal.aborted, false);
+  assert.equal(await page.after(9000), '');
+  assert.match(await page.after(1000), /暂时连不上服务器/);
 });
 
 test('a computer that slept with the page in sight is treated like coming back', async t => {

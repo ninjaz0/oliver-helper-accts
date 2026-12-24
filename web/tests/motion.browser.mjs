@@ -1220,7 +1220,7 @@ test('coming back to the portal after a while says nothing unless the server rea
     if (answers.shift() === 'fail') return route.abort();
     return route.fulfill({ json: { ...customer(), serverTime: new Date(Date.now() + 36e5).toISOString() } });
   });
-  const read = async n => { while (reads < n) await new Promise(resolve => setTimeout(resolve, 10)); await page.evaluate(() => fetch('/api/invite').catch(() => {})); };
+  const read = async n => { for (let i = 0; reads < n; i++) { assert.ok(i < 400, `read ${n} was not asked for`); await new Promise(resolve => setTimeout(resolve, 10)); } await page.evaluate(() => fetch('/api/invite').catch(() => {})); };
   await show(true); await page.clock.runFor(300000);
   assert.deepEqual([reads, await said()], [0, '']);
   answers = ['fail', 'ok'];
@@ -1232,6 +1232,26 @@ test('coming back to the portal after a while says nothing unless the server rea
   await page.locator('#sync-warning').getByText('正在自动重试').waitFor();
   await page.clock.runFor(8000); await read(5);
   await page.locator('#sync-warning').waitFor({ state: 'hidden' });
+});
+
+test('the page of addresses counts failures in a row, also while somebody has text selected', async () => {
+  const said = await page.evaluate(async () => {
+    const { createIPAdmin } = await import('/admin/ip.js'), { api } = await import('/api.js');
+    let poll, down = false;
+    window.setInterval = (fn) => { poll = fn; return 1; };
+    api.ipOverview = async () => {
+      if (down) throw Object.assign(Error('连不上'), { status: 0 });
+      return { serverTime: '2026-12-24T00:00:00Z', computers: [], rules: { region: 'off', score: 'off', countries: [], line: 60 }, used: 0, quota: 1, geo: null };
+    };
+    const ip = createIPAdmin({ workspace: root, snapshot: () => ({ devices: [], tenants: [] }), egress: { close() {} }, preserveView: fn => fn(), onHead() {}, redraw() {} });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 10));
+    ip.show(); await flush();
+    getSelection().selectAllChildren(root.querySelector('.empty__title'));
+    const out = [getSelection().isCollapsed];
+    for (const fails of [true, false, true, true, false]) { down = fails; poll(); await flush(); out.push(root.querySelector('#ip-notes').textContent.slice(0, 3)); }
+    return out;
+  });
+  assert.deepEqual(said, [false, '', '', '', '连不上', '']);
 });
 
 test('an administrator previewing an empty customer stays on services', async () => {

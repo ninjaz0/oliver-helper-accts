@@ -34,11 +34,12 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
       try {
         const got = await api.ipOverview({ poll }, { signal: mine.controller.signal, timeoutMs: TIMEOUT });
         if (mine !== reading) return;
+        failed = ''; missed = false;
         // Keep the displayed list and its action targets together during interaction.
         const selection = document.getSelection();
         if (poll && data && !got.problem && (workspace.querySelector('.menu:popover-open, [data-busy]') ||
             !selection.isCollapsed && workspace.contains(selection.anchorNode))) return;
-        data = got; sorted = arrange(got); failed = ''; missed = false;
+        data = got; sorted = arrange(got);
       } catch (err) {
         if (mine !== reading || err.status === 401) return;
         // Without any answer the next poll is asked first, a moment later.

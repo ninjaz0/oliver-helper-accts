@@ -409,7 +409,13 @@ export function createStatePoller({
     s.due = Date.now() + ms;
     s.timer = setTimeout(fn, ms);
   }
-  const slept = s => Date.now() > s.due + 5000;
+  // A little overdue counts once until a read succeeds. Where timers are always
+  // late, a server that stays away would never be told otherwise.
+  function slept(s) {
+    const late = Date.now() - s.due;
+    if (late <= 5000 || late <= 60000 && s.rested) return false;
+    return s.rested = true;
+  }
   function calm() {
     if (status.consecutiveFailures || status.slow) publish({ ...status, consecutiveFailures: 0, slow: false, offline: false });
   }
@@ -431,27 +437,30 @@ export function createStatePoller({
   function wake() {
     const s = session;
     calm();
-    if (!s || !s.flight && !canPoll()) return Promise.resolve({ adopted: false, version, ok: false, error: null });
-    // Nothing may ever answer a read that began before. It is asked again.
-    const before = s.flight && s.read;
-    const done = refresh(true);
-    before?.abort();
-    return done;
+    if (!s) return;
+    if (!s.flight) { if (canPoll()) refresh(true); return; }
+    watch(s); // the time before does not count
+    if (!canPoll()) return;
+    // Nothing may ever answer a read that began before. It is asked again for
+    // whoever waits for it.
+    s.read.again = true;
+    s.read.abort();
   }
   async function load(s) {
     while (session === s) {
       const seq = version;
       const sent = performance.now();
-      s.read = new AbortController();
+      const read = s.read = new AbortController();
       watch(s);
       try {
-        const snap = await loadState({ signal: s.read.signal });
-        if (seq !== version) continue;
+        const snap = await loadState({ signal: read.signal });
+        if (seq !== version || read.again) continue;
         const received = performance.now();
         const calibrated = clock?.record(snap.serverTime, sent, received);
         const adopted = calibrated !== false && onSnapshot(snap, { version: seq, sentMs: sent, recvMs: received }) !== false;
         if (seq !== version) continue;
         if (adopted) {
+          s.rested = false;
           clearTimeout(s.expiry);
           s.expiry = setTimeout(() => {
             if (session === s && !status.stale) publish({ ...status, stale: true });
@@ -460,7 +469,7 @@ export function createStatePoller({
         } else calm(); // the server answers
         if (seq === version) return { adopted, version: seq, ok: true, error: null };
       } catch (error) {
-        if (seq !== version) continue;
+        if (seq !== version || read.again) continue;
         if (slept(s)) calm();
         const failures = status.consecutiveFailures + 1;
         publish({ ...status, stale: true, offline: error.status === 0 || globalThis.navigator?.onLine === false,
