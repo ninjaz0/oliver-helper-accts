@@ -1273,3 +1273,27 @@ func TestIPDecisionRechecksEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestIPQueuedLookupsRespectQuotaThresholds(t *testing.T) {
+	for _, used := range []int{15, 18} {
+		e := newIPEnv(t)
+		e.s.ip.cfg.Quota = 20
+		for n := 0; n < used; n++ {
+			ok, err := e.es.Charge(t.Context(), netip.MustParseAddr(fmt.Sprintf("1.1.1.%d", n)), 20)
+			if err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+		}
+		a, b := e.computer("one"), e.computer("two")
+		b.ip = ipUS2
+		if used == 15 {
+			e.hub.Unregister(a.id, a.conn)
+			e.hub.Unregister(b.id, b.conn)
+		}
+		e.run(125 * time.Second)
+		e.s.nextIPLookup(t.Context()) // the queue is still from before the first charge
+		if len(e.src.calls) != 1 {
+			t.Errorf("used=%d: made %d lookups across threshold", used, len(e.src.calls))
+		}
+	}
+}

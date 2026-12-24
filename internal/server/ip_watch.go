@@ -126,9 +126,10 @@ type ipComputer struct {
 }
 
 type ipWant struct {
-	addr netip.Addr
-	free bool // it already counts against the quota
-	rank int
+	addr  netip.Addr
+	free  bool // it already counts against the quota
+	rank  int
+	limit int // quota threshold to enforce when the request actually runs
 }
 
 type ipBack struct {
@@ -936,18 +937,20 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		default:
 			continue
 		}
-		if !w.free {
-			// Keep what is left for the computers that matter most.
-			switch used := len(charged); {
-			case used >= i.cfg.Quota,
-				used*100 >= i.cfg.Quota*95 && (!c.Hosting || now.Sub(c.Since) < 10*time.Minute),
-				used*100 >= i.cfg.Quota*80 && !c.Hosting:
-				continue
-			}
+		w.limit = i.cfg.Quota
+		switch {
+		case !c.Hosting:
+			w.limit -= i.cfg.Quota / 5 // ceil(80%)
+		case now.Sub(c.Since) < 10*time.Minute:
+			w.limit -= i.cfg.Quota / 20 // ceil(95%)
 		}
-		if was, ok := best[c.Addr]; !ok || w.rank < was.rank {
-			best[c.Addr] = w
+		if !w.free && len(charged) >= w.limit {
+			continue
 		}
+		if was, ok := best[c.Addr]; ok {
+			w.rank, w.limit = min(w.rank, was.rank), max(w.limit, was.limit)
+		}
+		best[c.Addr] = w
 	}
 	out := slices.Collect(maps.Values(best))
 	slices.SortFunc(out, func(a, b ipWant) int { return cmp.Or(a.rank-b.rank, a.addr.Compare(b.addr)) })
@@ -995,18 +998,22 @@ func (s *Server) nextIPLookup(ctx context.Context) {
 	}
 	i.mu.Unlock()
 	if next != nil {
-		_, _ = s.lookUpIP(ctx, next.addr)
+		_, _ = s.lookUpIPWithin(ctx, next.addr, next.limit)
 	}
 }
 
 // lookUpIP asks about one address and keeps the answer.
 func (s *Server) lookUpIP(ctx context.Context, addr netip.Addr) (egressstore.Lookup, error) {
+	return s.lookUpIPWithin(ctx, addr, s.ip.cfg.Quota)
+}
+
+func (s *Server) lookUpIPWithin(ctx context.Context, addr netip.Addr, limit int) (egressstore.Lookup, error) {
 	i := s.ip
 	if i.cfg.Source == nil || !i.cfg.Source.Ready() {
 		return egressstore.Lookup{}, cleanip.ErrKey
 	}
 	// Whether an attempt that fails counts is not known, so it does.
-	ok, err := s.egress.store.Charge(ctx, addr, i.cfg.Quota)
+	ok, err := s.egress.store.Charge(ctx, addr, limit)
 	if err != nil {
 		return egressstore.Lookup{}, err
 	}
