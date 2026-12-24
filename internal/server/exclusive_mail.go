@@ -55,6 +55,7 @@ type mailWait struct {
 	wrong, resent        bool      // what became of the latest code, or mail
 	refused              bool      // OpenAI did not accept the password
 	visits               int       // times that the computer got what a visit needs
+	visited              time.Time // when it did so last, unless it says that nothing came of that
 	gave                 time.Time // when the computer got the latest code
 }
 
@@ -94,6 +95,9 @@ func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, n
 		m.code = ""
 	}
 	m.polled, m.refused = now, in.Refused
+	if in.Visit == "failed" {
+		m.visited = time.Time{}
+	}
 	if in.Resent > m.sent {
 		// What was entered before belongs to the older mail.
 		m.sent, m.resent, m.wrong, m.code, news = in.Resent, true, false, "", true
@@ -112,6 +116,7 @@ func (s *signinFlows) visit(device, id, card string, now time.Time) (ok bool) {
 			return false
 		}
 		f.mail.visits++
+		f.mail.visited = now
 		ok = true
 		return true
 	})
@@ -119,12 +124,13 @@ func (s *signinFlows) visit(device, id, card string, now time.Time) (ok bool) {
 }
 
 // busy says whether a sign-in to a card goes on: it waits, or has just got a code.
+// A computer does not say that it has found one on the website, so it may have.
 // coded only counts those with a code.
 func (s *signinFlows) busy(card string, coded bool, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, f := range s.open {
-		if f.card == card && (f.mail.code != "" && f.waiting(now) || now.Sub(f.mail.gave) < mailUse || !coded && f.waiting(now)) {
+		if f.card == card && (f.mail.code != "" && f.waiting(now) || now.Sub(f.mail.gave) < mailUse || now.Sub(f.mail.visited) < mailVisitFirst+mailUse || !coded && f.waiting(now)) {
 			return true
 		}
 	}
