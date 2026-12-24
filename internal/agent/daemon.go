@@ -535,12 +535,17 @@ func (d *Daemon) performOfflineWipeLocked(reason string, immediateRestart bool) 
 	return nil
 }
 
-func loginDevice(ctx context.Context, serverURL string, hc *http.Client, username, password, name string, codexHomes []string) (deviceID, tenantID, tenantName, token string, err error) {
+// loginDevice signs in to POST /agent/v1/login with a user name and a password.
+func loginDevice(ctx context.Context, serverURL string, hc *http.Client, username, password, name string, codexHomes []string) (computerLogin, error) {
+	return postComputer(ctx, serverURL, hc, "/agent/v1/login", describeComputer(username, password, name, codexHomes))
+}
+
+func describeComputer(username, password, name string, codexHomes []string) map[string]any {
 	hostname, _ := os.Hostname()
 	if strings.TrimSpace(name) == "" {
 		name = hostname
 	}
-	payload := map[string]any{
+	return map[string]any{
 		"username": strings.TrimSpace(username),
 		"password": password,
 		"name":     strings.TrimSpace(name),
@@ -549,41 +554,56 @@ func loginDevice(ctx context.Context, serverURL string, hc *http.Client, usernam
 		"hostname": hostname,
 		"appInfo":  DetectAppInfo(codexHomes),
 	}
-	raw, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(serverURL, "/")+"/agent/v1/login", bytes.NewReader(raw))
-	if err != nil {
-		return "", "", "", "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	announce(req)
-	res, err := hc.Do(req)
-	if err != nil {
-		return "", "", "", "", err
-	}
-	defer res.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 64*1024))
-	if res.StatusCode != http.StatusOK {
-		var errBody struct {
-			Error string `json:"error"`
+}
+
+func postComputer(ctx context.Context, serverURL string, hc *http.Client, path string, payload map[string]any) (out computerLogin, err error) {
+	for solved := false; ; solved = true {
+		raw, _ := json.Marshal(payload)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(serverURL, "/")+path, bytes.NewReader(raw))
+		if err != nil {
+			return out, err
 		}
-		if json.Unmarshal(body, &errBody) == nil && strings.TrimSpace(errBody.Error) != "" {
-			return "", "", "", "", errors.New(strings.TrimSpace(errBody.Error))
+		req.Header.Set("Content-Type", "application/json")
+		announce(req)
+		res, err := hc.Do(req)
+		if err != nil {
+			return out, lostAnswer{err}
 		}
-		return "", "", "", "", fmt.Errorf("登录失败 (%d)", res.StatusCode)
+		body, err := io.ReadAll(io.LimitReader(res.Body, 64*1024))
+		res.Body.Close()
+		if err != nil {
+			return out, lostAnswer{err}
+		}
+		if res.StatusCode != http.StatusOK {
+			var no struct {
+				Error     string `json:"error"`
+				Code      string `json:"code"`
+				Challenge string `json:"challenge"`
+				Bits      int    `json:"bits"`
+			}
+			_ = json.Unmarshal(body, &no)
+			if no.Code == "challenge_required" && !solved {
+				if answer, ok := solvePuzzle(ctx, no.Challenge, no.Bits); ok {
+					payload["challenge"], payload["answer"] = no.Challenge, answer
+					continue
+				}
+			}
+			if text := strings.TrimSpace(no.Error); text != "" {
+				return out, errors.New(text)
+			}
+			if path != "/agent/v1/login" && res.StatusCode == http.StatusNotFound {
+				return out, errors.New("服务器暂不支持在客户端注册，请到网站注册")
+			}
+			return out, fmt.Errorf("登录失败 (%d)", res.StatusCode)
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return out, err
+		}
+		if out.DeviceID == "" || out.Token == "" {
+			return out, errors.New("服务端返回登录信息不完整")
+		}
+		return out, nil
 	}
-	var out struct {
-		TenantID   string `json:"tenantId"`
-		DeviceID   string `json:"deviceId"`
-		TenantName string `json:"tenantName"`
-		Token      string `json:"token"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return "", "", "", "", err
-	}
-	if out.DeviceID == "" || out.Token == "" {
-		return "", "", "", "", errors.New("服务端返回登录信息不完整")
-	}
-	return out.DeviceID, out.TenantID, out.TenantName, out.Token, nil
 }
 
 // Logout calls POST /agent/v1/logout to revoke this device and free its device quota slot.
@@ -813,7 +833,14 @@ func (d *Daemon) applyPush(msg hub.ServerMessage) (hub.AgentMessage, error) {
 	var writeErr error
 	if sameIdentity {
 		d.preservePersonalLocked()
-		writeErr = d.Writer.applyPush(st, tokens, true)
+		if d.Writer.holds(st, tokens) {
+			// Every new connection brings the same login again. Leave the file alone
+			// that Codex reads, only the terms may have changed.
+			d.state = st
+			writeErr = d.saveLocalStateLocked()
+		} else {
+			writeErr = d.Writer.applyPush(st, tokens, true)
+		}
 	} else {
 		writeErr = d.desktopRun(false, func() error {
 			// Desktop apps are stopped here, so the personal login cannot rotate between save and overwrite.

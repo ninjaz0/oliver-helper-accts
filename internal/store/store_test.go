@@ -208,14 +208,18 @@ func TestTenantSuspensionAndKeyVersionRaceWithoutTenantExpiry(t *testing.T) {
 	}, "platform"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CreateTenantSession("sess-exp", tenID, 2, 12*time.Hour); err != nil {
+	// A login from before the suspension does not count any more.
+	if err := st.CreateTenantSession("sess-stale-2", tenID, 2, time.Hour); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("a login must not outlast a suspension, got %v", err)
+	}
+	if err := st.CreateTenantSession("sess-exp", tenID, 3, 12*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(3 * time.Hour)
 	if role, tid, _, err := st.LookupSession("sess-exp"); err != nil || role != "tenant" || tid != tenID {
 		t.Fatalf("tenant session must survive pool expiry, got %s/%s err=%v", role, tid, err)
 	}
-	if err := st.CreateTenantSession("sess-after-pool-expiry", tenID, 2, time.Hour); err != nil {
+	if err := st.CreateTenantSession("sess-after-pool-expiry", tenID, 3, time.Hour); err != nil {
 		t.Fatalf("login must still work after every pool expired: %v", err)
 	}
 
@@ -1102,5 +1106,20 @@ func TestCreateTenantRequiresCredentials(t *testing.T) {
 	}
 	if _, _, _, _, _, err := st.LookupTenantByCredentials("legacy", "password-l1"); err != nil {
 		t.Fatalf("legacy tenant should log in after configuring credentials, got %v", err)
+	}
+}
+
+// Every connection sorts in memory, also one that is opened later.
+func TestTemporaryDataStaysInMemory(t *testing.T) {
+	s := newPoolFixture(t).st
+	s.db.SetMaxIdleConns(0) // each query opens a connection of its own
+	for range 3 {
+		var got int
+		if err := s.db.QueryRow("PRAGMA temp_store").Scan(&got); err != nil || got != 2 {
+			t.Fatal(got, err)
+		}
+	}
+	if opened := s.db.Stats().MaxIdleClosed; opened < 3 {
+		t.Fatal("asked the same connection", opened)
 	}
 }

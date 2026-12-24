@@ -385,17 +385,19 @@ test('a card that its owner signs in to shows its computers, and what went wrong
 });
 
 test('editing a card sends only what was typed', () => {
-  const values = { password: '', seed: '', inbox: '', clearInbox: false, plan: 'plus' };
+  const values = { password: '', seed: '', inbox: '', source: 'manual', plan: 'plus' };
   assert.match(editPayload(card, values).problem, /没有要保存的修改/);
   assert.deepEqual(editPayload({ ...card, status: 'fault' }, values), { body: {} }, 'saving alone clears a fault');
   assert.deepEqual(editPayload(card, { ...values, password: ' a b ', plan: 'pro' }).body, { password: ' a b ', plan: 'pro' });
-  assert.deepEqual(editPayload(card, { ...values, inbox: ' https://mail.example.test/r ' }).body, { inboxUrl: 'https://mail.example.test/r' });
-  assert.deepEqual(editPayload(card, { ...values, inbox: 'https://mail.example.test/r', clearInbox: true }).body, { inboxUrl: '' });
+  assert.deepEqual(editPayload(card, { ...values, source: 'link', inbox: ' https://mail.example.test/r ' }).body, { mailSource: 'link', inboxUrl: 'https://mail.example.test/r' });
+  assert.deepEqual(editPayload({ ...card, hasInbox: true }, { ...values, source: 'manual', inbox: 'https://left.example.test' }).body, { mailSource: 'manual' });
+  assert.match(editPayload({ ...card, mailSource: 'site' }, { ...values, source: 'site' }).problem, /没有要保存的修改/);
+  assert.match(editPayload({ ...card, mailSource: 'site' }, { ...values, source: 'link' }).problem, /取信链接/);
   assert.match(editPayload(card, { ...values, seed: '123456' }).problem, /Base32/);
+  assert.match(editPayload(card, { ...values, source: 'site', inbox: 'mail.example.test' }).problem, /https/);
   assert.match(editPayload(card, { ...values, days: '28' }).problem, /没有要保存的修改/);
   assert.deepEqual(editPayload(card, { ...values, days: ' 20 ' }).body, { validDays: 20 });
   for (const days of ['', '0', '29', '1.5', '-3', '1e1', '二十']) assert.match(editPayload(card, { ...values, days }).problem, /1 到 28/, days);
-  assert.match(editPayload(card, { ...values, inbox: 'mail.example.test' }).problem, /https/);
 });
 
 test('the portal marks computers that have to sign in first, and pauses a broken card', () => {

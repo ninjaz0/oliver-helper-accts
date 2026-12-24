@@ -133,6 +133,9 @@ test('a payment says what became of its product', () => {
   assert.equal(made('paid', { status: 'waiting' }), '正在购买「Plus」');
   assert.equal(made('paid', { status: 'placed' }), '已购买「Plus」');
   assert.equal(made('paid', { status: 'failed', reason: '暂时无货' }), '未能购买「Plus」：暂时无货。款项在充值余额中');
+  for (const status of ['pending', 'expired', 'refunded']) {
+    assert.equal(made(status, { status: 'failed', reason: '已换成新的付款单' }), '「Plus」：已换成新的付款单', 'no money, no failure');
+  }
 });
 
 test('a renewal is for what ends first, and never for what is renewed already', () => {

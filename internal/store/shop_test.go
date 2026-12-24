@@ -78,6 +78,14 @@ func (f *shopFixture) buy(user string, p Product, parent string) Order {
 	return o
 }
 
+func (f *shopFixture) topup(user string, amount int64, idem string) (Topup, error) {
+	v, err := f.st.Checkout(Buyer{Tenant: user}, "zpay", Checkout{Idem: idem, Amount: amount})
+	if err != nil {
+		return Topup{}, err
+	}
+	return *v.Topup, nil
+}
+
 func (f *shopFixture) order(id string) Order {
 	f.t.Helper()
 	o, err := orderTx(f.st.db, id)
@@ -505,7 +513,7 @@ func TestTopupsCreditOnce(t *testing.T) {
 	u := f.user("alice", "")
 	top := func(idem string) Topup {
 		t.Helper()
-		v, err := f.st.CreateTopup(u, "zpay", 5000, idem)
+		v, err := f.topup(u, 5000, idem)
 		exclusiveOK(t, err)
 		return v
 	}
@@ -582,7 +590,7 @@ func TestTopupsCreditOnce(t *testing.T) {
 	for i := range maxOpenTopups {
 		top(fmt.Sprint("open", i))
 	}
-	_, err = f.st.CreateTopup(u, "zpay", 5000, "more")
+	_, err = f.topup(u, 5000, "more")
 	wantCode(t, err, "too_many_topups")
 }
 

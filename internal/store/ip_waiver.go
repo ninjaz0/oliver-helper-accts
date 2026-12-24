@@ -22,6 +22,9 @@ func IPNotice(score, line int) string {
 	return fmt.Sprintf("IP 评分 %d，低于 %d。继续使用后，如果账号被封，不补发、不退款。", score, line)
 }
 
+// ErrIPChanged refuses an answer to a question that is not asked any more.
+var ErrIPChanged = conflict("ip_changed", "状态已变化，请刷新后重试")
+
 // IPContinue is the choice to go on.
 type IPContinue struct {
 	DeviceID, TenantID string
@@ -75,22 +78,67 @@ func (s *Store) ContinueIP(in IPContinue) error {
 		return nil
 	}
 	if card != in.CardID || hold.HeldAt != in.HeldAt {
-		return conflict("ip_changed", "状态已变化，请刷新后重试")
+		return ErrIPChanged
 	}
-	if _, err = tx.Exec(`INSERT INTO ip_waivers(device_id,card_id,tenant_id,device_name,ip,score,notice,actor,at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(device_id,card_id) DO NOTHING`,
-		in.DeviceID, card, in.TenantID, name, addrText(in.Addr), hold.Score, IPNotice(hold.Score, rules.Line), in.Actor, now); err != nil {
+	if err = s.waiveIPTx(tx, in, name, hold.Score, rules.Line, now); err != nil {
 		return err
 	}
 	if _, err = resumeIPTx(tx, now, "继续使用", in.Actor, `WHERE device_id=? AND rule=?`, in.DeviceID, IPScore); err != nil {
 		return err
 	}
-	if err = recordIPChange(tx, IPChange{DeviceID: in.DeviceID, TenantID: in.TenantID, Rule: IPScore, Kind: "continue", Score: hold.Score, Actor: in.Actor, At: now}); err != nil {
+	return tx.Commit()
+}
+
+// ContinueIPSignin lets a computer sign in to a card of its user in spite of a
+// low score. Nothing is in use and nothing is paused yet, everything else is as
+// with ContinueIP. score and line are those that the user has read.
+func (s *Store) ContinueIPSignin(in IPContinue, score, line int) error {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	if err = s.recordAuditTx(tx, in.TenantID, in.Actor, "ip.continue", "exclusive", card, "「"+name+"」"+IPNotice(hold.Score, rules.Line), now); err != nil {
+	defer tx.Rollback()
+	now := s.now().Unix()
+	rules, err := readIPRules(tx)
+	if err != nil {
+		return err
+	}
+	if rules.Score != IPPause || line != rules.Line || score >= line {
+		return ErrIPChanged
+	}
+	var name string
+	err = tx.QueryRow(`SELECT d.name FROM devices d JOIN tenants t ON t.id=d.tenant_id JOIN exclusive_accounts x ON x.tenant_id=t.id
+ WHERE d.id=? AND t.id=? AND x.id=? AND d.status='active' AND t.status='active' AND t.user_kind='exclusive'`, in.DeviceID, in.TenantID, in.CardID).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: 账号已移除或不再可用，请刷新后重试", ErrNotFound)
+	}
+	if err != nil {
+		return err
+	}
+	if err = s.waiveIPTx(tx, in, name, score, line, now); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// IPWaived reports whether the user of a computer goes on with a card in spite
+// of a low score.
+func (s *Store) IPWaived(tenant, device, card string) (waived bool, err error) {
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM ip_waivers WHERE device_id=? AND card_id=? AND tenant_id=?)`, device, card, tenant).Scan(&waived)
+	return waived, err
+}
+
+// waiveIPTx writes the choice down: which computer and card, what address and
+// score, and what its user has read.
+func (s *Store) waiveIPTx(tx *sql.Tx, in IPContinue, name string, score, line int, now int64) error {
+	if _, err := tx.Exec(`INSERT INTO ip_waivers(device_id,card_id,tenant_id,device_name,ip,score,notice,actor,at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(device_id,card_id) DO NOTHING`,
+		in.DeviceID, in.CardID, in.TenantID, name, addrText(in.Addr), score, IPNotice(score, line), in.Actor, now); err != nil {
+		return err
+	}
+	if err := recordIPChange(tx, IPChange{DeviceID: in.DeviceID, TenantID: in.TenantID, Rule: IPScore, Kind: "continue", Score: score, Actor: in.Actor, At: now}); err != nil {
+		return err
+	}
+	return s.recordAuditTx(tx, in.TenantID, in.Actor, "ip.continue", "exclusive", in.CardID, "「"+name+"」"+IPNotice(score, line), now)
 }
 
 func addrText(a netip.Addr) string {

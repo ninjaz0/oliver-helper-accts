@@ -175,27 +175,3 @@ func (w *signinChild) close() {
 		}()
 	})
 }
-
-// signinTitleRoom is how much text the title bar of the window shows beside its
-// icon and buttons, in columns of Latin letters. A Chinese character takes two.
-const signinTitleRoom = 56
-
-// signinTitle says in the title bar what the person has to do. What does not fit
-// is cut off at the end, so then only the part that asks for something is there.
-func signinTitle(step, note string) string {
-	full := step + "：" + note
-	if note == "" {
-		return step
-	}
-	columns := 0
-	for _, r := range full {
-		columns++
-		if r > 0x2e80 {
-			columns++
-		}
-	}
-	if columns > signinTitleRoom {
-		return note
-	}
-	return full
-}

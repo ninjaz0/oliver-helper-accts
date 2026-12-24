@@ -24,6 +24,7 @@ type desktopTransition struct {
 	firstLease  *leaseDelivery
 	asked       atomic.Bool   // An explicit account/hosting change by the user is running. Set with opMu held.
 	chosen      bool          // The user started the current stream and is waiting for its login.
+	waitRelease bool          // Retry can ask the app to quit, but cannot turn a pause into a stop.
 	waitConfirm *confirmation // Retains serverEndsAt while waiting_cleanup defers an offline timeout.
 	io          sync.Mutex
 	phase       string
@@ -32,6 +33,9 @@ type desktopTransition struct {
 	cloud       string
 	pending     []DesktopApp
 	reopenAt    time.Time
+	keptAt      time.Time // when a cleanup in waiting was last given up, see keepWaitingLogin
+	hold        bool      // The login that is being taken back may return in a moment.
+	follow      bool      // Another card may take its place in a moment, see followsLocked.
 }
 
 // A refused first installation can re-request the same undelivered
@@ -105,8 +109,13 @@ func (c *Core) enterDesktopLocked(request context.Context, phase string, interru
 			t.phase = ""
 		}
 		// One bounded interval coalesces cleanup + immediate restore, including
-		// the initial cold-start reconciliation. Never wait for the network.
-		c.reopenSoonLocked()
+		// the initial cold-start reconciliation. Only wait for the network if the
+		// same login is likely to return: that would close the app once more.
+		if t.hold && phase == "cleanup" && err == nil {
+			c.scheduleReopenLocked(desktopReopenGrace)
+		} else {
+			c.reopenSoonLocked()
+		}
 		t.io.Unlock()
 	}
 	if epoch != c.life.Epoch || ctx.Err() != nil || request.Err() != nil || c.handoff.Load() {
@@ -221,7 +230,7 @@ func (c *Core) reopenDesktop(ctx context.Context) {
 	}
 	apps := t.pending
 	t.pending = nil
-	t.reopenAt = time.Time{}
+	t.reopenAt, t.follow = time.Time{}, false
 	c.lifeMu.Unlock()
 	err := c.Desktop.ctrl.Relaunch(apps)
 	c.lifeMu.Lock()
@@ -277,7 +286,7 @@ func (c *Core) resumeDesktop(ctx context.Context) {
 		c.stopDaemonLocked()
 		c.lifeMu.Lock()
 		if phase == "waiting_cleanup" {
-			err = c.cleanup(c.daemon, retry)
+			err = c.cleanupFor(c.daemon, retry, t.waitRelease)
 			if t.phase == "waiting_cleanup" {
 				t.personal = slot
 			}
@@ -345,7 +354,7 @@ func (c *Core) waitingVerdictLocked(read grantRead) (ended, returning bool) {
 	}
 	switch read.answer {
 	case grantsRefused:
-		return true, false
+		return read.certain, false
 	case grantsListed:
 		for _, g := range c.cloudGrants {
 			if g.ID == c.life.TargetGrant.GrantID {

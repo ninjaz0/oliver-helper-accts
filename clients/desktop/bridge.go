@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/appinstall"
 	"github.com/ninjaz0/oliver-helper-accts/internal/report"
 )
 
@@ -68,6 +70,8 @@ type desktopState struct {
 	// Signin is the sign-in to an exclusive card that is under way, or how the
 	// last one ended.
 	Signin signinState `json:"signin"`
+	// Install is how installing ChatGPT is getting on, see install.go.
+	Install appinstall.State `json:"install"`
 }
 
 // Window names shared with the frontend's data-window attribute.
@@ -77,10 +81,12 @@ const (
 	windowLogin    = "login"
 )
 
-// Popover height bounds (docs §6.1: content-driven, max 640).
+// Popover height bounds (docs §6.1: content-driven). The main button
+// comes last and must not be cut off, so there is room for all notices at once. A
+// lower screen makes the panel scroll..
 const (
 	minPopoverHeight = 220
-	maxPopoverHeight = 640
+	maxPopoverHeight = 820
 )
 
 const diagnosticsFileName = "oliver-accts-diagnostics.json"
@@ -105,9 +111,11 @@ var shellMethods = map[string]bool{
 	"start_card_signin":         true,
 	"show_card_signin":          true,
 	"stop_card_signin":          true,
+	"install_chatgpt":           true,
 	"pick_codex_home":           true,
 	"export_diagnostics_file":   true,
 	"reveal_export":             true,
+	"shop_pay_in_browser":       true,
 	"get_launch_at_login":       true,
 	"set_launch_at_login":       true,
 	"set_appearance":            true,
@@ -123,6 +131,8 @@ func isBridgeMethod(method string) bool {
 		// The shell updates by itself, see updates.go.
 		"prepare_update", "set_update_lock",
 		// Only this shell drives a sign-in, see signin.go.
+		// Goes from the core to the browser, see shop_pay_in_browser.
+		"shop_payment_link",
 		"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel":
 		return false
 	}
@@ -142,6 +152,7 @@ type Bridge struct {
 	runtime runtimeInfo
 	clip    *secretClipboard
 	signin  *signinController
+	install chatgptJob // nil on Linux
 
 	revision     atomic.Uint64
 	sessionTheme string
@@ -154,7 +165,7 @@ type Bridge struct {
 
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
 	b := &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
-	b.signin = &signinController{core: core, open: openSigninWindow, browse: host.openURL,
+	b.signin = &signinController{core: settledCore{core, b}, open: openSigninWindow, browse: host.openURL,
 		copy: func(text string, ttl time.Duration) error { return b.clip.copy(text, ttl) }}
 	return b
 }
@@ -190,12 +201,13 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		method = required
 	}
 	switch method {
-	case "login", "switch_account", "voluntary_return", "update_codex_homes", "login_at_server",
+	case "register", "register_at_server", "shop_buy", "shop_pay_in_browser",
+		"login", "switch_account", "voluntary_return", "update_codex_homes", "login_at_server",
 		"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 		"retry_crash_report", "delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
-		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive",
-		"start_card_signin", "show_card_signin", "stop_card_signin",
+		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive", "ip_continue",
+		"start_card_signin", "show_card_signin", "stop_card_signin", "install_chatgpt",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
 		"retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
@@ -207,7 +219,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
 		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
-		"ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
+		"install_chatgpt", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
 	default:
@@ -241,14 +253,27 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 }
 
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	if startsHosting(method, params) {
+	if method == "ip_continue" || startsHosting(method, params) {
 		if err := b.updates.allowHosting(); err != nil {
 			return nil, err
 		}
 	}
+	if err := b.settle(ctx, method, params); err != nil {
+		return nil, err
+	}
+	// A sign-in to a card, and how the last one ended, belongs to one user. It
+	// names an account, so the next one must not see it.
+	switch method {
+	case "login", "login_at_server", "register", "register_at_server":
+		b.signin.stop()
+	}
 	res, err := b.core.Call(ctx, method, params)
+	if err == nil && (method == "logout" || method == "logout_if_match" || method == "reset_identity") {
+		b.signin.stop()
+	}
 	if err != nil {
-		if method == "login" || method == "login_at_server" {
+		switch method {
+		case "login", "login_at_server", "register", "register_at_server":
 			return nil, errors.New(agent.LoginErrorText(err.Error()))
 		}
 		// Never show raw transport errors or URLs; Chinese copy passes through.
@@ -323,6 +348,8 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 	case "stop_card_signin":
 		b.signin.stop()
 		return b.signin.current(), nil
+	case "install_chatgpt":
+		return b.installCall(params)
 	case "probe_components":
 		rows, at := agent.ProbeDesktopComponents()
 		return map[string]any{"components": rows, "inventoryAt": at}, nil
@@ -369,7 +396,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			return nil, errors.New("未知窗口")
 		}
 		switch p.Tab {
-		case "", "accounts", "env", "general":
+		case "", "accounts", "shop", "env", "general":
 		default:
 			return nil, errors.New("未知页面")
 		}
@@ -384,7 +411,10 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			b.mu.Unlock()
 		case "", "update", "maintenance":
 		default:
-			return nil, errors.New("未知分区")
+			// The order that the shop shall offer to renew.
+			if p.Tab != "shop" || !renewSection.MatchString(p.Section) {
+				return nil, errors.New("未知分区")
+			}
 		}
 		return map[string]bool{"ok": true}, b.host.openWindow(p.Window, p.Tab, p.Section)
 
@@ -410,6 +440,32 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		u, err := validateExternalURL(p.URL)
 		if err != nil {
 			return nil, err
+		}
+		if err := b.host.openURL(u); err != nil {
+			return nil, errors.New("无法打开浏览器")
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "shop_pay_in_browser":
+		var p struct {
+			No string `json:"no"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		raw, _ := json.Marshal(p)
+		res, err := b.core.Call(ctx, "shop_payment_link", raw)
+		if err != nil {
+			return nil, errors.New(agent.UserErrorText(err.Error()))
+		}
+		var link struct {
+			URL string `json:"url"`
+		}
+		raw, _ = json.Marshal(res)
+		_ = json.Unmarshal(raw, &link)
+		u, err := validateExternalURL(link.URL)
+		if err != nil {
+			return nil, errors.New("付款链接无效，请重新发起")
 		}
 		if err := b.host.openURL(u); err != nil {
 			return nil, errors.New("无法打开浏览器")
@@ -528,6 +584,8 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 	}
 	return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 }
+
+var renewSection = regexp.MustCompile(`^renew:ord_[A-Za-z0-9]{1,64}$`)
 
 func validWindow(name string) bool {
 	return name == windowPopover || name == windowSettings || name == windowLogin

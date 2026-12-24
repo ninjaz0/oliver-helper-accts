@@ -20,6 +20,7 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"github.com/ninjaz0/oliver-helper-accts/internal/codexlogin"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
@@ -35,7 +36,7 @@ type fakeOpenAI struct {
 	used    map[string]int // percent of the 5 hour limit, by address
 	valid   time.Duration  // of new access tokens
 	reads   map[string]int
-	renewed int
+	renewed atomic.Int32
 	now     func() time.Time
 	down    atomic.Bool
 }
@@ -64,7 +65,7 @@ func newFakeOpenAI(t *testing.T, now func() time.Time) *fakeOpenAI {
 				return
 			}
 			delete(f.logins, old)
-			f.renewed++
+			f.renewed.Add(1)
 			b := f.issue(l)
 			json.NewEncoder(w).Encode(map[string]any{"access_token": b.AccessToken, "refresh_token": b.RefreshToken, "id_token": b.IDToken, "expires_in": 3600})
 		case "/oauth/revoke":
@@ -133,14 +134,16 @@ func (f *fakeOpenAI) use(email string, percent int) {
 // signinGateway is a computer that signs in to its cards itself.
 type signinGateway struct {
 	*exclusiveGateway
-	t      *testing.T
-	openai *fakeOpenAI
-	person chan vault.TokenBundle // what somebody did on OpenAI's page
-	skew   atomic.Int64           // of the computer's clock
-	cut    atomic.Bool            // no way to the server
-	busy   atomic.Int32           // requests that the server works on
-	begun  atomic.Int32
-	ended  atomic.Int32
+	t       *testing.T
+	openai  *fakeOpenAI
+	person  chan vault.TokenBundle // what somebody did on OpenAI's page
+	skew    atomic.Int64           // of the computer's clock
+	cut     atomic.Bool            // no way to the server
+	busy    atomic.Int32           // requests that the server works on
+	begun   atomic.Int32
+	ended   atomic.Int32
+	asked   atomic.Pointer[func(*http.Request)]                           // hears of every request to the server
+	instead atomic.Pointer[func(http.ResponseWriter, *http.Request) bool] // may answer in its place
 }
 
 func newSigninGateway(t *testing.T) *signinGateway {
@@ -150,7 +153,8 @@ func newSigninGateway(t *testing.T) *signinGateway {
 	g.openai = newFakeOpenAI(t, clock)
 	g.exclusiveGateway.openai.AuthBaseURL, g.exclusiveGateway.openai.ChatGPTBaseURL = g.openai.URL, g.openai.URL
 	g.core.OpenAI.AuthBaseURL, g.core.OpenAI.ChatGPTBaseURL = g.openai.URL, g.openai.URL
-	g.core.Now, g.core.NowMono = clock, clock
+	g.core.Now, g.core.NowMono, g.core.Steady = clock, clock, clock
+	g.core.AskFirst = time.Second
 	t.Cleanup(agent.SignsIn(g.core, g.page))
 	inner := g.server.Config.Handler
 	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -159,10 +163,26 @@ func newSigninGateway(t *testing.T) *signinGateway {
 		if g.cut.Load() {
 			panic(http.ErrAbortHandler)
 		}
+		if f := g.asked.Load(); f != nil {
+			(*f)(r)
+		}
+		if f := g.instead.Load(); f != nil && (*f)(w, r) {
+			return
+		}
 		inner.ServeHTTP(w, r)
 	})
 	g.must(g.db.SetClientLogin(store.ClientLoginOn, "platform"))
 	return g
+}
+
+// unplug takes the way to the server away. A stream that is open already goes as
+// well: the test server does not close those by itself.
+func (g *signinGateway) unplug() {
+	g.cut.Store(true)
+	g.server.CloseClientConnections()
+	for _, id := range g.hub.Hosting() {
+		g.hub.DisconnectWithCode(id, hub.CloseCodeServerClosing, "unplugged", nil)
+	}
 }
 
 // page stands in for the page of OpenAI.
@@ -247,7 +267,7 @@ func (g *signinGateway) until(what string, ok func() bool) {
 	for until := time.Now().Add(8 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(until) {
 			s := g.core.Snapshot()
-			disk, err := os.ReadFile(g.path)
+			disk, err := readLive(g.path)
 			g.t.Fatalf("%s: state=%s error=%s cards=%+v disk=%.300s %v", what, s.ConnectionState, s.LastError, s.ExclusiveState, disk, err)
 		}
 		g.core.TriggerGrantsRefresh()
@@ -258,7 +278,7 @@ func (g *signinGateway) until(what string, ok func() bool) {
 // checks that it never gets more.
 func (g *signinGateway) installed(name string) bool {
 	g.t.Helper()
-	data, _ := os.ReadFile(g.path)
+	data, _ := readLive(g.path)
 	if strings.Contains(string(data), "real-rt-") {
 		g.t.Fatal("Codex got the refresh token")
 	}
@@ -277,7 +297,7 @@ func claims(jwt string) string {
 }
 
 func (g *signinGateway) file(id string) (version int, text string) {
-	raw, err := os.ReadFile(filepath.Join(g.dir, "logins", id+".json"))
+	raw, err := readLive(filepath.Join(g.dir, "logins", id+".json"))
 	if err != nil {
 		return 0, ""
 	}
@@ -314,7 +334,7 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	}
 
 	s := g.start(id)
-	if s.Link != "https://auth.openai.com/practice" || s.Email != "one@example.test" || s.Rules != "" || !s.Mail {
+	if s.Link != "https://auth.openai.com/practice" || s.Email != "one@example.test" || s.Rules != "" || !s.Mail || s.Mailbox {
 		t.Fatalf("%+v", s)
 	}
 	secret := func(field string) string {
@@ -339,7 +359,7 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	if dir, _ := os.Stat(filepath.Dir(file)); !agent.PrivateFileForTest(file, info) || runtime.GOOS != "windows" && dir.Mode().Perm() != 0700 {
 		t.Fatal("readable for others", info.Mode())
 	}
-	if data, _ := os.ReadFile(g.path); string(data) != g.personal {
+	if data, _ := readLive(g.path); string(data) != g.personal {
 		t.Fatal("signing in changed the login of this computer")
 	}
 
@@ -351,19 +371,19 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	}
 
 	// Three days before the access token ends, the computer renews it.
-	before, _ := os.ReadFile(g.path)
+	before, _ := readLive(g.path)
 	g.skew.Store(int64(7*24*time.Hour + time.Hour))
 	g.until("not renewed", func() bool {
 		v, _ := g.file(id)
-		now, _ := os.ReadFile(g.path)
+		now, _ := readLive(g.path)
 		return v == 2 && g.installed("one") && string(now) != string(before)
 	})
 	g.until("the server does not know", func() bool {
 		own, err := g.db.OwnLogins(id)
 		return err == nil && len(own) == 1 && own[0].Version == 2
 	})
-	if g.openai.renewed != 1 || g.openai.open() != 1 {
-		t.Fatal("renewed", g.openai.renewed, "times")
+	if g.openai.renewed.Load() != 1 || g.openai.open() != 1 {
+		t.Fatal("renewed", g.openai.renewed.Load(), "times")
 	}
 
 	// The end of the service takes everything back. See waitAck.
@@ -375,7 +395,7 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	g.sched.RunTick(t.Context())
 	g.until("still installed", func() bool {
 		v, _ := g.file(id)
-		data, _ := os.ReadFile(g.path)
+		data, _ := readLive(g.path)
 		return v == 0 && string(data) == g.personal
 	})
 	g.revoke()
@@ -393,8 +413,7 @@ func TestOwnLoginWithoutContact(t *testing.T) {
 	g.signIn(id, "one")
 	g.host(id)
 	g.until("not installed", func() bool { return g.installed("one") })
-	g.cut.Store(true)
-	g.server.CloseClientConnections()
+	g.unplug()
 	g.skew.Store(int64(23 * time.Hour))
 	time.Sleep(700 * time.Millisecond)
 	if !g.installed("one") {
@@ -402,7 +421,7 @@ func TestOwnLoginWithoutContact(t *testing.T) {
 	}
 	g.skew.Store(int64(25 * time.Hour))
 	g.until("still installed after a day", func() bool {
-		data, err := os.ReadFile(g.path)
+		data, err := readLive(g.path)
 		if errors.Is(err, os.ErrNotExist) || err == nil && string(data) != g.personal && !g.installed("one") {
 			t.Fatalf("neither the login of the card nor the personal one: %.300s %v", data, err)
 		}
@@ -422,21 +441,20 @@ func TestOwnLoginRenewedByTheServer(t *testing.T) {
 	g.signIn(id, "one")
 	g.host(id)
 	g.until("not installed", func() bool { return g.installed("one") })
-	g.cut.Store(true)
-	g.server.CloseClientConnections()
+	g.unplug()
 	away := int64(11 * 24 * time.Hour)
 	g.skew.Store(away)
 	// A request that came in before the cut still counts as contact, at the time
 	// when the server is done with it.
-	g.until("still installed", func() bool { return !g.installed("one") && g.busy.Load() == 0 })
+	g.until("still installed", func() bool { g.unplug(); return !g.installed("one") && g.busy.Load() == 0 })
 	g.offset.Store(away) // the server heard from it 11 days ago
 	own, err := g.db.OwnLogins(id)
 	g.must(err)
 	g.must(g.sched.RenewOwnLogin(t.Context(), id, own[0].ID, "platform"))
 	g.cut.Store(false)
 	g.until("not back", func() bool { v, _ := g.file(id); return v == 2 && g.installed("one") })
-	if g.openai.renewed != 1 || g.openai.open() != 1 {
-		t.Fatal("used up a refresh token", g.openai.renewed, g.openai.open())
+	if g.openai.renewed.Load() != 1 || g.openai.open() != 1 {
+		t.Fatal("used up a refresh token", g.openai.renewed.Load(), g.openai.open())
 	}
 }
 
@@ -672,6 +690,76 @@ func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
 	}
 }
 
+// While the computer is paused for its address, OpenAI must not see its logins
+// from there. They are kept, and go on when the address is good again.
+func TestOwnLoginRestsWhilePaused(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 28)
+	rules, err := g.db.IPRules()
+	g.must(err)
+	rules.Score = store.IPPause
+	rules, _, err = g.db.SetIPRules(rules, nil, "platform")
+	g.must(err)
+	g.run(t)
+	g.ctx = t.Context()
+	g.login()
+	g.signIn(id, "one")
+	g.host(id)
+	g.until("not installed", func() bool { return g.installed("one") && g.openai.count("one@example.test") > 0 })
+	g.waitAck(t, id)
+
+	device := g.core.Snapshot().Config.DeviceID
+	pause := store.IPPauseRequest{DeviceID: device, TenantID: g.tenant, Rule: store.IPScore, Score: 41, Mark: "m", Version: rules.Version, Limit: -1}
+	if got, err := g.db.PauseIP(pause); err != nil || got != store.IPPaused {
+		t.Fatal("a client that can rest is not paused", got, err)
+	}
+	slow := func(what string, ok func() bool) {
+		t.Helper()
+		for until := time.Now().Add(45 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(until) {
+				s := g.core.Snapshot()
+				t.Fatalf("%s: status=%s notices=%+v", what, s.View.StatusText, s.View.Notices)
+			}
+		}
+	}
+	slow("the own login of the user is not back", func() bool { data, _ := readLive(g.path); return string(data) == g.personal })
+	slow("the pause does not show", func() bool { return g.core.Snapshot().View.StatusText == "已暂停" })
+	v := g.core.Snapshot().View
+	if v.Pause == nil || !v.Pause.CanContinue || v.Pause.CardID != id || v.PillTone != "warn" || v.ExclusiveSwitching || len(v.PrimaryActions) != 0 ||
+		len(v.Notices) != 1 || v.Notices[0].Text != "停用时 IP 评分 41，低于 60。换 IP 后自动恢复。" {
+		t.Fatalf("%+v %+v", v.Pause, v)
+	}
+	// Days go by: the login is due for a renewal, and its quota for a reading.
+	version, _ := g.file(id)
+	renewed, read := g.openai.renewed.Load(), g.openai.count("one@example.test")
+	g.skew.Store(int64(236 * time.Hour))
+	g.offset.Store(int64(236 * time.Hour))
+	for range 20 {
+		g.core.TriggerGrantsRefresh()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := g.core.Call(g.ctx, "refresh_exclusive", json.RawMessage(`{"id":"`+id+`"}`)); err == nil || !strings.Contains(err.Error(), "评分 41") {
+		t.Fatal("a click reads the quota", err)
+	}
+	if now, _ := g.file(id); now != version || g.openai.renewed.Load() != renewed || g.openai.count("one@example.test") != read || g.openai.open() != 1 {
+		t.Fatal("the login was used", now, version, g.openai.renewed.Load(), g.openai.count("one@example.test"), g.openai.open())
+	}
+	// The user goes on. What was on the screen is what counts.
+	if _, err := g.core.Call(g.ctx, "ip_continue", json.RawMessage(`{"cardId":"`+id+`","heldAt":1}`)); err == nil {
+		t.Fatal("went on with an outdated question")
+	}
+	raw, _ := json.Marshal(map[string]any{"cardId": id, "heldAt": v.Pause.HeldAt})
+	_, err = g.core.Call(g.ctx, "ip_continue", raw)
+	g.must(err)
+	// Installation can finish first: the old login still has four hours left.
+	slow("the account is not back and renewed", func() bool {
+		return g.installed("one") && g.openai.renewed.Load() > renewed
+	})
+	if g.core.Snapshot().View.Pause != nil || g.openai.renewed.Load() != renewed+1 || g.openai.open() != 1 {
+		t.Fatal("not as before", g.core.Snapshot().View.Pause, g.openai.renewed.Load())
+	}
+}
+
 func TestOnlyDesktopsSignIn(t *testing.T) {
 	g, ids := newExclusiveGateway(t, "first")
 	if _, err := g.core.Call(g.ctx, "exclusive_login_start", json.RawMessage(`{"id":"`+ids[0]+`"}`)); err == nil {
@@ -721,5 +809,153 @@ func TestMailCodeIsReadOnTheSide(t *testing.T) {
 	g.must(err)
 	if out.(store.ExclusiveSecret).Value != "" {
 		t.Fatal("handed out twice")
+	}
+}
+
+// A code belongs to the latest mail. What was found, or is on its way, when
+// OpenAI sends another one is over.
+func TestMailCodeOfAnOlderMail(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	inner := g.server.Config.Handler
+	hold, begun := make(chan struct{}), make(chan struct{}, 9)
+	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/exclusive/secret" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		var body struct{ Resent int }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		begun <- struct{}{}
+		switch body.Resent {
+		case 0:
+			fmt.Fprint(w, `{"value":"111111","waitMs":90000}`)
+		case 1:
+			<-hold
+			fmt.Fprint(w, `{"value":"222222","waitMs":90000}`)
+		case 2:
+			fmt.Fprint(w, `{"value":"333333","waitMs":90000}`)
+		default: // nothing came, and the time is over
+			fmt.Fprint(w, `{"value":"","waitMs":0}`)
+		}
+	})
+	g.run(t)
+	g.login()
+	s := g.start(id)
+	ask := func(resent int) store.ExclusiveSecret {
+		t.Helper()
+		out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","resent":%d}`, s.Flow, resent)))
+		g.must(err)
+		return out.(store.ExclusiveSecret)
+	}
+	ask(0)
+	<-begun
+	time.Sleep(500 * time.Millisecond) // it is found by now
+	if v := ask(1).Value; v != "" {
+		t.Fatal("found for the first mail", v)
+	}
+	<-begun
+	ask(2) // the look for the second one is still under way
+	close(hold)
+	var got store.ExclusiveSecret
+	for until := time.Now().Add(5 * time.Second); got.Value == "" && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		got = ask(2)
+	}
+	if got.Value != "333333" {
+		t.Fatal(got.Value)
+	}
+	for until := time.Now().Add(5 * time.Second); got.ExpiresInMs >= 0 && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		if got = ask(3); got.Value != "" {
+			t.Fatal(got.Value)
+		}
+	}
+	if got.ExpiresInMs != -1 {
+		t.Fatal("does not say that the time is over")
+	}
+}
+
+// The server says how long to wait for a code. One from before that question
+// refuses it, and gets the older one.
+func TestMailCodeAsksAsTheServerUnderstands(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		t.Run(fmt.Sprint(old), func(t *testing.T) {
+			g := newSigninGateway(t)
+			id := g.sell("one", 5)
+			inner := g.server.Config.Handler
+			var asked []map[string]any
+			var mu sync.Mutex
+			g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/agent/v1/exclusive/secret" {
+					inner.ServeHTTP(w, r)
+					return
+				}
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				defer mu.Unlock()
+				asked = append(asked, body)
+				if _, known := body["waits"]; old && known {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":"?"}`)
+					return
+				}
+				fmt.Fprint(w, `{"value":"","waitMs":90000}`)
+			})
+			g.run(t)
+			g.login()
+			s := g.start(id)
+			var left int64
+			for until := time.Now().Add(8 * time.Second); left == 0 && time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+				out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","resent":2,"passwordRefused":true}`, s.Flow)))
+				if err != nil {
+					t.Fatal("tells the person about it", err)
+				}
+				left = out.(store.ExclusiveSecret).ExpiresInMs
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if left != 90000 || asked[0]["waits"] != true || asked[0]["resent"] != 2.0 || asked[0]["passwordRefused"] != true {
+				t.Fatal(left, asked)
+			}
+			if old && (len(asked) < 2 || asked[1]["waits"] != nil) {
+				t.Fatal(asked)
+			}
+		})
+	}
+}
+
+// A server that does not know the website still says how long to wait.
+func TestMailCodeWithoutTheWebsite(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	inner := g.server.Config.Handler
+	var known atomic.Bool
+	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/exclusive/secret" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, asks := body["visit"]; asks && !known.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"value":"","waitMs":90000,"visit":%t}`, body["visit"] == "able" && body["waits"] == true)
+	})
+	g.run(t)
+	g.login()
+	for _, knows := range []bool{false, true} {
+		known.Store(knows)
+		s := g.start(id)
+		var got store.ExclusiveSecret
+		for until := time.Now().Add(8 * time.Second); got.ExpiresInMs == 0 && time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+			out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","visit":"able"}`, s.Flow)))
+			g.must(err)
+			got = out.(store.ExclusiveSecret)
+		}
+		if got.ExpiresInMs != 90000 || got.Visit != knows {
+			t.Fatal(knows, got.ExpiresInMs, got.Visit)
+		}
 	}
 }

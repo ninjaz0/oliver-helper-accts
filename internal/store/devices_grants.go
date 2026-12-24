@@ -29,35 +29,72 @@ func (s *Store) LookupActiveDeviceByTokenHash(tokenHash string) (Device, error) 
 }
 
 // LoginDevice authenticates a customer/tenant username + password and binds a new device with a revocable Bearer token.
-func (s *Store) LoginDevice(username, password, name, osName, arch, hostname string, appInfo AppInfo) (Device, string, string, error) {
+// The login also says which password it was made with, see Buyer.
+func (s *Store) LoginDevice(username, password, name, osName, arch, hostname string, appInfo AppInfo) (dev Device, tenantName, token string, err error) {
+	dev, tenantName, token, _, err = s.LoginDeviceVersion(username, password, name, osName, arch, hostname, appInfo)
+	return dev, tenantName, token, err
+}
+
+// LoginDeviceVersion is LoginDevice, and returns the key version the password
+// was checked against.
+func (s *Store) LoginDeviceVersion(username, password, name, osName, arch, hostname string, appInfo AppInfo) (Device, string, string, int64, error) {
 	u := normalizeUsername(username)
 	if u == "" || password == "" {
-		return Device{}, "", "", fmt.Errorf("%w: 请输入账号和密码", ErrInvalid)
+		return Device{}, "", "", 0, fmt.Errorf("%w: 请输入账号和密码", ErrInvalid)
 	}
 	// Verify password outside write transaction so PBKDF2 does not hold the SQLite write lock.
 	// is_admin is deliberately ignored: desktop devices are always tenant-scoped.
-	tenantID, _, tenantStatus, _, _, err := s.LookupTenantByCredentials(u, password)
+	tenantID, _, tenantStatus, version, _, err := s.LookupTenantByCredentials(u, password)
 	if errors.Is(err, ErrNotFound) {
-		return Device{}, "", "", fmt.Errorf("%w: 账号或密码错误", ErrForbidden)
+		return Device{}, "", "", 0, fmt.Errorf("%w: 账号或密码错误", ErrForbidden)
 	}
 	if err != nil {
-		return Device{}, "", "", err
+		return Device{}, "", "", 0, err
 	}
 	if tenantStatus != "active" {
-		return Device{}, "", "", fmt.Errorf("%w: 该账号已被暂停，请联系管理员", ErrForbidden)
+		return Device{}, "", "", 0, fmt.Errorf("%w: 该账号已被暂停，请联系管理员", ErrForbidden)
 	}
 	if temp, err := s.tempPassword(tenantID); err != nil {
-		return Device{}, "", "", err
+		return Device{}, "", "", 0, err
 	} else if temp {
-		return Device{}, "", "", fmt.Errorf("%w: 请先在网页登录并修改临时密码", ErrForbidden)
+		return Device{}, "", "", 0, fmt.Errorf("%w: 请先在网页登录并修改临时密码", ErrForbidden)
 	}
-
-	return s.BindDevice(tenantID, name, osName, arch, hostname, appInfo)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Device{}, "", "", 0, err
+	}
+	defer tx.Rollback()
+	// The password may have been changed since it was checked.
+	var now int64
+	if err = tx.QueryRow(`SELECT key_version FROM tenants WHERE id=?`, tenantID).Scan(&now); err != nil {
+		return Device{}, "", "", 0, err
+	}
+	if now != version {
+		return Device{}, "", "", 0, fmt.Errorf("%w: 登录密码已变更，请重新登录", ErrForbidden)
+	}
+	dev, tenantName, token, err := s.bindDeviceTx(tx, tenantID, name, osName, arch, hostname, appInfo)
+	if err != nil {
+		return Device{}, "", "", 0, err
+	}
+	return dev, tenantName, token, version, tx.Commit()
 }
 
 // BindDevice adds a computer to a tenant. It returns the name of the tenant and
 // the login of the computer.
 func (s *Store) BindDevice(tenantID, name, osName, arch, hostname string, appInfo AppInfo) (Device, string, string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Device{}, "", "", err
+	}
+	defer tx.Rollback()
+	dev, tenantName, token, err := s.bindDeviceTx(tx, tenantID, name, osName, arch, hostname, appInfo)
+	if err != nil {
+		return Device{}, "", "", err
+	}
+	return dev, tenantName, token, tx.Commit()
+}
+
+func (s *Store) bindDeviceTx(tx *sql.Tx, tenantID, name, osName, arch, hostname string, appInfo AppInfo) (Device, string, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = strings.TrimSpace(hostname)
@@ -73,12 +110,6 @@ func (s *Store) BindDevice(tenantID, name, osName, arch, hostname string, appInf
 
 	rawToken := "accts_d_" + NewSecret()
 	tokenHash := HashSHA256(rawToken)
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Device{}, "", "", err
-	}
-	defer tx.Rollback()
 
 	var tenantName, tenantStatus string
 	var maxDevices int
@@ -121,7 +152,7 @@ func (s *Store) BindDevice(tenantID, name, osName, arch, hostname string, appInf
 	if err := s.recordAuditTx(tx, tenantID, DeviceOwner(dev.ID), "设备账号登录", "device", dev.ID, fmt.Sprintf("%s (%s/%s)", dev.Name, dev.OS, dev.Arch), now); err != nil {
 		return Device{}, "", "", err
 	}
-	return dev, tenantName, rawToken, tx.Commit()
+	return dev, tenantName, rawToken, nil
 }
 
 // LogoutDevice cleanly logs out a device (freeing its device quota slot and releasing Mode A shares),

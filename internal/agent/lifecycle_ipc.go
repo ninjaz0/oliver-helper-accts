@@ -74,7 +74,8 @@ func (c *Core) allowChange(method string) error {
 	case "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent", "prepare_shutdown", "disconnect", "update_preferences":
 		return nil
 	}
-	if len(c.life.Conflicts) > 0 {
+	// Signing out ends hosting, and that settles a conflict, see releases.
+	if len(c.life.Conflicts) > 0 && method != "logout" && method != "reset_identity" {
 		return errors.New(changedLogin)
 	}
 	if c.life.PendingReturn != nil {
@@ -93,7 +94,7 @@ func (c *Core) allowChange(method string) error {
 	}
 	return nil
 }
-func (c *Core) clearChoice() error {
+func (c *Core) clearChoice(release bool) error {
 	c.lifeMu.Lock()
 	c.life.Epoch++
 	c.life.TargetGrant = nil
@@ -103,7 +104,7 @@ func (c *Core) clearChoice() error {
 	if err != nil {
 		return err
 	}
-	return c.prepareShutdownLocked(true)
+	return c.prepareShutdownFor(true, release)
 }
 func (c *Core) selectCloud(id string) (any, error) {
 	c.lifeMu.Lock()
@@ -124,7 +125,7 @@ func (c *Core) selectCloud(id string) (any, error) {
 	if st.GrantID == "" || st.OfflineWiped {
 		// An explicit choice may follow a personal login made since startup.
 		// Capture that login before the network round trip, never afterwards.
-		err = c.cleanup(c.daemon, true)
+		err = c.cleanupFor(c.daemon, true, false)
 		if err == nil && !c.permitted() {
 			err = errors.New(changedLogin)
 		}
@@ -176,7 +177,7 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		c.mu.Unlock()
 		saved := c.promoteEpoch == 0 && c.life.Intent == "auto" && c.life.TargetGrant.belongs(cfg)
 		promote := c.HostMode == "session" && c.parent.Load() && p.Intent == "auto" &&
-			(saved || c.life.Intent == "session" && c.confirm != nil || c.promoteEpoch != 0 && c.promoteEpoch == c.life.Epoch && c.life.TargetGrant != nil)
+			(saved || c.life.Intent == "session" && (c.confirm != nil || c.asking != nil) || c.promoteEpoch != 0 && c.promoteEpoch == c.life.Epoch && c.life.TargetGrant != nil)
 		c.life.Epoch++
 		c.promoteEpoch = 0
 		if promote {

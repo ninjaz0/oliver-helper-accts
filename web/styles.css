@@ -1142,6 +1142,9 @@ dialog.modal.is-leaving {
 .form-error, .banner, .sync-banner, .usage-note, .modal__live:not(:empty), .impact { animation: appear var(--dur-2) var(--ease-decel); }
 /* Waiting is only worth a word when it takes a while. */
 .is-late { animation: fade-in var(--dur-2) var(--ease-standard) 300ms backwards; }
+/* A value that is still to come, as wide as a score. It can take two minutes. */
+.waits { display: inline-block; width: 28px; height: 8px; border-radius: 4px; vertical-align: middle; background: var(--surface-3); animation: waits 2.4s ease-in-out infinite alternate; }
+@keyframes waits { to { opacity: .55; } }
 /* Unfolding. Browsers without it open at once. */
 @supports (interpolate-size: allow-keywords) {
   :root { interpolate-size: allow-keywords; }

@@ -43,6 +43,8 @@ type updateTicket struct {
 	ConfirmSeq    int64       `json:"confirmSeq"`
 	ConfirmGen    int64       `json:"confirmGen"`
 	ConfirmedMode string      `json:"confirmedMode"`
+
+	CheckSpent *time.Duration `json:"checkSpent,omitempty"` // elapsed verification time, if interrupted by this update
 }
 
 const (
@@ -185,19 +187,20 @@ func (c *Core) updateReadyLocked(force bool) (hosting bool, err error) {
 	st := d.CurrentState()
 	installed := st.GrantID == c.life.TargetGrant.GrantID && st.Mode == c.life.TargetGrant.Mode && !st.OfflineWiped && !st.ReturnWiped && !st.Returning && st.Cleanup == nil
 	now := c.clock()
-	if !installed || !c.confirm.valid(now) || c.confirm.grantID != st.GrantID {
-		// It connects, or the server does not answer. Without a confirmation
-		// the login could not stay.
+	if !installed {
 		if force {
 			return false, nil
 		}
-		return false, ErrUpdateBusy
+		return false, ErrUpdateBusy // It connects.
 	}
-	if c.confirm.deadlineWall.Sub(now.wall) < ticketMinimum || c.confirm.deadlineMono.Sub(now.mono) < ticketMinimum {
-		if force {
-			return false, nil
+	if !c.confirm.valid(now) || c.confirm.grantID != st.GrantID ||
+		c.confirm.deadlineWall.Sub(now.wall) < ticketMinimum || c.confirm.deadlineMono.Sub(now.mono) < ticketMinimum {
+		if !force {
+			return false, ErrUpdateBusy // The next heartbeat extends it.
 		}
-		return false, ErrUpdateBusy // The next heartbeat extends it.
+		// The server does not answer. The login may still stay for the next
+		// program to ask first, unless its term is over.
+		return !c.deadlineLocked(c.lastConfirmed(), now).interrupt && c.loginInPlaceLocked(d), nil
 	}
 	if !c.provenFiles(d) {
 		return false, nil
@@ -236,35 +239,48 @@ func (c *Core) ticketLocked(r UpdateRecord) updateTicket {
 	c.mu.Lock()
 	st := c.daemon.CurrentState()
 	c.mu.Unlock()
-	a, now := c.confirm, c.clock()
+	a, now := c.lastConfirmed(), c.clock()
+	if a == nil {
+		a = &confirmation{sent: now, deadlineWall: now.wall, deadlineMono: now.mono, deviceSeq: st.DeviceSeq, generation: st.Generation, mode: st.Mode}
+	}
+	var spent *time.Duration
+	if c.asking != nil {
+		check := *c.asking
+		check.advance(now)
+		spent = &check.total
+	}
 	return updateTicket{
-		Format: ticketFormat, Builds: [2]int{r.FromBuild, r.Build}, WrittenAt: now.wall, Uptime: int64(c.uptime()), HostMode: c.HostMode,
+		Format: ticketFormat, Builds: [2]int{r.FromBuild, r.Build}, WrittenAt: c.Now().Round(0), Uptime: int64(c.uptime()), HostMode: c.HostMode,
 		Epoch: c.life.Epoch, Intent: c.life.Intent, Target: *c.life.TargetGrant,
 		AccountID: st.AccountID, DeviceSeq: st.DeviceSeq, Generation: st.Generation,
-		ConfirmedFor: int64(min(a.deadlineWall.Sub(now.wall), a.deadlineMono.Sub(now.mono))), ConfirmedAge: int64(now.wall.Sub(a.sent.wall)),
+		ConfirmedFor: int64(max(0, min(a.deadlineWall.Sub(now.wall), a.deadlineMono.Sub(now.mono)))), ConfirmedAge: int64(now.since(a.sent)),
 		ServerTime: a.serverTime, SecondsOnly: a.secondsOnly, ServerEndsAt: a.serverEndsAt, VerifyBy: a.verifyBy, ConfirmSeq: a.deviceSeq, ConfirmGen: a.generation, ConfirmedMode: a.mode,
+		CheckSpent: spent,
 	}
 }
 
-// resumeUpdate goes on with the hosted login that an update left in place. It
-// reports false if anything is not exactly as the ticket says. The caller then
+// resumeUpdate goes on with the hosted login that an update left in place. It also
+// handles cleanup when a matching ticket proves a deadline has passed.
+// It reports false if anything is not exactly as the ticket says. The caller then
 // recovers as after a crash. Called with lifeMu held, before anything has changed.
-func (c *Core) resumeUpdate(t *updateTicket, d *Daemon) bool {
+func (c *Core) resumeUpdate(t *updateTicket, d *Daemon) (handled bool, err error) {
 	if t == nil || c.invalidLife {
-		return false
+		return false, nil
 	}
 	now, elapsed := c.clock(), c.uptime()-time.Duration(t.Uptime)
-	wall := now.wall.Sub(t.WrittenAt)
-	if elapsed < 0 || (wall-elapsed).Abs() > ticketClockSlack || t.ConfirmedFor <= 0 || t.ConfirmedFor > int64(maxGrace) || t.ConfirmedAge < 0 {
-		return false
+	wall := c.Now().Round(0).Sub(t.WrittenAt)
+	// The clock may have been set back meanwhile, which changes nothing. More
+	// time on it than the computer was up means that it was restarted.
+	if elapsed < 0 || wall-elapsed > ticketClockSlack || t.ConfirmedFor < 0 || t.ConfirmedFor > int64(maxGrace) || t.ConfirmedAge < 0 {
+		return false, nil
 	}
 	remaining := time.Duration(t.ConfirmedFor) - max(elapsed, wall)
 	build, _ := strconv.Atoi(Build)
 	// A session may go on with what a background service hosted that does not
 	// come up any more, but not the other way round.
 	mode := t.HostMode == c.HostMode || t.HostMode == "background" && c.HostMode == "session"
-	if remaining <= 0 || build <= 0 || !slices.Contains(t.Builds[:], build) || !mode {
-		return false
+	if build <= 0 || !slices.Contains(t.Builds[:], build) || !mode {
+		return false, nil
 	}
 	c.mu.Lock()
 	cfg := c.cfg
@@ -273,20 +289,38 @@ func (c *Core) resumeUpdate(t *updateTicket, d *Daemon) bool {
 	if l.TargetGrant == nil || *l.TargetGrant != t.Target || l.Epoch != t.Epoch || l.Intent != t.Intent || l.Intent == "stopped" ||
 		l.Op != nil || l.PendingReturn != nil || len(l.Conflicts) > 0 || l.ReplacingGrant != "" ||
 		t.Target.ServerURL != cfg.ServerURL || t.Target.DeviceID != cfg.DeviceID {
-		return false
+		return false, nil
 	}
 	if st.GrantID != t.Target.GrantID || st.Mode != t.Target.Mode || st.AccountID != t.AccountID || st.DeviceSeq != t.DeviceSeq || st.Generation != t.Generation ||
 		st.OfflineWiped || st.ReturnWiped || st.Returning || st.Cleanup != nil || t.ConfirmedMode != st.Mode || !c.provenFiles(d) {
-		return false
+		return false, nil
 	}
 	age := time.Duration(t.ConfirmedAge) + max(elapsed, wall)
-	c.confirm = &confirmation{
+	a := &confirmation{
 		reqID: "update", grantID: st.GrantID, mode: st.Mode, deviceSeq: t.ConfirmSeq, generation: t.ConfirmGen,
 		sent: sentAt{now.wall.Add(-age), now.mono.Add(-age)}, last: now, serverTime: t.ServerTime, secondsOnly: t.SecondsOnly, serverEndsAt: t.ServerEndsAt, verifyBy: t.VerifyBy,
 		deadlineWall: now.wall.Add(remaining), deadlineMono: now.mono.Add(remaining),
 	}
+	if remaining > 0 {
+		c.confirm = a
+	} else if due := c.deadlineLocked(a, now); due.interrupt {
+		// The last push on disk may predate this verification deadline.
+		return true, c.cleanupFor(d, true, due.release)
+	} else {
+		// Only a matching, single-use ticket knows how much of the time
+		// reserved by the previous process was actually spent.
+		spent := l.CheckSpent
+		if t.CheckSpent != nil {
+			spent = *t.CheckSpent
+		}
+		if spent < 0 || spent >= askWakes*c.AskFirst {
+			return true, c.cleanup(d, false)
+		}
+		l.CheckSpent = askWakes * c.AskFirst
+		c.beginAskingLocked(a, spent)
+	}
 	c.resumed = true
-	return true
+	return true, nil
 }
 
 // continueResumed connects to the server for a login that an update left. A
@@ -295,7 +329,7 @@ func (c *Core) continueResumed() {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.lifeMu.Lock()
-	resumed := c.resumed && c.confirm != nil && c.permitted()
+	resumed := c.resumed && (c.confirm != nil || c.asking != nil) && c.permitted()
 	c.resumed = c.resumed && !resumed
 	c.lifeMu.Unlock()
 	if !resumed {
@@ -419,7 +453,7 @@ func (c *Core) setUpdateLock(raw json.RawMessage) (any, error) {
 		c.mu.Unlock()
 		c.updateLocked = true
 		if c.hostedLoginLeft(d) && c.mayTakeBack() {
-			err = c.cleanup(d, true)
+			err = c.cleanupFor(d, true, false)
 		}
 		c.lifeMu.Unlock()
 	default:

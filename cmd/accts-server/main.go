@@ -307,6 +307,9 @@ func formatBuild(info *debug.BuildInfo, version, revision, modified string) stri
 	return fmt.Sprintf("accts-server %s revision=%s modified=%s", version, revision, modified)
 }
 
+// newServer is replaced in tests, which look at the settings.
+var newServer = server.New
+
 func run() error {
 	showVersion := flag.Bool("version", false, "Print server build information and exit")
 	listenAddr := flag.String("listen", "127.0.0.1:8787", "Control Plane Web/API listen address")
@@ -510,7 +513,7 @@ func run() error {
 	if channel != nil {
 		payments = channel
 	}
-	srv = server.New(st, oa, coord, h, server.Config{
+	srv = newServer(st, oa, coord, h, server.Config{
 		Payments:     payments,
 		AdminKey:     adminKey,
 		TrustProxy:   *trustProxy,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
+	"github.com/ninjaz0/oliver-helper-accts/internal/server"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
 )
@@ -50,6 +55,13 @@ func TestServerStartupFailures(t *testing.T) {
 			strings.Fields(os.Getenv("ACCTS_TEST_ARGS"))...)
 		if arg := os.Getenv("ACCTS_TEST_ARG"); arg != "" {
 			os.Args = append(os.Args, arg)
+		}
+		if os.Getenv("ACCTS_TEST_SETTINGS") != "" {
+			newServer = func(_ *store.Store, _ *oauth.Client, _ *scheduler.Coordinator, _ *hub.Hub, cfg server.Config) *server.Server {
+				fmt.Println("contact grace", cfg.ContactGrace)
+				os.Exit(0)
+				return nil
+			}
 		}
 		main()
 		return
@@ -89,6 +101,10 @@ func TestServerStartupFailures(t *testing.T) {
 			t.Setenv("ACCTS_TEST_ARG", name+"="+d)
 			fail(name, "正整数秒")
 		}
+	}
+	for _, d := range []string{"0", "1m59s", "24h1s", "150500ms"} {
+		t.Setenv("ACCTS_TEST_ARG", "-contact-grace="+d)
+		fail("-contact-grace")
 	}
 	t.Setenv("ACCTS_TEST_ARG", "-version")
 	if out, err := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServerStartupFailures$").CombinedOutput(); err != nil || !strings.Contains(string(out), "revision=") {
@@ -156,6 +172,26 @@ func TestServerStartupFailures(t *testing.T) {
 	fail("master key missing")
 	if _, err := os.Stat(keyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("missing database key silently replaced")
+	}
+}
+
+// The limit that the administrator sets has to arrive where it counts.
+func TestContactGraceReachesTheServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the server requires POSIX permissions")
+	}
+	for arg, want := range map[string]string{"": "30m0s", "-contact-grace=2m": "2m0s", "-contact-grace=1h": "1h0m0s"} {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{"ACCTS_MASTER_KEY": "", "ACCTS_ADMIN_KEY": "", "ACCTS_TEST_DIR": dir, "ACCTS_TEST_ADDR": "127.0.0.1:0", "ACCTS_TEST_SERVER_CHILD": "1", "ACCTS_TEST_SETTINGS": "1", "ACCTS_TEST_ARG": arg} {
+			t.Setenv(k, v)
+		}
+		out, err := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServerStartupFailures$").CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "contact grace "+want+"\n") {
+			t.Fatalf("%q: want %s, got %v %s", arg, want, err, out)
+		}
 	}
 }
 

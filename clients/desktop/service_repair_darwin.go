@@ -25,6 +25,9 @@ const (
 	serviceSilence    = 8 * time.Second // of an enabled service before it counts as broken
 	serviceRepairs    = 3
 	serviceRepairWait = 5 * time.Minute
+
+	// The system looks at a new program before it starts it for the first time.
+	updatedSessionWait = 25 * time.Second
 )
 
 // How long a registration may take to bring the service up, one after the other.
@@ -220,7 +223,7 @@ func (h *macHost) afterUpdate(ctx context.Context) {
 			// program does until it ends. The service is registered and gets its
 			// next chance then.
 			if agent.PendingHosting(h.dir) {
-				if err := h.startSession(ctx); err != nil {
+				if err := h.startSessionWithin(ctx, updatedSessionWait); err != nil {
 					_ = agent.ProcessLog(h.dir, "desktop").Line("WARN", "session", "instead of the service "+err.Error())
 				}
 			}
@@ -229,7 +232,7 @@ func (h *macHost) afterUpdate(ctx context.Context) {
 		return
 	}
 	if agent.PendingSession(h.dir) {
-		if err := h.startSession(ctx); err != nil {
+		if err := h.startSessionWithin(ctx, updatedSessionWait); err != nil {
 			_ = agent.ProcessLog(h.dir, "desktop").Line("WARN", "session", "after the update "+err.Error())
 		}
 	}

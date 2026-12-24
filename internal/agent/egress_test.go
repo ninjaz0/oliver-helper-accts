@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -1159,6 +1160,15 @@ func TestEgressGoesThroughTheProxy(t *testing.T) {
 	}
 	if len(v6.peers) != 2 {
 		t.Fatal(v6.peers)
+	}
+}
+
+// The connection to a proxy ends at the same moment as the round, and may be
+// noticed first.
+func TestEgressTimeoutOfTheConnection(t *testing.T) {
+	err := error(&net.OpError{Op: "socks connect", Err: &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}})
+	if got := (egressReply{err: err}).trouble(); got != "超时" {
+		t.Fatal(got)
 	}
 }
 

@@ -24,6 +24,19 @@ import (
 //go:embed site.html
 var html []byte
 
+//go:embed check.html
+var checkPage string
+
+// CheckPage is a website with mail behind a check for people. With a key, that is
+// one of Cloudflare's own for tests. Without one it is a button that looks like
+// nothing, and self says that it passes without a click.
+func CheckPage(key string, self bool) string {
+	return strings.NewReplacer("__KEY__", key, "__SELF__", fmt.Sprint(self)).Replace(checkPage)
+}
+
+// ClickKey is Cloudflare's key for tests that always wants a click.
+const ClickKey = "3x00000000000000000000FF"
+
 // The practice account. Every other address at example.test has one as well,
 // with the same password.
 const (
@@ -154,7 +167,7 @@ func (s *Site) step(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tries[in.Kind]++
-	ok := false
+	ok, expired := false, false
 	switch in.Kind {
 	case "email":
 		if ok = strings.HasSuffix(in.Value, "@example.test"); ok {
@@ -177,8 +190,11 @@ func (s *Site) step(w http.ResponseWriter, r *http.Request) {
 		s.mail = fmt.Sprintf("%06d", 100000+s.tries["mail-send"]*37)
 	case "mail":
 		ok = s.mail != "" && in.Value == s.mail
+		if strings.Contains(s.scene, "mail-expire") && s.tries["mail"] == 1 {
+			ok, expired = false, true
+		}
 	}
-	reply := map[string]any{"ok": ok}
+	reply := map[string]any{"ok": ok, "expired": expired}
 	if ok && in.Kind == "consent" {
 		reply["to"] = s.redirect + "?" + url.Values{"code": {"practice-code"}, "state": {s.state}}.Encode()
 	}

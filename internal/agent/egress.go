@@ -552,8 +552,8 @@ func (g egressReply) trouble() string {
 	switch {
 	case g.status != 0:
 		return "HTTP " + strconv.Itoa(g.status)
-	case errors.Is(g.err, context.DeadlineExceeded):
-		return "超时"
+	case errors.Is(g.err, context.DeadlineExceeded) || errors.Is(g.err, os.ErrDeadlineExceeded):
+		return "超时" // the connection has the same deadline and may be first
 	case errors.As(g.err, &cert):
 		return "证书校验失败"
 	case errors.As(g.err, &op) && op.Op == "proxyconnect":
@@ -671,7 +671,9 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 	// Not through http.Client: no redirects, no cookies.
 	res, err := tr.RoundTrip(req)
 	if err != nil {
-		return egressReply{err: err}
+		// At the end of its time the connection is closed. Which of the two the
+		// transport notices first is chance, the reason is the same.
+		return egressReply{err: errors.Join(err, ctx.Err())}
 	}
 	defer res.Body.Close()
 	got := egressReply{status: res.StatusCode, retry: retryAfter(res.Header)}

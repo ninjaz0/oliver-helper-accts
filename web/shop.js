@@ -154,7 +154,8 @@ export function purchaseNote(t) {
   const p = t.purchase;
   if (!p) return '';
   if (p.status === 'placed') return `已购买「${p.name}」`;
-  if (p.status === 'failed') return `未能购买「${p.name}」：${p.reason}。款项在充值余额中`;
+  // Nothing went wrong with a payment that was never made, and there is no money.
+  if (p.status === 'failed') return t.status === 'paid' ? `未能购买「${p.name}」：${p.reason}。款项在充值余额中` : `「${p.name}」：${p.reason}`;
   return t.status === 'paid' ? `正在购买「${p.name}」` : `用于购买「${p.name}」`;
 }
 
@@ -413,6 +414,21 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
 
   // --- Buying ---
 
+  const outdated = ['price_changed', 'amount_changed', 'balance_enough', 'insufficient_balance', 'sold_out', 'renewal_exists', 'not_renewable',
+    'payment_unclear', 'purchase_waiting', 'already_bought', 'product_changed', 'request_ended'];
+  /** The window no longer says what is to be paid: close it and read again. */
+  function startOver(error) {
+    if (!outdated.includes(error?.code)) return false;
+    toast(error.message, 'error');
+    remember(true); // the old price is still visible until the read finishes
+    modal.close();
+    views[view]();
+    return true;
+  }
+  /** What a check of a lost reply found. Closing is left to the check. */
+  const refused = (err, task) => ({ adopted: err.status >= 400 && err.status < 500 && err.status !== 408,
+    committed: modal.isCurrent(task) && startOver(err) });
+
   function buy(p, parent = '') {
     if (shop.paused) return;
     if (!p) { toast('商品已下架', 'error'); return; }
@@ -434,7 +450,9 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       : `<button type="submit" form="buy-form" class="btn btn--primary">付款 ${yuan(p.price)}</button>`}`, trigger);
     const form = document.querySelector('#buy-form');
     if (!form) return;
-    const body = { productId: p.id, parentId: '', price: p.price, idem: newIdem() };
+    // What this window goes by, for the server to compare.
+    const seen = { after: shop.lastOrder || '', version: p.version || 0 };
+    const body = { productId: p.id, parentId: '', price: p.price, seen, idem: newIdem() };
     const chosen = () => document.querySelector('#buy-parent')?.value || '';
     const topUpFirst = () => {
       if (!shop.canTopup) { toast('余额不足，请联系管理员加款', 'error'); return; }
@@ -446,7 +464,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     form.onsubmit = async (event) => {
       event.preventDefault();
       const parentId = chosen();
-      if (pay) { await payDirectly({ amount: pay, idem: body.idem, buy: { productId: p.id, parentId, price: p.price } }); return; }
+      if (pay) { await payDirectly({ amount: pay, idem: body.idem, buy: { productId: p.id, parentId, price: p.price, seen } }, p.name); return; }
       if (short > 0) { topUpFirst(); return; }
       let placed;
       // Sending the same number again returns the order that exists, so a lost
@@ -462,46 +480,38 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
           await send();
           if (modal.isCurrent(task)) complete();
           return { adopted: true, committed: true };
-        } catch (err) {
-          return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
-        }
+        } catch (err) { return refused(err, task); }
       } });
       if (result?.ok && placed) complete();
-      else if (['price_changed', 'insufficient_balance', 'sold_out', 'renewal_exists', 'not_renewable'].includes(result?.error?.code)) {
-        toast(result.error.message, 'error');
-        modal.close();
-        views[view]();
-      }
+      else startOver(result?.error);
     };
   }
 
   /** Pays for one product. The server orders it once the money has arrived. */
-  async function payDirectly(body) {
+  async function payDirectly(body, name) {
     // Open during the click, or the browser blocks it.
     let page = null, made;
     try { page = window.open('about:blank', '_blank'); } catch { /* the wallet shows a link */ }
     const send = async () => { made = await api.createTopup(body); };
-    const paid = () => { wanted = null; go('wallet', { paid: true }); };
+    // A lost reply is asked for again, by then it may have been paid.
+    const paid = () => { wanted = null; if (!settle(made.topup)) go('wallet', { paid: true }); };
     const result = await modal.runPending(send, { message: '正在打开支付宝…', async verify(task) {
       try {
         await send();
         if (modal.isCurrent(task)) paid();
         return { adopted: true, committed: true };
-      } catch (err) {
-        return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
-      }
+      } catch (err) { return refused(err, task); }
     } });
     if (result?.ok && made) {
-      if (page && !page.closed) page.location.replace(made.payUrl);
+      const { status, amount, purchase: q } = made.topup;
+      const agreed = amount === body.amount && q?.productId === body.buy.productId && (q?.parentId || '') === body.buy.parentId && q?.price === body.buy.price && q?.name === name;
+      if (status !== 'pending' || !agreed) page?.close();
+      else if (page && !page.closed) page.location.replace(made.payUrl);
       paid();
       return;
     }
     page?.close();
-    if (['price_changed', 'amount_changed', 'balance_enough', 'sold_out', 'renewal_exists', 'not_renewable'].includes(result?.error?.code)) {
-      toast(result.error.message, 'error');
-      modal.close();
-      views[view]();
-    }
+    startOver(result?.error);
   }
 
   function requestHelp(o, done = () => views[view]()) {
@@ -685,7 +695,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       try {
         if ('moreOrders' in d) {
           const page = await api.orders({ before: orderNext });
-          if (owner !== session || view !== at || !btn.isConnected) return;
+          if (owner !== session || view !== at || !btn.isConnected || root.inert) return;
           if (draws !== drawn || orders !== known) { views[view](); return; }
           orders = orders.concat(page.orders); orderNext = page.next;
           drawBills();

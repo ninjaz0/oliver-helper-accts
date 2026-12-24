@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -287,7 +288,7 @@ func TestPageHearsOfAWaitAtOnce(t *testing.T) {
 	_, known = f.waits("")
 	go func() { list, _ := f.waits(known); got <- answer{n: len(list)} }()
 	time.Sleep(100 * time.Millisecond)
-	f.signins.shut()
+	f.Server.Shutdown()
 	select {
 	case <-got:
 	case <-time.After(5 * time.Second):
@@ -310,5 +311,315 @@ func TestOnlyThePlatformEntersMailCodes(t *testing.T) {
 	}
 	if code, _ := f.ask(); code != "" {
 		t.Fatal("took it")
+	}
+}
+
+// Two computers of one customer sign in to the same account. Each code is for
+// one of them.
+func TestMailCodeIsForOneSignIn(t *testing.T) {
+	f := newMailFixture(t, false)
+	other := store.Device{ID: "other", TenantID: f.device.TenantID, Name: "Laptop"}
+	box, err := f.store.ExclusiveInbox(f.device.TenantID, f.device.ID, f.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := f.store.Now()
+	f.signins.set(other.ID, signinFlow{id: "sgn_other", card: f.id, device: other.Name, start: now})
+	f.ask()
+	if _, ok := f.signins.ask(other.ID, "sgn_other", box, mailAsk{}, now); !ok {
+		t.Fatal("no second sign-in")
+	}
+	f.signins.needPerson(other.ID, "sgn_other")
+	list, _ := f.waits("")
+	if len(list) != 2 || list[0].Device == list[1].Device || list[0].Device == "" {
+		t.Fatalf("%+v", list)
+	}
+	f.enter("918273", 200)
+	if g, _ := f.signins.ask(other.ID, "sgn_other", box, mailAsk{}, now); g.mail.code != "" {
+		t.Fatal("went to the other computer")
+	}
+	// Neither another name nor another card gets it.
+	f.agentCall("exclusive/secret", map[string]any{"id": f.id, "field": "mail", "flow": "sgn_other"}, 409)
+	wrong := box
+	wrong.Card = "exc_other"
+	if _, ok := f.signins.ask(f.device.ID, f.flow.(string), wrong, mailAsk{}, now); ok {
+		t.Fatal("not for this card")
+	}
+	if code, _ := f.ask(); code != "918273" {
+		t.Fatal(code)
+	}
+	// One that nobody comes for does not stay.
+	f.ask()
+	f.enter("817263", 200)
+	f.signins.forget(f.flow.(string), "817263")
+	if code, _ := f.ask(); code != "" {
+		t.Fatal("still there")
+	}
+	// Whatever ends the account's service ends its sign-ins.
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"password": "test-only-new"}, 200)
+	if list, _ = f.waits(""); len(list) != 0 {
+		t.Fatalf("%+v", list)
+	}
+}
+
+// The server was started again while OpenAI's page waits for a code.
+func TestMailWaitOutlivesTheServer(t *testing.T) {
+	f := newMailFixture(t, false)
+	f.ask()
+	f.signins.end(func(string, signinFlow) bool { return true })
+	if list, _ := f.waits(""); len(list) != 0 {
+		t.Fatal(list)
+	}
+	f.ask()
+	f.enter("918273", 200)
+	if code, _ := f.ask(); code != "918273" {
+		t.Fatal(code)
+	}
+	// One that has ended does not come back.
+	f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail"}, 409)
+	f.agentCall("exclusive/secret", map[string]any{"id": f.id, "field": "mail", "flow": f.flow}, 409)
+}
+
+func TestAdministratorSeesWhoMissedACode(t *testing.T) {
+	f := newMailFixture(t, false)
+	missed := func(want int) []any {
+		t.Helper()
+		list, _ := exclusiveRequest(t, f.gatewayFixture, "GET", "/api/state", "admin-session", nil, 200)["mailMissed"].([]any)
+		if len(list) != want {
+			t.Fatal(list)
+		}
+		return list
+	}
+	missed(0)
+	f.ask()
+	missed(0) // it still waits
+	f.enter("918273", 200)
+	missed(0)
+	swap := func(code string) {
+		t.Helper()
+		r := exclusiveRequest(t, f.gatewayFixture, "POST", "/api/admin/shop/orders/ord_none/reissue", "admin-session", map[string]any{"cardId": f.id, "unused": true}, 409)
+		if r["code"] != code {
+			t.Fatal(r)
+		}
+	}
+	swap("code_given")
+	f.ask()
+	missed(0) // the page is at work with it
+	swap("code_given")
+	f.at(mailUse + 5*time.Second)
+	missed(1) // nothing came of that
+	f.at(time.Minute)
+	missed(0)
+	f.ask()
+	f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail"}, 409)
+	if m := missed(1)[0].(map[string]any); m["cardId"] != f.id || m["customer"] != "Gateway" || m["device"] != f.device.Name || m["at"] == "" {
+		t.Fatal(m)
+	}
+	f.at(4 * 24 * time.Hour)
+	if old, err := f.store.MailsMissed(); err != nil || len(old) != 0 {
+		t.Fatal(old, err)
+	}
+	f.at(time.Minute)
+	missed(1)
+	f.start()
+	login := map[string]any{"id": f.id, "flow": f.flow, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": "device-rt-1"}
+	f.agentCall("exclusive/login/result", login, 200)
+	missed(0)
+}
+
+// The code was only the way around a password that OpenAI refuses.
+func TestRefusedPasswordIsReported(t *testing.T) {
+	f := newMailFixture(t, false)
+	f.ask("passwordRefused", true, "waits", true)
+	r := f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail", "passwordRefused": true}, 200)
+	if r["fault"] != "password" {
+		t.Fatal(r)
+	}
+	if card, err := f.store.Exclusive(f.id); err != nil || card.Fault != "password" {
+		t.Fatal(card.Fault, err)
+	}
+}
+
+// A website for the codes is for the administrator to open. The server leaves it
+// alone, and no computer hears of it.
+func TestWebsiteForTheCodes(t *testing.T) {
+	f := newMailFixture(t, false)
+	const site = "https://codes.example.test/"
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "site", "inboxUrl": site}, 200)
+	f.start()
+	if strings.Contains(f.reply, "codes.example") || !strings.Contains(f.reply, `"mailbox":false`) {
+		t.Fatal(f.reply)
+	}
+	f.ask()
+	if list, _ := f.waits(""); strings.Contains(f.reply, "codes.example") || len(list) != 1 || list[0].Site != site {
+		t.Fatal(f.reply, list)
+	}
+}
+
+// What the website needs goes to one computer, while that waits for a code, and
+// only as much as the website asks for.
+func TestMailVisit(t *testing.T) {
+	f := newMailFixture(t, false)
+	const settings, site = "/api/admin/client-login", `{"url":"https://codes.example.test/","email":"#e","password":"#p","submit":"#s","code":"#c"}`
+	visit := func(want int) string {
+		t.Helper()
+		v, _ := f.agentCallRaw("exclusive/secret", map[string]any{"id": f.id, "field": "visit", "flow": f.flow}, want)["value"].(string)
+		return v
+	}
+	wants := func(more ...any) bool {
+		t.Helper()
+		f.ask(append([]any{"waits", true, "visit", "able"}, more...)...)
+		return strings.Contains(f.reply, `"visit":true`)
+	}
+	// An account of another channel, and no website yet.
+	if wants() {
+		t.Fatal("not for this account")
+	}
+	visit(409)
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "visit"}, 200)
+	f.start()
+	if wants() {
+		t.Fatal("there is no website")
+	}
+	for _, bad := range []string{"{}", strings.Replace(site, "https", "http", 1)} {
+		exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": bad}, 400)
+	}
+	if set := exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": site}, 200); set["mailSite"] != site {
+		t.Fatal(set)
+	}
+	f.at(0)
+	f.start()
+	visit(409) // OpenAI's page does not wait for a code yet
+	if !wants() || strings.Contains(f.reply, "codes.example") {
+		t.Fatal(f.reply)
+	}
+	if list, _ := f.waits(""); len(list) != 0 {
+		t.Fatal("asks the administrator at once", list)
+	}
+	v := visit(200)
+	if !strings.Contains(v, "test-only-pass") || !strings.Contains(v, "one@example.test") || strings.Contains(v, "JBSWY3DPEHPK3PXP") || strings.Contains(v, `"secret"`) {
+		t.Fatal("not what the website asks for")
+	}
+	// Another website wants the key as well.
+	exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": strings.Replace(site, `"password"`, `"secret":"#k","password"`, 1)}, 200)
+	if v = visit(200); !strings.Contains(v, "JBSWY3DPEHPK3PXP") {
+		t.Fatal("no key")
+	}
+	visit(200)
+	visit(409) // often enough
+	f.agentCall("exclusive/secret", map[string]any{"id": f.id, "field": "visit", "flow": "sgn_other"}, 409)
+
+	// It did not work out: now the administrator is asked, with the way there.
+	f.start()
+	if !wants() {
+		t.Fatal(f.reply)
+	}
+	f.ask("waits", true, "visit", "failed")
+	if list, _ := f.waits(""); len(list) != 1 || list[0].Site != "https://codes.example.test/" {
+		t.Fatalf("%+v", list)
+	}
+	// So it is when a computer takes too long, and for clients that cannot do it.
+	f.start()
+	wants()
+	f.at(mailVisitFirst)
+	if wants() {
+		t.Fatal("waits for ever")
+	}
+	if list, _ := f.waits(""); len(list) != 1 {
+		t.Fatal(list)
+	}
+	f.start()
+	f.ask()
+	if list, _ := f.waits(""); len(list) != 1 {
+		t.Fatal("an old client", list)
+	}
+	raw, _ := os.ReadFile(f.dbPath + "-wal")
+	if bytes.Contains(raw, []byte("JBSWY3DPEHPK3PXP")) || bytes.Contains(raw, []byte("test-only-pass")) {
+		t.Fatal("in the database")
+	}
+}
+
+// A computer that has found a code on the website does not say so. It just stops
+// asking, and is at work with the code.
+func TestCodeFromTheWebsiteIsAtWork(t *testing.T) {
+	f := newMailFixture(t, false)
+	exclusiveRequest(t, f.gatewayFixture, "PUT", "/api/admin/client-login", "admin-session", map[string]any{"mailSite": `{"url":"https://codes.example.test/","email":"#e","submit":"#s","code":"#c"}`}, 200)
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "visit"}, 200)
+	f.start()
+	missed := func() int {
+		t.Helper()
+		r := exclusiveRequest(t, f.gatewayFixture, "GET", "/api/state", "admin-session", nil, 200)
+		list, _ := r["mailMissed"].([]any)
+		return len(list)
+	}
+	swap := func(code string) {
+		t.Helper()
+		r := exclusiveRequest(t, f.gatewayFixture, "POST", "/api/admin/shop/orders/ord_none/reissue", "admin-session", map[string]any{"cardId": f.id, "unused": true}, map[string]int{"code_given": 409, "": 404}[code])
+		if got, _ := r["code"].(string); code != "" && got != code {
+			t.Fatal(r)
+		}
+	}
+	f.at(0)
+	f.ask("waits", true, "visit", "able")
+	f.at(170 * time.Second) // the second visit: OpenAI has refused the first code
+	f.ask("waits", true, "visit", "able")
+	f.agentCallRaw("exclusive/secret", map[string]any{"id": f.id, "field": "visit", "flow": f.flow}, 200)
+	f.at(mailVisitFirst) // so the administrator is asked as well
+	f.ask("waits", true, "visit", "able")
+	if list, _ := f.waits(""); len(list) != 1 {
+		t.Fatal(list)
+	}
+	f.at(mailVisitFirst + mailSilence + time.Second) // it has the code by now
+	if n := missed(); n != 0 {
+		t.Fatal("shown as missed", n)
+	}
+	swap("code_given")
+	// It says that nothing came of it, and then that it has given up.
+	f.ask("waits", true, "visit", "failed")
+	swap("")
+	f.at(mailVisitFirst + 3*mailSilence)
+	if n := missed(); n != 1 {
+		t.Fatal("not shown as missed", n)
+	}
+}
+
+// Saving an account's data without a change does not end a sign-in.
+func TestSavingNothingEndsNothing(t *testing.T) {
+	f := newMailFixture(t, false)
+	f.ask()
+	save := func(body map[string]any, waiting int) {
+		t.Helper()
+		exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", body, 200)
+		if list, _ := f.waits(""); len(list) != waiting {
+			t.Fatal(body, list)
+		}
+	}
+	save(map[string]any{}, 1)
+	save(map[string]any{"mailSource": "manual"}, 1)
+	save(map[string]any{"password": "test-only-new"}, 0)
+}
+
+// A computer that may not use an account gets no code either. That this one then
+// gives up says nothing about the account.
+func TestNoMailCodeWhilePaused(t *testing.T) {
+	f := newMailFixture(t, false)
+	f.ask()
+	f.enter("918273", 200)
+	db, err := sql.Open("sqlite", f.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`INSERT INTO ip_holds(device_id,tenant_id,rule,country,place,score,mark,held_at,checked_at) VALUES(?,?,'score','','',41,'m',1,1)`, f.device.ID, f.device.TenantID); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.agentCall("exclusive/secret", map[string]any{"id": f.id, "field": "mail", "flow": f.flow}, 409); r["code"] != "ip_paused" || strings.Contains(f.reply, "918273") {
+		t.Fatal(r)
+	}
+	if r := f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail", "passwordRefused": true}, 409); r["code"] != "mail_late" {
+		t.Fatal(r)
+	}
+	if card, err := f.store.Exclusive(f.id); err != nil || card.Fault != "" || card.TenantID != f.device.TenantID {
+		t.Fatal(card, err)
 	}
 }

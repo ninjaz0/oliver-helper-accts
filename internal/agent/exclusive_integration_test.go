@@ -45,6 +45,10 @@ type exclusiveGateway struct {
 	// hold, when set, keeps new streams waiting until it is closed.
 	hold    atomic.Pointer[chan struct{}]
 	waiting atomic.Int64
+	// tamper, when set, stands between the computer and the server.
+	tamper atomic.Pointer[func(http.ResponseWriter, *http.Request, http.Handler)]
+	// between, when set, answers instead of the server, like a proxy.
+	between atomic.Pointer[http.HandlerFunc]
 }
 
 // holdStreams keeps the computer in its connection attempt until release.
@@ -83,7 +87,7 @@ func (g *exclusiveGateway) signIn(t *testing.T, id string) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	s := g.core.Snapshot()
-	if data, _ := os.ReadFile(g.path); string(data) != g.personal || s.ConnectionState != "disconnected" || !s.View.ExclusivePaused || len(s.View.ExclusiveAccounts) == 0 {
+	if data, _ := readLive(g.path); string(data) != g.personal || s.ConnectionState != "disconnected" || !s.View.ExclusivePaused || len(s.View.ExclusiveAccounts) == 0 {
 		t.Fatalf("login installed a card by itself: state=%s disk=%s", s.ConnectionState, data)
 	}
 	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
@@ -96,7 +100,7 @@ func (g *exclusiveGateway) wait(t *testing.T, account, content string) {
 	until := time.Now().Add(5 * time.Second)
 	for {
 		s := g.core.Snapshot()
-		data, _ := os.ReadFile(g.path)
+		data, _ := readLive(g.path)
 		if strings.Contains(string(data), "secret-") {
 			t.Fatal("real refresh token delivered")
 		}
@@ -187,7 +191,8 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	v, err := vault.New(make([]byte, 32))
 	check(err)
 	data := t.TempDir()
-	db, err := store.Open(filepath.Join(data, "gateway.db"), v)
+	path := filepath.Join(data, "gateway.db")
+	db, err := store.Open(path, v)
 	check(err)
 	t.Cleanup(func() { db.Close() })
 	oa := oauth.NewClient()
@@ -211,6 +216,14 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 				return
 			}
 		}
+		if f := g.tamper.Load(); f != nil {
+			(*f)(w, r, handler)
+			return
+		}
+		if other := g.between.Load(); other != nil {
+			(*other)(w, r)
+			return
+		}
 		handler.ServeHTTP(w, r)
 	}))
 	g.server, g.srv = ts, srv
@@ -218,8 +231,7 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	t.Cleanup(srv.Wait)
 	t.Cleanup(ts.Close)
 	t.Cleanup(srv.Shutdown)
-	g.tenant, err = db.CreateTenant(store.TenantInput{Name: "demo", Username: "demo", Password: "password-managed-1", MaxDevices: 2, UserKind: "exclusive"}, "platform")
-	check(err)
+	g.tenant = addUser(t, path, "demo", "password-managed-1", store.UserKindExclusive)
 	var ids []string
 	for i, name := range cards {
 		ids = append(ids, g.addCard(t, name, int64(i+1)))
@@ -343,7 +355,7 @@ func TestExclusiveTakesOverOtherLogins(t *testing.T) {
 			g.signIn(t, ids[0])
 			g.wait(t, ids[0], "first")
 			g.call(t, "restore_personal", "")
-			if data, err := os.ReadFile(g.path); err != nil || string(data) != auth {
+			if data, err := readLive(g.path); err != nil || string(data) != auth {
 				t.Fatalf("login not put back: %s %v", data, err)
 			}
 			if s := g.core.Snapshot(); len(s.Lifecycle.Conflicts) != 0 || s.View.InstalledEmail != "" {
@@ -394,7 +406,7 @@ func TestAddedDirectoryKeepsHosting(t *testing.T) {
 			g.call(t, "update_codex_homes", string(homes))
 			g.wait(t, ids[0], "first")
 			for until := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-				if data, _ := os.ReadFile(added); strings.Contains(string(data), "at-first") {
+				if data, _ := readLive(added); strings.Contains(string(data), "at-first") {
 					break
 				}
 				if time.Now().After(until) {
@@ -403,7 +415,7 @@ func TestAddedDirectoryKeepsHosting(t *testing.T) {
 			}
 			g.call(t, "restore_personal", "")
 			for path, want := range map[string]string{g.path: g.personal, added: key} {
-				if data, err := os.ReadFile(path); err != nil || string(data) != want {
+				if data, err := readLive(path); err != nil || string(data) != want {
 					t.Fatalf("%s not put back: %s %v", path, data, err)
 				}
 			}
@@ -465,7 +477,7 @@ func TestSwitchKeepsHostingOverALoginThatCannotBeSaved(t *testing.T) {
 	g.call(t, "set_hosting_intent", `{"intent":"auto"}`)
 	g.call(t, "set_exclusive_current", `{"id":"`+ids[0]+`"}`)
 	g.wait(t, ids[0], "first")
-	hosted, err := os.ReadFile(g.path)
+	hosted, err := readLive(g.path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,11 +486,11 @@ func TestSwitchKeepsHostingOverALoginThatCannotBeSaved(t *testing.T) {
 	if _, err := g.core.Call(t.Context(), "switch_account", raw); err == nil || !strings.Contains(err.Error(), "非 ChatGPT 登录格式") {
 		t.Fatal(err)
 	}
-	if now, _ := os.ReadFile(g.path); string(now) != string(hosted) || g.app.quits.Load() != quits || g.core.Snapshot().ConnectionState != "online" {
+	if now, _ := readLive(g.path); string(now) != string(hosted) || g.app.quits.Load() != quits || g.core.Snapshot().ConnectionState != "online" {
 		t.Fatal("a refused switch stopped hosting")
 	}
 	g.call(t, "restore_personal", "")
-	if data, err := os.ReadFile(g.path); err != nil || string(data) != key {
+	if data, err := readLive(g.path); err != nil || string(data) != key {
 		t.Fatalf("login not put back: %s %v", data, err)
 	}
 }
@@ -507,10 +519,10 @@ func TestExclusiveRefusesUnownedLogin(t *testing.T) {
 					t.Fatalf("not refused: %+v", g.core.Snapshot().Lifecycle)
 				}
 			}
-			if data, _ := os.ReadFile(g.path); string(data) != auth || g.app.quits.Load() != 0 {
+			if data, _ := readLive(g.path); string(data) != auth || g.app.quits.Load() != 0 {
 				t.Fatalf("quit %d times, disk=%s", g.app.quits.Load(), data)
 			}
-			if data, _ := os.ReadFile(filepath.Join(g.dir, "logs", "agent.log")); !strings.Contains(string(data), "WARN connection disconnected ") {
+			if data, _ := readLive(filepath.Join(g.dir, "logs", "agent.log")); !strings.Contains(string(data), "WARN connection disconnected ") {
 				t.Fatalf("reason not logged: %s", data)
 			}
 		})
@@ -549,7 +561,7 @@ func TestExclusivePersonalSwitchHoldsDevice(t *testing.T) {
 			t.Fatal(err)
 		}
 		time.Sleep(100 * time.Millisecond)
-		if data, _ := os.ReadFile(g.path); !strings.Contains(string(data), "personal-at") {
+		if data, _ := readLive(g.path); !strings.Contains(string(data), "personal-at") {
 			t.Fatal("personal login replaced", string(data))
 		}
 		for _, cg := range g.core.Snapshot().CloudGrants {
@@ -725,15 +737,9 @@ func TestExclusiveSecretStaysInMemory(t *testing.T) {
 	g.call(t, "refresh_exclusive", `{"id":"`+ids[0]+`"}`)
 	snap, _ := json.Marshal(g.core.Snapshot())
 	files := string(snap)
-	err := filepath.WalkDir(g.dir, func(path string, d os.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() {
-			data, _ := os.ReadFile(path)
-			files += string(data)
-		}
-		return nil
-	})
-	if err != nil || strings.Contains(files, "fake-password") || strings.Contains(files, "JBSWY3DPEHPK3PXP") {
-		t.Fatal("private field kept on this computer", err)
+	stateFiles(t, g.dir, func(_ string, raw []byte) { files += string(raw) })
+	if strings.Contains(files, "fake-password") || strings.Contains(files, "JBSWY3DPEHPK3PXP") {
+		t.Fatal("private field kept on this computer")
 	}
 }
 
@@ -750,7 +756,7 @@ func TestExclusiveDeletionRestoresPersonalLogin(t *testing.T) {
 	post := cleanupAdmin(t, g.server)
 	post("/api/accounts/"+id+"/deletion", `{"impactVersion":"`+p.ImpactVersion+`","revokeUpstream":false}`)
 	g.wait(t, "", "personal")
-	raw, err := os.ReadFile(g.path)
+	raw, err := readLive(g.path)
 	if err != nil || string(raw) != g.personal {
 		t.Fatal("personal backup was changed", err)
 	}

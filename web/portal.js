@@ -314,6 +314,8 @@ async function boot() {
   poller?.stop();
   poller = createStatePoller({
     clock, canPoll: () => !document.hidden && !modal.pending,
+    // A score comes within seconds.
+    interval: () => Object.values(state.snap?.ipQuality || {}).some(q => q.soon) ? 2500 : 8000,
     onSnapshot(snap) {
       if (epoch !== state.epoch) return false;
       if (state.snap && (snap.role !== state.snap.role || snap.tenantId !== state.snap.tenantId ||
@@ -1162,7 +1164,7 @@ function goOn(deviceId, control) {
     const now = state.snap?.ipPaused?.[deviceId];
     return now?.canContinue && now.cardId === p.cardId && now.heldAt === p.heldAt &&
       now.title === p.title && now.notice === p.notice &&
-      state.snap.devices.some(d => d.id === deviceId && d.status === 'active' && d.exclusiveCurrentId === p.cardId);
+      state.snap.devices.some(d => d.id === deviceId && d.status === 'active' && (p.signin || d.exclusiveCurrentId === p.cardId));
   };
   if (!p?.canContinue || !samePause()) return;
   const task = openModal(p.title, `<p>${esc(p.notice)}</p>`, '<button type="button" class="btn" id="ip-go-on">仍要继续</button><button type="button" autofocus class="btn btn--primary" data-modal-cancel>换 IP</button>', control,
@@ -1172,12 +1174,12 @@ function goOn(deviceId, control) {
   const ok = $('#ip-go-on');
   if (ok) ok.onclick = async () => {
     if (!samePause()) { modal.close(task); return; }
-    const result = await modal.runPending(() => api.ipContinue({ deviceId, cardId: p.cardId, heldAt: p.heldAt }), { verify: async () => {
+    const result = await modal.runPending(() => api.ipContinue({ deviceId, cardId: p.cardId, heldAt: p.heldAt, ...(p.signin && { signin: true }) }), { verify: async () => {
       const { adopted } = await poller.refresh(true);
       // Only the same pause can be retried. Retire a superseded prompt silently.
       return { adopted, committed: !samePause() };
     } });
-    if (result?.ok) toast('正在恢复', 'success');
+    if (result?.ok) toast(p.signin ? '请在电脑上再点一次「一键上号」' : '正在恢复', 'success');
     if (result) poller.refresh(true);
   };
 }

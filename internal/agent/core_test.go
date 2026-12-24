@@ -621,6 +621,15 @@ func TestRunDropsStalePreLockIdentity(t *testing.T) {
 	}
 	// Another writer logged out between construction and lock acquisition.
 	saveFixture(t, path, UIConfig{Theme: "dark"})
+	// Run does not wait for the usage worker, which may still be creating its
+	// files while the temporary directory is removed.
+	t.Cleanup(func() {
+		select {
+		case <-c.usage.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("usage worker not stopped")
+		}
+	})
 	startCore(t, c)
 	cfg := c.Snapshot().Config
 	if cfg.DeviceID != "" || cfg.Username != "" || cfg.TenantID != "" || cfg.Theme != "dark" || len(cfg.CodexHomes) != 1 || cfg.CodexHomes[0] != resolveHome(home) {

@@ -121,7 +121,8 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 		core.DesktopRunning = app.running.Load
 		core.Desktop = agent.NewDesktopManager(app)
 		core.HostMode = "background"
-		core.Now, core.NowMono = now, now
+		core.Now, core.NowMono, core.Steady = now, now, now
+		core.AskFirst = 0 // This is about what follows without an answer.
 		go func(c *agent.Core) { _ = c.Run(t.Context()) }(core)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -295,7 +296,7 @@ func runLifecycleGateway(t *testing.T, scenario string) {
 			return s.Grant.GrantID == g.ID && s.ActiveAccount.Source == "cloud" && h.Current(id).Activated && app.opens.Load() == 2 &&
 				len(s.View.SwitcherItems) == 1 && s.View.SwitcherItems[0].TargetID == g.ID && s.View.SwitcherItems[0].IsActive
 		})
-		if b, e := os.ReadFile(auth); e != nil || !bytes.Contains(b, []byte("fixture-at-2")) || app.quits.Load() != 2 {
+		if b, e := readLive(auth); e != nil || !bytes.Contains(b, []byte("fixture-at-2")) || app.quits.Load() != 2 {
 			t.Fatal("rotated grant was not installed exactly once")
 		}
 		if !h.Send(id, hub.ServerMessage{Type: "grants_updated"}) {

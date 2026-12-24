@@ -2,12 +2,17 @@ package server
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
+	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -20,13 +25,22 @@ const (
 	// How long a computer waits for a code. A client that does not say that the
 	// server decides gives up by itself, and starts anew after each code.
 	mailWaitTime = 10 * time.Minute
-	mailWaitOld  = 2 * time.Minute
+	// An older one needs a few seconds to use a code that it has fetched, so the
+	// last ones of its two minutes do not count.
+	mailWaitOld = 110 * time.Second
 	// The mailbox has this long before the administrator is asked.
 	mailBoxFirst = 30 * time.Second
 	// A computer asks every few seconds. It does not say when it stops.
 	mailSilence = 20 * time.Second
 	// Too many wrong codes could lock the account.
 	mailTries = 3
+	// A computer that can look for the code itself has this long before the
+	// administrator is asked, and may get what it needs for that so often.
+	mailVisitFirst = 3 * time.Minute
+	mailVisits     = 3
+	// With a code, a sign-in needs a few more steps. Until this is over nobody can
+	// say that it did not succeed.
+	mailUse = 2 * time.Minute
 	// How long a page's question for who waits stays open.
 	mailHold = 20 * time.Second
 )
@@ -40,12 +54,16 @@ type mailWait struct {
 	sent                 int       // times that the computer had a new mail sent
 	wrong, resent        bool      // what became of the latest code, or mail
 	refused              bool      // OpenAI did not accept the password
+	visits               int       // times that the computer got what a visit needs
+	visited              time.Time // when it did so last, unless it says that nothing came of that
+	gave                 time.Time // when the computer got the latest code
 }
 
 type mailAsk struct {
 	Refused bool
 	Waits   bool // for as long as the server says
 	Resent  int
+	Visit   string // "able" to look on a website, or "failed" to
 }
 
 func (f *signinFlow) waiting(now time.Time) bool {
@@ -73,10 +91,13 @@ func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, n
 			}
 		}
 	}
-	if !now.Before(m.until) {
+	if now.Sub(m.until) > mailSilence {
 		m.code = ""
 	}
 	m.polled, m.refused = now, in.Refused
+	if in.Visit == "failed" {
+		m.visited = time.Time{}
+	}
 	if in.Resent > m.sent {
 		// What was entered before belongs to the older mail.
 		m.sent, m.resent, m.wrong, m.code, news = in.Resent, true, false, "", true
@@ -88,26 +109,69 @@ func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, n
 	return f, true
 }
 
+// visit allows a computer to get what it needs for the website, while it waits.
+func (s *signinFlows) visit(device, id, card string, now time.Time) (ok bool) {
+	s.change(func(d string, f *signinFlow) bool {
+		if d != device || f.id != id || f.card != card || f.owner.Kind != inbox.Visit || !f.waiting(now) || f.mail.visits >= mailVisits {
+			return false
+		}
+		f.mail.visits++
+		f.mail.visited = now
+		ok = true
+		return true
+	})
+	return ok
+}
+
+// busy says whether a sign-in to a card goes on: it waits, or has just got a code.
+// A computer does not say that it has found one on the website, so it may have.
+// coded only counts those with a code.
+func (s *signinFlows) busy(card string, coded bool, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.open {
+		if f.card == card && (f.mail.code != "" && f.waiting(now) || now.Sub(f.mail.gave) < mailUse || now.Sub(f.mail.visited) < mailVisitFirst+mailUse || !coded && f.waiting(now)) {
+			return true
+		}
+	}
+	return false
+}
+
 // needPerson puts a sign-in in front of the administrator.
-func (s *signinFlows) needPerson(device, id string) {
+func (s *signinFlows) needPerson(device, id string) (first bool) {
 	s.change(func(d string, f *signinFlow) bool {
 		if d != device || f.id != id || f.mail.asked.IsZero() || f.mail.seen {
 			return false
 		}
-		f.mail.seen = true
+		f.mail.seen, first = true, true
 		return true
 	})
+	return first
+}
+
+// add brings a sign-in back, unless its computer has begun another one.
+func (s *signinFlows) add(device string, f signinFlow) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.open == nil {
+		s.open = map[string]signinFlow{}
+	}
+	if _, taken := s.open[device]; taken {
+		return false
+	}
+	s.open[device] = f
+	return true
 }
 
 // gave ends the wait for a code, until the page asks for another one.
-func (s *signinFlows) gave(device, id string, entered bool) {
+func (s *signinFlows) gave(device, id string, entered bool, now time.Time) {
 	s.change(func(d string, f *signinFlow) bool {
 		if d != device || f.id != id {
 			return false
 		}
 		m := &f.mail
 		// Asking again after this means that OpenAI did not take it.
-		m.asked, m.seen, m.code, m.resent, m.wrong = time.Time{}, entered, "", false, entered
+		m.asked, m.seen, m.code, m.resent, m.wrong, m.gave = time.Time{}, entered, "", false, entered, now
 		return true
 	})
 }
@@ -193,6 +257,8 @@ type mailWaiting struct {
 	CardID          string `json:"cardId"`
 	Customer        string `json:"customer"`
 	Email           string `json:"email"`
+	Device          string `json:"device"`
+	Site            string `json:"site,omitempty"`    // to look for the code at
 	OrderID         string `json:"orderId,omitempty"` // it can get another account
 	Until           int64  `json:"until"`             // by the server's clock, in milliseconds
 	Wrong           bool   `json:"wrong,omitempty"`
@@ -208,7 +274,11 @@ func (s *signinFlows) waits(now time.Time) (list []mailWaiting, news <-chan stru
 	list = []mailWaiting{}
 	for _, f := range s.open {
 		if m := f.mail; m.seen && m.code == "" && f.waiting(now) {
-			list = append(list, mailWaiting{Flow: f.id, CardID: f.card, Customer: f.owner.Customer, Email: f.owner.Address, OrderID: f.owner.Order,
+			site := ""
+			if f.owner.Kind == inbox.Site || f.owner.Kind == inbox.Visit {
+				site = f.owner.URL
+			}
+			list = append(list, mailWaiting{Site: site, Flow: f.id, CardID: f.card, Customer: f.owner.Customer, Email: f.owner.Address, Device: f.device, OrderID: f.owner.Order,
 				Until: m.until.UnixMilli(), Wrong: m.wrong, Resent: m.resent, PasswordRefused: m.refused})
 		}
 	}
@@ -227,6 +297,8 @@ type mailAnswer struct {
 	Value string `json:"value"`
 	// WaitMs is how much longer the computer shall wait.
 	WaitMs int64 `json:"waitMs"`
+	// Visit: it shall look for the code on the website itself.
+	Visit bool `json:"visit,omitempty"`
 }
 
 func (mailAnswer) String() string   { return "[REDACTED mailAnswer]" }
@@ -244,16 +316,30 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 		writeStoreErr(w, err)
 		return
 	}
+	var site mailsite.Site
+	if box.Kind == inbox.Visit {
+		if site, err = s.mailSite(); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		box.URL = site.URL
+	}
 	now := s.store.Now()
 	f, ok := s.signins.ask(d.ID, flow, box, in, now)
+	if !ok {
+		// This server may have been started since, and the page of OpenAI still waits.
+		if began, err := s.store.SigninBegan(d.ID, card, flow); err == nil && s.signins.add(d.ID, signinFlow{id: flow, card: card, device: d.Name, start: began}) {
+			f, ok = s.signins.ask(d.ID, flow, box, in, now)
+		}
+	}
 	if !ok {
 		writeCodedErr(w, http.StatusConflict, "flow_missing", "这次登录已经过期，请重新开始", nil)
 		return
 	}
 	out, entered := mailAnswer{Value: f.mail.code}, f.mail.code != ""
 	reading := false
-	if !entered && box.Link != "" {
-		m, err := s.readInbox(r.Context(), box.Link, box.Address)
+	if !entered && readsMail(box.Kind) {
+		m, err := s.readInbox(r.Context(), box.Kind, box.URL, box.Address)
 		if err == nil && m.Since(f.seen, f.start) {
 			s.signins.saw(d.ID, flow, m)
 			out.Value = m.Code()
@@ -261,17 +347,63 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 			reading = true
 		}
 	}
+	if !entered && site.URL != "" && in.Visit == "able" && f.mail.visits < mailVisits && now.Sub(f.mail.asked) < mailVisitFirst {
+		out.Visit, reading = true, true
+	}
 	if out.Value != "" {
 		if err = s.store.RecordAudit(d.TenantID, store.DeviceOwner(d.ID), "exclusive.mail_code", "exclusive", card, "设备读取了邮箱验证码"); err != nil {
 			writeStoreErr(w, err)
 			return
 		}
-		s.signins.gave(d.ID, flow, entered)
+		s.signins.gave(d.ID, flow, entered, s.store.Now())
 	} else if !reading {
-		s.signins.needPerson(d.ID, flow)
+		if s.signins.needPerson(d.ID, flow) {
+			// Without this note the sign-in only is not listed later on.
+			if err = s.store.NoteMailWait(card, d.Name); err != nil {
+				log.Printf("mail wait: %s", oauth.SanitizeError(err))
+			}
+		}
 	}
 	out.WaitMs = max(0, f.mail.until.Sub(s.store.Now()).Milliseconds())
 	writeJSON(w, http.StatusOK, out)
+}
+
+// mailSite is the website for all accounts of its channel, empty for none.
+func (s *Server) mailSite() (site mailsite.Site, err error) {
+	raw, err := s.store.MailSite()
+	if err != nil || raw == "" {
+		return site, err
+	}
+	if site, err = mailsite.ParseSite([]byte(raw)); err != nil {
+		return mailsite.Site{}, nil // of another version: then it is up to the administrator
+	}
+	return site, nil
+}
+
+// mailVisit hands out what a computer needs to look for the code on the website:
+// only for an account of this channel, only to the computer that is signing in to
+// it, and only while OpenAI's page waits for the code.
+func (s *Server) mailVisit(w http.ResponseWriter, d store.Device, card, flow string) {
+	site, err := s.mailSite()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if site.URL == "" || !s.signins.visit(d.ID, flow, card, s.store.Now()) {
+		writeCodedErr(w, http.StatusConflict, "no_visit", "现在不能从取件网站取验证码", nil)
+		return
+	}
+	job := mailsite.Job{Site: site}
+	if job.Email, job.Password, job.Secret, err = s.store.MailVisit(d.TenantID, d.ID, card, site.NeedsPassword(), site.NeedsSecret()); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	raw, err := json.Marshal(job)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, store.ExclusiveSecret{Value: string(raw)})
 }
 
 // ---------- administration ----------
@@ -279,8 +411,8 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 // handleMailWaits answers at once if the page does not know yet who waits, and
 // otherwise when that changes. Browsers slow down the timers of a page in the
 // background, but not an answer.
-func (s *Server) handleMailWaits(w http.ResponseWriter, r *http.Request, _ authCtx) {
-	known, limit := r.URL.Query().Get("known"), time.After(mailHold)
+func (s *Server) handleMailWaits(w http.ResponseWriter, r *http.Request, a authCtx) {
+	known, limit, waited := r.URL.Query().Get("known"), time.After(mailHold), false
 	for {
 		list, news := s.signins.waits(s.store.Now())
 		var key strings.Builder
@@ -291,11 +423,20 @@ func (s *Server) handleMailWaits(w http.ResponseWriter, r *http.Request, _ authC
 		if key.Len() > 0 {
 			is = store.HashSHA256(key.String())[:16]
 		}
-		answer := func() { writeJSON(w, http.StatusOK, map[string]any{"known": is, "waiting": list}) }
+		answer := func() {
+			if waited { // the session may have ended meanwhile
+				if role, _, _, err := s.store.LookupSession(a.session); err != nil || role != "platform" {
+					writeErr(w, http.StatusUnauthorized, "登录会话无效或已过期，请重新登录")
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"known": is, "waiting": list})
+		}
 		if is != known || news == nil {
 			answer()
 			return
 		}
+		waited = true
 		select {
 		case <-news:
 		case <-time.After(time.Second): // a computer that stopped asking is no news

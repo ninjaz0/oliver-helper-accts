@@ -48,7 +48,9 @@ for arch in amd64 arm64; do
 done
 if [ "$mode" = full ]; then
   # SQLite 是 C 翻译成的 Go，-race 附带的指针检查会让它慢一倍，只对它关掉。
-  step race . go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 30m ./...
+  step race . go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 60m ./...
+  # 付款事务在每一步各中断一次，再加双重中断。竞态模式下只抽查，所以单独全跑。
+  step checkout-faults . env ACCTS_FAULT_PAIRS=1 go test -count=1 -timeout 20m -run CheckoutSurvives ./internal/store
   step desktop-race clients/desktop go test -race -count=1 -timeout 15m ./...
 fi
 

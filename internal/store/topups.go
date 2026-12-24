@@ -45,7 +45,7 @@ type Topup struct {
 }
 
 const topupColumns = `u.no,u.tenant_id,u.provider,u.amount,u.status,u.provider_no,u.created_at,u.paid_at,u.checked_at,u.problem,
-(SELECT json_object('productId',b.product_id,'parentId',b.parent_id,'name',b.name,'price',b.price,'status',b.status,'orderId',b.order_id,'reason',b.reason) FROM topup_purchases b WHERE b.topup_no=u.no)`
+(SELECT json_object('productId',b.product_id,'parentId',b.parent_id,'name',b.name,'price',b.price,'status',b.status,'orderId',b.order_id,'reason',b.reason,'effect',b.effect,'plan',b.plan,'days',b.days) FROM topup_purchases b WHERE b.topup_no=u.no)`
 
 func scanTopup(row interface{ Scan(...any) error }, extra ...any) (Topup, error) {
 	var t Topup
@@ -75,66 +75,16 @@ func IsTopupNo(no string) bool {
 	return len(no) == topupNoDigits && strings.HasPrefix(no, topupNoPrefix) && strings.Trim(no, "0123456789") == ""
 }
 
-func (s *Store) CreateTopup(tenant, provider string, amount int64, idem string) (Topup, error) {
-	return s.createTopup(tenant, provider, amount, idem, nil)
-}
-
-func (s *Store) createTopup(tenant, provider string, amount int64, idem string, buy *TopupPurchase) (Topup, error) {
-	idem = strings.TrimSpace(idem)
-	if idem == "" || len(idem) > 64 {
-		return Topup{}, fmt.Errorf("%w: 缺少请求编号，请刷新页面", ErrInvalid)
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Topup{}, err
-	}
-	defer tx.Rollback()
-	prior, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.tenant_id=? AND u.idem=?`, tenant, idem))
-	if err == nil {
-		if prior.Amount != amount || !prior.Purchase.same(buy) {
-			return Topup{}, conflict("order_reused", "请求编号已用于其他金额或商品，请刷新页面")
-		}
-		return prior, nil
-	}
-	if !errors.Is(err, ErrNotFound) {
-		return Topup{}, err
-	}
-	set, err := shopSettings(tx)
-	if err != nil {
-		return Topup{}, err
-	}
-	if set.Paused {
-		return Topup{}, conflict("shop_paused", "商店维护中，请稍后再试")
-	}
+// createTopupTx records a payment that is about to be made, see Checkout.
+func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider string, amount int64, idem string, buy *TopupPurchase) (Topup, error) {
 	if amount < set.TopupMin || amount > set.TopupMax {
 		return Topup{}, fmt.Errorf("%w: 单笔充值金额须在 %s 至 %s 元之间", ErrInvalid, Yuan(set.TopupMin), Yuan(set.TopupMax))
 	}
 	at := s.Now()
 	now := at.Unix()
-	if buy != nil {
-		// A page that was closed and opened again pays the same record, so two
-		// open payment pages cannot buy the product twice.
-		open, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u JOIN topup_purchases p ON p.topup_no=u.no
- WHERE u.tenant_id=? AND u.provider=? AND u.amount=? AND u.status='pending' AND u.created_at>? AND p.product_id=? AND p.parent_id=? AND p.price=? AND p.effect=? AND p.plan=? AND p.days=? ORDER BY u.created_at DESC LIMIT 1`,
-			tenant, provider, amount, now-topupTTL+topupReuse, buy.ProductID, buy.ParentID, buy.Price, buy.terms.effect, buy.terms.plan, buy.terms.days))
-		if err == nil {
-			// One that can no longer order is of no use.
-			done, err := purchaseDoneTx(tx, open)
-			if err != nil || !done {
-				return open, err
-			}
-		} else if !errors.Is(err, ErrNotFound) {
-			return Topup{}, err
-		}
-	}
-	var valid bool
 	var open int
-	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE id=?1 AND status='active' AND is_admin=0),
- (SELECT count(*) FROM topups WHERE tenant_id=?1 AND status='pending' AND created_at>?2)`, tenant, now-topupTTL).Scan(&valid, &open); err != nil {
+	if err := tx.QueryRow(`SELECT count(*) FROM topups WHERE tenant_id=? AND status='pending' AND created_at>?`, tenant, now-topupTTL).Scan(&open); err != nil {
 		return Topup{}, err
-	}
-	if !valid {
-		return Topup{}, fmt.Errorf("%w: 该账号不能充值", ErrForbidden)
 	}
 	if open >= maxOpenTopups {
 		return Topup{}, conflict("too_many_topups", "未付款的充值单过多，请先完成付款或等待超时")
@@ -152,11 +102,7 @@ func (s *Store) createTopup(tenant, provider string, amount int64, idem string, 
 			return Topup{}, err
 		}
 	}
-	t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, no))
-	if err != nil {
-		return t, err
-	}
-	return t, tx.Commit()
+	return scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, no))
 }
 
 // Topup reads one record. An empty tenant skips the ownership check.
@@ -192,6 +138,8 @@ func (s *Store) Topups(tenant string, attention bool, offset, limit int) ([]Topu
 type Payment struct {
 	No, Provider, ProviderNo string
 	Amount                   int64
+	// For is the request that made the server ask about this payment.
+	For *RequestNote
 }
 
 // CreditTopup books a confirmed payment exactly once. Repeated confirmations
@@ -243,8 +191,16 @@ func (s *Store) creditTopupAt(p Payment, settle bool, now int64) (bool, error) {
 		}
 		return false, conflict("payment_mismatch", problem)
 	}
+	if r := p.For; r != nil && r.tenant == t.TenantID {
+		// With the credit, or a server that stops here would forget it. If the
+		// request has been ended or answered meanwhile, that stands.
+		if _, err = tx.Exec(`INSERT INTO client_requests(tenant_id,idem,device_id,what,topup_no,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(tenant_id,idem) DO NOTHING`,
+			r.tenant, r.idem, r.device, r.what, t.No, now); err != nil {
+			return false, err
+		}
+	}
 	if t.Status != TopupPending && t.Status != TopupExpired {
-		return false, nil
+		return false, tx.Commit()
 	}
 	if err = requireOne(tx.Exec(`UPDATE topups SET status='paid',provider_no=?,paid_at=?,checked_at=?,next_check_at=?,checks=0,problem='' WHERE no=? AND status IN ('pending','expired')`,
 		p.ProviderNo, now, now, now+86400, p.No)); err != nil {
@@ -255,6 +211,27 @@ func (s *Store) creditTopupAt(p Payment, settle bool, now int64) (bool, error) {
 	}
 	if err = s.recordAuditTx(tx, t.TenantID, "system", "wallet.topup", "topup", t.No, Yuan(t.Amount)+" 元", now); err != nil {
 		return false, err
+	}
+	// Older servers could leave several pages open. The first payment
+	// eligible to order wins, even if settlement has to wait.
+	if buy := t.Purchase; buy != nil && buy.Status == PurchaseWaiting && (buy.ParentID != "" || now <= t.created+topupTTL+purchaseGrace) {
+		open, err := openPaymentsTx(tx, t.TenantID, OrderRequest{ProductID: buy.ProductID, ParentID: buy.ParentID}, now)
+		if err != nil {
+			return false, err
+		}
+		for _, no := range open {
+			if err := endPaymentTx(tx, no, "已换成新的付款单"); err != nil {
+				return false, err
+			}
+		}
+	}
+	if !settle && t.Purchase != nil && t.Purchase.Status == PurchaseWaiting {
+		// A fault may defer an order, but never a refusal due to suspension.
+		// Record it with the credit even on the retry that skips settlement.
+		if _, err = tx.Exec(`UPDATE topup_purchases SET status='failed',reason='账号已停用'
+ WHERE topup_no=? AND status='waiting' AND EXISTS(SELECT 1 FROM tenants WHERE id=? AND status<>'active')`, t.No, t.TenantID); err != nil {
+			return false, err
+		}
 	}
 	if !settle || t.Purchase == nil {
 		return true, tx.Commit()

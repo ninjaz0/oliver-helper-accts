@@ -33,4 +33,7 @@ func TestPatchNoticesChanges(t *testing.T) {
 	if _, err := patch("package application\n"); err == nil {
 		t.Fatal("patched something else")
 	}
+	if _, err := patchSize("package edge\n"); err == nil {
+		t.Fatal("patched something else")
+	}
 }

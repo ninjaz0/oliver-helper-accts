@@ -231,8 +231,9 @@ func (DeviceLoginInput) GoString() string { return "[REDACTED DeviceLoginInput]"
 
 // StartDeviceLogin authorizes a sign-in on a computer and says what it needs.
 type DeviceLoginStart struct {
-	Flow                      string
-	Email, Plan, Inbox, Rules string
+	Flow               string
+	Email, Plan, Rules string
+	Source, SourceURL  string // where its mail can be read
 }
 
 func (DeviceLoginStart) String() string   { return "[REDACTED DeviceLoginStart]" }
@@ -243,7 +244,7 @@ func (DeviceLoginStart) GoString() string { return "[REDACTED DeviceLoginStart]"
 const maxFaults = 2
 
 // signinLife is how long after its start the result of a sign-in counts. A
-// computer gives up after 15 minutes.
+// computer gives up after 18 minutes.
 const signinLife = 60 * 60
 
 func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart, error) {
@@ -270,7 +271,8 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 		return out, err
 	}
 	now := s.Now().Unix()
-	out.Flow, out.Email, out.Plan, out.Inbox = NewID("sgn"), a.Email, a.PlanType, p.Inbox
+	out.Flow, out.Email, out.Plan = NewID("sgn"), a.Email, a.PlanType
+	out.Source, out.SourceURL = mailSource(p)
 	// A computer has one sign-in to a card at a time.
 	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=? OR card_id=? AND device_id=?`, now-signinLife, card, device); err != nil {
 		return out, err
@@ -393,6 +395,9 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 		note = "OpenAI 没有接受密码，这次用邮箱验证码登录"
 	}
 	if _, err = tx.Exec(`UPDATE exclusive_accounts SET plan_type=?,verified_at=CASE WHEN verified_at=0 THEN ? ELSE verified_at END,fault='',fault_at=0,fault_count=0,login_note=?,signin_turn=signin_turn+1 WHERE id=?`, plan, now, note, card); err != nil {
+		return err
+	}
+	if err = mailCameTx(tx, card); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.device_login", "exclusive", card, cmp.Or(note, "已在电脑上登录"), now); err != nil {
@@ -750,7 +755,10 @@ type ExclusiveEdit struct {
 	TOTPSecret string `json:"totpSecret"`
 	// InboxURL replaces the link, nil keeps it and "" removes it.
 	InboxURL *string `json:"inboxUrl"`
-	Plan     string  `json:"plan"`
+	// MailSource changes the channel. InboxURL is then the address for it, which
+	// can be left out to keep the one it has.
+	MailSource string `json:"mailSource"`
+	Plan       string `json:"plan"`
 	// ValidDays can change until the card has an owner, nil keeps it.
 	ValidDays *int64 `json:"validDays"`
 }
@@ -808,12 +816,20 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 			changed = append(changed, "两步验证密钥")
 		}
 	}
-	if in.InboxURL != nil {
-		if p.Inbox, err = cleanInbox(*in.InboxURL); err != nil {
+	if in.InboxURL != nil || in.MailSource != "" {
+		kind, address := in.MailSource, ""
+		if in.InboxURL != nil {
+			address = *in.InboxURL
+		}
+		if was, at := mailSource(old); kind == was && strings.TrimSpace(address) == "" {
+			address = at
+		}
+		if kind, address, err = cleanMailSource(kind, address); err != nil {
 			return err
 		}
-		if p.Inbox != old.Inbox {
-			changed = append(changed, "取信链接")
+		setMailSource(&p, kind, address)
+		if p.Inbox != old.Inbox || p.Source != old.Source || p.SourceURL != old.SourceURL {
+			changed = append(changed, "取码渠道")
 		}
 	}
 	plan := a.PlanType

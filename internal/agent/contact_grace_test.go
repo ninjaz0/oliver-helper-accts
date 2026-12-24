@@ -29,7 +29,8 @@ func newAway(t *testing.T, grace time.Duration) *away {
 	w.exclusiveGateway, ids = newIdleGateway(t, "first")
 	w.card = ids[0]
 	clock := func() time.Time { return time.Now().Add(time.Duration(w.gone.Load())) }
-	w.core.Now = clock
+	w.core.Now, w.core.Steady = clock, clock
+	w.core.AskFirst = time.Second
 	agent.Uptime(w.core, func() time.Duration { return time.Hour + time.Since(testsBegan) + time.Duration(w.gone.Load()) })
 	w.run(t)
 	w.signIn(t, w.card)
@@ -127,17 +128,17 @@ func TestAbsenceStillEndsHosting(t *testing.T) {
 	})
 }
 
-// An update that takes longer than two minutes, because the background service
-// does not come up at once, used to sign ChatGPT out and in again.
+// An update may take longer than two minutes, because the background service does
+// not come up at once. Either the server has allowed more, or it is asked first.
 func TestSlowUpdateLeavesChatGPTAlone(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		grace time.Duration
 		takes time.Duration
-		quits int32
 	}{
-		{"two minutes were not enough", 0, 125 * time.Second, 2},
-		{"slow", 30 * time.Minute, 10 * time.Minute, 0},
+		{"beyond the two minutes", 0, 125 * time.Second},
+		{"within half an hour", 30 * time.Minute, 10 * time.Minute},
+		{"beyond half an hour", 30 * time.Minute, 40 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := agent.Build
@@ -163,7 +164,7 @@ func TestSlowUpdateLeavesChatGPTAlone(t *testing.T) {
 			u.online()
 			u.exclusiveGateway.wait(t, card, "first")
 			time.Sleep(300 * time.Millisecond)
-			if n := u.app.quits.Load(); n > tc.quits || tc.quits == 0 != (n == 0) {
+			if n := u.app.quits.Load(); n != 0 {
 				t.Fatalf("closed ChatGPT %d times", n)
 			}
 		})

@@ -41,6 +41,7 @@ func openSigninWindow(link string) (signinWindow, error) {
 type signinProcess struct {
 	app    *application.App
 	window *application.WebviewWindow
+	cover  *signinCover
 	outMu  sync.Mutex
 	loaded sync.Once
 }
@@ -77,7 +78,10 @@ func runSigninWindow(dir string) int {
 			}
 			p.send(m)
 		},
-		Windows: application.WindowsOptions{WebviewUserDataPath: dir},
+		Windows: application.WindowsOptions{WebviewUserDataPath: dir,
+			WndProcInterceptor: func(h uintptr, msg uint32, wp, _ uintptr) (uintptr, bool) {
+				return 0, p.cover != nil && p.cover.watch(h, msg, wp)
+			}},
 	})
 	// Wails puts it in the middle of the main screen, which begins at 0,0.
 	var room int
@@ -85,18 +89,30 @@ func runSigninWindow(dir string) int {
 	if ok {
 		room = screen.RcWork.toRect().H
 	}
-	height, least := signinHeight(room, dpi)
+	height, _ := signinHeight(room, dpi)
+	colour := coverTheme(appsUseDarkMode()).canvas
+	canvas := application.NewRGB(uint8(colour>>16), uint8(colour>>8), uint8(colour))
 	p.window = p.app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name: "signin", Title: "登录 ChatGPT 账号", URL: first.Text, Width: 540, Height: height, MinWidth: 420, MinHeight: least,
-		BackgroundColour: application.NewRGB(255, 255, 255),
-		Windows:          application.WindowsWindow{Menu: p.menu()},
+		// Small from the start, with room for its frame. The cover sets the rest.
+		Name: "signin", Title: "登录 ChatGPT 账号", URL: first.Text, Width: coverWidth + 16, Height: coverHeight + 40,
+		BackgroundColour: canvas,
 	})
 	p.window.RegisterHook(events.Common.WindowClosing, func(*application.WindowEvent) {
 		p.send(signinMessage{Do: "event", Text: signinClosed})
 		go p.app.Quit()
 	})
 	go func() {
-		time.Sleep(300 * time.Millisecond)
+		for range 500 { // until the window is there
+			if p.window.NativeWindow() != nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		application.InvokeSync(func() {
+			if h := uintptr(p.window.NativeWindow()); h != 0 {
+				p.cover = newSigninCover(h, height-100, func(event string) { p.send(signinMessage{Do: "event", Text: event}) })
+			}
+		})
 		p.send(signinMessage{Do: "ready"})
 		for in.Scan() {
 			var m signinMessage
@@ -110,14 +126,6 @@ func runSigninWindow(dir string) int {
 		return 1
 	}
 	return 0
-}
-
-func (p *signinProcess) menu() *application.Menu {
-	menu := application.NewMenu()
-	for _, item := range [][2]string{{"复制邮箱", "email"}, {"复制密码", "password"}, {"复制两步码", "code"}, {"改用浏览器", signinBrowser}} {
-		menu.Add(item[0]).OnClick(func(*application.Context) { p.send(signinMessage{Do: "event", Text: item[1]}) })
-	}
-	return menu
 }
 
 func (p *signinProcess) send(m signinMessage) {
@@ -140,10 +148,17 @@ func (p *signinProcess) do(m signinMessage) {
 	case "load":
 		p.window.SetURL(m.Text)
 	case "say":
-		p.window.SetTitle(signinTitle(m.Step, m.Note))
+		application.InvokeSync(func() {
+			if p.cover != nil {
+				p.cover.show(m.Status)
+			}
+		})
 	case "show":
-		p.window.Restore()
-		p.window.Focus()
+		application.InvokeSync(func() {
+			if p.cover != nil {
+				p.cover.bring()
+			}
+		})
 	}
 }
 

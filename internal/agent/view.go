@@ -21,6 +21,8 @@ type SnapshotView struct {
 	// advances it with a monotonic clock to time expiry and quota resets.
 	ServerTime        string                `json:"serverTime,omitempty"`
 	InstalledEmail    string                `json:"installedEmail,omitempty"`
+	Shop              bool                  `json:"shop,omitempty"`
+	RenewOrders       map[string]string     `json:"renewOrders,omitempty"`
 	Lifecycle         LifecycleView         `json:"lifecycle"`
 	StatusText        string                `json:"statusText"`
 	StatusTone        string                `json:"statusTone"`
@@ -46,6 +48,15 @@ type SnapshotView struct {
 	Restore        SettingRowView  `json:"restore"`
 	AccountCard    AccountCardView `json:"accountCard"`
 	ExpiryReminder string          `json:"expiryReminder"`
+
+	// Address is shown to everybody who is signed in.
+	Address *AddressQuality `json:"address,omitempty"`
+	// Pause: no account may be used here now because of the address.
+	Pause *AddressPause `json:"pause,omitempty"`
+	// A pause may be silent on an idle device. Its login details still stay hidden.
+	SecretsPaused bool `json:"secretsPaused,omitempty"`
+	// PauseOver: only an open ChatGPT keeps the account from coming back.
+	PauseOver bool `json:"pauseOver,omitempty"`
 
 	// The cloud rows are the start controls when a choice is required.
 	ChooseHostingAccount bool `json:"chooseHostingAccount,omitempty"`
@@ -98,6 +109,11 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 		DeviceDisplayName: deviceDisplayName(s.Config),
 		SwitcherItems:     switcherItems(s, now),
 		SwapControl:       swapControl(s),
+		Shop:              s.Shop && s.Enrolled,
+		RenewOrders:       s.RenewOrders,
+		Pause:             s.shownPause(),
+		SecretsPaused:     s.Enrolled && s.Pause != nil,
+		PauseOver:         s.returnsAfterPause(),
 	}
 	v.HasActiveRental = v.HasActiveShare && slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.Rental && c.ID == g.GrantID })
 	v.StatusText = v.statusText(s)
@@ -140,13 +156,13 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 		return "归还中"
 	case v.NeedsReturnRetry:
 		return "待重试"
-	case s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0:
+	case s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0 || v.Pause != nil:
 		return "已暂停"
 	case s.Lifecycle.WaitingForAccount && s.ConnectionState == "disconnected":
 		return "等待账号"
 	case s.budgetStopReason() != "":
 		return "已暂停"
-	case s.OfflineWiped && s.ConnectionState != "online":
+	case s.awaitsServer() && s.ConnectionState != "online":
 		return "已暂清"
 	}
 	switch s.ConnectionState {
@@ -170,11 +186,21 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 	}
 }
 
+// awaitsServer reports that the login was put away and comes back by itself. It
+// does not once the computer has to sign in again.
+func (s LocalSnapshot) awaitsServer() bool {
+	return s.OfflineWiped && !s.refused()
+}
+
+func (s LocalSnapshot) refused() bool {
+	return s.ConnectionState == "revoked" || s.ConnectionState == "login_required" || s.ConnectionState == "cert_expired"
+}
+
 func (v *SnapshotView) tones(s LocalSnapshot) (status, tray string) {
 	switch {
 	case !s.Enrolled:
 		return "neutral", "gray"
-	case v.IsReturnInFlight || v.NeedsReturnRetry || s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0 || s.OfflineWiped || s.ConnectionState == "cert_expired" || s.ConnectionState == "reconnecting":
+	case v.IsReturnInFlight || v.NeedsReturnRetry || s.PersonalSwitch || len(s.Lifecycle.Conflicts) > 0 || v.Pause != nil || s.awaitsServer() || s.ConnectionState == "cert_expired" || s.ConnectionState == "reconnecting":
 		return "warning", "yellow"
 	case s.ConnectionState == "revoked" || s.ConnectionState == "login_required":
 		return "danger", "red"

@@ -1,7 +1,7 @@
 // exclusive.js — the account card of an exclusive user (docs/exclusive/prototype.html).
 // Shared by the popover and the settings window; each window owns one instance.
 import {
-  refresh as renew, h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow,
+  refresh as renew, h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow, addressRow, openModal,
 } from './ui.js';
 
 const PASSWORD_MS = 15000; // a revealed password hides itself
@@ -32,6 +32,9 @@ export function termLeft(end, now) {
   if (sec < 86400) return `剩 ${Math.floor(sec / 3600)} 小时`;
   return `剩 ${Math.ceil(sec / 86400)} 天`;
 }
+
+/** Within the last three days, as on the website. */
+const endsSoon = (card, now) => !card.renewed && Date.parse(card.endsAt) > now && Date.parse(card.endsAt) - now <= 3 * 86400000;
 
 const WINDOW_NAMES = { 18000: '5 小时', 604800: '本周' };
 // Plus needs both windows; Pro has only the weekly window.
@@ -111,9 +114,10 @@ const watching = () => !document.hidden && document.hasFocus();
  * Secrets live only in this closure, for the card on screen, while the window
  * has focus.
  */
-export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null, held = () => false }) {
+export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null, held = () => false, openShop, install = () => ({ leads: false, nodes: [] }) }) {
   let view = null, busy = null, shown = false;
   let viewed = '', picked = false;    // the card on screen, and whether the user chose it
+  let sought = '';                    // the email of one that may still be on its way
   let password = null;                // {value, until}
   let code = null;                    // {value, until}
   let codeError = '', retryAt = 0;
@@ -132,12 +136,42 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout' || signin()?.phase === 'installing';
   const running = () => signingIn(signin());
   /** The login details of this card may be on screen now. */
-  const open = (card) => visible() && !menu && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
+  const open = (card) => visible() && !menu && !view?.pause && !view?.secretsPaused && !view?.pauseOver && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
 
   // Losing permission or reaching the deadline must not wait for a window redraw.
   function conceal() {
     password = null;
     showMask();
+  }
+
+  // The user goes on with an address of a low score, and has read what that means.
+  const pauseKey = (p) => p?.canContinue && p.rule === 'score' && p.cardId && Number.isSafeInteger(p.heldAt) && p.heldAt > 0 &&
+    p.title && p.notice ? JSON.stringify([p.cardId, p.heldAt, p.title, p.notice]) : '';
+  function mayAsk() {
+    const card = current();
+    return visible() && !menu && !busy && !held() && !accountsLocked(view) &&
+      card && view.pause?.cardId === card.id && isUsable(card, viewNow(view));
+  }
+  let question = null;
+  function goOn(p) {
+    const key = pauseKey(p);
+    if (question || !key || !mayAsk() || key !== pauseKey(view.pause)) return;
+    const close = () => {
+      if (question?.close !== close) return;
+      question = null;
+      m.close();
+    };
+    const m = openModal({ role: 'dialog', labelledby: 'ip-go-on', onCancel: close });
+    const change = btn({ label: '换 IP', variant: 'primary', onClick: close });
+    question = { key, close };
+    m.dialog.append(h('h2', { class: 'modal__title', id: 'ip-go-on' }, p.title), h('p', { class: 'modal__body' }, p.notice),
+      h('div', { class: 'modal__btns' }, btn({ label: '仍要继续', variant: 'secondary', onClick: () => {
+        if (question?.close !== close) return;
+        if (!mayAsk() || key !== pauseKey(view.pause)) return close();
+        close();
+        op('ip-continue', () => call('ip_continue', { cardId: p.cardId, heldAt: p.heldAt }));
+      } }), change));
+    change.focus();
   }
 
   function forget() {
@@ -308,6 +342,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
 
   function leave() {
     focused = false;
+    question?.close();
     stopTick();
     forget();
     if (menu) closeMenu();
@@ -447,7 +482,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
           'aria-busy': refreshing ? 'true' : null, dataset: { fkey: 'xc:refresh' }, disabled: !!busy || cut || accountsLocked(view) || signing() || needsLogin(card) || !isUsable(card, now) && card.status !== 'quota_pending',
           on: { click: async () => {
             const turn = epoch, valid = () => same(turn, card.id);
-            if (!valid() || busy || signing() || cut) return;
+            if (!valid() || view.pause || view.pauseOver || busy || signing() || cut) return;
             refreshStatus = '正在刷新…';
             const ok = await op('exclusive-refresh', () => call('refresh_exclusive', { id: card.id }), valid);
             if (!valid()) return;
@@ -470,10 +505,15 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     try { await refresh?.(); } catch (e) { onError(e.message); return; } finally { asked = false; }
     // Each of these has redrawn the button. A window that lost the focus has not:
     // the click still counts.
-    if (busy || installed !== view?.installedEmail || wanted !== view?.exclusiveCurrentId || card.id !== viewed || accountsLocked(view) || signing() || running()) return;
+    if (!shown || view?.pause || view?.pauseOver || busy || installed !== view?.installedEmail || wanted !== view?.exclusiveCurrentId || card.id !== viewed || accountsLocked(view) || signing() || running()) return;
     if (!told && restarts(first)) redraw();
     else run();
   }
+
+  /** Where login has no place, a sign-in under way can still be cancelled. */
+  const cancelSignin = () => h('div', { class: 'xc-login' },
+    btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || signin().phase === 'installing',
+      onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
 
   function login(card, now) {
     const installed = view.installedEmail || '';
@@ -494,7 +534,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         (view.restartsDesktop || view.restoreRestartsDesktop ? '完成后会重启 ChatGPT' : '');
     }
     if (running()) {
-      return h('div', { class: 'xc-login' },
+      return h('div', { class: 'xc-login' }, ...install(active).nodes,
         btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || signin().phase === 'installing',
           onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
     }
@@ -509,9 +549,10 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     } else if (empty) status = '额度已用完，重置后可用于本机';
     const key = active || pending ? 'exclusive-logout' : first ? 'exclusive-signin' : 'exclusive-login';
     const working = busy === 'exclusive-login' || busy === 'exclusive-logout';
-    return h('div', { class: 'xc-login' },
+    const chatgpt = install(active);
+    return h('div', { class: 'xc-login' }, ...chatgpt.nodes,
       btn({
-        label, block: true, variant: active || pending ? 'secondary' : 'primary', fkey: 'xc:login',
+        label, block: true, variant: active || pending || chatgpt.leads ? 'secondary' : 'primary', fkey: 'xc:login',
         busy: working, busyLabel: busy === 'exclusive-logout' ? '退出中…' : installed ? '切换中…' : '上号中…',
         disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) ||
           // Signing out and cancelling stay possible without a network.
@@ -524,19 +565,19 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   /** How the sign-in in the window is getting on, or why it failed. */
   function progress(list) {
     const s = signin();
-    if (!s?.phase || s.phase === 'done') return null;
+    if (!s?.phase || s.phase === 'done' || s.show === 'paused' && view.pause) return null; // the notice above says it
     const act = (label, method, key, params) => btn({ label, variant: 'ghost', size: 'sm', fkey: 'xc:' + key, disabled: !!busy,
       onClick: () => op('exclusive-signin', () => call(method, params)) });
     if (s.phase === 'failed') {
-      const old = list.find((a) => a.id === s.id && a.login === 'server');
+      const old = !view.pause && !view.pauseOver && list.find((a) => a.id === s.id && a.login === 'server');
       return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert', dataset: { part: 'signin', enter: '' } }, h('div', null, s.error || '没有登录成功，请重试。'),
         h('div', { class: 'xc-callout__end' }, act('知道了', 'stop_card_signin', 'signin-ok'),
           old ? act('先用原来的方式上号', 'set_exclusive_current', 'signin-old', { id: old.id }) : null));
     }
     const email = list.length > 1 && s.id !== viewed && list.find((a) => a.id === s.id)?.email;
     return h('div', { class: 'xc-callout' + (s.ask ? ' xc-callout--warn' : ''), role: 'status', dataset: { part: 'signin', enter: '' } },
-      h('div', { class: 'xc-callout__head' }, s.ask ? null : spinner(), h('strong', null, s.step || '正在登录'), email ? h('small', null, email) : null),
-      s.note ? h('div', null, s.note) : null,
+      h('div', { class: 'xc-callout__head' }, s.ask ? null : spinner(), h('strong', null, s.phase === 'window' && !s.ask && !s.until ? '正在登录' : s.step || '正在登录'), email ? h('small', null, email) : null),
+      s.note && (s.ask || s.phase !== 'window') ? h('div', null, s.note) : null,
       s.phase === 'window' ? h('div', { class: 'xc-callout__end' }, act('显示登录窗口', 'show_card_signin', 'signin-show')) : null);
   }
 
@@ -547,6 +588,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   function render(v, busyKey) {
     if (view && (v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
         v.exclusiveSwitching !== view.exclusiveSwitching)) {
+      question?.close();
       forget();
       if (menu) closeMenu();
     }
@@ -563,16 +605,25 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     menuKey = signature;
     if (windowVisible) schedule(list, now);
     if (!list.length) {
+      question?.close();
       stopTick();
       forget();
       dom = {};
       viewed = '';
       picked = false;
       return [progress(list), h('div', { class: 'xc-surface empty-state' }, icon('user', 'xc-empty'),
-        h('div', { class: 'empty-state__title' }, '等待管理员开通'),
-        h('div', { class: 'empty-state__sub' }, '分配后，你的账号会出现在这里。'),
-        btn({ label: '刷新账号列表', variant: 'secondary', size: 'sm', fkey: 'xc:reload', disabled: !!busy || accountsLocked(v),
-          busy: busy === 'exclusive-reload', busyLabel: '刷新中…', onClick: () => op('exclusive-reload', () => call('pull_now')) }))].filter(Boolean);
+        h('div', { class: 'empty-state__title' }, v.shop ? '还没有账号' : '等待管理员开通'),
+        v.shop ? btn({ label: '去商店', variant: 'primary', size: 'sm', fkey: 'xc:shop', onClick: () => openShop() }) : null,
+        v.shop ? null : h('div', { class: 'empty-state__sub' }, '分配后，你的账号会出现在这里。'),
+        v.shop ? null : btn({ label: '刷新账号列表', variant: 'secondary', size: 'sm', fkey: 'xc:reload', disabled: !!busy || accountsLocked(v),
+          busy: busy === 'exclusive-reload', busyLabel: '刷新中…', onClick: () => op('exclusive-reload', () => call('pull_now')) })),
+        running() ? cancelSignin() : null].filter(Boolean);
+    }
+    const bought = sought && list.find((a) => a.email === sought);
+    if (bought) {
+      sought = '';
+      if (bought.id !== viewed) { forget(); viewed = bought.id; }
+      picked = true;
     }
     // Follow this computer's card until the user looks at another one.
     if (!picked || !list.some((a) => a.id === viewed)) {
@@ -584,26 +635,36 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const card = current();
     const key = fingerprint(card);
     if (key !== cardKey) {
+      question?.close();
       forget();
       cardKey = key;
     }
-    dom = {};
+    if (question && (!mayAsk() || question.key !== pauseKey(v.pause))) question.close();
     if (!open(card) && (password || code || reading || signing() || accountsLocked(v) || tickTimer)) {
       stopTick();
       forget();
     }
+    dom = {};
+    // Nothing of this can be used now. The notice above says why, and what to do.
+    const resting = v.pause || v.pauseOver;
     const nodes = [
       progress(list),
-      v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
+      !resting && v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
         list.every(a => exclusiveExhausted(a, now)) ? '所有账号的额度都已用完，恢复后会自动使用。' :
           '当前账号额度已用完，暂无已确认可用的替代账号。') : null,
-      h('div', { class: 'xc-surface' }, identity(card, list, now), ...details(card, now)),
-      quota(card, now),
+      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting || v.secretsPaused ? [] : details(card, now))),
+      resting ? null : quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
           h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + (card.renewed ? ' 换新账号' : ' 到期') : '已暂停计时，登录成功后继续')),
-        h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
-      login(card, now),
+        h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : ''),
+        endsSoon(card, now) && v.shop && v.renewOrders?.[card.id] ? btn({ label: '续费', variant: 'secondary', size: 'sm', fkey: 'xc:renew',
+          onClick: () => openShop(v.renewOrders[card.id]) }) : null),
+      addressRow(v.address),
+      // What already runs can still be followed and cancelled.
+      ...(resting ? install(true, true).nodes : []),
+      !resting ? login(card, now) : running() ? cancelSignin() : pauseKey(v.pause) && v.pause.cardId === card.id ? h('div', { class: 'xc-login' },
+        btn({ label: '继续使用', block: true, variant: 'secondary', fkey: 'xc:go-on', busy: busy === 'ip-continue', busyLabel: '恢复中…', disabled: !!busy || held() || accountsLocked(v) || !isUsable(card, now), onClick: () => goOn(v.pause) })) : null,
     ].filter(Boolean);
     queueMicrotask(startTick);
     return nodes;
@@ -616,8 +677,15 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       if (!shown) return;
       const card = v?.exclusiveAccounts?.find(a => a.id === viewed);
       if (!card || fingerprint(card) !== cardKey || accountsLocked(v) || !isUsable(card, viewNow(v)) ||
+          !v.secretsPaused !== !view.secretsPaused || !v.pauseOver !== !view.pauseOver ||
+          !v.pause !== !view.pause || pauseKey(v.pause) !== pauseKey(view.pause) || (question && (busyKey || held())) ||
           v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
           v.exclusiveSwitching || busyKey === 'exclusive-login' || busyKey === 'exclusive-logout' || signin()?.phase === 'installing') this.hide();
+    },
+    /** Shows a card that was just bought, as soon as it is here. */
+    look(email) {
+      sought = email;
+      redraw();
     },
     /** Escape hides a revealed password first. */
     escape() {
@@ -633,11 +701,12 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       if (menu) closeMenu();
       stopTick();
       clearTimeout(redrawTimer);
+      question?.close();
       forget();
       dom = {};
     },
     /** The window closed: the next opening starts on this computer's card. */
-    reset() { windowVisible = false; clearTimeout(redrawTimer); leave(); picked = false; },
+    reset() { sought = ''; windowVisible = false; clearTimeout(redrawTimer); leave(); picked = false; },
     show() { windowVisible = true; resume(); },
   };
 }

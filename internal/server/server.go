@@ -12,6 +12,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -104,6 +105,7 @@ type Server struct {
 	ip                  *ipServer
 	puzzles             *puzzles
 	pay                 PaymentChannel
+	proofs              proofs
 	shopWake            chan struct{}
 	releaseKeys         []update.ReleaseKey
 	signed              signedReleases
@@ -568,14 +570,21 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	var paused map[string]ipPauseView
 	var quality map[string]ipQuality
 	attention := 0
+	var missed []store.MailMissed
 	if a.role != "platform" {
 		if paused, err = s.ipPausesOf(r.Context(), a.tenantID); err != nil {
 			writeStoreErr(w, err)
 			return
 		}
+		paused = s.signinAsksOf(a.tenantID, paused)
 		quality = s.ipQualitiesOf(a.tenantID)
 	} else {
 		attention = s.ip.attention()
+		if missed, err = s.store.MailsMissed(); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		missed = slices.DeleteFunc(missed, func(m store.MailMissed) bool { return s.signins.busy(m.CardID, false, s.store.Now()) })
 	}
 	writeJSON(w, http.StatusOK, struct {
 		store.DashboardSnapshot
@@ -588,7 +597,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 		IPQuality map[string]ipQuality `json:"ipQuality,omitempty"`
 		// IPAttention is how many computers are paused or wait for a yes.
 		IPAttention int `json:"ipAttention,omitempty"`
-	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused, quality, attention})
+		// MailMissed are the accounts that nobody got a code for in time.
+		MailMissed []store.MailMissed `json:"mailMissed,omitempty"`
+	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused, quality, attention, missed})
 }
 
 // --- Account Onboarding ---

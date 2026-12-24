@@ -28,6 +28,18 @@ func writeCode(w http.ResponseWriter, status int, code, msg string) {
 // only when the peer is a local proxy: the agent listener is also reachable
 // directly, where anybody can send that header. IPv6 users own a whole /64.
 func (s *Server) loginSource(r *http.Request) string {
+	ip := s.callerIP(r)
+	if !ip.IsValid() {
+		return "unknown"
+	}
+	if ip.Is4() {
+		return ip.String()
+	}
+	p, _ := ip.Prefix(64)
+	return p.String()
+}
+
+func (s *Server) callerIP(r *http.Request) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -37,14 +49,9 @@ func (s *Server) loginSource(r *http.Request) string {
 	}
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
-		return "unknown"
+		return netip.Addr{}
 	}
-	ip = ip.Unmap().WithZone("")
-	if ip.Is4() {
-		return ip.String()
-	}
-	p, _ := ip.Prefix(64)
-	return p.String()
+	return ip.Unmap().WithZone("")
 }
 
 func tooMany(w http.ResponseWriter, wait int64) {
@@ -63,7 +70,8 @@ func (s *Server) admitLogin(w http.ResponseWriter, username, source string, solv
 	case err != nil:
 		writeStoreErr(w, err)
 	case v.Challenge && desktop:
-		writeCode(w, http.StatusForbidden, "challenge_required", "该账号近期登录失败次数过多，请先在网页登录一次，再回到客户端登录")
+		// Clients before 0.7.2 only show the text.
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "该账号近期登录失败次数过多，请先在网页登录一次，再回到客户端登录", "code": "challenge_required", "challenge": s.puzzles.issue(), "bits": puzzleBits})
 	case v.Challenge:
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "需要额外验证，请稍候", "code": "challenge_required", "challenge": s.puzzles.issue(), "bits": puzzleBits})
 	case v.Wait > 0:
@@ -209,6 +217,20 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, r, &in, "请填写邀请码、登录账号和密码") {
 		return
 	}
+	var id string
+	var version int64
+	if !s.signup(w, r, in.Username, r.UserAgent(), func() (tenant string, err error) {
+		id, version, err = s.store.Register(in)
+		return id, err
+	}) {
+		return
+	}
+	s.openSession(w, r, "tenant", id, version, "", false)
+}
+
+// signup limits registrations, the same for the website and the client: how often
+// one place may guess at invitations, and how many users it may create.
+func (s *Server) signup(w http.ResponseWriter, r *http.Request, username, agent string, register func() (tenant string, err error)) bool {
 	src := s.loginSource(r)
 	guess, daily := "invite:"+src, "signup:"+src
 	for _, l := range []struct {
@@ -219,33 +241,31 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		wait, err := s.store.Hit(l.key, l.max, l.window)
 		if err != nil {
 			writeStoreErr(w, err)
-			return
+			return false
 		}
 		if wait > 0 {
 			if l.key == daily {
 				_ = s.store.Unhit(guess)
 			}
 			tooMany(w, wait)
-			return
+			return false
 		}
 	}
-	id, version, err := s.store.Register(in)
-	{
-		// Only a wrong code is a guess, and only a success is a signup.
-		if !store.IsInviteError(err) {
-			_ = s.store.Unhit(guess)
-		}
-		if err != nil {
-			_ = s.store.Unhit(daily)
-			writeStoreErr(w, err)
-			return
-		}
+	id, err := register()
+	// Only a wrong code is a guess, and only a success is a signup.
+	if !store.IsInviteError(err) {
+		_ = s.store.Unhit(guess)
+	}
+	if err != nil {
+		_ = s.store.Unhit(daily)
+		writeStoreErr(w, err)
+		return false
 	}
 	if code, n, err := s.store.RecentSignups(id, s.store.Now().Add(-time.Hour).Unix()); err == nil && n > signupBurst {
 		_ = s.store.Alert("signup_burst", code, "该邀请码 1 小时内注册了 "+strconv.Itoa(n)+" 人")
 	}
-	_ = s.store.RecordAuth(in.Username, "register", true, src, r.UserAgent())
-	s.openSession(w, r, "tenant", id, version, "", false)
+	_ = s.store.RecordAuth(username, "register", true, src, agent)
+	return true
 }
 
 // openSession replaces the browser's session and answers like a login.

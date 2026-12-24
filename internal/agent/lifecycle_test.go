@@ -216,7 +216,7 @@ func TestLifecycleDeadline(t *testing.T) {
 		valid, ended bool
 	}{
 		{"119", 119, 119, "", true, false}, {"120", 120, 120, "", false, false}, {"sleep", 3600, 1, "", false, false}, {"mono", 119, 120, "", false, false}, {"rollback", -1, 1, "", false, false},
-		{"short", 4, 4, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"offline", 120, 120, start.Add(time.Hour).Format(time.RFC3339), false, false},
+		{"short", 4, 4, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"short, one clock behind", 3, 4, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"short, slept", 4, 1, start.Add(4 * time.Second).Format(time.RFC3339), false, true}, {"offline", 120, 120, start.Add(time.Hour).Format(time.RFC3339), false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, err := confirmed(hub.ServerMessage{Decision: "active", ReqID: "r", ConnID: 1, ServerTime: start.Format(time.RFC3339), EndsAt: tc.ends}, sentAt{start, start})
@@ -318,15 +318,20 @@ func TestLifecycleV2(t *testing.T) {
 			h2 := resolveHome(t.TempDir())
 			c.cfg.CodexHomes = append(c.cfg.CodexHomes, h2)
 			var activated, synced atomic.Bool
+			var refused atomic.Int32
 			var seconds atomic.Int64
 			now := time.Unix(1000, 0)
 			c.Now = func() time.Time { return now.Add(time.Duration(seconds.Load()) * time.Second) }
-			c.NowMono = c.Now
+			c.NowMono, c.Steady = c.Now, c.Now
+			c.AskFirst = 0 // This is about what follows without an answer.
 			gate := make(chan struct{})
 			defer close(gate)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/agent/v1/stream" {
 					t.Error("asked for the old protocol")
+				}
+				if kind == "old" && r.URL.Path == "/agent/v2/stream" {
+					refused.Add(1)
 				}
 				if kind == "old" || r.URL.Path != "/agent/v2/stream" {
 					w.WriteHeader(404)
@@ -411,7 +416,12 @@ func TestLifecycleV2(t *testing.T) {
 			startCore(t, c)
 			switch kind {
 			case "old":
-				lifeWait(t, func() bool { return c.Snapshot().Lifecycle.ServerUpgradeRequired })
+				// Something in between may say the same, so hosting that was chosen
+				// before just waits.
+				lifeWait(t, func() bool { return refused.Load() > 1 && c.Snapshot().ConnectionState == "reconnecting" })
+				if c.Snapshot().Lifecycle.ServerUpgradeRequired {
+					t.Fatal("gave up")
+				}
 			case "missing-end":
 				lifeWait(t, func() bool { return c.Snapshot().LastError != "" })
 			case "changed":
@@ -469,7 +479,7 @@ func TestLifecycleHeartbeat(t *testing.T) {
 			var elapsed atomic.Int64
 			base := time.Unix(10_000, 0)
 			c.Now = func() time.Time { return base.Add(time.Duration(elapsed.Load()) * time.Second) }
-			c.NowMono = c.Now
+			c.NowMono, c.Steady = c.Now, c.Now
 			d := c.daemon
 			d.HeartbeatSec = 25 * time.Millisecond
 			c.life.Intent = "auto"
@@ -564,7 +574,7 @@ func TestVoluntaryReturnRequiresLocalCleanup(t *testing.T) {
 	defer srv.Close()
 	configureLife(t, c, srv.URL)
 	startCore(t, c)
-	writeTestFile(t, filepath.Join(home, managedMarkerFile), "unknown")
+	writeTestFile(t, filepath.Join(home, managedMarkerFile), `{"managedBy":"oliver-accts","version":9}`)
 	if _, err := c.Call(t.Context(), "voluntary_return", nil); err == nil || !stopped.Load() || len(c.Snapshot().Lifecycle.Conflicts) == 0 {
 		t.Fatalf("cloud acknowledgement must not mask a local conflict: %v", err)
 	}
@@ -710,7 +720,8 @@ func TestUnfinishedRestoreGoesOnAtTheNextStart(t *testing.T) {
 }
 
 // Without auth.json nobody can tell a sign-out from a lost file. It stays like
-// that until the person signs in, and then every way out works.
+// that until the person signs in or presses a button. A button ends hosting:
+// the original goes back, unless hosting had not begun.
 func TestPersonSignsInAfterAConflict(t *testing.T) {
 	const mine = `{"tokens":{"account_id":"other","refresh_token":"new"}}`
 	for _, phase := range []string{phasePreparing, phaseManaged} {
@@ -733,11 +744,19 @@ func TestPersonSignsInAfterAConflict(t *testing.T) {
 					c, stop = next, startCore(t, next)
 				}
 				again()
-				if n := len(c.Snapshot().Lifecycle.Conflicts); n != 1 {
-					t.Fatal(phase, way, "took a side", n)
+				waits := 0
+				if way == "restart" {
+					waits = 1
+					wantFile(t, backup, personalLogin)
 				}
-				wantAbsent(t, auth)
-				wantFile(t, backup, personalLogin)
+				if n := len(c.Snapshot().Lifecycle.Conflicts); n != waits {
+					t.Fatal(phase, way, "conflicts", n)
+				}
+				if way != "restart" && phase == phaseManaged {
+					wantFile(t, auth, personalLogin)
+				} else {
+					wantAbsent(t, auth)
+				}
 
 				writeTestFile(t, auth, login)
 				again()

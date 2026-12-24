@@ -15,7 +15,7 @@
     <div class="login__drag" aria-hidden="true"></div>
     <div class="login__head">
       <div class="login__brand" id="brand"></div>
-      <h1 class="login__title">登录 Oliver ACCTS</h1>
+      <h1 class="login__title" id="title">登录 Oliver ACCTS</h1>
       <div class="login__site">
         <span id="source" role="status"></span>
         <button type="button" class="btn btn--ghost btn--sm" id="retry" hidden>重新核实</button>
@@ -26,6 +26,10 @@
         <div class="field" id="address" hidden>
           <label class="field__label" for="server">服务器地址</label>
           <input class="input" type="url" id="server" autocomplete="off" spellcheck="false" placeholder="输入完整 HTTPS 地址">
+        </div>
+        <div class="field" id="invite-field" hidden>
+          <label class="field__label" for="invite">邀请码</label>
+          <input class="input" type="text" id="invite" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="512">
         </div>
         <div class="field">
           <label class="field__label" for="username">账号</label>
@@ -43,6 +47,7 @@
         <div class="login__error" id="error" role="alert" aria-live="assertive"></div>
       </div>
       <button class="btn btn--primary btn--lg btn--block login__submit" id="submit" type="submit" disabled>登录</button>
+      <button class="btn btn--link login__mode" id="mode" type="button" hidden></button>
     </form>
   </main>
 </body>

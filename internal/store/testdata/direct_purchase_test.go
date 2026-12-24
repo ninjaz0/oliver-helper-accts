@@ -16,7 +16,9 @@ func TestSeedPurchases(t *testing.T) {
 	s, err := Open(filepath.Join(os.Getenv("ACCTS_FIXTURE_DIR"), "accts.db"), v)
 	exclusiveOK(t, err)
 	defer s.Close()
-	f := &shopFixture{poolFixture: &poolFixture{t: t, st: s, now: time.Now().Add(-time.Second)}}
+	f := &shopFixture{poolFixture: &poolFixture{t: t, st: s, now: time.Now().Add(-2 * time.Second)}}
+	// Old payments only record whole seconds. Make these separate
+	// purchases unambiguous even when the fixture runs very quickly.
 	s.SetClock(func() time.Time { return f.now })
 	user := f.user("buyer", "")
 	p := f.product(Product{Effect: EffectManual, Price: 1000})
@@ -25,6 +27,7 @@ func TestSeedPurchases(t *testing.T) {
 	f.arrive(placed)
 	exclusiveOK(t, s.SettlePurchases())
 
+	f.now = f.now.Add(time.Second)
 	failed, err := f.payFor(user, p, "", 1000)
 	exclusiveOK(t, err)
 	p.Price = 1200

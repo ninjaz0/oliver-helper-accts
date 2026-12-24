@@ -77,7 +77,9 @@ type ipComputerView struct {
 	Seen     string           `json:"seen,omitempty"`
 	Fresh    bool             `json:"fresh,omitempty"`
 	Lookup   *ipLookupBrief   `json:"lookup,omitempty"`
+	Asking   bool             `json:"asking,omitempty"`
 	Nature   string           `json:"nature,omitempty"`
+	Soon     bool             `json:"soon,omitempty"`
 	Switches int              `json:"switches"`
 	// Rules are those that paused it, or would. Texts say so in words.
 	Rules []string     `json:"rules,omitempty"`
@@ -111,7 +113,7 @@ type ipOverview struct {
 
 func (s *Server) ipComputerView(c *ipComputer, rules store.IPRules) ipComputerView {
 	v := ipComputerView{ID: c.ID, TenantID: c.TenantID, Tenant: c.TenantName, Name: c.Name, OS: c.OS, Hosting: c.Hosting, Account: c.Account, EndsAt: store.FormatTime(c.EndsAt),
-		Country: c.ISO, Fresh: c.Fresh, Lookup: briefLookup(c.Lookup), Switches: c.Switches, Rules: c.Would, Limited: c.Limited, OwnLogin: c.OwnLogin,
+		Country: c.ISO, Fresh: c.Fresh, Lookup: briefLookup(c.Lookup), Asking: c.Asking, Soon: c.Soon, Switches: c.Switches, Rules: c.Would, Limited: c.Limited, OwnLogin: c.OwnLogin,
 		Waived: store.FormatTime(c.WaivedAt), Unsure: c.Unsure, Moved: c.Moved, Shares: c.Shares, Silent: c.Silent}
 	if c.Addr.IsValid() {
 		v.IP, v.Place, v.Since, v.Seen = c.Addr.String(), egressPlaceOf(c.Place.Place), egressTime(c.Since), egressTime(c.Seen)
@@ -520,6 +522,19 @@ type ipPauseView struct {
 	Notice      string `json:"notice,omitempty"`
 	CardID      string `json:"cardId,omitempty"`
 	HeldAt      int64  `json:"heldAt,omitempty"`
+	// Signin: nothing is paused, a sign-in to CardID was refused.
+	Signin bool `json:"signin,omitempty"`
+}
+
+// ipLine is the lowest score that is accepted, or 0 if the rules cannot be
+// read. A pause is in force without them, and its user has to hear about it.
+func (s *Server) ipLine() int {
+	rules, err := s.store.IPRules()
+	if err != nil {
+		log.Printf("读取 IP 规则失败，停用原因不含及格线: %s", oauth.SanitizeError(err))
+		return 0
+	}
+	return rules.Line
 }
 
 func ipPauseOf(holds []store.IPHold, line int, card, os string) ipPauseView {
@@ -531,10 +546,14 @@ func ipPauseOf(holds []store.IPHold, line int, card, os string) ipPauseView {
 	}
 	reason := h.Reason(line)
 	if h.Rule == store.IPScore {
-		reason = fmt.Sprintf("当前 IP 评分 %d，低于 %d", h.Score, line)
+		// The address may have another score by now.
+		reason = fmt.Sprintf("停用时 IP 评分 %d", h.Score)
+		if line > 0 {
+			reason += fmt.Sprintf("，低于 %d", line)
+		}
 	}
 	v := ipPauseView{Rule: h.Rule, Text: reason + "。" + h.Remedy() + "后自动恢复", Restart: os == "windows", Since: store.FormatTime(h.HeldAt)}
-	if h.Rule == store.IPScore && card != "" {
+	if h.Rule == store.IPScore && card != "" && line > 0 {
 		title, notice, _ := strings.Cut(store.IPNotice(h.Score, line), "。")
 		v.CanContinue, v.Title, v.Notice, v.CardID, v.HeldAt = true, title, notice, card, h.HeldAt
 	}
@@ -544,9 +563,10 @@ func ipPauseOf(holds []store.IPHold, line int, card, os string) ipPauseView {
 // ipPausesOf returns the paused computers of a user, without any address.
 func (s *Server) ipPausesOf(ctx context.Context, tenant string) (map[string]ipPauseView, error) {
 	holds, err := s.store.IPHolds()
-	if err != nil || len(holds) == 0 {
+	if err != nil {
 		return nil, err
 	}
+	holds = append(holds, s.heldBackIP()...)
 	by := map[string][]store.IPHold{}
 	for _, h := range holds {
 		if h.TenantID == tenant {
@@ -556,10 +576,7 @@ func (s *Server) ipPausesOf(ctx context.Context, tenant string) (map[string]ipPa
 	if len(by) == 0 {
 		return nil, nil
 	}
-	rules, err := s.store.IPRules()
-	if err != nil {
-		return nil, err
-	}
+	line := s.ipLine()
 	out := map[string]ipPauseView{}
 	for id, held := range by {
 		d, err := s.store.IPDevice(ctx, id)
@@ -569,7 +586,7 @@ func (s *Server) ipPausesOf(ctx context.Context, tenant string) (map[string]ipPa
 		if err != nil {
 			return nil, err
 		}
-		out[id] = ipPauseOf(held, rules.Line, d.CardID, d.OS)
+		out[id] = ipPauseOf(held, line, d.CardID, d.OS)
 	}
 	return out, nil
 }
@@ -592,10 +609,13 @@ type ipQuality struct {
 	Grade string `json:"grade,omitempty"`
 	Type  string `json:"type,omitempty"`
 	Low   bool   `json:"low,omitempty"`
+	// Asking: there is no score yet, but one will come. Soon: within seconds.
+	Asking bool `json:"asking,omitempty"`
+	Soon   bool `json:"soon,omitempty"`
 }
 
 func ipQualityOf(c *ipComputer, line int) ipQuality {
-	v := ipQuality{Place: ipCustomerLabel(ipPlaceText(c))}
+	v := ipQuality{Place: ipCustomerLabel(ipPlaceText(c)), Asking: c.Asking, Soon: c.Soon}
 	if l := c.Lookup; l != nil {
 		v.Score, v.Grade, v.Type = l.Score, ipCustomerLabel(l.Grade), ipCustomerLabel(ipTypeName(l.Type))
 		v.Low = l.Score != nil && *l.Score < line
@@ -643,22 +663,25 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 	s.ip.mu.Lock()
 	c := s.ip.now[dev.ID]
 	s.ip.mu.Unlock()
-	rules, err := s.store.IPRules()
+	line := s.ipLine()
+	if line > 0 && s.reporting(c) {
+		resp["ip"] = ipQualityOf(c, line)
+	}
+	held, err := s.store.IPHoldsOf(dev.ID)
 	if err != nil {
 		return err
 	}
-	if s.reporting(c) {
-		resp["ip"] = ipQualityOf(c, rules.Line)
+	if len(held) == 0 {
+		held = slices.DeleteFunc(s.heldBackIP(), func(h store.IPHold) bool { return h.DeviceID != dev.ID })
 	}
-	held, err := s.store.IPHoldsOf(dev.ID)
-	if err != nil || len(held) == 0 {
-		return err
+	if len(held) == 0 {
+		return nil
 	}
 	d, err := s.store.IPDevice(r.Context(), dev.ID)
 	if err != nil {
 		return err
 	}
-	resp["ipPause"] = ipPauseOf(held, rules.Line, d.CardID, d.OS)
+	resp["ipPause"] = ipPauseOf(held, line, d.CardID, d.OS)
 	return nil
 }
 
@@ -682,6 +705,7 @@ type ipContinueRequest struct {
 	DeviceID string `json:"deviceId"`
 	CardID   string `json:"cardId"`
 	HeldAt   int64  `json:"heldAt"`
+	Signin   bool   `json:"signin,omitempty"` // the answer to a refused sign-in
 }
 
 func (s *Server) handleIPContinue(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -715,6 +739,14 @@ func (s *Server) continueIP(w http.ResponseWriter, r *http.Request, in ipContinu
 		return
 	}
 	defer s.lockDevice(in.DeviceID)()
+	if in.Signin {
+		if err := s.continueSignin(in, tenant, actor); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
 	s.ip.mu.Lock()
 	var addr netip.Addr
 	if c := s.ip.now[in.DeviceID]; c != nil && c.TenantID == tenant {

@@ -21,6 +21,12 @@ func (s *Server) lockDevice(id string) func() {
 	return mu.Unlock
 }
 
+// tryLockDevice does not wait for a request that may take as long as OpenAI.
+func (s *Server) tryLockDevice(id string) (unlock func(), ok bool) {
+	mu := &s.deviceLocks[sha256.Sum256([]byte(id))[0]]
+	return mu.Unlock, mu.TryLock()
+}
+
 func (s *Server) registerStream(dev store.Device, send chan hub.ServerMessage, closeCh chan hub.CloseDirective, cancel context.CancelFunc) (uint64, error) {
 	defer s.lockDevice(dev.ID)()
 	s.streamMu.Lock()
@@ -171,6 +177,16 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	if err != nil {
 		s.hub.Deactivate(dev.ID, stream.id)
 		return refuse(err)
+	}
+	if s.ip.confirms(dev.ID, stream.id, v.IPShort) {
+		// The end of the pause may just have missed that.
+		if held, err := s.store.IPHoldsOf(dev.ID); err == nil && len(held) == 0 {
+			if v, err = s.store.CheckContact(dev.ID, contact); err != nil {
+				s.hub.Deactivate(dev.ID, stream.id)
+				return refuse(err)
+			}
+			s.ip.confirms(dev.ID, stream.id, v.IPShort)
+		}
 	}
 	if stream.budgetResumeID != "" && v.Decision == "active" && (v.Mode != store.GrantShare || !s.store.CanResumeBudget(dev.TenantID, dev.ID, stream.budgetResumeID)) {
 		return fail()

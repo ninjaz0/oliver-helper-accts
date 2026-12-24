@@ -13,6 +13,8 @@ $('brand').append(brand(48));
 eye.append(icon('eye'));
 
 const server = $('server');
+const invite = $('invite'), mode = $('mode');
+let registering = false, canRegister = false, asked = 0;
 let busy = false, touched = false, active = true, round = 0, timer, targetKey;
 const session = createSession(render);
 function clearPassword() {
@@ -24,6 +26,7 @@ function render() {
   if (!active) return;
   const snap = session.snap;
   $('retry').hidden = !session.readError;
+  mode.hidden = !registering && !canRegister;
   if (session.readError || !snap) {
     submit.disabled = true;
     $('source').textContent = session.readError || session.coreError || '';
@@ -54,6 +57,8 @@ function setError(text, field) {
   errorEl.replaceChildren();
   user.classList.remove('is-invalid');
   pass.classList.remove('is-invalid');
+  invite.classList.remove('is-invalid');
+  invite.removeAttribute('aria-invalid');
   server.classList.remove('is-invalid');
   server.removeAttribute('aria-invalid');
   user.removeAttribute('aria-invalid');
@@ -76,14 +81,16 @@ function setBusy(on) {
   pass.disabled = on;
   eye.disabled = on;
   server.disabled = on;
+  invite.disabled = on;
+  mode.disabled = on;
   submit.disabled = on;
   submit.classList.toggle('is-busy', on);
   submit.setAttribute('aria-busy', on ? 'true' : 'false');
   if (on) {
     submit.style.minWidth = submit.offsetWidth + 'px';
-    submit.replaceChildren(spinner(), '登录中…');
+    submit.replaceChildren(spinner(), registering ? '注册中…' : '登录中…');
   } else {
-    submit.replaceChildren('登录');
+    submit.replaceChildren(registering ? '注册' : '登录');
   }
 }
 
@@ -99,12 +106,39 @@ function setReveal(show) {
   if (changed) pop(eye.firstElementChild);
 }
 
+/** The window signs in, or signs up with an invitation. */
+function setMode(on) {
+  registering = on;
+  clearPassword();
+  setError('');
+  document.querySelector('.login')?.classList.toggle('is-register', on);
+  $('invite-field').hidden = !on;
+  $('title').textContent = document.title = (on ? '注册' : '登录') + ' Oliver ACCTS';
+  submit.replaceChildren(on ? '注册' : '登录');
+  mode.textContent = on ? '已有账号，去登录' : '注册新账号';
+  pass.placeholder = on ? '至少 10 位' : '';
+  pass.autocomplete = on ? 'new-password' : 'current-password';
+}
+
+/** Whether the server takes registrations can change, so it is asked each time. */
+async function askRegister() {
+  const turn = ++asked;
+  let open = false;
+  try { open = (await call('can_register'))?.open === true; } catch { /* then it is not offered */ }
+  if (turn !== asked) return;
+  canRegister = open;
+  render();
+}
+
 function clearRound() {
   round++;
   active = false;
   clearPassword();
   setError('');
-  user.value = server.value = '';
+  user.value = server.value = invite.value = '';
+  asked++;
+  canRegister = false;
+  setMode(false);
   targetKey = null;
   touched = false;
   $('source').textContent = '';
@@ -125,6 +159,7 @@ function reset() {
   active = true;
   session.snap = null;
   session.refresh();
+  askRegister();
 }
 
 function validAddress(value) {
@@ -151,25 +186,31 @@ async function doLogin() {
   if (snap.serverEditable && !validAddress(serverUrl)) {
     return fail('请输入有效的 HTTPS 地址，不含用户信息、查询参数和片段。', server);
   }
+  const code = invite.value.trim();
+  if (registering && !code) return fail('请输入邀请码', invite);
   if (!username) return fail('请输入账号', user);
   if (!password) return fail('请输入密码', pass);
+  if (registering && [...password].length < 10) return fail('密码至少 10 位', pass);
   const turn = round, target = targetKey;
   setError('');
   setBusy(true);
   clearPassword();
   try {
-    if (snap.serverEditable) await call('login_at_server', { serverUrl, username, password });
-    else await call('login', { username, password });
+    const who = { username, password, ...(registering ? { invite: code } : {}) };
+    const method = registering ? 'register' : 'login';
+    if (snap.serverEditable) await call(method + '_at_server', { ...who, serverUrl });
+    else await call(method, who);
     if (turn === round) close();
   } catch (e) {
     if (turn === round && target === targetKey) {
       setBusy(false);
-      const message = e.message || '登录失败，请稍后重试。';
+      const message = e.message || (registering ? '注册失败，请稍后重试。' : '登录失败，请稍后重试。');
       const offline = /网络|连接|超时|断网/.test(message);
       // A wrong address looks like a server that does not answer.
       if (offline && snap.serverEditable) $('address').hidden = false;
       const field = offline ? null :
         /地址|端口|站点/.test(message) && snap.serverEditable ? server :
+        /邀请码/.test(message) && registering ? invite :
         /密码/.test(message) ? pass : /账号|用户名/.test(message) ? user : null;
       fail(message + (field ? '' : ' 请重新输入密码。'), field);
     }
@@ -183,6 +224,17 @@ async function doLogin() {
 form.addEventListener('submit', (e) => {
   e.preventDefault();
   doLogin();
+});
+mode.addEventListener('click', () => {
+  setMode(!registering);
+  render();
+  (registering ? invite : user.value ? pass : user).focus();
+});
+invite.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    user.focus();
+  }
 });
 user.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.isComposing) {
@@ -202,7 +254,7 @@ user.addEventListener('compositionstart', () => { touched = true; });
 server.addEventListener('input', () => {
   clearPassword();
 });
-for (const field of [user, pass, server]) {
+for (const field of [user, pass, server, invite]) {
   field.addEventListener('input', () => {
     touched = true;
     if (errorEl.childNodes.length) setError('');

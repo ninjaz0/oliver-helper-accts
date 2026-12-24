@@ -47,7 +47,9 @@ export function placeShort(p) {
 // ---------- a score ----------
 
 export const low = (lookup, line) => lookup?.score != null && lookup.score < line;
-export const score = (l, line) => l?.score == null ? '<span class="muted">—</span>' : `<span class="ip-score${low(l, line) ? ' is-wrong' : ''}">${l.score}${l.grade ? `<i>${esc(l.grade)}</i>` : ''}</span>`;
+/** A value that is still to come. */
+export const waits = '<span class="waits"><span class="sr-only">查询中</span></span>';
+export const score = (l, line, asking) => l?.score == null ? asking ? waits : '<span class="muted">—</span>' : `<span class="ip-score${low(l, line) ? ' is-wrong' : ''}">${l.score}${l.grade ? `<i>${esc(l.grade)}</i>` : ''}</span>`;
 const icon = name => `<svg class="icon" aria-hidden="true"><use href="#${name}"></use></svg>`;
 
 // ---------- the list ----------
@@ -103,7 +105,7 @@ function row(c, data, chosen) {
     <td><button type="button" class="acc-open" data-ip-open="${esc(c.id)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(c.tenant)}</span></button><span class="acc-note">${esc(c.name)}</span></td>
     <td class="ip-mono">${c.ip ? esc(c.ip) : '<span class="muted">—</span>'}</td>
     <td class="${bad ? 'is-wrong' : ''}">${esc(placeShort(c.place)) || '<span class="muted">—</span>'}</td>
-    <td>${score(c.lookup, data.rules.line)}</td><td>${c.lookup?.type ? esc(c.lookup.type) : '<span class="muted">—</span>'}</td>
+    <td>${score(c.lookup, data.rules.line, c.asking)}</td><td>${c.lookup?.type ? esc(c.lookup.type) : c.asking ? waits : '<span class="muted">—</span>'}</td>
     <td class="ip-count${c.switches > 7 ? ' is-warn' : ''}">${c.switches}</td>
     <td><div class="ip-state"><span>${s.title ? `<b class="${s.tone === 'bad' ? 'is-wrong' : s.tone === 'warn' ? 'is-warn' : ''}">${esc(s.title)}</b>` : ''}${s.sub ? `<small>${esc(s.sub)}</small>` : ''}</span>${s.limited ? confirmOne(c) : s.held || s.would ? passMenu(c, data.computers) : ''}</div></td></tr>`;
 }
@@ -168,7 +170,7 @@ export function detailHTML(c, data) {
       <button type="button" class="icon-btn detail__close" data-ip-close aria-label="关闭"><svg class="icon"><use href="#i-close"></use></svg></button></header>
     ${s.title ? `<div class="detail__wrong"><strong><span class="dot ${dot}"></span>${esc(s.why ? `${s.title}，${s.why}` : s.title)}</strong>${s.title === '不能停用' ? `<p>${s.sub}</p>` : ''}${main}</div>` : ''}
     <div class="facts">${fact('当前 IP', c.ip ? `<span class="ip-mono">${esc(c.ip)}</span>` : '没有记录')}${fact('地区', esc(placeText(c.place)))}
-      ${fact('评分', c.lookup?.score != null ? score(c.lookup, data.rules.line) : c.ip ? '还没有' : '')}${fact('AI 订阅', c.lookup?.ai ?? '')}${fact('类型', esc([c.lookup?.type, natures[c.nature] || c.nature].filter(Boolean).join('，')))}
+      ${fact('评分', c.ip ? score(c.lookup, data.rules.line, c.asking) : '')}${fact('AI 订阅', c.lookup?.ai ?? '')}${fact('类型', esc([c.lookup?.type, natures[c.nature] || c.nature].filter(Boolean).join('，')))}
       ${fact(c.fresh ? '用了' : '最后看到', c.since ? c.fresh ? span(now - Date.parse(c.since)) : beijing(c.seen).slice(5, 16) : '')}
       ${fact('本机登录', c.held?.length ? c.cleaning ? '还没有退出' : '已恢复原登录' : '')}${fact('放行', c.pass ? PASSED(c) || '一直' : '')}${fact('低分继续使用', c.waived ? `${beijing(c.waived).slice(5, 16)} 确认` : '')}
       ${fact('账号', esc(c.account || ''))}${fact('剩余天数', days === null ? '' : days < 1 ? '不到 1 天' : `${days} 天`)}</div>

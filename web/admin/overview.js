@@ -6,7 +6,7 @@ import { esc, fmtDateTime, fmtRelative } from '../format.js';
 import { morph } from '../motion.js';
 import { yuan } from '../shop.js';
 import { accountItems } from './accounts.js';
-import { createMailCodes, mailRow } from './mail-codes.js';
+import { createMailCodes, mailRow, missedRow } from './mail-codes.js';
 
 const DAY = 86400000;
 const quote = text => text ? `「${text}」` : '';
@@ -16,13 +16,15 @@ export function todos(snap, more = {}, clock = Date) {
   const now = typeof clock === 'number' ? clock : clock.now(), list = [], shop = more.shop?.overview;
   const add = (key, title, about, attrs, label) => list.push({ key, title, about, attrs, label });
   // Somebody sits in front of the sign-in right now.
-  for (const m of more.codes || []) list.push({ key: 'mail:' + m.flow, html: mailRow(m, now) });
+  const codes = more.codes || [];
+  for (const m of codes) list.push({ key: 'mail:' + m.flow, html: mailRow(m, now, codes) });
   if (shop?.mismatches?.length) add('mismatch', `${shop.mismatches.length} 个用户的余额和流水对不上`, '先暂停商店再核对', 'data-goto-tab="shop"', '查看');
   const wrong = accountItems(snap, { clock, checks: more.checks }).filter(i => i.wrong);
   const account = i => add(i.key, i.kind === 'exclusive' && i.who ? `${i.who}的账号${i.wrong}` : `账号${i.wrong}`, `${i.email}${i.kind === 'pool' ? '，' + i.who : ''}`, i.action ? i.action[0] : `data-account-show="${esc(i.key)}"`, i.action ? i.action[1] : '查看');
   // Whoever has paid and cannot work comes first.
   const stuck = i => i.kind === 'exclusive' && i.raw.tenantId && i.wrong !== '读不到额度';
   wrong.filter(stuck).forEach(account);
+  for (const m of snap.mailMissed || []) if (!codes.some(c => c.cardId === m.cardId) && !more.served?.(m.cardId)) list.push({ key: 'missed:' + m.cardId, html: missedRow(m) });
   for (const o of more.help || []) add('help:' + o.id, `${o.tenantName || '用户'}申请售后`, quote(o.help), `data-shop-order="${esc(o.id)}"`, '处理');
   const unseen = (shop?.help || 0) - (more.help?.length || 0);
   if (unseen > 0) add('help', `${more.help?.length ? '还有 ' : ''}${unseen} 个售后申请`, '', 'data-goto-shop="orders"', '查看');
@@ -87,6 +89,7 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
     if (!snap) return;
     more.checks = checks;
     more.codes = codes.waiting();
+    more.served = codes.served;
     document.title = more.codes.length ? `(${more.codes.length}) ${title}` : title;
     const n = todos(snap, more, clock).length, today = new Date(clock.now());
     onCount(n);
@@ -98,14 +101,14 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
     const task = requests.next('overview');
     readAt = Date.now();
     const jobs = { shop: api.shopAdmin('', task), help: Promise.all(['active', 'aftersale'].map(s => api.shopAdmin(`/orders?limit=100&status=${s}`, task))), topups: api.shopAdmin('/topups?limit=50&attention=1', task),
-      swaps: api.listSwapRequests({ status: 'pending', limit: 50 }, task), alerts: api.alerts(task), errors: api.errorLogs('error-logs/summary') };
+      swaps: api.listSwapRequests({ status: 'pending', limit: 50 }, task), alerts: api.alerts(task) };
     const names = Object.keys(jobs), answers = await Promise.allSettled(Object.values(jobs));
     if (!requests.isCurrent(task)) return;
     const got = Object.fromEntries(names.map((name, i) => [name, answers[i].status === 'fulfilled' ? answers[i].value : undefined]));
     const failed = answers.find(a => a.status === 'rejected' && a.reason?.status !== 404 && a.reason?.status !== 401)?.reason?.message || '';
     const help = got.help?.every(page => Array.isArray(page?.orders)) ? got.help.flatMap(p => p.orders).filter(o => o.help) : null;
     more = { loaded: true, failed, shop: got.shop ?? more.shop, help: help ?? more.help, topups: got.topups?.topups ?? more.topups, swaps: got.swaps?.items ?? more.swaps,
-      alerts: got.alerts?.alerts?.filter(a => !a.seen).length ?? more.alerts, errors: got.errors ? (got.errors.newReports || 0) + (got.errors.openServerErrors || 0) : more.errors };
+      alerts: got.alerts?.alerts?.filter(a => !a.seen).length ?? more.alerts, errors: more.errors };
     draw();
     // Only order dialogs reconcile here. A silent error can leave old orders on screen.
     return !!help;
@@ -113,9 +116,12 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
   return {
     /** Called with every snapshot. shows: whether this is the page on screen. */
     render(shows) { shown = shows; codes.start(); draw(); if (Date.now() - readAt > (shows ? 30000 : 120000)) load(); },
+    setErrors(n) { if (more.errors !== n) { more.errors = n; draw(); } },
     reload: load,
     order: id => more.help?.find(o => o.id === id),
     codes,
-    reset() { codes.stop(); requests.abort(); more = {}; readAt = 0; shown = false; },
+    /** Whom another account can still be given to: by sign-in, or by card once it is over. */
+    waits: key => codes.find(key) || (snapshot()?.mailMissed || []).find(m => m.cardId === key),
+    reset() { codes.stop(); document.title = title; requests.abort(); more = {}; readAt = 0; shown = false; },
   };
 }

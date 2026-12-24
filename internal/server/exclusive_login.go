@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
+	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -77,10 +78,17 @@ func (s *signinFlows) saw(device, id string, m inbox.Mail) {
 	}
 }
 
-func (s *Server) readInbox(ctx context.Context, link, address string) (inbox.Mail, error) {
+// readsMail reports whether the server gets the codes of a channel by itself.
+func readsMail(kind string) bool {
+	c, _ := inbox.ChannelOf(kind)
+	return c.Read != nil
+}
+
+func (s *Server) readInbox(ctx context.Context, kind, address, email string) (inbox.Mail, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	return inbox.Read(ctx, s.inbox, link, address)
+	c, _ := inbox.ChannelOf(kind)
+	return c.Read(ctx, s.inbox, address, email)
 }
 
 func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +101,7 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only the start: what is under way has to end properly, or the client takes
 	// the refusal for the last word and drops the login.
-	if s.refuseIP(w, r, d) {
+	if s.refuseSignin(w, r, d, body.ID) {
 		return
 	}
 	start, err := s.store.StartDeviceLogin(d.TenantID, d.ID, body.ID)
@@ -102,13 +110,13 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := signinFlow{id: start.Flow, card: body.ID, device: d.Name, start: s.store.Now()}
-	if start.Inbox != "" {
+	if readsMail(start.Source) {
 		// Without the latest mail, only its time tells an old code from a new one.
-		f.seen, _ = s.readInbox(r.Context(), start.Inbox, start.Email)
+		f.seen, _ = s.readInbox(r.Context(), start.Source, start.SourceURL, start.Email)
 	}
 	s.signins.set(d.ID, f)
 	// Codes that no mailbox gives come from the administrator.
-	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true}
+	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": readsMail(start.Source)}
 	if start.Rules != "" {
 		reply["rules"] = start.Rules
 	}
@@ -161,6 +169,14 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body.Fault = signin.FaultPlan
+	}
+	if body.Fault == signin.FaultMail && body.PasswordRefused {
+		// The code was only the way around it. But a computer that may not use an
+		// account gets no code, and a client up to 0.7.1 takes that for a missing
+		// one. This must not cost the account.
+		if hold, _, err := s.ipRefusal(r.Context(), d); err == nil && hold == nil {
+			body.Fault = signin.FaultPassword
+		}
 	}
 	out, err := s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
 	if err != nil {
@@ -269,6 +285,7 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		var body struct {
 			Mode  *string `json:"mode"`
 			Rules *string `json:"rules"`
+			Site  *string `json:"mailSite"`
 		}
 		if !decodeStrict(w, r, &body, "请检查登录设置", 128<<10) {
 			return
@@ -286,6 +303,19 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 				return
 			}
 		}
+		if body.Site != nil {
+			site := strings.TrimSpace(*body.Site)
+			if site != "" {
+				if _, err := mailsite.ParseSite([]byte(site)); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+			}
+			if err := s.store.SetMailSite(site, a.actor()); err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+		}
 		if body.Mode != nil {
 			if err := s.store.SetClientLogin(*body.Mode, a.actor()); err != nil {
 				writeStoreErr(w, err)
@@ -294,6 +324,10 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		}
 	}
 	set, err := s.store.ClientLoginSettings()
+	var site string
+	if err == nil {
+		site, err = s.store.MailSite()
+	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -301,7 +335,8 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 	writeJSON(w, http.StatusOK, struct {
 		store.ClientLoginSettings
 		BuiltinRules string `json:"builtinRules"`
-	}{set, string(signin.BuiltinRules())})
+		MailSite     string `json:"mailSite"`
+	}{set, string(signin.BuiltinRules()), site})
 }
 
 func (s *Server) handleExclusiveEdit(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -313,10 +348,19 @@ func (s *Server) handleExclusiveEdit(w http.ResponseWriter, r *http.Request, a a
 	if !decodeStrictJSON(w, r, &body, "请检查要修改的资料") {
 		return
 	}
-	if err := s.store.EditExclusive(r.PathValue("id"), body, a.actor()); err != nil {
+	id := r.PathValue("id")
+	if err := s.store.EditExclusive(id, body, a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	// If nothing was changed, sign-ins go on.
+	s.signins.end(func(device string, f signinFlow) bool {
+		if f.card != id {
+			return false
+		}
+		_, err := s.store.SigninBegan(device, id, f.id)
+		return errors.Is(err, store.ErrNotFound)
+	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

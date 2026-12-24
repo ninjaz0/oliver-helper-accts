@@ -1,0 +1,24 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>取件 - 练习页面</title>
+<style>body{font:15px system-ui,sans-serif;margin:0;padding:40px 60px;color:#111;height:2400px}input{display:block;width:260px;padding:10px;margin:10px 0}#check{margin:900px 0 30px 40px;width:300px;height:65px}#fake{width:300px;height:65px;font:inherit}</style>
+<h2>练习页面：这些字不应该被看到</h2><input id="email" placeholder="邮箱"><input id="password" type="password" placeholder="密码"><input id="secret" placeholder="两步验证密钥">
+<div id="check"></div><button id="go" disabled>查询</button><p id="mail"></p><p id="says">等待验证</p>
+<script>
+const key = '__KEY__', self = '__SELF__' === 'true', at = (id) => document.getElementById(id), box = at('check');
+let answer = '';
+const passed = (token) => { answer = token; at('says').textContent = '通过'; at('go').disabled = false; };
+at('go').onclick = async () => {
+  const sent = [at('email').value, at('password').value, at('secret').value, key ? 'cloudflare' : answer].join(' ');
+  at('mail').textContent = await (await fetch('/', { method: 'POST', body: sent })).text();
+};
+if (key) {
+  window.ready = () => turnstile.render(box, { sitekey: key, callback: passed, 'error-callback': (c) => { at('says').textContent = '出错 ' + c; } });
+  const s = document.createElement('script');
+  s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=ready&render=explicit';
+  s.onerror = () => { at('says').textContent = '连不上 Cloudflare'; };
+  document.head.append(s);
+} else {
+  box.innerHTML = '<input type="hidden" name="cf-turnstile-response"><button id="fake">我是真人（练习）</button>';
+  at('fake').onclick = () => { box.firstChild.value = 'practice'; passed('practice'); };
+  if (self) setTimeout(() => at('fake').click(), 2500);
+}
+</script></html>

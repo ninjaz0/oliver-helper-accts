@@ -2,14 +2,16 @@
 import {
   carry, pressing,
   h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, createSwitchCheck, reconcile, setDrawer, preserveFocus, spinner,
-  statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
+  statusPill, budgetRows, accountRow, addressRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
 } from './ui.js';
 import { createExclusiveCard } from './exclusive.js';
+import { createInstaller } from './install.js';
+import { emptyShop } from './shop.js';
 
-const MAX_HEIGHT = 640;
+const MAX_HEIGHT = 820; // with every notice at once, see maxPopoverHeight
 const WIDTH = 336;
 
 const S = {
@@ -28,8 +30,9 @@ const op = createOperation(S, session, notices, render, key => {
   return key !== (S.drawer === 'stop' ? S.stop?.key : S.drawer);
 });
 
+const installer = createInstaller({ session, redraw: render, onError: (text) => notices.error(text) });
 const updateHeld = () => !!session.update?.locked;
-const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: updateHeld });
+const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: updateHeld, install: installer.render, openShop: (order) => openShop(order) });
 
 const pop = document.querySelector('.popover');
 const head = document.getElementById('head');
@@ -218,7 +221,9 @@ function renderCard(snap, v) {
 
     nodes.push(...budgetRows(v));
     if (cloud.length) nodes.push(rowsFor(cloud, v, cloudList));
+    else if (v.shop) nodes.push(emptyShop(() => openShop()));
     else nodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
+    nodes.push(addressRow(v.address));
   }
   if (local.length) {
     const hdr = groupHeader('本机');
@@ -233,18 +238,25 @@ function renderCard(snap, v) {
 
 function renderActions(snap, v) {
   const acts = (v && v.primaryActions) || [];
+  // The card of an exclusive user has its own place for this.
+  const cloud = snap?.enrolled && v?.userKind !== 'exclusive' ? (v?.switcherItems || []).filter((i) => i.source === 'cloud') : [];
+  const chatgpt = cloud.length ? installer.render(cloud.some((i) => i.isActive), !!(v.pause || v.pauseOver)) : { leads: false, nodes: [] };
   const nodes = acts.map((a) => btn({
     label: a.label,
     icon: actionIcon(a),
-    variant: a.prominent ? 'primary' : 'secondary',
+    variant: a.prominent && !chatgpt.leads ? 'primary' : 'secondary',
     disabled: quitLocked() || a.disabled || !snap || isReadOnly(v) || (!!S.busy && S.busy !== a.id),
     busy: S.busy === a.id || (a.id === 'voluntary_return' && S.busy === 'return'),
     busyLabel: actionBusyLabel(a),
     fkey: 'act:' + a.id,
     onClick: () => runAction(a),
   }));
-  preserveFocus(actions, () => fill(actions, ...nodes));
+  preserveFocus(actions, () => fill(actions, ...chatgpt.nodes, ...nodes));
   if (S.drawer === 'return' && !acts.some((a) => a.id === 'voluntary_return' && !a.disabled)) closeDrawers(true);
+}
+
+function openShop(order) {
+  call('open_window', { window: 'settings', tab: 'shop', section: order ? 'renew:' + order : '' }).catch((e) => notices.error(e.message));
 }
 
 function renderFoot(snap, ro) {
@@ -252,6 +264,7 @@ function renderFoot(snap, ro) {
   preserveFocus(foot, () => fill(foot,
     btn({ label: '设置', icon: 'settings', variant: 'ghost', size: 'sm', fkey: 'foot:settings',
       onClick: () => call('open_window', { window: 'settings' }).catch((e) => notices.error(e.message)) }),
+    session.view?.shop ? btn({ label: '商店', icon: 'bag', variant: 'ghost', size: 'sm', fkey: 'foot:shop', onClick: () => openShop() }) : null,
     portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal',
       onClick: () => call('open_external', { url: portal }).catch((e) => notices.error(e.message)) }) : null,
     btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',

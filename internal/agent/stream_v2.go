@@ -28,9 +28,18 @@ var errDeviceRevoked = errors.New("设备授权已撤销，请重新登录")
 var errNoGrant = errors.New("这台设备暂无可用的云端账号，请在门户查看分配情况或联系管理员")
 var errReturning = errors.New("授权需要归还")
 
+// sentAt is a moment on two clocks. Both measure what has passed, neither
+// follows the time that is set on the computer. mono may stand still during
+// sleep, wall goes on.
 type sentAt struct{ wall, mono time.Time }
 
-func (c *Core) clock() sentAt { return sentAt{c.Now().Round(0), c.NowMono()} }
+// since is how long ago a moment was. Either clock may lag, one during sleep, the
+// other by its steps of 16 ms on Windows. So the one that shows more counts.
+func (now sentAt) since(then sentAt) time.Duration {
+	return max(now.wall.Sub(then.wall), now.mono.Sub(then.mono))
+}
+
+func (c *Core) clock() sentAt { return sentAt{c.Steady().Round(0), c.NowMono()} }
 
 // Process-local authorization. Neither persisted contact timestamps nor
 // ordinary stream traffic can create or extend a confirmation.
@@ -111,25 +120,38 @@ func (a *confirmation) supersede(n *confirmation) {
 	}
 }
 
-// grantEndedLocked is ended for the grant rather than for one confirmation. A
-// list the server made later knows better when the grant itself ends, it may
-// have been renewed. The list does not have the deadline for verifying usage, so
-// that one stays. This never makes a confirmation valid again. Called with
-// lifeMu held.
-func (c *Core) grantEndedLocked(a *confirmation, now sentAt) bool {
+// Both a verification deadline and the grant's own term may interrupt a
+// running app. Only a known end of the grant can release changed files.
+type cleanupDeadline struct {
+	interrupt bool
+	release   bool
+}
+
+// deadlineLocked uses a newer list for the grant's term, never for the
+// verification deadline. Neither can extend a confirmation. Called with lifeMu.
+func (c *Core) deadlineLocked(a *confirmation, now sentAt) cleanupDeadline {
 	if a == nil {
-		return false
+		return cleanupDeadline{}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	term, ok := activeTerm(c.cloudGrants, a.grantID)
-	if !ok || c.listServerTime.IsZero() || !c.listNewerLocked(a) {
-		return a.ended(now)
-	}
 	passed := func(end, server time.Time, sent sentAt) bool {
-		return !end.IsZero() && !now.wall.Before(sent.wall.Add(end.Sub(server)))
+		return !end.IsZero() && now.since(sent) >= end.Sub(server)
 	}
-	return passed(term, c.listServerTime, c.listSent) || passed(a.verifyBy, a.serverTime, a.sent)
+	term, ok := activeTerm(c.cloudGrants, a.grantID)
+	if ok && !c.listServerTime.IsZero() && c.listNewerLocked(a) {
+		ended := passed(term, c.listServerTime, c.listSent)
+		return cleanupDeadline{interrupt: ended || passed(a.verifyBy, a.serverTime, a.sent), release: ended}
+	}
+	// EndsAt is the earlier of the two. If they coincide, only the
+	// verification deadline is certain, even after a long sleep.
+	due := a.ended(now)
+	return cleanupDeadline{interrupt: due, release: due && (a.verifyBy.IsZero() || a.serverEndsAt.Before(a.verifyBy))}
+}
+
+func (c *Core) cleanupExpired(d *Daemon, a *confirmation, now sentAt) error {
+	due := c.deadlineLocked(a, now)
+	return c.cleanupFor(d, due.interrupt, due.release)
 }
 
 // listNewerLocked compares by the clock of the server. The list and the stream
@@ -146,9 +168,11 @@ func (c *Core) listNewerLocked(a *confirmation) bool {
 }
 
 // ended reports that the server's own deadline has passed, as opposed to a
-// confirmation that lapsed without contact.
+// confirmation that lapsed without contact. It must go by both clocks like
+// valid: a lapse that only one of them has seen would be taken for a loss of
+// contact, and a paused computer would ask again and keep the login.
 func (a *confirmation) ended(now sentAt) bool {
-	return !a.serverEndsAt.IsZero() && !now.wall.Before(a.sent.wall.Add(a.serverEndsAt.Sub(a.serverTime)))
+	return !a.serverEndsAt.IsZero() && now.since(a.sent) >= a.serverEndsAt.Sub(a.serverTime)
 }
 func (a *confirmation) valid(now sentAt) bool {
 	if a == nil || now.wall.Before(a.last.wall) || now.mono.Before(a.last.mono) {
@@ -169,11 +193,21 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 		}
 		c.lifeMu.Lock()
 		now := c.clock()
-		expired := c.confirm != nil && !c.confirm.valid(now)
-		escalate := !expired && c.desk.phase == "waiting_cleanup" && c.grantEndedLocked(c.desk.waitConfirm, now)
+		// A new check writes its reservation. Leave the frozen files alone.
+		expired := !c.handoff.Load() && c.confirm != nil && !c.confirm.valid(now)
+		if expired && c.askFirstLocked(c.currentDaemon(), c.confirm) {
+			expired = false
+			if c.cancelStream != nil {
+				c.cancelStream()
+			}
+		}
+		expired = expired || c.askedEnoughLocked(now)
+		var waiting cleanupDeadline
+		if !expired && c.desk.phase == "waiting_cleanup" {
+			waiting = c.deadlineLocked(c.desk.waitConfirm, now)
+		}
 		if expired {
 			prev := c.confirm
-			ended := c.grantEndedLocked(prev, now)
 			c.freezeUsage()
 			if c.cancelStream != nil {
 				c.cancelStream()
@@ -181,21 +215,23 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			c.mu.Lock()
 			d := c.daemon
 			c.mu.Unlock()
-			if err := c.cleanup(d, ended); err != nil && !errors.Is(err, context.Canceled) {
+			if err := c.cleanupExpired(d, prev, now); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
 			}
-		} else if escalate {
+		} else if waiting.interrupt {
 			c.desk.waitConfirm = nil
 			c.mu.Lock()
 			d := c.daemon
 			c.mu.Unlock()
 			var returnEpoch uint64
-			if d != nil && c.life.TargetGrant != nil && c.life.TargetGrant.Mode == "lease" && d.CurrentState().Mode == "lease" && d.CurrentState().GrantID == c.life.TargetGrant.GrantID {
+			if waiting.release && d != nil && c.life.TargetGrant != nil && c.life.TargetGrant.Mode == "lease" && d.CurrentState().Mode == "lease" && d.CurrentState().GrantID == c.life.TargetGrant.GrantID {
 				c.queueReturn(d.CurrentState(), "user_return")
 				returnEpoch = c.life.Epoch
 			}
-			c.life.TargetGrant = nil
-			if err := c.cleanup(d, true); err != nil && !errors.Is(err, context.Canceled) {
+			if waiting.release {
+				c.life.TargetGrant = nil
+			}
+			if err := c.cleanupFor(d, true, waiting.release); err != nil && !errors.Is(err, context.Canceled) {
 				c.invalidate()
 			}
 			if returnEpoch != 0 && c.life.Op == nil && c.desk.phase != "waiting_cleanup" {
@@ -206,7 +242,7 @@ func (c *Core) deadlineLoop(ctx context.Context) {
 			}
 		}
 		c.lifeMu.Unlock()
-		if expired || escalate {
+		if expired || waiting.interrupt {
 			c.emit("snapshot", c.Snapshot())
 		}
 	}
@@ -246,6 +282,7 @@ type v2Stream struct {
 	target     TargetGrant
 	verified   hub.ServerMessage
 	change     *hub.ServerMessage
+	wiped      bool // The server explicitly ended the verified grant.
 	waitID     string
 	resumeID   string
 	firstLease *leaseDelivery
@@ -302,7 +339,9 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 	defer func() {
 		if ctx.Err() == nil {
 			c.lifeMu.Lock()
-			c.reopenSoonLocked()
+			if !c.desk.follow {
+				c.reopenSoonLocked()
+			}
 			c.lifeMu.Unlock()
 		}
 	}()
@@ -310,7 +349,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		s := &v2Stream{core: c, d: d, epoch: epoch}
 		c.lifeMu.Lock()
 		if !s.current(ctx) {
-			if c.life.Epoch == epoch && c.life.Op != nil && (c.desk.phase == "cleanup" || c.desk.phase == "waiting_cleanup") {
+			if c.life.Epoch == epoch && c.life.Op != nil && (c.cleaning > 0 || c.desk.phase == "cleanup" || c.desk.phase == "waiting_cleanup") {
 				waiting := c.desk.phase == "waiting_cleanup"
 				c.lifeMu.Unlock()
 				if waiting {
@@ -318,6 +357,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				}
 				select {
 				case <-time.After(100 * time.Millisecond):
+					backoff = time.Second / 2 // This is no attempt, the next one comes soon.
 					continue
 				case <-ctx.Done():
 					return ctx.Err()
@@ -345,7 +385,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		c.cancelStream = cancel
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "connecting"})
-		dial, stop := context.WithTimeout(streamCtx, 15*time.Second)
+		dial, stop := context.WithTimeout(streamCtx, c.dialLimit())
 		hello := &http.Request{Header: http.Header{}}
 		announce(hello)
 		opts := &websocket.DialOptions{HTTPClient: d.HTTPClient, HTTPHeader: hello.Header}
@@ -359,9 +399,12 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			s.conn = conn
 			err = s.handshake(streamCtx, selected)
 			if err == nil {
+				before := backoff
 				backoff = time.Second
 				d.emit(DaemonEvent{Kind: "connection", State: "online"})
-				err = s.active(streamCtx)
+				if err = s.active(streamCtx); errors.Is(err, errAskAgain) {
+					backoff = before // Do not ask every second if that goes on.
+				}
 			}
 			conn.CloseNow()
 		}
@@ -380,8 +423,14 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			status = res.StatusCode
 		}
 		revoked := errors.Is(err, errDeviceRevoked) || websocket.CloseStatus(err) == hub.CloseCodeDeviceRevoked
-		denied := status == 401 || status == 403 || revoked
 		c.lifeMu.Lock()
+		if !revoked && c.notFromServer(res, err) {
+			status = 0
+			if e := tlsConfigError(err); e != nil {
+				err = errors.New(e.Error()) // The same words, but no reason to give up.
+			}
+		}
+		denied := status == 401 || status == 403 || revoked
 		c.cancelStream = nil
 		if c.life.Epoch != epoch {
 			c.lifeMu.Unlock()
@@ -407,15 +456,17 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if denied {
 			terminal = true
 			err = errAccessDenied
+			// A state request sent before the refusal must not bring the
+			// previous cards or pause back while cleanup is in progress.
+			c.mu.Lock()
+			c.supersedeGrantReadsLocked()
+			c.forgetCardsLocked()
 			if revoked {
 				err = errDeviceRevoked
-				c.mu.Lock()
-				c.supersedeGrantReadsLocked()
 				c.cloudGrants = nil
-				c.forgetCardsLocked()
 				c.budgets, c.budgetCleanup = nil, nil
-				c.mu.Unlock()
 			}
+			c.mu.Unlock()
 		}
 		if errors.Is(err, errDesktopBusy) {
 			c.confirm = nil
@@ -423,9 +474,19 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			return err
 		}
 		if errors.Is(err, errConfirmExpired) {
-			prev := c.confirm
-			ended := c.grantEndedLocked(prev, c.clock())
-			if e := c.cleanup(d, ended); e != nil && !errors.Is(e, context.Canceled) {
+			if c.asking != nil || c.confirm != nil && c.askFirstLocked(d, c.confirm) {
+				wait := c.redialAfter(backoff)
+				backoff = time.Second
+				c.lifeMu.Unlock()
+				d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(wait):
+				}
+				continue
+			}
+			if e := c.cleanupExpired(d, c.confirm, c.clock()); e != nil && !errors.Is(e, context.Canceled) {
 				c.invalidate()
 			}
 			if c.desk.phase == "waiting_cleanup" {
@@ -444,7 +505,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		// A replacement confirmation authorizes only the new grant. A
 		// network failure before delivery cannot extend the displaced login.
 		if !terminal && c.life.ReplacingGrant != "" && c.life.Op == nil {
-			if e := c.cleanup(d, true); e != nil {
+			if e := c.cleanupFor(d, true, false); e != nil {
 				c.lifeMu.Unlock()
 				return e
 			}
@@ -466,8 +527,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || denied || budgetStop {
 				c.life.TargetGrant = nil
 			}
+			c.desk.follow = errors.Is(err, errVerdict) && !denied && c.followsLocked()
 			// An outdated server says nothing about the grant.
-			if e := c.cleanup(d, terminal && status != 404); e != nil {
+			// A terminal connection error (e.g. TLS failure) does not end hosting.
+			ended := revoked || s.wiped || errors.Is(err, errNoGrant) || errors.Is(err, errReturning)
+			if e := c.cleanupFor(d, terminal && status != 404, ended); e != nil {
 				err = e
 			}
 			// The existing revoked notification asserts that local cleanup
@@ -490,13 +554,22 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			}
 			return err
 		}
+		// The deadline loop must also be able to interrupt a retry delay:
+		// the ordinary backoff can outlast the entire verification window.
+		retry, wake := context.WithTimeout(ctx, c.redialAfter(backoff))
+		if c.asking != nil {
+			// If the login has to go, ChatGPT waits a moment for the server. Do not
+			// come back only after that.
+			backoff = time.Second
+		}
+		c.cancelStream = wake
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff):
-		}
+		<-retry.Done()
+		wake()
+		c.lifeMu.Lock()
+		c.cancelStream = nil
+		c.lifeMu.Unlock()
 	}
 	return ctx.Err()
 }
@@ -713,6 +786,7 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	s.verified = ack
 	s.resumeID = ""
 	c.confirm = a
+	c.answeredLocked()
 	c.upgradeRequired = false
 	c.life.TargetGrant = &TargetGrant{s.cfg.ServerURL, ack.TenantID, ack.DeviceID, ack.GrantID, ack.Mode}
 	c.life.ReplacingGrant = ""
@@ -933,7 +1007,10 @@ func (s *v2Stream) active(ctx context.Context) error {
 					return errReturning
 				}
 				if !sameGrant(v, m) || m.Generation < v.Generation {
-					return errVerdict
+					if closedDecision(m.Decision) {
+						return errVerdict
+					}
+					return errAskAgain
 				}
 				next, err := confirmed(m, sent)
 				c.lifeMu.Lock()
@@ -944,7 +1021,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 				timely := now.wall.Sub(sent.wall) < d.heartbeatTimeout() && now.mono.Sub(sent.mono) < d.heartbeatTimeout()
 				ended := cur && err == nil && next.ended(now)
 				switch {
-				case ended:
+				case ended && c.asking == nil:
 					// The answer took longer than the time it had left. It cannot
 					// confirm anything, but its deadline replaces the older one.
 					c.confirm = next
@@ -952,9 +1029,9 @@ func (s *v2Stream) active(ctx context.Context) error {
 					c.confirm = next
 					s.extendUsage()
 				case err == nil && c.life.Epoch == s.epoch:
-					// Also when the last confirmation has lapsed meanwhile and
-					// a cleanup already waits with it.
-					if a := cmp.Or(c.confirm, c.desk.waitConfirm); a != nil && a.grantID == next.grantID && !a.sent.mono.After(next.sent.mono) {
+					// The deadline loop may have moved the last confirmation
+					// into a new check or a deferred cleanup in the meantime.
+					if a := cmp.Or(c.lastConfirmed(), c.desk.waitConfirm); a != nil && a.grantID == next.grantID && !a.sent.mono.After(next.sent.mono) {
 						a.supersede(next)
 					}
 				}
@@ -1019,6 +1096,9 @@ func (s *v2Stream) active(ctx context.Context) error {
 					if errors.Is(err, errConfirmExpired) {
 						return errConfirmExpired
 					}
+					if v.GrantID == m.GrantID && !errors.Is(err, errVerdict) && !errors.Is(err, errReturning) {
+						return err // Only the connection failed. It is still the same grant.
+					}
 					return errVerdict
 				}
 				s.change = nil
@@ -1036,6 +1116,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 			case "wipe":
 				if m.GrantID == v.GrantID && (m.DeviceSeq == 0 || m.DeviceSeq >= v.DeviceSeq) {
 					c.retireCloudGrant(ctx, d, v.GrantID)
+					s.wiped = true
 					if v.Mode == "share" && m.DeviceSeq > 0 {
 						switch m.Reason {
 						case "budget_wait":
@@ -1052,7 +1133,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 			case "revoked":
 				return errDeviceRevoked
 			case "error":
-				return errVerdict
+				return errAskAgain
 			}
 		}
 	}
@@ -1139,7 +1220,7 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 			return ack, errVerdict
 		}
 		if st.GrantID != "" && st.GrantID != m.GrantID && !st.OfflineWiped {
-			if err = c.restoreHomes(d, true, true); err != nil || !s.current(ctx) {
+			if err = c.restoreHomes(d, true, true, false); err != nil || !s.current(ctx) {
 				return ack, errVerdict
 			}
 			if !c.confirm.valid(c.clock()) {

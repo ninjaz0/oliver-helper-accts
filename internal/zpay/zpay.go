@@ -194,7 +194,9 @@ func (c *Client) Query(ctx context.Context, no string) (Payment, error) {
 		return Payment{}, err
 	}
 	if r.Code != "1" {
-		if r.Code == "" {
+		// Its own answers are small or negative. An error of the gateway in the
+		// same place says nothing about the payment.
+		if n, err := strconv.Atoi(string(r.Code)); err != nil || n >= 400 {
 			return Payment{}, ErrUnclear
 		}
 		return Payment{}, ErrUnknown

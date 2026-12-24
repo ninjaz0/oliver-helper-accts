@@ -224,7 +224,9 @@ func Open(path string, v *vault.Vault) (*Store, error) {
 	if v == nil {
 		return nil, errors.New("vault is required")
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=secure_delete(1)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	// The service may write nowhere but in its data folder. Without temp_store a
+	// large sort would look for another place and fail with a disk I/O error.
+	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=secure_delete(1)&_pragma=busy_timeout(5000)&_pragma=temp_store(2)&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
@@ -725,6 +727,12 @@ func (s *Store) LookupSession(sessionSecretHash string) (role, tenantID, tenantN
 
 type rowQuerier interface{ QueryRow(string, ...any) *sql.Row }
 
+// reader is the database, or a transaction to read several things as one.
+type reader interface {
+	rowQuerier
+	Query(string, ...any) (*sql.Rows, error)
+}
+
 func lookupSession(q rowQuerier, sessionSecretHash string, now int64) (role, tenantID, tenantName string, err error) {
 	err = q.QueryRow(`SELECT role, tenant_id FROM sessions WHERE token_hash = ? AND expires_at > ?`,
 		sessionSecretHash, now).Scan(&role, &tenantID)
@@ -1046,9 +1054,10 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 			return nil, err
 		}
 	}
+	// A confirmed password must not outlast a suspension, however short.
 	res, err := tx.Exec(
-		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=CASE WHEN ?<>'' THEN key_version+1 ELSE key_version END WHERE id=?`,
-		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, id,
+		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=key_version+(?<>'' OR status='active' AND ?<>'active') WHERE id=?`,
+		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, in.Status, id,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {

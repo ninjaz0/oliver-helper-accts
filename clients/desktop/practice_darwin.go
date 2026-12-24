@@ -12,6 +12,8 @@ import (
 	"errors"
 	"runtime"
 	"unsafe"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 )
 
 func init() { runtime.LockOSThread() } // AppKit needs the first thread
@@ -26,6 +28,9 @@ func practiceLoop(do func() int) int {
 	C.acctsPracticeRun()
 	return code
 }
+
+// practiceShown: there it is on the screen before its page begins to load.
+func practiceShown(signinWindow) bool { return true }
 
 func practiceShot(w signinWindow, name string) error {
 	mac, ok := w.(*macSignin)
@@ -45,3 +50,6 @@ func practiceShot(w signinWindow, name string) error {
 	}
 	return nil
 }
+
+// practiceClick is left to the person in front of the window.
+func practiceClick(signinWindow, signin.Rect) bool { return true }

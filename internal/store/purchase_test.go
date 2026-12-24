@@ -10,7 +10,11 @@ import (
 
 func (f *shopFixture) payFor(user string, p Product, parent string, amount int64) (Topup, error) {
 	f.n++
-	return f.st.CreatePurchase(user, "zpay", amount, OrderRequest{ProductID: p.ID, ParentID: parent, Price: p.Price, Idem: fmt.Sprint("direct", f.n)})
+	v, err := f.request(Buyer{Tenant: user}, Checkout{Idem: fmt.Sprint("direct", f.n), Amount: amount, Buy: &OrderRequest{ProductID: p.ID, ParentID: parent, Price: p.Price}})
+	if err != nil {
+		return Topup{}, err
+	}
+	return *v.Topup, nil
 }
 
 func (f *shopFixture) arrive(t Topup) {

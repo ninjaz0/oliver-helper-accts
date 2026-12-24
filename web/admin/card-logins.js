@@ -1,5 +1,6 @@
 // Exclusive cards that are signed in to on their owner's computer: who takes
 // part, what the administrator entered, and the logins of the computers.
+import { bindSource, sourceError, sourceOptions } from './mail-sources.js';
 import { api } from '../api.js';
 import { esc, fmtDateTime, setBusy, sure } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
@@ -46,10 +47,12 @@ export function editPayload(card, values) {
     if (!validTOTPSeed(values.seed)) return { problem: '请输入完整的 Base32 验证器密钥，不能使用当期验证码。' };
     body.totpSecret = values.seed;
   }
-  if (values.clearInbox) body.inboxUrl = '';
-  else if (values.inbox.trim()) {
-    if (!/^https:\/\/\S+$/.test(values.inbox.trim())) return { problem: '取信链接应该是 https:// 开头的完整地址。' };
-    body.inboxUrl = values.inbox.trim();
+  const had = card.mailSource || (card.hasInbox ? 'link' : 'manual'), address = values.source === 'manual' ? '' : values.inbox.trim();
+  if (values.source !== had || address) {
+    const problem = sourceError(values.source, address, values.source === had);
+    if (problem) return { problem };
+    body.mailSource = values.source;
+    if (address) body.inboxUrl = address;
   }
   if (values.plan && values.plan !== card.planType) body.plan = values.plan;
   if (values.days !== undefined && values.days.trim() !== String(card.serviceDays)) {
@@ -59,6 +62,9 @@ export function editPayload(card, values) {
   return !Object.keys(body).length && card.status !== 'fault' ? { problem: '没有要保存的修改。' } : { body };
 }
 
+// Only what is named here gets to the website.
+const siteExample = JSON.stringify({ url: 'https://…', email: '#email', password: '#password', secret: '#secret', submit: '#submit', refresh: '#refresh', code: '#mail', time: '#time' }, null, 2);
+
 export const loginModeNote = (set, mode) => (mode === 'test' && !set.insiders ? '还没有内测用户，请先在用户管理里勾选。' : '改回服务器登录后，没登录过的账号要重新授权。');
 
 export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked }) {
@@ -66,6 +72,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
 
   function manage(card) {
     const planFixed = !!card.verifiedAt && card.fault !== 'plan';
+    const source = card.mailSource || (card.hasInbox ? 'link' : 'manual');
     openModal('资料与登录', `<div class="form-stack">
       <div class="cell-note"><strong>${esc(card.email)}</strong> · ${esc(exclusivePlan(card))}
         ${card.loginNote ? `<div class="${card.status === 'fault' ? 'cell-error' : 'cell-sub'}">${esc(card.loginNote)}${card.faultAt ? ` · ${esc(fmtDateTime(card.faultAt))}` : ''}</div>` : ''}</div>
@@ -76,9 +83,10 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
           <input class="input" id="card-password" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不改"></div>
         <div class="field"><label class="field__label" for="card-seed">2FA 验证器密钥</label>
           <input class="input" id="card-seed" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不改"></div>
-        <div class="field"><label class="field__label" for="card-inbox">取信链接（可选）</label>
-          <input class="input" id="card-inbox" type="password" autocomplete="new-password" spellcheck="false" placeholder="${card.hasInbox ? '已设置，留空表示不改' : 'https://…'}">
-          ${card.hasInbox ? '<label class="checkbox-row"><input type="checkbox" id="card-clear-inbox"><span>删除取信链接</span></label>' : ''}</div>
+        <div class="field"><label class="field__label" for="card-source">取码渠道</label>
+          <select class="select" id="card-source">${sourceOptions(source)}</select></div>
+        <div class="field" id="card-source-field"><label class="field__label" for="card-inbox"></label>
+          <input class="input" id="card-inbox" type="password" autocomplete="new-password" spellcheck="false"></div>
         <div class="field"><label class="field__label" for="card-plan">套餐</label>
           <select class="select" id="card-plan" ${planFixed ? 'disabled' : ''}>${card.planType ? '' : '<option value="">未选择</option>'}
             ${[['plus', 'Plus'], ['pro', 'Pro']].map(([id, name]) => `<option value="${id}" ${card.planType === id ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
@@ -88,6 +96,10 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
     '<button type="button" class="btn" id="card-close">关闭</button><button type="submit" form="card-edit" class="btn btn--primary" id="card-save">保存修改</button>',
     { accountId: card.id });
     const form = $('#card-edit'), save = $('#card-save'), err = $('#card-error'), list = $('#card-logins');
+    const choice = $('#card-source'), address = $('#card-inbox'), hint = () => { address.placeholder = choice.value === source ? '已设置，留空表示不改' : 'https://…'; };
+    bindSource(choice, $('#card-source-field'));
+    choice.addEventListener('change', hint);
+    hint();
     const fail = (text) => { err.textContent = text; err.hidden = false; };
     $('#card-close').onclick = closeModal;
     form.oninput = () => { err.hidden = true; };
@@ -96,8 +108,8 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       if (save.disabled) return;
       // The days on this page are the ones from when it was opened.
       const latest = { ...(find(card.id) || card), serviceDays: card.serviceDays };
-      const { body, problem } = editPayload(latest, { password: $('#card-password').value, seed: $('#card-seed').value, inbox: $('#card-inbox').value,
-        clearInbox: !!$('#card-clear-inbox')?.checked, plan: planFixed ? '' : $('#card-plan').value, days: $('#card-days')?.value });
+      const { body, problem } = editPayload(latest, { password: $('#card-password').value, seed: $('#card-seed').value, inbox: address.value, source: choice.value,
+        plan: planFixed ? '' : $('#card-plan').value, days: $('#card-days')?.value });
       if (problem) { fail(problem); return; }
       setBusy(save, true, '保存中…');
       setModalLocked(true);
@@ -145,10 +157,12 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       <details class="tenant-advanced"><summary>登录页识别规则</summary>
         <textarea class="textarea mono" id="client-login-rules" rows="10" spellcheck="false" aria-label="登录页识别规则">${esc(set.rules || set.builtinRules)}</textarea>
         <button type="button" class="btn btn--sm" id="client-login-default">恢复默认规则</button></details>
+      <details class="tenant-advanced"><summary>取件网站</summary>
+        <textarea class="textarea mono" id="client-login-site" rows="10" spellcheck="false" aria-label="取件网站的设置" placeholder="${esc(siteExample)}">${esc(set.mailSite || '')}</textarea></details>
       <div class="form-error" role="alert" id="client-login-error" hidden></div></form>`,
     '<button type="button" class="btn" id="client-login-cancel">取消</button><button type="submit" form="client-login-form" class="btn btn--primary" id="client-login-save">保存</button>');
     const form = $('#client-login-form'), save = $('#client-login-save'), err = $('#client-login-error');
-    const rules = $('#client-login-rules');
+    const rules = $('#client-login-rules'), site = $('#client-login-site');
     const mode = () => form.querySelector('[name=client-login]:checked')?.value;
     const sync = () => { $('#client-login-note').textContent = loginModeNote(set, mode()); err.hidden = true; };
     sync();
@@ -161,6 +175,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       const body = { mode: mode() };
       const text = rules.value.trim() === set.builtinRules.trim() ? '' : rules.value;
       if (text.trim() !== (set.rules || '').trim()) body.rules = text;
+      if (site.value.trim() !== (set.mailSite || '').trim()) body.mailSite = site.value.trim();
       setBusy(save, true, '保存中…');
       setModalLocked(true);
       try {

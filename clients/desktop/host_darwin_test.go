@@ -205,7 +205,7 @@ func TestMacFailedStopKeepsService(t *testing.T) {
 	if err := os.MkdirAll(home, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".accts-managed.json"), []byte("unknown"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, ".accts-managed.json"), []byte(`{"managed_by":"another-program"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.setBackground(t.Context(), false); err == nil || f.removals != 0 || srv.Snapshot().Lifecycle.Intent != "stopped" {
@@ -351,7 +351,7 @@ func TestSessionStopRequiresCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "home", ".accts-managed.json"), []byte("unknown"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "home", ".accts-managed.json"), []byte(`{"managed_by":"another-program"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.Call(t.Context(), "stop_hosting", nil); err == nil || h.stopID == "" || h.Snapshot().Lifecycle.StopProgress != "unconfirmed" {
@@ -637,5 +637,12 @@ func TestDisconnectedReadMarksCache(t *testing.T) {
 	v, err := h.Call(t.Context(), "get_snapshot", nil)
 	if err != nil || !v.(desktopSnapshot).Cached {
 		t.Fatal(v, err)
+	}
+}
+
+func TestOldPeerDeclinesIPConsentWithoutDisconnecting(t *testing.T) {
+	c := &ipcClient{hello: agent.Hello{SupportedMethods: []string{"get_snapshot"}}}
+	if _, err := c.Call(t.Context(), "ip_continue", nil); err != errUpgradeHelper || c.seq != 0 {
+		t.Fatalf("missing optional method treated as a broken connection: %v", err)
 	}
 }

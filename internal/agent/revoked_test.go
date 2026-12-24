@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,21 @@ type hostedComputer struct {
 	account, grant string
 	status         atomic.Int32 // what every request gets instead of an answer
 	personal       string
+	url, ca        string // of the server
+}
+
+// Tests with a server of their own may run beside each other, but a Core takes
+// the address of its server from the environment when it is made.
+var hostedEnv sync.Mutex
+
+// besideEachOther lets the subtests of t run in parallel with hostingBeside. The
+// environment is as before once all of them have ended.
+func besideEachOther(t *testing.T) {
+	t.Helper()
+	t.Setenv("OLIVER_ACCTS_SERVER_URL", "https://127.0.0.1:1")
+	t.Setenv("OLIVER_ACCTS_CA", "")
+	// All of them write under one lock, and would wait for each other there.
+	t.Cleanup(agent.SaveWait(5 * time.Millisecond))
 }
 
 func (h *hostedComputer) check(err error) {
@@ -57,7 +73,7 @@ func (h *hostedComputer) must(method, body string) any {
 
 func (h *hostedComputer) wait(what string, ok func(agent.LocalSnapshot) bool) {
 	h.t.Helper()
-	for until := time.Now().Add(8 * time.Second); !ok(h.core.Snapshot()); time.Sleep(15 * time.Millisecond) {
+	for until := time.Now().Add(20 * time.Second); !ok(h.core.Snapshot()); time.Sleep(15 * time.Millisecond) {
 		if time.Now().After(until) {
 			s := h.core.Snapshot()
 			h.t.Fatalf("%s: %s %q, pending %+v, conflicts %v", what, s.ConnectionState, s.LastError, s.Lifecycle.PendingReturn, s.Lifecycle.Conflicts)
@@ -68,31 +84,44 @@ func (h *hostedComputer) wait(what string, ok func(agent.LocalSnapshot) bool) {
 
 func (h *hostedComputer) start() {
 	h.t.Helper()
+	hostedEnv.Lock()
+	h.check(os.Setenv("OLIVER_ACCTS_SERVER_URL", h.url))
+	h.check(os.Setenv("OLIVER_ACCTS_CA", h.ca))
 	core, err := agent.NewCore(h.dir, []string{h.home})
+	hostedEnv.Unlock()
 	h.check(err)
 	core.HostMode = "background"
 	core.DesktopRunning = func() bool { return false }
 	core.KeptReturnInterval = 20 * time.Millisecond
 	h.core = core
 	go func() { _ = core.Run(h.t.Context()) }()
-	ctx, cancel := context.WithTimeout(h.t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(h.t.Context(), 20*time.Second)
 	defer cancel()
 	h.check(core.WaitReady(ctx))
 	h.t.Cleanup(func() { core.ShutdownLocal(context.Background()) })
 }
 
 func (h *hostedComputer) auth() string {
-	raw, _ := os.ReadFile(filepath.Join(h.home, "auth.json"))
+	raw, _ := readLive(filepath.Join(h.home, "auth.json"))
 	return string(raw)
 }
 
 func hosting(t *testing.T, kind string) *hostedComputer {
+	t.Helper()
+	t.Setenv("OLIVER_ACCTS_SERVER_URL", "https://127.0.0.1:1")
+	t.Setenv("OLIVER_ACCTS_CA", "")
+	return hostingBeside(t, kind)
+}
+
+func hostingBeside(t *testing.T, kind string) *hostedComputer {
+	t.Helper()
 	h := &hostedComputer{t: t, home: t.TempDir(), dir: t.TempDir(), personal: `{"OPENAI_API_KEY":"mine"}`}
 	key := make([]byte, 32)
 	rand.Read(key)
 	v, err := vault.New(key)
 	h.check(err)
-	h.db, err = store.Open(filepath.Join(t.TempDir(), "gateway.db"), v)
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	h.db, err = store.Open(path, v)
 	h.check(err)
 	t.Cleanup(func() { h.db.Close() })
 	oa := oauth.NewClient()
@@ -111,11 +140,9 @@ func hosting(t *testing.T, kind string) *hostedComputer {
 	t.Cleanup(srv.Wait)
 	t.Cleanup(ts.Close)
 	t.Cleanup(srv.Shutdown)
-	t.Setenv("OLIVER_ACCTS_SERVER_URL", ts.URL)
-	t.Setenv("OLIVER_ACCTS_CA", writeCertPEM(t, ts))
+	h.url, h.ca = ts.URL, writeCertPEM(t, ts)
 	for _, name := range []string{"one", "two"} {
-		_, err = h.db.CreateTenant(store.TenantInput{Name: name, Username: name, Password: "password-fixture-1", MaxDevices: 3, Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolFree}}, "platform")
-		h.check(err)
+		addUser(t, path, name, "password-fixture-1", store.UserKindPool)
 	}
 	h.check(os.WriteFile(filepath.Join(h.home, "auth.json"), []byte(h.personal), 0600))
 	h.start()
@@ -171,11 +198,13 @@ func (h *hostedComputer) revoke() {
 }
 
 func TestSignInAfterRevocation(t *testing.T) {
+	besideEachOther(t)
 	for _, kind := range []string{store.GrantShare, store.GrantLease} {
 		for _, when := range []string{"while hosted", "return pending", "signed in over it"} {
 			for _, then := range []string{"one", "two", "logout", "logout_if_match", "restart"} {
 				t.Run(kind+"/"+when+"/"+then, func(t *testing.T) {
-					h := hosting(t, kind)
+					t.Parallel()
+					h := hostingBeside(t, kind)
 					mine := h.left(when)
 					if pending := kind == store.GrantLease || when == "return pending"; when != "while hosted" && h.pending() != pending {
 						t.Fatal("pending", h.pending())
@@ -205,7 +234,7 @@ func TestSignInAfterRevocation(t *testing.T) {
 					if h.pending() || h.auth() != mine {
 						t.Fatal(h.pending(), h.auth())
 					}
-					kept, err := os.ReadFile(filepath.Join(h.dir, "offline-park.revoked.json"))
+					kept, err := readLive(filepath.Join(h.dir, "offline-park.revoked.json"))
 					if lease := kind == store.GrantLease && when != "signed in over it"; lease != strings.Contains(string(kept), "leased-rt") {
 						t.Fatal("last token", err)
 					}
@@ -277,7 +306,7 @@ func TestRevocationEveryInterruption(t *testing.T) {
 		h.core.ShutdownLocal(context.Background())
 		h.start()
 		h.must("login", `{"username":"one","password":"password-fixture-1"}`)
-		kept, _ := os.ReadFile(filepath.Join(h.dir, "offline-park.revoked.json"))
+		kept, _ := readLive(filepath.Join(h.dir, "offline-park.revoked.json"))
 		if h.pending() || h.auth() != h.personal || !strings.Contains(string(kept), "leased-rt") {
 			t.Fatal(n, h.pending(), h.auth(), len(kept))
 		}

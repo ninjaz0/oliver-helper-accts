@@ -1,18 +1,15 @@
 // Pass a native dialog, title, body, foot, close and optionally live, confirm,
 // cancel. HTML is caller-rendered. Async reads should use task.signal and
 // commit through update(task, fn) (including catch/finally and copy feedback).
-import { clearExit, fadeAway, refresh } from './motion.js';
+import { clearExit, fadeAway, pressGuard, refresh } from './motion.js';
 
 let titleSequence = 0;
 const controls = 'button, input, select, textarea, fieldset';
 const focusable = 'button, input, select, textarea, a[href], summary, [tabindex]';
 
-// A second tap meant for the button that opened the dialog must not pay in it.
-const deliberate = 500;
-
 export function createModalController(els, opts = {}) {
   const { dialog, title, body, foot } = els;
-  const doc = dialog.ownerDocument;
+  const doc = dialog.ownerDocument, presses = pressGuard(dialog, opts.deliberate);
   const live = els.live ?? doc.createElement('div');
   live.classList.add('modal__live');
   live.setAttribute('role', 'status');
@@ -116,7 +113,8 @@ export function createModalController(els, opts = {}) {
     const again = !!current && dialog.open, same = again && title.textContent === heading;
     const held = same && (body.contains?.(doc.activeElement) || foot.contains?.(doc.activeElement)) && doc.activeElement.id;
     finish(false, again);
-    current = { instance: ++instanceId, trigger, onClose, phase: 'ready', disabled: [], inert: [], openedAt: performance.now() };
+    current = { instance: ++instanceId, trigger, onClose, phase: 'ready', disabled: [], inert: [] };
+    presses.opened();
     const task = nextTask();
     title.textContent = heading;
     body.innerHTML = bodyHTML;
@@ -193,7 +191,7 @@ export function createModalController(els, opts = {}) {
     }
   });
   dialog.addEventListener('submit', event => {
-    const early = event.target.matches?.('[data-pays]') && performance.now() - current?.openedAt < (opts.deliberate ?? deliberate);
+    const early = event.target.matches?.('[data-pays]') && !presses.deliberate(event);
     if (locked() || early) {
       event.preventDefault();
       event.stopImmediatePropagation();

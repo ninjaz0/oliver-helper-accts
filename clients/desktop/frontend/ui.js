@@ -2,7 +2,7 @@
 // Every user-visible business string comes from Go (view.go / update_state); this
 // module only maps fields to components (docs/desktop-ui-design.md §0.1).
 import { Call, Clipboard, Events } from '/wails/runtime.js';
-import { carry, enter, pop, refresh, still } from './motion.js';
+import { carry, enter, pop, pressGuard, refresh, still } from './motion.js';
 
 export { carry, enter, pop, refresh, still };
 
@@ -453,6 +453,7 @@ export function renderNoticeSlot(slot, list, page, handlers) {
   }
   slot.inert = false;
   const n = list[Math.min(page, list.length - 1)];
+  handlers.shown?.(n);
   const content = JSON.stringify([page, n.id, n.text, n.tone, n.action, n.stepper]);
   const end = h('div', { class: 'notice__end' });
   if (n.defer) {
@@ -656,6 +657,7 @@ export function openModal({ role, labelledby, onCancel, onEnter }) {
   let done = false;
   const api = {
     dialog,
+    presses: pressGuard(dialog),
     // A newer modal replaces this one: treat it as cancelled.
     cancel() { if (!done) onCancel(); },
     close() {
@@ -733,6 +735,14 @@ export function lifecycleTexts(lc) {
   if (lc.statusLine) s.add(lc.statusLine);
   if (lc.longOfflineHint) s.add(lc.longOfflineHint);
   return s;
+}
+
+/** How clean the address of this computer is, where and of what kind. */
+export function addressRow(a) {
+  if (!a || (a.score == null && !a.place && !a.asking)) return null;
+  return h('div', { class: 'xc-term xc-ip' + (a.low ? ' is-low' : '') }, icon('globe'),
+    h('div', { class: 'xc-term__text' }, h('strong', null, 'IP 纯净度'), h('small', null, [a.place, a.type].filter(Boolean).join(' · '))),
+    a.score == null ? a.asking ? h('span', { class: 'xc-ip__waits', role: 'img', 'aria-label': '查询中' }) : null : h('span', { class: 'xc-ip__score num' }, h('b', null, String(a.score)), a.grade ? h('span', null, a.grade) : null));
 }
 
 /** The long-offline hint placed under the account that needs returning (§5.2 row). */
@@ -1036,14 +1046,16 @@ export function quitContent(q, { size, prefix, hint, titleId }) {
   const s = sm ? 'sm' : undefined;
   const btns = [btn({ label: q.acceptPending && q.pending ? '留在界面' : '取消', variant: sm ? 'ghost' : 'secondary', size: s, fkey: prefix + 'cancel',
     disabled: busyNow, onClick: () => q.cancel() })];
-  if (q.pending && q.acceptPending) {
-    btns.push(btn({ label: '仍然退出', variant: 'danger', size: s, disabled: busyNow,
+  // Whatever could not be finished is no reason to keep somebody in the program.
+  if (q.pending) {
+    btns.push(btn({ label: '仍然退出', variant: q.acceptPending ? 'danger' : 'danger-ghost', size: s, fkey: prefix + 'anyway', disabled: busyNow,
       onClick: () => q.choose(q.lastChoice, true) }));
-  } else if (q.pending || q.error) {
+  }
+  if (q.pending && !q.acceptPending || q.error) {
     const choice = q.optionsFailed ? '' : q.lastChoice;
     btns.push(btn({ label: '重试', icon: 'refresh', variant: 'primary', size: s, fkey: prefix + 'retry',
       busy: busyNow || q.loading, busyLabel: q.loading ? '' : QUIT_BUSY[choice] || '退出中…', onClick: () => q.retry() }));
-  } else {
+  } else if (!q.pending) {
     for (const opt of o.options || []) {
       if (!opt || !opt.choice) continue;
       const variant = QUIT_VARIANTS.has(opt.variant) ? opt.variant : (opt.default ? 'primary' : 'secondary');
@@ -1222,7 +1234,31 @@ export function identityKey(snap) {
 
 export function createSession(render) {
   let requestSeq = 0, sessionEpoch = 0, hostRevision = 0, desktopSeq = 0;
-  let healthSeq = 0, updateSeq = 0, bgSeq = 0, signinSeq = 0, retry, failures = 0;
+  let healthSeq = 0, updateSeq = 0, bgSeq = 0, signinSeq = 0, installSeq = 0, retry, failures = 0;
+  // An unchanged reading need not cause a push. Ask the local helper again
+  // before expiry, but never let a failed read or cached copy extend it.
+  let addressTimer, addressCheck;
+  function expireAddress() {
+    const v = s.view;
+    if (!s.snap?.addressUntil) return;
+    const view = { ...v, address: undefined, pause: undefined, pauseOver: false,
+      notices: v.notices?.filter(n => n.id !== 'ip_pause' && !(v.pauseOver && n.id === 'desktop_transition')) };
+    if (v.pause && v.statusText === '已暂停' && conflictsResolved(v)) {
+      view.statusText = '连接中';
+      view.pillTone = 'busy';
+    }
+    if (viewClock.has(v)) viewClock.set(view, viewClock.get(v));
+    s.snap = { ...s.snap, addressUntil: 0, address: undefined, pause: undefined, pauseOver: false, view };
+  }
+  function watchAddress() {
+    clearTimeout(addressTimer);
+    clearTimeout(addressCheck);
+    if (!s.snap?.addressUntil) return;
+    const left = s.snap.addressUntil - Date.now();
+    if (left <= 0) return expireAddress();
+    if (left > 5000) addressCheck = setTimeout(() => { if (s.visible) s.refresh(); }, left - 5000);
+    addressTimer = setTimeout(() => { expireAddress(); render(); }, left);
+  }
   function retryLater() {
     clearTimeout(retry);
     if (s.visible && failures < 3) retry = setTimeout(() => s.refresh(), 1000 * 2 ** failures++);
@@ -1245,6 +1281,7 @@ export function createSession(render) {
       s.readError = '';
       failures = 0;
     }
+    watchAddress();
     render();
     if (snap.exit && !snap.stale && !snap.busy && !snap.enrolled) s.onLogout?.(snap.exit);
     return true;
@@ -1253,6 +1290,8 @@ export function createSession(render) {
     snap: null, desktop: null, update: null, coreError: '', readError: '', visible: true,
     /** The sign-in to an exclusive card, see signin.go. */
     signin: null,
+    /** Installing ChatGPT, see install.js. */
+    install: null,
     get epoch() { return sessionEpoch; },
     get view() { return s.snap?.view; },
     async refresh() {
@@ -1271,7 +1310,7 @@ export function createSession(render) {
       }
     },
     async refreshDesktop() {
-      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq, signin = signinSeq;
+      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq, signin = signinSeq, install = installSeq;
       try {
         const d = await call('get_desktop_state');
         if (seq !== desktopSeq) return;
@@ -1280,6 +1319,7 @@ export function createSession(render) {
         applyEnv(d);
         if (d.update && update === updateSeq) s.update = d.update;
         if (d.signin && signin === signinSeq) s.signin = d.signin;
+        if (d.install && install === installSeq) s.install = d.install;
         if (health === healthSeq && d.coreError && (!s.snap || s.snap.stale || s.snap.cached)) s.coreError = d.coreError;
       } catch {
         return; // Retain the last known shell capabilities.
@@ -1325,13 +1365,14 @@ export function createSession(render) {
   }
   onWindow('ui:hidden', () => { s.visible = false; invalidate(); });
   onWindow('ui:reset', invalidate);
-  onWindow('ui:shown', () => { s.visible = true; });
+  onWindow('ui:shown', () => { s.visible = true; watchAddress(); });
   const clipboardWarning = () => s.onWarning?.('剪贴板被占用，请稍后手动清空');
   on('core:push', msg => {
     switch (msg?.event) {
       case 'snapshot': receive(msg.data); break;
       case 'update_state': updateSeq++; s.update = msg.data; render(); break;
       case 'card_signin': signinSeq++; s.signin = msg.data; render(); break;
+      case 'install_state': installSeq++; s.install = msg.data; render(); break;
       case 'core_error': healthSeq++; s.coreError = msg.data?.message || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
       case 'quit_requested': s.onQuitRequested?.(msg.data || {}); break;

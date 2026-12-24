@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,10 +20,32 @@ func AttachSessionParent(c *Core) { c.parent.Store(true) }
 
 // SignsIn makes this program one that can show OpenAI's sign-in page. begin
 // stands in for Codex.
+// Several cores can run at once: only the first one turns that on, and the last
+// one to end turns it off again.
 func SignsIn(c *Core, begin func() (*codexlogin.Attempt, error)) (undo func()) {
+	ShowsPage(c, begin)
+	if signers.Add(1) == 1 {
+		signsInHere = true
+	}
+	return func() {
+		if signers.Add(-1) == 0 {
+			signsInHere = false
+		}
+	}
+}
+
+var signers atomic.Int32
+
+// ShowsPage is SignsIn for one more core of such a program.
+func ShowsPage(c *Core, begin func() (*codexlogin.Attempt, error)) {
 	c.cards.begin = func(context.Context, *oauth.Client, codexlogin.Command) (*codexlogin.Attempt, error) { return begin() }
-	signsInHere = true
-	return func() { signsInHere = false }
+}
+
+// SaveWait changes the wait for a login that is being saved.
+func SaveWait(d time.Duration) (undo func()) {
+	was := saveWait
+	saveWait = d
+	return func() { saveWait = was }
 }
 
 // ContinueResumed is what follows when the shell of a session has connected.
@@ -70,4 +93,21 @@ func RefusesWrites(c *Core, refuse func(path string) error) {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
 	c.beforeWrite = refuse
+	c.mu.Lock()
+	c.daemon.Writer.beforeWrite = refuse
+	c.mu.Unlock()
+}
+
+// SteadyClock makes the clock for terms out of the parts of a test.
+var SteadyClock = steadyClock
+
+// ReadShared reads a file like the program does.
+func ReadShared(path string) ([]byte, error) { return readShared(path) }
+
+// MonoSleeps chooses whether the clock that Go calls monotonic goes on during
+// sleep, like on Windows.
+func MonoSleeps(on bool) (undo func()) {
+	was := monoSleeps
+	monoSleeps = on
+	return func() { monoSleeps = was }
 }

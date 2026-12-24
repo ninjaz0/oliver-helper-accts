@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
 	"errors"
+	"fmt"
 	"html/template"
 	"log"
 	"net/http"
@@ -107,19 +109,10 @@ func pageArgs(r *http.Request) (before int64, limit int) {
 // --- Users ---
 
 func (s *Server) handleShop(w http.ResponseWriter, r *http.Request, a authCtx) {
-	products, err := s.store.ProductsFor(a.tenantID)
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	set, err := s.store.ShopSettings()
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	wallet, err := s.store.Wallet(a.tenantID)
-	wallet.Owed = 0
-	reply(w, map[string]any{"products": products, "wallet": wallet, "paused": set.Paused, "canTopup": s.pay != nil, "topupMin": set.TopupMin, "topupMax": set.TopupMax}, err)
+	v, err := s.store.Shop(a.tenantID)
+	v.Wallet.Owed = 0
+	reply(w, map[string]any{"products": v.Products, "wallet": v.Wallet, "lastOrder": v.LastOrder, "paused": v.Settings.Paused,
+		"canTopup": s.pay != nil, "topupMin": v.Settings.TopupMin, "topupMax": v.Settings.TopupMax}, err)
 }
 
 func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -188,9 +181,10 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 		Idem   string `json:"idem"`
 		// Buy orders a product as soon as the payment has arrived.
 		Buy *struct {
-			ProductID string `json:"productId"`
-			ParentID  string `json:"parentId"`
-			Price     int64  `json:"price"`
+			ProductID string          `json:"productId"`
+			ParentID  string          `json:"parentId"`
+			Price     int64           `json:"price"`
+			Seen      *store.SeenShop `json:"seen"`
 		} `json:"buy"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请填写充值金额") {
@@ -203,15 +197,54 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 	if !s.admit(w, "充值过于频繁，请稍后再试", usageQuota{"topup:" + a.tenantID, 10, 10 * time.Minute}) {
 		return
 	}
-	var t store.Topup
-	var err error
+	c := store.Checkout{Idem: in.Idem, Amount: in.Amount}
 	if b := in.Buy; b != nil {
-		t, err = s.store.CreatePurchase(a.tenantID, zpay.Provider, in.Amount, store.OrderRequest{ProductID: b.ProductID, ParentID: b.ParentID, Price: b.Price, Idem: in.Idem})
-	} else {
-		t, err = s.store.CreateTopup(a.tenantID, zpay.Provider, in.Amount, in.Idem)
+		c.Buy = &store.OrderRequest{ProductID: b.ProductID, ParentID: b.ParentID, Price: b.Price, Seen: b.Seen}
 	}
-	t.TenantID = ""
-	reply(w, map[string]any{"topup": t, "payUrl": "/pay/" + t.No}, err)
+	if in.Amount <= 0 {
+		writeErr(w, http.StatusBadRequest, "请填写充值金额")
+		return
+	}
+	v, err := s.checkout(r.Context(), store.Buyer{Tenant: a.tenantID}, c)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	v.Topup.TenantID = ""
+	reply(w, map[string]any{"topup": v.Topup, "payUrl": "/pay/" + v.Topup.No}, nil)
+}
+
+var errPaymentUnclear = &store.CodedError{Code: "payment_unclear", Err: fmt.Errorf("%w: 上一笔付款暂时无法核对，请稍后再试", store.ErrConflict)}
+
+// checkout pays or prepares a payment. Before a payment takes the place of an
+// unpaid one, the provider says whether somebody has just paid that. Then it
+// buys what it was made for, and is the answer: there is no new one.
+func (s *Server) checkout(ctx context.Context, b store.Buyer, c store.Checkout) (store.CheckoutResult, error) {
+	for range 3 { // another computer may open one meanwhile
+		v, err := s.store.Checkout(b, zpay.Provider, c)
+		var open *store.OpenPaymentError
+		if !errors.As(err, &open) {
+			return s.checkedOut(v, err)
+		}
+		switch p, err := s.pay.Query(ctx, open.No); {
+		case err == nil && p.Paid:
+			if _, err = s.creditFor(p, c.Note(b)); err != nil {
+				return store.CheckoutResult{}, err
+			}
+			continue // the request has its answer now
+		case err != nil && !errors.Is(err, zpay.ErrUnknown):
+			return store.CheckoutResult{}, errPaymentUnclear
+		}
+		c.Checked = open
+	}
+	return store.CheckoutResult{}, errPaymentUnclear
+}
+
+func (s *Server) checkedOut(v store.CheckoutResult, err error) (store.CheckoutResult, error) {
+	if err == nil && v.Order != nil {
+		s.wakeShop()
+	}
+	return v, err
 }
 
 func (s *Server) handleTopup(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -222,11 +255,17 @@ func (s *Server) handleTopup(w http.ResponseWriter, r *http.Request, a authCtx) 
 
 // handleTopupCheck lets a user who has paid skip the wait for a notice.
 func (s *Server) handleTopupCheck(w http.ResponseWriter, r *http.Request, a authCtx) {
+	if s.askAboutTopup(w, r, a.tenantID) {
+		s.handleTopup(w, r, a)
+	}
+}
+
+func (s *Server) askAboutTopup(w http.ResponseWriter, r *http.Request, tenant string) bool {
 	no := r.PathValue("no")
-	ask, err := s.store.ClaimTopupCheck(no, a.tenantID)
+	ask, err := s.store.ClaimTopupCheck(no, tenant)
 	if err != nil {
 		writeStoreErr(w, err)
-		return
+		return false
 	}
 	if ask && s.pay != nil {
 		if p, err := s.pay.Query(r.Context(), no); err == nil && p.Paid {
@@ -235,7 +274,7 @@ func (s *Server) handleTopupCheck(w http.ResponseWriter, r *http.Request, a auth
 			}
 		}
 	}
-	s.handleTopup(w, r, a)
+	return true
 }
 
 func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -263,15 +302,22 @@ func (s *Server) renderPay(w http.ResponseWriter, status int, v map[string]any) 
 
 func (s *Server) handlePayPage(w http.ResponseWriter, r *http.Request) {
 	fail := func(status int, msg string) { s.renderPay(w, status, map[string]any{"Message": msg}) }
-	c, err := r.Cookie(sessionCookieName)
-	if err != nil {
-		fail(http.StatusUnauthorized, "请先登录，再重新打开付款页面")
-		return
-	}
-	_, tenant, _, err := s.store.LookupSession(s.sessionHash(c.Value))
-	if err != nil || tenant == "" {
-		fail(http.StatusUnauthorized, "请先登录，再重新打开付款页面")
-		return
+	tenant := ""
+	// The link of a client opens this one payment, without a session.
+	if k := r.URL.Query().Get("k"); k != "" {
+		if !hmac.Equal([]byte(k), []byte(s.payKey(r.PathValue("no")))) {
+			fail(http.StatusNotFound, "付款链接无效，请回到客户端重新发起")
+			return
+		}
+	} else {
+		c, err := r.Cookie(sessionCookieName)
+		if err == nil {
+			_, tenant, _, err = s.store.LookupSession(s.sessionHash(c.Value))
+		}
+		if err != nil || tenant == "" {
+			fail(http.StatusUnauthorized, "请先登录，再重新打开付款页面")
+			return
+		}
 	}
 	t, err := s.store.Topup(r.PathValue("no"), tenant)
 	switch {
@@ -351,8 +397,10 @@ func (s *Server) handleZPayNotice(w http.ResponseWriter, r *http.Request) {
 	answer(http.StatusOK, "success")
 }
 
-func (s *Server) credit(p zpay.Payment) (bool, error) {
-	ok, err := s.store.CreditTopup(store.Payment{No: p.No, Provider: zpay.Provider, ProviderNo: p.TradeNo, Amount: p.Amount})
+func (s *Server) credit(p zpay.Payment) (bool, error) { return s.creditFor(p, nil) }
+
+func (s *Server) creditFor(p zpay.Payment, r *store.RequestNote) (bool, error) {
+	ok, err := s.store.CreditTopup(store.Payment{No: p.No, Provider: zpay.Provider, ProviderNo: p.TradeNo, Amount: p.Amount, For: r})
 	var c *store.CodedError
 	if errors.As(err, &c) && c.Code == "payment_mismatch" {
 		_ = s.store.Alert("payment_mismatch", p.No, cleanErrMsg(err))
@@ -547,6 +595,8 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 		Note   string `json:"note"`
 		HelpNo int64  `json:"helpNo"` // answer only
 		CardID string `json:"cardId"` // reissue only
+		// Unused reissues only a card that nobody has signed in to by now.
+		Unused bool `json:"unused"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请检查处理说明") {
 		return
@@ -564,7 +614,14 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 	case "complete":
 		err = s.store.CompleteOrder(id, in.Note, actor)
 	case "reissue":
-		if err = s.store.ReissueOrder(id, in.CardID, in.Note, actor); err == nil {
+		again := s.store.ReissueOrder
+		if in.Unused {
+			if again = s.store.ReissueUnused; s.signins.busy(in.CardID, true, s.store.Now()) {
+				writeCodedErr(w, http.StatusConflict, "code_given", "验证码刚填好，请稍后再看", nil)
+				return
+			}
+		}
+		if err = again(id, in.CardID, in.Note, actor); err == nil {
 			s.signins.end(func(_ string, f signinFlow) bool { return f.card == in.CardID })
 		}
 	case "cover":
