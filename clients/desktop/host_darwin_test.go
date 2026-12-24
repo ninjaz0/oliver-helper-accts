@@ -49,6 +49,31 @@ func (f *fakeService) forget() error {
 	}
 	return nil
 }
+
+// stateDir is a temporary directory for a core. Its usage worker is not waited
+// for when it stops, and may still write there for a moment: the directory is
+// removed until it stays away.
+func stateDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		var err error
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); {
+			if err = os.RemoveAll(dir); err == nil {
+				time.Sleep(50 * time.Millisecond)
+				if _, err = os.Stat(dir); os.IsNotExist(err) {
+					return
+				}
+			}
+		}
+		t.Error("something still writes to the state of a stopped core:", err)
+	})
+	return dir
+}
+
 func testHost(dir string, f serviceManager) *macHost {
 	h := &macHost{dir: dir, service: f, ready: make(chan struct{})}
 	close(h.ready)
@@ -93,7 +118,7 @@ func TestMacServiceTransitionAndTwoViewers(t *testing.T) {
 }
 
 func testMacServiceTransition(t *testing.T, status string) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	ctx := t.Context()
 	f := &fakeService{state: status}
 	h := testHost(dir, f)
@@ -168,7 +193,7 @@ func testMacServiceTransition(t *testing.T, status string) {
 	}
 }
 func TestMacFailedStopKeepsService(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	srv, _, _ := localServer(t, dir, "background")
 	f := &fakeService{state: "enabled"}
 	h := testHost(dir, f)
@@ -191,7 +216,7 @@ func TestMacFailedStopKeepsService(t *testing.T) {
 // Exit addresses are observed by the Core if there is one that can, and by a
 // helper otherwise. Neither happens while nobody is signed in.
 func TestMacObservesExitAddresses(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	h := testHost(dir, &fakeService{state: "notRegistered"})
@@ -220,7 +245,7 @@ func TestMacObservesExitAddresses(t *testing.T) {
 	step(true, "+-+-+-")
 }
 func TestMacIncompatiblePeer(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	ln, err := net.Listen("unix", agent.DefaultSocketPath(dir))
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +282,7 @@ func TestBundledSession(t *testing.T) {
 	if helper == "" {
 		t.Skip("set ACCTS_TEST_BUNDLED_HELPER to run the bundle smoke test")
 	}
-	dir := t.TempDir()
+	dir := stateDir(t)
 	t.Setenv("CODEX_HOME", filepath.Join(dir, "home"))
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
@@ -293,7 +318,7 @@ func TestBundledSession(t *testing.T) {
 }
 
 func TestSessionCannotPromoteAnotherParentsChild(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	srv, _, _ := localServer(t, dir, "session")
 	h := testHost(dir, &fakeService{state: "notRegistered"})
 	if err := h.attach(t.Context(), 0); err != nil {
@@ -314,7 +339,7 @@ func TestSessionCannotPromoteAnotherParentsChild(t *testing.T) {
 }
 
 func TestSessionStopRequiresCleanup(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	localServer(t, dir, "session")
 	h := testHost(dir, &fakeService{state: "notRegistered"})
 	if err := h.attach(t.Context(), 0); err != nil {
@@ -383,7 +408,7 @@ func TestIPCSecretReply(t *testing.T) {
 func TestMacEnableRequiresBackgroundHandshake(t *testing.T) {
 	for _, mode := range []string{"offline", "session", "background"} {
 		t.Run(mode, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := stateDir(t)
 			h := testHost(dir, &fakeService{state: "enabled"})
 			defer h.detach()
 			s := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{Intent: "stopped"}}
@@ -414,7 +439,7 @@ func TestMacEnableRequiresBackgroundHandshake(t *testing.T) {
 // stopped intent. 「开启托管」 or a cloud account must re-enable hosting instead
 // of failing with 「请先明确开启托管并处理待办」.
 func TestMacBackgroundStoppedChoiceEnablesHosting(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	srv, _, _ := localServer(t, dir, "background")
 	h := testHost(dir, &fakeService{state: "enabled"})
 	if err := h.attach(t.Context(), 0); err != nil {
@@ -435,7 +460,7 @@ func TestMacBackgroundStoppedChoiceEnablesHosting(t *testing.T) {
 // The confirmed form of the same choice must pass the version check first.
 // Starting hosting beforehand would make the confirmed version stale.
 func TestMacStoppedConfirmedChoiceEnablesHosting(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	srv, _, _ := localServer(t, dir, "background")
 	h := testHost(dir, &fakeService{state: "enabled"})
 	if err := h.attach(t.Context(), 0); err != nil {
@@ -460,7 +485,7 @@ func TestMacStoppedConfirmedChoiceEnablesHosting(t *testing.T) {
 }
 
 func TestMacIdlePresenceUsesOnlyReadOnlyHelper(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	h := testHost(dir, &fakeService{state: "unconfirmed"})
 	h.helper = filepath.Join(dir, "agent")
 	s := agent.LocalSnapshot{SchemaVersion: agent.SnapshotSchemaVersion, Enrolled: true, CloudListHint: "loaded"}
@@ -563,7 +588,7 @@ func TestOldPeerCannotDowngrade(t *testing.T) {
 }
 
 func TestConditionalLogoutDoesNotStopOnConflict(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	srv, _, _ := localServer(t, dir, "background")
 	f := &fakeService{state: "enabled"}
 	h := testHost(dir, f)
@@ -582,7 +607,7 @@ func TestConditionalLogoutDoesNotStopOnConflict(t *testing.T) {
 }
 
 func TestConditionalStopAndPreferenceChecks(t *testing.T) {
-	dir := t.TempDir()
+	dir := stateDir(t)
 	srv, _, _ := localServer(t, dir, "background")
 	f := &fakeService{state: "enabled"}
 	h := testHost(dir, f)
