@@ -26,7 +26,10 @@ step() { # 名称 目录 命令…
   if (cd "$dir" && "$@") > "$logs/$name.log" 2>&1; then
     echo "通过  $name（$(($(date +%s) - start)) 秒）"
   else
-    echo "失败  $name，日志末尾："; tail -30 "$logs/$name.log"; failed="$failed $name"
+    echo "失败  $name，完整日志：$logs/$name.log"
+    # 失败的测试名可能离末尾几千行，只看末尾会漏掉。
+    grep -nE -A12 '^[[:space:]]*--- FAIL|WARNING: DATA RACE|^panic: |^✖ ' "$logs/$name.log" | head -120
+    echo "日志末尾："; tail -30 "$logs/$name.log"; failed="$failed $name"
   fi
 }
 
