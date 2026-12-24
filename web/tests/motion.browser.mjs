@@ -1086,3 +1086,18 @@ test('the usage retry stays reachable from home when a report fails', async () =
   await page.locator('#pu-summary .empty').waitFor();
   assert.ok(requests.some(([url]) => url.includes('/api/usage/report')));
 });
+
+test('a product sold out during a top-up cannot reopen as a queue purchase', async () => {
+  const shown = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const p = { id: 'p', effect: 'exclusive', plan: 'plus', price: 100, stock: 0, allowQueue: false };
+    api.shop = async () => ({ products: [p], wallet: { cash: 100, bonus: 0 } });
+    api.orders = async () => ({ orders: [] });
+    const dialogs = [];
+    const shop = createShop({ root, toast() {}, open: title => dialogs.push(title) });
+    shop.show('shop', { id: p.id });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return [root.querySelector('[data-buy]').disabled, dialogs];
+  });
+  assert.deepEqual(shown, [true, []]);
+});

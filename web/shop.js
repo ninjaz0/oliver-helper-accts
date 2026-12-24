@@ -403,6 +403,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   function buy(p, parent = '') {
     if (shop.paused) return;
     if (!p) { toast('商品已下架', 'error'); return; }
+    if (p.effect === 'exclusive' && !availability(p)[1]) return;
     const choices = p.effect === 'exclusive_renew' ? renewable(orders, p.plan) : [];
     if (p.effect === 'exclusive_renew' && !choices.length) { toast('没有可续费的订单', 'error'); return; }
     const have = shop.wallet.cash + shop.wallet.bonus, short = p.price - have;
