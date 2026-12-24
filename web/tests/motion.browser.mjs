@@ -218,6 +218,29 @@ test('orders arriving during bill pagination keep the next page and the same top
   assert.deepEqual(result, [51, 2, true]);
 });
 
+test('late order history and bill filters keep a failed top-up visible until the next attempt', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    let finish;
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.wallet = async () => ({ wallet: { cash: 0, bonus: 0 }, entries: [], topups: [] });
+    api.orders = () => new Promise(resolve => { finish = () => resolve({ orders: [] }); });
+    api.createTopup = async () => { throw Error('offline'); };
+    window.open = () => null;
+    const shop = createShop({ root, toast() {} });
+    shop.show('wallet'); await flush();
+    root.querySelector('#topup-amount').value = '2';
+    root.querySelector('#topup-form button').click(); await flush();
+    const error = () => root.querySelector('#topup-error:not([hidden])')?.textContent;
+    const seen = [error()];
+    finish(); await flush(); seen.push(error());
+    root.querySelector('[data-bills=orders]').click(); seen.push(error());
+    return seen;
+  });
+  assert.deepEqual(result, ['offline', 'offline', 'offline']);
+});
+
 test('a payment made while the wallet was left replaces the older one, before or after the reply', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
