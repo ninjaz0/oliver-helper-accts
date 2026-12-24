@@ -1542,3 +1542,36 @@ test('IP continuation follows the displayed card and retires a superseded pause 
   await page.locator('#portal-modal').waitFor({ state: 'hidden' });
   assert.equal(sent.length, 1);
 });
+
+test('IP details discard old lookups on re-entry and clear the heading and report on logout', async () => {
+  await openIP();
+  const answer = { users: [], history: [], latest: { cleanip_score: 78, report_url: 'https://cleanip.io/report/192.0.2.1' } };
+  await page.route('**/ip/address?*', route => route.fulfill({ json: answer }));
+  const open = async () => {
+    await page.locator('[data-ip-address]').click();
+    await page.locator('#page-actions a').waitFor();
+  };
+  await open();
+  await page.evaluate(async () => {
+    const { api } = await import('/api.js');
+    api.ipLookup = () => new Promise(resolve => { window.done = resolve; });
+  });
+  await page.locator('[data-ip-lookup]').click();
+  await page.locator('#page-back').click();
+  await open();
+  await page.evaluate(() => window.done({ users: [], history: [], latest: { cleanip_score: 11 } }));
+  const latest = await page.locator('.ip-big').first().textContent();
+  await page.locator('#btn-logout').click();
+  await page.locator('#view-login').waitFor();
+  assert.equal(await page.locator('#view-app').evaluate(el => el.innerHTML.includes('192.0.2.1')), false);
+  assert.equal(await page.locator('#page-actions').innerHTML(), '');
+  assert.equal(latest, '78');
+});
+
+test('IP overview drops the selected detail on a refused refresh', async () => {
+  await openIP();
+  await page.route('**/ip/overview*', route => route.fulfill({ status: 403, json: { error: '不可用' } }));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForFunction(() => !document.querySelector('[data-ip-open]'));
+  assert.equal(await page.locator('#workspace').evaluate(el => el.innerHTML.includes('192.0.2.1')), false);
+});

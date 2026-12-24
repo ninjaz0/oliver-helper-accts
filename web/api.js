@@ -139,6 +139,11 @@ async function send(method, path, body, { signal, timeoutMs = 30000 } = {}) {
       if (res.ok) throw new APIError(unreachable, res.status);
     }
     if (!res.ok) {
+      // Drop the entire address view (including dialogs) before rechecking the role.
+      if (res.status === 403 && generation === loginGeneration && data?.code !== 'verify_required' &&
+          (path.startsWith('/api/admin/ip/') || path.startsWith('/api/admin/egress/'))) {
+        unauthorizedHandler?.(403);
+      }
       throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
     }
     if (['/api/auth/login', '/api/auth/logout', '/api/auth/register'].includes(path)) {

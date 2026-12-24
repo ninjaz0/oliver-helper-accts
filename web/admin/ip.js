@@ -78,6 +78,7 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
 
   function show() {
     const snap = snapshot();
+    if (!active) egress.close();
     active = true;
     if (view.name === 'user') {
       const tenant = snap.tenants.find(t => t.id === view.tenantId);
@@ -144,12 +145,12 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
     const mine = address = { controller: new AbortController() };
     try {
       const got = await api.ipAddress(view.ip, { signal: mine.controller.signal, timeoutMs: TIMEOUT });
-      if (mine !== address) return;
+      if (mine !== address || mine.got) return;
       if (got.problem) throw new Error(got.problem);
       mine.got = got;
       drawAddress();
     } catch (err) {
-      if (mine !== address || err.status === 401) return;
+      if (mine !== address || mine.got || err.status === 401) return;
       $('#ip-address').innerHTML = `<div class="usage-section-error">${esc(err.message)}<div><button type="button" class="btn btn--sm" data-ip-address-again>重试</button></div></div>`;
     }
   }
@@ -160,13 +161,13 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
   }
   function raw() {
     const { history } = address.got, name = h => beijing(h.at).slice(0, 16) + (h.score != null ? `，${h.score} 分` : '');
-    openModal('原始返回', `<div class="form-stack"><select class="select" id="ip-raw-at" aria-label="查询时间">${history.map(h => `<option value="${h.id}">${name(h)}</option>`).join('')}</select><pre class="ip-raw" id="ip-raw" tabindex="0"></pre></div>`);
+    const task = openModal('原始返回', `<div class="form-stack"><select class="select" id="ip-raw-at" aria-label="查询时间">${history.map(h => `<option value="${h.id}">${name(h)}</option>`).join('')}</select><pre class="ip-raw" id="ip-raw" tabindex="0"></pre></div>`);
     const at = $('#ip-raw-at'), box = $('#ip-raw');
     const load = async () => {
       const id = at.value;
       box.textContent = '读取中…';
       let text;
-      try { text = JSON.stringify((await api.ipRaw(id, { timeoutMs: TIMEOUT })).raw, null, 2); } catch (err) { text = err.message; }
+      try { text = JSON.stringify((await api.ipRaw(id, { timeoutMs: TIMEOUT, signal: task.signal })).raw, null, 2); } catch (err) { text = err.message; }
       if (box.isConnected && at.value === id) box.textContent = text;
     };
     at.onchange = load;
@@ -245,7 +246,11 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
   }
   function saved() { closeModal(); toast('已保存', 'success'); again(); }
   // An answer that is under way is from before the change.
-  function again() { reading?.controller.abort(); reading = undefined; if (view.name === 'user') egress.refresh(); else read(); }
+  function again() {
+    if (!active) return;
+    if (view.name === 'user') egress.refresh();
+    else if (alive()) { reading?.controller.abort(); reading = undefined; read(); }
+  }
 
   // ---------- what the buttons do ----------
 
@@ -279,12 +284,13 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
     ok.onclick = () => working(ok, async () => { await api.ipConfirm(list.map(c => c.id)); return () => { closeModal(); toast('已停用', 'success'); setTimeout(again, 1500); }; });
   }
   async function lookup(btn) {
-    const ip = view.ip;
+    const ip = view.ip, mine = address;
+    if (!mine || btn.disabled) return;
     setBusy(btn, true, '查询中…');
     try {
-      const got = await api.ipLookup(ip);
-      if (view.ip === ip && address) { address.got = got; drawAddress(); }
-    } catch (err) { toast(err.message, 'error'); }
+      const got = await api.ipLookup(ip, { signal: mine.controller.signal });
+      if (address === mine) { mine.got = got; drawAddress(); }
+    } catch (err) { if (address === mine) toast(err.message, 'error'); }
     if (btn.isConnected) setBusy(btn, false);
   }
 

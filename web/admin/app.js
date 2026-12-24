@@ -192,6 +192,7 @@ function showView(name) {
 // The console is for platform sessions only; ordinary users belong on the portal.
 function leaveForPortal() {
   poller.stop();
+  resetWorkspace();
   window.location.replace('/');
 }
 
@@ -213,7 +214,7 @@ const poller = createStatePoller({
       leaveForPortal();
       return;
     }
-    if (state.snap?.role !== snap.role || state.snap?.tenantId !== snap.tenantId || state.snap?.selfTenantId !== snap.selfTenantId) {
+    if (state.snap?.role !== snap.role || state.snap?.tenantId !== snap.tenantId || state.snap?.selfTenantId !== snap.selfTenantId || state.snap?.loginInstance !== snap.loginInstance) {
       // Another tab changed the shared session. Discard stale forms and filters.
       resetWorkspace();
       showView('app');
@@ -314,7 +315,7 @@ const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.sna
 /** A page below another one has a title of its own and a way back. */
 function pageHead(title, back, { mono = false, actions = '' } = {}) {
   const button = $('#page-back'), slot = $('#page-actions');
-  if (back) $('#page-back-text').textContent = back;
+  if (back !== undefined || !title) $('#page-back-text').textContent = back || '';
   if (title || back) $('#page-title').textContent = title;
   $('#page-title').classList.toggle('ip-mono', mono);
   button.hidden = !title;
@@ -352,6 +353,8 @@ function resetWorkspace() {
   $('#deletion-alert-text').textContent = '';
   budgets.reset();
   ip.reset();
+  pageHead();
+  $('#page-title').textContent = '';
   egress.reset();
   clientUpdates.close();
   shopAdmin.reset();
@@ -441,8 +444,14 @@ function returnToLogin() {
 }
 
 watchSessionChanges(returnToLogin);
-setUnauthorizedHandler(() => {
+setUnauthorizedHandler(status => {
   if (!$('#view-login').hidden) return;
+  if (status === 403) {
+    poller.stop();
+    resetWorkspace();
+    boot();
+    return;
+  }
   const expired = Boolean(state.snap);
   returnToLogin();
   if (expired) toast('会话已过期，请重新登录', 'error');
