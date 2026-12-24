@@ -51,28 +51,27 @@ func (c *Core) askFirstLocked(d *Daemon, prev *confirmation) bool {
 		return true
 	}
 	now := c.clock()
-	if c.AskFirst <= 0 || c.deadlineLocked(prev, now).interrupt || !c.loginInPlaceLocked(d) {
+	if c.life.CheckSpent < 0 || c.life.CheckSpent >= askWakes*c.AskFirst || c.deadlineLocked(prev, now).interrupt || !c.loginInPlaceLocked(d) {
 		return false
 	}
-	if op := c.life.Op; op != nil {
-		c.life.Op = nil
-		if !c.permitted() || c.saveLife() != nil {
-			c.life.Op = op
-			return false
-		}
-	}
-	if !c.permitted() {
+	// Persist the reservation together with any canceled cleanup. If checking
+	// fails while cleanup still waits, it can only use the time left over.
+	op, spent := c.life.Op, c.life.CheckSpent
+	c.life.Op = nil
+	c.life.CheckSpent = askWakes * c.AskFirst
+	if !c.permitted() || c.saveLife() != nil {
+		c.life.Op, c.life.CheckSpent = op, spent
 		return false
 	}
-	c.beginAskingLocked(prev)
+	c.beginAskingLocked(prev, spent)
 	return true
 }
 
-func (c *Core) beginAskingLocked(prev *confirmation) {
+func (c *Core) beginAskingLocked(prev *confirmation, spent time.Duration) {
 	now := c.clock()
 	c.freezeUsage()
 	c.confirm = nil
-	c.asking = &asking{prev: prev, seen: now}
+	c.asking = &asking{prev: prev, seen: now, total: spent}
 	c.logHosting("登录暂时保留，先向服务器核对")
 }
 
@@ -113,20 +112,14 @@ func (c *Core) askFirstAtStart(d *Daemon) bool {
 	return enrolled && c.HostMode != "session" && c.life.Intent == "auto" && c.life.TargetGrant.belongs(cfg) && c.askFirstLocked(d, nil)
 }
 
-// askedEnoughLocked reports that the login has to go after all. It then puts the
-// confirmation back that has lapsed, which knows its terms. Called with lifeMu
-// held, every 100 ms while the computer is awake.
-func (c *Core) askedEnoughLocked(now sentAt) bool {
-	a := c.asking
-	if a == nil {
-		return false
-	}
-	if c.handoff.Load() {
-		// Nothing changes any more. The next program asks, or this one goes on.
-		a.seen = now
-		return false
-	}
+// advance charges the interval since the last tick, including a partial
+// interval when an update takes over. It reports whether the computer slept.
+func (a *asking) advance(now sentAt) bool {
 	wall, step := now.wall.Sub(a.seen.wall), now.mono.Sub(a.seen.mono)
+	// The tick that started this check may precede its first reading.
+	if step < 0 || wall < 0 {
+		return false
+	}
 	slept := wall-step > askSlept
 	if monoSleeps && wall > askSlept {
 		slept, step = true, askSlept
@@ -135,13 +128,31 @@ func (c *Core) askedEnoughLocked(now sentAt) bool {
 	if slept {
 		// What it had begun is dead, and its network needs a moment.
 		a.awake, a.tries = 0, 0
-		if c.cancelStream != nil {
-			c.cancelStream()
-		}
+	}
+	return slept
+}
+
+// askedEnoughLocked reports that the login has to go after all. It then puts the
+// confirmation back that has lapsed, which knows its terms. Called with lifeMu
+// held, every 100 ms while the computer is awake.
+func (c *Core) askedEnoughLocked(now sentAt) bool {
+	a := c.asking
+	if a == nil {
+		return false
+	}
+	slept := a.advance(now)
+	if c.handoff.Load() {
+		// Nothing on disk may change. If the update is withdrawn, the elapsed
+		// time still counts towards this check.
+		return false
+	}
+	if slept && c.cancelStream != nil {
+		c.cancelStream()
 	}
 	if a.awake < c.AskFirst && a.total < askWakes*c.AskFirst && !c.deadlineLocked(a.prev, now).interrupt {
 		return false
 	}
+	c.life.CheckSpent = a.total
 	c.asking, c.confirm = nil, a.prev
 	c.logHosting("没有得到服务器的答复，收回登录")
 	return true
@@ -152,6 +163,7 @@ func (c *Core) answeredLocked() {
 	if c.asking != nil {
 		c.asking = nil
 		c.life.RecoveryCheck = false
+		c.life.CheckSpent = 0
 		c.logHosting("服务器确认授权仍有效，登录未改动")
 	}
 }

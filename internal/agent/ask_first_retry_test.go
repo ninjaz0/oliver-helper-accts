@@ -101,7 +101,9 @@ func TestRetriesGoOnAfterCheck(t *testing.T) {
 		d := c.daemon
 		d.ServerURL = "http://127.0.0.1:1"
 		var last atomic.Int64
+		var attempts atomic.Int32
 		d.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts.Add(1)
 			last.Store(time.Now().UnixNano())
 			return nil, errors.New("offline")
 		})}
@@ -109,8 +111,15 @@ func TestRetriesGoOnAfterCheck(t *testing.T) {
 		c.confirm = &confirmation{grantID: "g", mode: "share", sent: now, last: now, deadlineWall: now.wall.Add(time.Minute), deadlineMono: now.mono.Add(time.Minute)}
 		go c.runV2(ctx, d, "", c.life.Epoch)
 		go c.deadlineLoop(ctx)
-		time.Sleep(time.Minute + askFirst + 500*time.Millisecond)
+		time.Sleep(time.Minute - 500*time.Millisecond)
 		synctest.Wait()
+		before := attempts.Load()
+		time.Sleep(askFirst + time.Second)
+		synctest.Wait()
+		during := attempts.Load() - before
+		if during < 10 || during > 13 {
+			t.Fatalf("unexpected attempts around expiry: %d", during)
+		}
 		if c.asking != nil || app.running.Load() {
 			t.Fatal("the login stayed")
 		}
@@ -120,6 +129,16 @@ func TestRetriesGoOnAfterCheck(t *testing.T) {
 			if since := time.Since(time.Unix(0, last.Load())); since > 5*time.Second {
 				t.Fatalf("no attempt for %v", since)
 			}
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		before = attempts.Load()
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		after := attempts.Load() - before
+		t.Logf("attempts around expiry: %d, in two minutes of continued outage: %d", during, after)
+		if after < 3 || after > 5 {
+			t.Fatal("normal retry delay did not resume")
 		}
 	})
 }

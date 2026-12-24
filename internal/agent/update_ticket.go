@@ -43,6 +43,8 @@ type updateTicket struct {
 	ConfirmSeq    int64       `json:"confirmSeq"`
 	ConfirmGen    int64       `json:"confirmGen"`
 	ConfirmedMode string      `json:"confirmedMode"`
+
+	CheckSpent *time.Duration `json:"checkSpent,omitempty"` // elapsed verification time, if interrupted by this update
 }
 
 const (
@@ -241,12 +243,19 @@ func (c *Core) ticketLocked(r UpdateRecord) updateTicket {
 	if a == nil {
 		a = &confirmation{sent: now, deadlineWall: now.wall, deadlineMono: now.mono, deviceSeq: st.DeviceSeq, generation: st.Generation, mode: st.Mode}
 	}
+	var spent *time.Duration
+	if c.asking != nil {
+		check := *c.asking
+		check.advance(now)
+		spent = &check.total
+	}
 	return updateTicket{
 		Format: ticketFormat, Builds: [2]int{r.FromBuild, r.Build}, WrittenAt: c.Now().Round(0), Uptime: int64(c.uptime()), HostMode: c.HostMode,
 		Epoch: c.life.Epoch, Intent: c.life.Intent, Target: *c.life.TargetGrant,
 		AccountID: st.AccountID, DeviceSeq: st.DeviceSeq, Generation: st.Generation,
 		ConfirmedFor: int64(max(0, min(a.deadlineWall.Sub(now.wall), a.deadlineMono.Sub(now.mono)))), ConfirmedAge: int64(now.wall.Sub(a.sent.wall)),
 		ServerTime: a.serverTime, SecondsOnly: a.secondsOnly, ServerEndsAt: a.serverEndsAt, VerifyBy: a.verifyBy, ConfirmSeq: a.deviceSeq, ConfirmGen: a.generation, ConfirmedMode: a.mode,
+		CheckSpent: spent,
 	}
 }
 
@@ -298,7 +307,17 @@ func (c *Core) resumeUpdate(t *updateTicket, d *Daemon) (handled bool, err error
 		// The last push on disk may predate this verification deadline.
 		return true, c.cleanupFor(d, true, due.release)
 	} else {
-		c.beginAskingLocked(a) // The update took too long.
+		// Only a matching, single-use ticket knows how much of the time
+		// reserved by the previous process was actually spent.
+		spent := l.CheckSpent
+		if t.CheckSpent != nil {
+			spent = *t.CheckSpent
+		}
+		if spent < 0 || spent >= askWakes*c.AskFirst {
+			return true, c.cleanup(d, false)
+		}
+		l.CheckSpent = askWakes * c.AskFirst
+		c.beginAskingLocked(a, spent)
 	}
 	c.resumed = true
 	return true, nil

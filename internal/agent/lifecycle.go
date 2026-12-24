@@ -72,7 +72,10 @@ type HomeBaseline struct {
 }
 type Lifecycle struct {
 	// A restart cannot give an interrupted startup check another interval.
-	RecoveryCheck  bool                    `json:"recoveryCheck,omitempty"`
+	RecoveryCheck bool `json:"recoveryCheck,omitempty"`
+	// Reserve the remaining time before checking. An unexpected exit cannot
+	// safely distinguish a brief check from one that exhausted its allowance.
+	CheckSpent     time.Duration           `json:"checkSpent,omitempty"`
 	BudgetWait     *budgetWait             `json:"budgetWait,omitempty"`
 	ReplacingGrant string                  `json:"replacingGrant,omitempty"`
 	Version        int                     `json:"version"`
@@ -614,6 +617,7 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) err
 	}
 	c.life.Op = nil
 	c.life.RecoveryCheck = false
+	c.life.CheckSpent = 0
 	c.life.ReplacingGrant = ""
 	return c.saveLife()
 }
