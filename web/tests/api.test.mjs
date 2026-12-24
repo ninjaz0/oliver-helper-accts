@@ -248,7 +248,7 @@ test('whoever waits for a read gets the answer to the one asked again', async t 
   const page = await watched(t);
   const waiting = page.poller.refresh();
   page.hidden = true;
-  await page.after(15000);
+  await page.after(45000);
   await page.back();
   assert.equal(page.reads.length, 3);
   await page.answer('ok');
@@ -283,6 +283,15 @@ test('short naps while a read is out are no failure', async t => {
   await page.after(8000);
   for (let i = 0; i < 4; i++) { page.sleep(20000); assert.equal(await page.after(1000), ''); }
   assert.equal(await page.answer('ok'), '');
+});
+
+test('a slow answer arrives although somebody comes back every few seconds', async t => {
+  const page = await watched(t);
+  const waiting = page.poller.refresh();
+  for (let i = 0; i < 5; i++) { page.hidden = true; await page.after(3000); await page.back(); assert.equal(await page.after(3000), ''); }
+  assert.deepEqual([page.reads.length, page.reads[1].signal.aborted], [2, false]);
+  await page.answer('ok');
+  assert.equal((await waiting).adopted, true);
 });
 
 test('somebody who keeps coming and going still gets the answer', async t => {

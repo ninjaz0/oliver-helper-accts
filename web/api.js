@@ -435,10 +435,10 @@ export function createStatePoller({
     if (!s) return;
     if (!s.flight) { if (canPoll()) refresh(true); return; }
     watch(s); // the time before does not count
-    // Nothing may ever answer a read from long ago. It is asked again for
-    // whoever waits for it. A younger one gets its time, however often
-    // somebody comes and goes.
-    if (!canPoll() || Date.now() - s.read.at < slowMs) return;
+    // A read ends by itself after half a minute. One that is older slept, and
+    // nothing may ever answer it: it is asked again for whoever waits for it.
+    // Any other gets its time, however often somebody comes and goes.
+    if (!canPoll() || Date.now() - s.read.at < 40000) return;
     s.read.again = true;
     s.read.abort();
   }
