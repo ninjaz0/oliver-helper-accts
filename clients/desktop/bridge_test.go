@@ -925,3 +925,19 @@ func TestUnconfirmedLoginSiteNeverFallsBackToCore(t *testing.T) {
 		t.Fatal(err, c.methods())
 	}
 }
+
+func TestQuitAnywayRequiresCurrentVersion(t *testing.T) {
+	for _, before := range []string{"old", ""} {
+		b, core, host := newTestBridge(t)
+		b.core = hostingPeer{core}
+		host.bg.Kind = "session"
+		core.errs["prepare_shutdown"] = errors.New("cleanup pending")
+		if _, err := bcall(t, b, "quit_app", `{"choice":"quit","expectedVersion":"v"}`); err != nil {
+			t.Fatal(err)
+		}
+		_, err := bcall(t, b, "quit_app", `{"choice":"quit","expectedVersion":"`+before+`","acceptPending":true}`)
+		if err == nil || !strings.Contains(err.Error(), "重新确认") || host.quits != 0 {
+			t.Fatal("skipped cleanup for a different session", err)
+		}
+	}
+}

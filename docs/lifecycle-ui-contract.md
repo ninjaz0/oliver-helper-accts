@@ -62,7 +62,7 @@ RC2 由两个窗口共用 `desktop_transition` 提示。等待应用退出时显
 
 `exit` 分别报告 `localCleaned`、`cloudStatus` 和 `systemStatus`。选择 `stop_and_quit` 后，若已清理本机、系统后台状态已确认但仍待云端归还，可重新核对并选「仍然退出」（`acceptPending:true`）。保留待办，联网后重新打开处理。
 
-只要返回 `pending:true`，界面就同时给「仍然退出」。`quit` 带 `acceptPending:true` 时不再等本机清理，`localCleaned` 报 `false`，程序结束时和下次启动时再各试一次。
+只要返回 `pending:true`，界面就同时给「仍然退出」。`quit` 带 `acceptPending:true` 时须再次核对 `expectedVersion`，一致时不再等本机清理，`localCleaned` 报 `false`，程序结束时和下次启动时再各试一次。
 
 `get_quit_options` 返回：
 
