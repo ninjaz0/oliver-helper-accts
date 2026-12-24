@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { api } from '../api.js';
+import { createMailCodes, timeLeft } from '../admin/mail-codes.js';
 import { endingWeek, overviewHTML, todos } from '../admin/overview.js';
 import { gather, plainDetail, targetName, withRaw } from '../admin/words.js';
 
@@ -50,4 +52,46 @@ test('a quota check in progress cannot be started again from overview', () => {
   const state = { ...snap, summary: {}, exclusiveAccounts: [unread] };
   assert.equal(todos(state, {}, clock)[0].label, '重试');
   assert.equal(todos(state, { checks: new Map([[card.id, true]]) }, clock)[0].attrs, 'disabled');
+});
+
+test('whoever waits for a code comes first, the shortest time on top, and a name is only text', () => {
+  const wait = { flow: 'sgn_1', cardId: 'e', customer: '<小林>', email: 'a@example.test', until: now + 105000 };
+  const codes = [{ ...wait, flow: 'sgn_0', until: now + 59000, wrong: true, orderId: 'ord_1' }, wait];
+  assert.deepEqual(todos(snap, { codes }, clock).slice(0, 3).map(t => t.key), ['mail:sgn_0', 'mail:sgn_1', 'exclusive:e']);
+  const page = overviewHTML(snap, { codes, loaded: true }, clock);
+  assert.match(page, /&lt;小林&gt;在等邮箱验证码/);
+  assert.doesNotMatch(page, /<小林>/);
+  assert.match(page, /is-warn" data-mail-until="\d+">0:59<[^]*验证码不对，请用最新一封[^]*换一个账号[^]*>1:45</);
+  assert.equal(page.match(/data-mail-swap/g).length, 1);
+  assert.equal(timeLeft(now + 572000, now), '9:32');
+  assert.equal(timeLeft(now - 1, now), '0:00');
+});
+
+test('the page keeps asking who waits, and starts anew after a failure', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now });
+  const asked = [], answers = [];
+  t.mock.method(api, 'mailCodes', known => { asked.push(known); return new Promise((ok, no) => answers.push({ ok, no })); });
+  t.mock.method(api, 'enterMailCode', async () => ({ ok: true }));
+  let drawn = 0;
+  const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+  const codes = createMailCodes({ clock: Date, workspace: () => null, changed: () => { drawn++; } });
+  codes.start(); codes.start();
+  assert.deepEqual(asked, ['']);
+  answers[0].ok({ known: 'a', waiting: [{ flow: 'x', until: now + 5000 }, { flow: 'y', until: now + 100000 }] });
+  await settle();
+  assert.deepEqual([asked, codes.waiting().length, drawn], [['', 'a'], 2, 1]);
+  t.mock.timers.tick(6000);
+  assert.deepEqual(codes.waiting().map(m => m.flow), ['y']); // its time is over
+  answers[1].no(Object.assign(new Error('offline'), { status: 0 }));
+  await settle();
+  t.mock.timers.tick(3000);
+  await settle();
+  assert.equal(asked[2], '');
+  await codes.enter('y', '123456');
+  assert.equal(codes.waiting().length, 0);
+  answers[2].no(Object.assign(new Error('over'), { status: 401 }));
+  await settle();
+  t.mock.timers.tick(10000);
+  await settle();
+  assert.equal(asked.length, 3);
 });

@@ -6,6 +6,7 @@ import { esc, fmtDateTime, fmtRelative } from '../format.js';
 import { morph } from '../motion.js';
 import { yuan } from '../shop.js';
 import { accountItems } from './accounts.js';
+import { createMailCodes, mailRow } from './mail-codes.js';
 
 const DAY = 86400000;
 const quote = text => text ? `「${text}」` : '';
@@ -14,6 +15,8 @@ const quote = text => text ? `「${text}」` : '';
 export function todos(snap, more = {}, clock = Date) {
   const now = typeof clock === 'number' ? clock : clock.now(), list = [], shop = more.shop?.overview;
   const add = (key, title, about, attrs, label) => list.push({ key, title, about, attrs, label });
+  // Somebody sits in front of the sign-in right now.
+  for (const m of more.codes || []) list.push({ key: 'mail:' + m.flow, html: mailRow(m, now) });
   if (shop?.mismatches?.length) add('mismatch', `${shop.mismatches.length} 个用户的余额和流水对不上`, '先暂停商店再核对', 'data-goto-tab="shop"', '查看');
   const wrong = accountItems(snap, { clock, checks: more.checks }).filter(i => i.wrong);
   const account = i => add(i.key, i.kind === 'exclusive' && i.who ? `${i.who}的账号${i.wrong}` : `账号${i.wrong}`, `${i.email}${i.kind === 'pool' ? '，' + i.who : ''}`, i.action ? i.action[0] : `data-account-show="${esc(i.key)}"`, i.action ? i.action[1] : '查看');
@@ -63,7 +66,7 @@ export function endingWeek(snap, now) {
 export function overviewHTML(snap, more, clock) {
   const now = clock.now(), list = todos(snap, more, clock), o = more.shop?.overview;
   const week = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  return `<div class="today" data-key="today"><section class="todo-list" aria-label="要处理的">${list.map((t, i) => `<div class="todo" data-key="${esc(t.key)}"><div><div class="row-title">${esc(t.title)}</div>${t.about ? `<div class="row-note">${esc(t.about)}</div>` : ''}</div>
+  return `<div class="today" data-key="today"><section class="todo-list" aria-label="要处理的">${list.map((t, i) => t.html || `<div class="todo" data-key="${esc(t.key)}"><div><div class="row-title">${esc(t.title)}</div>${t.about ? `<div class="row-note">${esc(t.about)}</div>` : ''}</div>
         <button type="button" class="btn ${i ? '' : 'btn--primary'}" ${t.attrs}>${esc(t.label)}</button></div>`).join('')}
         ${more.failed ? `<div class="todo"><div class="row-note">商店和申请暂时读不到：${esc(more.failed)}</div></div>` : ''}</section>
       <section class="today__side"><h2 class="panel__title">要交付</h2>${o ? delivery(o) : ''}
@@ -77,10 +80,14 @@ export function overviewHTML(snap, more, clock) {
 export function createOverview({ workspace, snapshot, clock, checks, onCount, onTitle }) {
   const requests = createLatestRequest();
   let more = {}, readAt = 0, shown = false;
+  const title = globalThis.document?.title;
+  const codes = createMailCodes({ clock, workspace, changed: () => draw() });
   const draw = () => {
     const snap = snapshot();
     if (!snap) return;
     more.checks = checks;
+    more.codes = codes.waiting();
+    document.title = more.codes.length ? `(${more.codes.length}) ${title}` : title;
     const n = todos(snap, more, clock).length, today = new Date(clock.now());
     onCount(n);
     if (!shown) return;
@@ -105,9 +112,10 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
   }
   return {
     /** Called with every snapshot. shows: whether this is the page on screen. */
-    render(shows) { shown = shows; draw(); if (Date.now() - readAt > (shows ? 30000 : 120000)) load(); },
+    render(shows) { shown = shows; codes.start(); draw(); if (Date.now() - readAt > (shows ? 30000 : 120000)) load(); },
     reload: load,
     order: id => more.help?.find(o => o.id === id),
-    reset() { requests.abort(); more = {}; readAt = 0; shown = false; },
+    codes,
+    reset() { codes.stop(); requests.abort(); more = {}; readAt = 0; shown = false; },
   };
 }

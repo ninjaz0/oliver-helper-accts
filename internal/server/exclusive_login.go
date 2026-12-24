@@ -38,14 +38,19 @@ func clientLoginSupported(r *http.Request) bool { return hasFeature(r, featureCl
 // code by email, and only a later mail than seen has it.
 type signinFlow struct {
 	id, card string
+	device   string // its name
 	start    time.Time
 	seen     inbox.Mail
+	owner    store.MailSource
+	mail     mailWait
 }
 
 // signinFlows has the latest sign-in of each computer.
 type signinFlows struct {
 	mu   sync.Mutex
 	open map[string]signinFlow
+	news chan struct{} // closed when the administrator may see something else
+	over bool
 }
 
 func (s *signinFlows) set(device string, f signinFlow) {
@@ -60,13 +65,7 @@ func (s *signinFlows) set(device string, f signinFlow) {
 		}
 	}
 	s.open[device] = f
-}
-
-func (s *signinFlows) get(device, id, card string, now time.Time) (signinFlow, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.open[device]
-	return f, ok && f.id == id && f.card == card && now.Sub(f.start) <= signinTTL
+	s.changedLocked()
 }
 
 func (s *signinFlows) saw(device, id string, m inbox.Mail) {
@@ -102,51 +101,18 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	f := signinFlow{id: start.Flow, card: body.ID, start: s.store.Now()}
+	f := signinFlow{id: start.Flow, card: body.ID, device: d.Name, start: s.store.Now()}
 	if start.Inbox != "" {
 		// Without the latest mail, only its time tells an old code from a new one.
 		f.seen, _ = s.readInbox(r.Context(), start.Inbox, start.Email)
 	}
 	s.signins.set(d.ID, f)
-	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": start.Inbox != ""}
+	// Codes that no mailbox gives come from the administrator.
+	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true}
 	if start.Rules != "" {
 		reply["rules"] = start.Rules
 	}
 	writeJSON(w, http.StatusOK, reply)
-}
-
-// mailCode returns the code that OpenAI sent by email during a sign-in, or an
-// empty one while it has not arrived. Each code is handed out once: if OpenAI
-// refuses it, a newer mail has the right one.
-func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device, card, flow string) {
-	if !s.admit(w, "查看过于频繁，请稍后再试", usageQuota{"exclusive-mail:" + d.ID, 40, time.Minute}) {
-		return
-	}
-	link, address, err := s.store.ExclusiveInbox(d.TenantID, d.ID, card)
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	f, ok := s.signins.get(d.ID, flow, card, s.store.Now())
-	if !ok {
-		writeCodedErr(w, http.StatusConflict, "flow_missing", "这次登录已经过期，请重新开始", nil)
-		return
-	}
-	m, err := s.readInbox(r.Context(), link, address)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	var out store.ExclusiveSecret
-	if m.Since(f.seen, f.start) {
-		if err = s.store.RecordAudit(d.TenantID, store.DeviceOwner(d.ID), "exclusive.mail_code", "exclusive", card, "设备读取了邮箱验证码"); err != nil {
-			writeStoreErr(w, err)
-			return
-		}
-		s.signins.saw(d.ID, flow, m)
-		out.Value = m.Code()
-	}
-	writeJSON(w, http.StatusOK, out)
 }
 
 // deviceTokens is a login on its way between a computer and the server. Who it
@@ -186,6 +152,7 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		in.PasswordRefused = body.PasswordRefused
 		err := s.store.SaveDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, in)
 		if err == nil {
+			s.signins.end(func(device string, f signinFlow) bool { return device == d.ID && f.id == body.Flow })
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
 		}
@@ -198,6 +165,12 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 	out, err := s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
 	if err != nil {
 		writeStoreErr(w, err)
+		return
+	}
+	s.signins.end(func(device string, f signinFlow) bool { return device == d.ID && f.id == body.Flow })
+	if out.Outcome == store.FaultLater {
+		// Clients show this text instead of saying that the account is no good.
+		writeCodedErr(w, http.StatusConflict, "mail_late", "还没收到邮箱验证码，请稍后再点一次「一键上号」", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "fault": body.Fault, "outcome": out.Outcome, "newId": out.CardID})
