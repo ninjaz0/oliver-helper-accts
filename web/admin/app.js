@@ -3273,7 +3273,7 @@ $('#workspace').addEventListener('click', async (e) => {
     const confirm = buildActionConfirm('release', grant, snap);
     const release = force => saveModal(() => api.releaseGrant(gid, { force, expectedStatus: confirm.expectedStatus }),
       res => (grant.status === 'standby' ? '已收回待命授权，不影响当前登录。' :
-        interpretDeliveryOutcome(res, 'release').message) + (res.deliveryState ? ' · ' + res.deliveryState : ''));
+        interpretDeliveryOutcome(res, 'release').message));
     openModal(confirm.title, `<p class="review-copy">${esc(confirm.message)}</p>`,
       `<button class="btn" data-modal-cancel>取消</button>
        ${grant.kind === 'lease' ? '<button id="rel-force" class="btn btn--danger">强制收回…</button>' : ''}

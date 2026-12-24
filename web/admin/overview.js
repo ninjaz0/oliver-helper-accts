@@ -96,9 +96,12 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
     if (!requests.isCurrent(task)) return;
     const got = Object.fromEntries(names.map((name, i) => [name, answers[i].status === 'fulfilled' ? answers[i].value : undefined]));
     const failed = answers.find(a => a.status === 'rejected' && a.reason?.status !== 404 && a.reason?.status !== 401)?.reason?.message || '';
-    more = { loaded: true, failed, shop: got.shop ?? more.shop, help: got.help ? got.help.flatMap(p => p.orders || []).filter(o => o.help) : more.help, topups: got.topups?.topups ?? more.topups, swaps: got.swaps?.items ?? more.swaps,
+    const help = got.help?.every(page => Array.isArray(page?.orders)) ? got.help.flatMap(p => p.orders).filter(o => o.help) : null;
+    more = { loaded: true, failed, shop: got.shop ?? more.shop, help: help ?? more.help, topups: got.topups?.topups ?? more.topups, swaps: got.swaps?.items ?? more.swaps,
       alerts: got.alerts?.alerts?.filter(a => !a.seen).length ?? more.alerts, errors: got.errors ? (got.errors.newReports || 0) + (got.errors.openServerErrors || 0) : more.errors };
     draw();
+    // Only order dialogs reconcile here. A silent error can leave old orders on screen.
+    return !!help;
   }
   return {
     /** Called with every snapshot. shows: whether this is the page on screen. */
