@@ -133,9 +133,16 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
     [...workspace.querySelectorAll('[data-ip-open]')].find(el => el.dataset.ipOpen === was)?.focus({ preventScroll: true });
   }
   document.addEventListener('keydown', (e) => {
-    if (e.defaultPrevented || e.key !== 'Escape' || $('#modal').open || wide.matches || !chosen || !alive()) return;
+    if (e.defaultPrevented || $('#modal').open || wide.matches || !chosen || !alive()) return;
     if (document.querySelector('.menu:popover-open')) return;
-    closePane();
+    if (e.key === 'Escape') { closePane(); return; }
+    const pane = $('#ip-detail');
+    if (e.key !== 'Tab' || !pane.contains(e.target) || pane.offsetWidth < document.documentElement.clientWidth) return;
+    const items = [...pane.querySelectorAll('button:enabled')].filter(el => el.getClientRects().length);
+    if (items.length && (e.target === items.at(e.shiftKey ? 0 : -1) || (e.shiftKey && e.target.id === 'detail-title'))) {
+      e.preventDefault();
+      items.at(e.shiftKey ? -1 : 0).focus();
+    }
   });
 
   // ---------- one address ----------

@@ -1605,3 +1605,17 @@ test('IP polling preserves an open menu, the focused row and a selected address 
   });
   assert.deepEqual(result, [true, true, '192.0.2.1', '192.0.2.2']);
 });
+
+test('IP detail keeps the keyboard on the phone screen until Escape', async () => {
+  await openIP();
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const row = page.locator('[data-ip-open]');
+  await row.press('Enter');
+  await page.locator('#ip-detail.is-open').waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await page.locator('#ip-detail').evaluate(el => el.contains(document.activeElement)), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await row.evaluate(el => el === document.activeElement), true);
+});
