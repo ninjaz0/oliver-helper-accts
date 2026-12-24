@@ -901,3 +901,16 @@ test('the first wallet visit keeps a payment available through a failed read and
   });
   assert.deepEqual(result, [Array(3).fill('/pay/first'), ['first']]);
 });
+
+test('refresh on usage reloads the report without opening a shop view', async () => {
+  const requests = await openPortal(customer());
+  await page.locator('[data-home-go=usage]').click();
+  await page.locator('#pu-summary .empty').waitFor();
+  const count = () => requests.filter(([url]) => url.includes('/api/usage/report')).length;
+  const before = count();
+  const refreshed = page.waitForResponse(r => r.url().includes('/api/usage/report'));
+  await page.locator('#btn-portal-refresh').click();
+  await refreshed;
+  assert.equal(count(), before + 1);
+  assert.equal(await page.locator('#portal-usage').isVisible(), true);
+});

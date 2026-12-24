@@ -456,7 +456,7 @@ function resetScope() {
 // could not be read.
 async function manualRefresh() {
   loadMarket();
-  if (view !== 'service') shop.show(view);
+  if (!$('#portal-shop').hidden) shop.show(view);
   const s = state.scope;
   if (!s) { await poller.refresh(); return; }
   if (s.refreshing) return;
