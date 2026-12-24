@@ -244,6 +244,59 @@ func TestClientUpdateReachesTestersFirst(t *testing.T) {
 	}
 }
 
+// Silence may last longer than two minutes, but only where nobody else waits for
+// the account, and never beyond the time of an outdated client.
+func TestHowLongAComputerMayBeSilent(t *testing.T) {
+	u := newUpdateServer(t)
+	u.contactGrace = 30 * time.Minute
+	u.publish(710, "0.7.1")
+	c := u.computer("tester", 700)
+	u.insider("tester", true)
+	if c.connects("/agent/v2/stream") != 101 { // it says which build it runs
+		t.Fatal("not connected")
+	}
+	dev, err := u.store.LookupActiveDeviceByTokenHash(store.HashSHA256(c.token))
+	u.must(err)
+	share := store.Verdict{Decision: "active", Mode: store.GrantShare}
+	for name, tc := range map[string]struct {
+		change func(*store.Verdict)
+		want   int64
+	}{
+		"share":                {func(*store.Verdict) {}, 1800},
+		"rental":               {func(v *store.Verdict) { v.Rental = true }, 0},
+		"lease of old servers": {func(v *store.Verdict) { v.Mode = store.GrantLease }, 0},
+		"own login":            {func(v *store.Verdict) { v.OwnLogin = true }, 86400},
+		"paused address":       {func(v *store.Verdict) { v.IPPaused = true }, 0},
+		"paused own login":     {func(v *store.Verdict) { v.IPPaused, v.OwnLogin = true, true }, 0},
+	} {
+		v := share
+		tc.change(&v)
+		if got := u.graceFor(dev, v); got != tc.want {
+			t.Errorf("%s: %d instead of %d", name, got, tc.want)
+		}
+	}
+
+	u.must(u.store.PushClientTest(710, "0.7.1", "x"))
+	since := u.ahead.Load()
+	for left, want := range map[time.Duration]int64{updateDeadline: 1800, 40 * time.Minute: 1800, 10 * time.Minute: 600, 0: 0, -time.Hour: 0} {
+		u.ahead.Store(since + int64(updateDeadline-left))
+		if got := u.graceFor(dev, share); got < want-3 || got > want {
+			t.Errorf("%v before the end of the old version: %d instead of %d", left, got, want)
+		}
+	}
+	// Where the release did not work, the old version stays.
+	if res, body := c.do("POST", "/agent/v1/update-result", `{"result":"undone","from":700,"build":710,"reason":"x"}`); res.StatusCode != 200 {
+		t.Fatal(string(body))
+	}
+	if got := u.graceFor(dev, share); got != 1800 {
+		t.Error("after going back:", got)
+	}
+	u.contactGrace = 0
+	if got := u.graceFor(dev, share); got != 0 {
+		t.Error("switched off:", got)
+	}
+}
+
 func TestMissingBuildRequiresUpgrade(t *testing.T) {
 	u := newUpdateServer(t)
 	old := &updateComputer{u: u}
