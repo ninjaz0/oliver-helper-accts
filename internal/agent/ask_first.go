@@ -112,20 +112,14 @@ func (c *Core) askFirstAtStart(d *Daemon) bool {
 	return enrolled && c.HostMode != "session" && c.life.Intent == "auto" && c.life.TargetGrant.belongs(cfg) && c.askFirstLocked(d, nil)
 }
 
-// askedEnoughLocked reports that the login has to go after all. It then puts the
-// confirmation back that has lapsed, which knows its terms. Called with lifeMu
-// held, every 100 ms while the computer is awake.
-func (c *Core) askedEnoughLocked(now sentAt) bool {
-	a := c.asking
-	if a == nil {
-		return false
-	}
-	if c.handoff.Load() {
-		// Nothing changes any more. The next program asks, or this one goes on.
-		a.seen = now
-		return false
-	}
+// advance charges the interval since the last tick, including a partial
+// interval when an update takes over. It reports whether the computer slept.
+func (a *asking) advance(now sentAt) bool {
 	wall, step := now.wall.Sub(a.seen.wall), now.mono.Sub(a.seen.mono)
+	// The tick that started this check may precede its first reading.
+	if step < 0 || wall < 0 {
+		return false
+	}
 	slept := wall-step > askSlept
 	if monoSleeps && wall > askSlept {
 		slept, step = true, askSlept
@@ -134,9 +128,26 @@ func (c *Core) askedEnoughLocked(now sentAt) bool {
 	if slept {
 		// What it had begun is dead, and its network needs a moment.
 		a.awake, a.tries = 0, 0
-		if c.cancelStream != nil {
-			c.cancelStream()
-		}
+	}
+	return slept
+}
+
+// askedEnoughLocked reports that the login has to go after all. It then puts the
+// confirmation back that has lapsed, which knows its terms. Called with lifeMu
+// held, every 100 ms while the computer is awake.
+func (c *Core) askedEnoughLocked(now sentAt) bool {
+	a := c.asking
+	if a == nil {
+		return false
+	}
+	slept := a.advance(now)
+	if c.handoff.Load() {
+		// Nothing on disk may change. If the update is withdrawn, the elapsed
+		// time still counts towards this check.
+		return false
+	}
+	if slept && c.cancelStream != nil {
+		c.cancelStream()
 	}
 	if a.awake < c.AskFirst && a.total < askWakes*c.AskFirst && !c.deadlineLocked(a.prev, now).interrupt {
 		return false

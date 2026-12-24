@@ -116,3 +116,29 @@ func TestCheckBudgetOnlyRenewsWithConfirmation(t *testing.T) {
 		t.Fatal("new confirmation did not restore the allowance")
 	}
 }
+
+func TestCheckBudgetDuringHandoff(t *testing.T) {
+	t.Run("withdrawn", func(t *testing.T) {
+		c, _ := nearlySpent(t)
+		c.handoff.Store(true)
+		now := c.clock()
+		now.wall, now.mono = now.wall.Add(time.Second), now.mono.Add(time.Second)
+		if c.askedEnoughLocked(now) {
+			t.Fatal("changed the login while frozen")
+		}
+		c.handoff.Store(false)
+		if !c.askedEnoughLocked(now) {
+			t.Fatal("withdrawing the handoff erased awake time")
+		}
+	})
+	t.Run("between ticks", func(t *testing.T) {
+		c, _ := nearlySpent(t)
+		now := c.clock()
+		c.Steady = func() time.Time { return now.wall.Add(80 * time.Millisecond) }
+		c.NowMono = func() time.Time { return now.mono.Add(80 * time.Millisecond) }
+		ticket := c.ticketLocked(UpdateRecord{FromBuild: 701, Build: 702})
+		if ticket.CheckSpent == nil || *ticket.CheckSpent != 59080*time.Millisecond {
+			t.Fatal("ignored awake time before the handoff")
+		}
+	})
+}

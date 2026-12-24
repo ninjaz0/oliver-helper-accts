@@ -245,8 +245,9 @@ func (c *Core) ticketLocked(r UpdateRecord) updateTicket {
 	}
 	var spent *time.Duration
 	if c.asking != nil {
-		used := c.asking.total
-		spent = &used
+		check := *c.asking
+		check.advance(now)
+		spent = &check.total
 	}
 	return updateTicket{
 		Format: ticketFormat, Builds: [2]int{r.FromBuild, r.Build}, WrittenAt: c.Now().Round(0), Uptime: int64(c.uptime()), HostMode: c.HostMode,
