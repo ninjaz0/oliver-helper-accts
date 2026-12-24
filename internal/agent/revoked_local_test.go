@@ -69,3 +69,40 @@ func TestRevocationThroughAProxy(t *testing.T) {
 		ts.Close()
 	}
 }
+
+func TestRevokedCardFilesNeedACurrentVerdict(t *testing.T) {
+	for _, verdict := range []string{"proxy", "changed", "confirmed"} {
+		t.Run(verdict, func(t *testing.T) {
+			c, _ := newTestCore(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if verdict == "changed" {
+					c.mu.Lock()
+					c.identityGen++
+					c.connectionState = "disconnected"
+					c.mu.Unlock()
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				if verdict != "proxy" {
+					_, _ = w.Write([]byte(`{"error":"设备未登录或已被吊销"}`))
+				}
+			}))
+			defer srv.Close()
+			configureLife(t, c, srv.URL)
+			c.connectionState = "cert_expired"
+			for _, device := range []string{"dev", "other"} {
+				if err := c.cards.files.put(cardLogin{CardID: "exc_" + device, DeviceID: device, Version: 1}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.cards.pass(t.Context())
+			if _, ok := c.cards.files.get("exc_dev"); ok == (verdict == "confirmed") {
+				t.Error("wrong cleanup decision")
+			}
+			if _, ok := c.cards.files.get("exc_other"); !ok {
+				t.Error("removed another device's login")
+			}
+		})
+	}
+}

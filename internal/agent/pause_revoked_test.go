@@ -158,8 +158,9 @@ func revokedWhilePaused(when string) func(*testing.T, *restingGateway) {
 			t.Fatal("logins that still work", n)
 		}
 
-		g.login()
+		// There may never be another sign-in on a removed computer.
 		g.until("keeps the login of the revoked computer", func() bool { v, _ := g.file(g.id); return v == 0 })
+		g.login()
 		if g.disk() != g.personal {
 			t.Fatal("signing in changed the login")
 		}

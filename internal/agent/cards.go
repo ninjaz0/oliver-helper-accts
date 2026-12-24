@@ -188,7 +188,7 @@ func (c *Core) cardView() (cardView, bool) {
 	defer c.mu.Unlock()
 	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online", paused: c.pauseLocked()}
 	age := c.Now().Sub(v.asked)
-	return v, c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
+	return v, c.canAuthenticateUploadLocked() && c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
 }
 
 // serverClock is the server's time, as far as this computer knows it.
@@ -255,6 +255,7 @@ func (k *cardKeeper) run(ctx context.Context) {
 func (k *cardKeeper) pass(ctx context.Context) {
 	v, ok := k.c.cardView()
 	if !ok {
+		k.dropRevoked(ctx)
 		return
 	}
 	for _, l := range k.files.list() {

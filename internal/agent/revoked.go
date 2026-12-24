@@ -116,6 +116,7 @@ func (c *Core) settleRevoked(ctx context.Context) {
 	c.mu.Lock()
 	c.supersedeGrantReadsLocked()
 	c.connectionState = "revoked"
+	c.cards.nudge()
 	c.cloudGrants = []store.DeviceGrantView{}
 	c.swapState = RemoteSwapState{}
 	c.forgetCardsLocked()
@@ -140,3 +141,32 @@ func (d *Daemon) keepPark() error {
 }
 
 func (d *Daemon) keptParkPath() string { return filepath.Join(d.StateDir, "offline-park.revoked.json") }
+
+// dropRevoked retires this device's card files even if nobody signs in again.
+// A generic refusal is not enough. As for hosting, require the server's
+// explicit verdict and recheck the identity after waiting for other work.
+func (k *cardKeeper) dropRevoked(ctx context.Context) {
+	c := k.c
+	c.mu.Lock()
+	device, gen, state := c.cfg.DeviceID, c.identityGen, c.connectionState
+	c.mu.Unlock()
+	if device == "" || (state != "revoked" && state != "cert_expired" && state != "login_required") {
+		return
+	}
+	if len(k.files.list()) == 0 || state != "revoked" && !c.deviceRevoked(ctx, "") {
+		return
+	}
+	k.work.Lock()
+	defer k.work.Unlock()
+	c.mu.Lock()
+	current := c.identityGen == gen && c.cfg.DeviceID == device && c.connectionState == state
+	c.mu.Unlock()
+	if !current {
+		return
+	}
+	for _, l := range k.files.list() {
+		if l.DeviceID == device {
+			k.files.drop(l.CardID)
+		}
+	}
+}
