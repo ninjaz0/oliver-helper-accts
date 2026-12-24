@@ -64,13 +64,15 @@ func (c *Core) hearAddressLocked(q *AddressQuality, p *AddressPause, at sentAt) 
 	return wasOver != c.pauseOver || !reflect.DeepEqual(wasQ, q) || !reflect.DeepEqual(wasP, p)
 }
 
+type addressConsent struct {
+	CardID string `json:"cardId"`
+	HeldAt int64  `json:"heldAt"`
+}
+
 // continueAddress tells the server that the user goes on with an address of a
 // low score, after reading what that means. It names what was on the screen.
 func (c *Core) continueAddress(ctx context.Context, raw json.RawMessage) (any, error) {
-	var p struct {
-		CardID string `json:"cardId"`
-		HeldAt int64  `json:"heldAt"`
-	}
+	var p addressConsent
 	if json.Unmarshal(raw, &p) != nil || strings.TrimSpace(p.CardID) == "" || p.HeldAt <= 0 {
 		return nil, errors.New("状态已变化，请刷新后重试")
 	}

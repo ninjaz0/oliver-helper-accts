@@ -170,3 +170,29 @@ func TestAddressExpiryAcrossSleep(t *testing.T) {
 		t.Error("older server revived a recovery notice")
 	}
 }
+
+func TestAddressRejectsOutdatedConfirmationLocally(t *testing.T) {
+	c, _ := newTestCore(t)
+	c.cfg.DeviceID = "dev"
+	writeTestFile(t, filepath.Join(c.stateDir, "device-token"), "tok\n")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("sent consent for an outdated question")
+		w.WriteHeader(http.StatusConflict)
+	}))
+	defer ts.Close()
+	useGateway(t, c, ts.URL)
+	c.connectionState = "online"
+	now := time.Now()
+	c.NowMono = func() time.Time { return now }
+	c.hearAddressLocked(nil, &AddressPause{Rule: "score", CanContinue: true, CardID: "a", HeldAt: 2}, c.clock())
+	reject := func(raw string) {
+		t.Helper()
+		if _, err := c.continueAddress(t.Context(), json.RawMessage(raw)); err == nil {
+			t.Error("accepted outdated consent")
+		}
+	}
+	reject(`{"cardId":"b","heldAt":2}`)
+	reject(`{"cardId":"a","heldAt":1}`)
+	now = now.Add(addressAge + time.Second)
+	reject(`{"cardId":"a","heldAt":2}`)
+}

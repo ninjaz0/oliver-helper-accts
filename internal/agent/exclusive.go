@@ -81,6 +81,14 @@ func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out a
 		c.mu.Unlock()
 		return errors.New("请先登录")
 	}
+	// Validate the question under the same lock that selects this identity.
+	if consent, ok := body.(addressConsent); ok {
+		p := c.pauseLocked()
+		if p == nil || p.Rule != "score" || !p.CanContinue || p.CardID != consent.CardID || p.HeldAt != consent.HeldAt {
+			c.mu.Unlock()
+			return errors.New("状态已变化，请刷新后重试")
+		}
+	}
 	field := path == "exclusive/secret"
 	if field && c.pauseLocked() != nil {
 		c.mu.Unlock()
