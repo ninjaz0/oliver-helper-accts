@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { availability, browser, createShop, inviteFrom, inviteLink, directPay, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, purchaseNote, renewable, yuan } from '../shop.js';
+import { availability, browser, byMonth, compare, createShop, describe, inviteFrom, inviteLink, directPay, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, purchaseNote, renewable, yuan } from '../shop.js';
 import { orderActions, parseSigned, productPayload } from '../admin/shop.js';
 
 const now = Date.parse('2026-12-22T00:00:00Z');
@@ -154,6 +154,7 @@ test('coming back from the payment page asks at most twice, and settles once', a
   const slot = {}, went = [], said = [];
   const root = { dataset: {}, childElementCount: 0, addEventListener() {}, replaceChildren() {}, querySelector: sel => sel === '#topup-status' ? slot : null };
   t.mock.method(api, 'wallet', async () => ({ wallet: { cash: 0, bonus: 0 }, topups: [pending], entries: [] }));
+  t.mock.method(api, 'orders', async () => ({ orders: [], next: 0 }));
   t.mock.method(api, 'shop', async () => ({ products: [], wallet: { cash: 0, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 1000 }));
   t.mock.method(api, 'topup', async () => pending);
   let answer = pending;
@@ -195,6 +196,7 @@ async function walletPage(t) {
   const paid = { ...pending, status: 'paid', purchase: { status: 'placed', name: 'Plus' } };
   const wallet = { wallet: { cash: 0, bonus: 0 }, topups: [pending], entries: [] };
   const load = t.mock.method(api, 'wallet', async () => wallet);
+  t.mock.method(api, 'orders', async () => ({ orders: [], next: 0 }));
   t.mock.method(api, 'shop', async () => ({ products: [], wallet: wallet.wallet }));
   const poll = t.mock.method(api, 'topup', async () => pending);
   const check = t.mock.method(api, 'checkTopup', async no => { calls.push(no); return pending; });
@@ -260,4 +262,22 @@ test('a wallet refresh which already sees the purchase settles it without waitin
   await drain();
   assert.deepEqual(went, ['orders']);
   shop.reset();
+});
+
+test('the description of a product fills the comparison, and nothing is made up', () => {
+  assert.deepEqual(describe('日常写代码\n代码审查：有\n说明见 https://a.test/x\n每人一份'), { rows: [['代码审查', '有']], line: '日常写代码', more: '说明见 https://a.test/x\n每人一份' });
+  assert.deepEqual(describe(''), { rows: [], line: '', more: '' });
+  const pro = { ...card, id: 'p2', plan: 'pro', stock: 0, waiting: 1, description: '代码审查：<b>' };
+  const html = compare([card, pro]);
+  assert.match(html, /有效期[^]*28 天[^]*28 天[^]*交付[^]*立即交付[^]*排队，前面 1 人/);
+  assert.match(html, /代码审查[^]*<td>—<\/td><td>&lt;b&gt;<\/td>/);
+  assert.doesNotMatch(html, /5 小时|限额/);
+  assert.equal(compare([card]), '');
+  assert.doesNotMatch(productCard(card, {}, []), /product__line">[^<]/);
+});
+
+test('a month only has a sum when all of it is there', () => {
+  const rows = [{ at: at(0), paid: 100, html: 'a' }, { at: at(-40), paid: 50, html: 'b' }];
+  assert.match(byMonth(rows, true), /¥1\.00[^]*¥0\.50/);
+  assert.doesNotMatch(byMonth(rows, false), /¥0\.50/);
 });

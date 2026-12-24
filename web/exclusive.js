@@ -1,5 +1,5 @@
-import { describeDeviceStatus, formatDeviceLabel } from './devices.js';
-import { countdownText, windowFreshness } from './freshness.js';
+import { formatDeviceLabel } from './devices.js';
+import { windowFreshness } from './freshness.js';
 import { esc, fmtDateTime, fmtRatio } from './format.js';
 
 export function exclusivePlan(card) {
@@ -67,13 +67,13 @@ export function exclusiveDevices(card, devices) {
 }
 
 // The order automatic switching tries.
-const byExclusiveOrder = (a, b) => (Date.parse(a.endsAt) || Infinity) - (Date.parse(b.endsAt) || Infinity) ||
+export const inUseOrder = (a, b) => (Date.parse(a.endsAt) || Infinity) - (Date.parse(b.endsAt) || Infinity) ||
   (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /** Chooses the card of one computer. */
 export function exclusiveSelect(device, cards, now = Date.now(), busy = false, devices = []) {
   const current = cards.find((a) => a.id === device.exclusiveCurrentId);
-  const choices = cards.filter((a) => a === current || a.status === 'assigned').sort(byExclusiveOrder);
+  const choices = cards.filter((a) => a === current || a.status === 'assigned').sort(inUseOrder);
   if (!choices.length) return '<span class="muted">暂无可用账号</span>';
   return `<select class="select select--sm" data-exclusive-device="${esc(device.id)}" aria-label="${esc(formatDeviceLabel(device, devices))} 使用的账号" ${busy ? 'disabled' : ''}>
     ${current ? '' : '<option value="" selected disabled>请选择账号</option>'}
@@ -81,50 +81,9 @@ export function exclusiveSelect(device, cards, now = Date.now(), busy = false, d
       const empty = exclusiveExhausted(a, now);
       const locked = device.exclusiveNeedsLogin?.includes(a.id);
       const state = a.status !== 'assigned' ? ' · 不可用' : locked ? (device.signsIn ? ' · 本机未登录' : ' · 需更新客户端') : empty ? ' · 已耗尽' : '';
-      return `<option value="${esc(a.id)}" ${a === current ? 'selected' : state ? 'disabled' : ''}>${esc(exclusivePlan(a))}${state} · ${esc(a.email)}</option>`;
+      return `<option value="${esc(a.id)}" ${a === current ? 'selected' : state ? 'disabled' : ''}>${esc(a.email)} · ${esc(exclusivePlan(a))}${state}</option>`;
     }).join('')}</select>
     ${choices.some((a) => device.exclusiveNeedsLogin?.includes(a.id))
       ? `<div class="cell-sub">${device.signsIn ? '未登录的账号，请在这台电脑的 Oliver ACCTS 里点「一键上号」' : '这台电脑的 Oliver ACCTS 需要更新，才能登录这些账号'}</div>` : ''}
     ${device.exclusiveAllExhausted && current && exclusiveExhausted(current, now) ? '<div class="cell-error">额度已用完，暂无可用的替代账号</div>' : ''}`;
-}
-
-export function deliveryBadge(device, devices) {
-  const status = describeDeviceStatus(device);
-  const confirmed = !status.revoked && device.exclusiveDeliveryState === 'confirmed';
-  const at = confirmed && device.exclusiveConfirmedAt ? ' · ' + fmtDateTime(device.exclusiveConfirmedAt) : '';
-  return `<span class="badge badge--${confirmed && status.hosting ? 'success' : 'neutral'}">${esc(formatDeviceLabel(device, devices))} · ${esc(status.delivery || '已选定，待同步')}${esc(at)}</span>`;
-}
-
-function portalCard(a, devices, now) {
-  const users = exclusiveDevices(a, devices);
-  const empty = a.status === 'assigned' && exclusiveExhausted(a, now);
-  const badges = [
-    a.status === 'assigned' ? '' : `<span class="badge badge--warn">${{ renewing: '正在续签登录', fault: '账号异常，等待管理员处理' }[a.status] || '等待管理员重新授权'}</span>`,
-    empty ? '<span class="badge badge--warn">已耗尽</span>' : '',
-    ...users.map(d => deliveryBadge(d, devices)),
-  ].join('');
-  return `<article data-key="${esc(a.id)}" class="exclusive-card${users.length ? ' is-current' : ''}">
-    <div class="exclusive-window__head"><strong>${esc(a.email)}</strong><span class="badge badge--brand">${esc(exclusivePlan(a))}</span></div>
-    <div class="exclusive-badges">${badges || '<span class="badge badge--neutral">没有电脑使用</span>'}</div>
-    <div><div class="cell-main">剩余额度</div>${exclusiveQuota(a, now)}</div>
-    <div class="cell-sub">${paused(a) ? `已暂停计时，${a.status === 'fault' ? '处理好后继续' : '在电脑上登录后继续'}` : `${esc(fmtDateTime(a.endsAt))} 到期 · <time data-exclusive-expiry datetime="${esc(a.endsAt)}">${esc(countdownText(a.endsAt, now))}</time>`}</div>
-  </article>`;
-}
-
-export function exclusivePortal(cards, now = Date.now(), tenant = {}, busy = false, devices = []) {
-  const ordered = cards.slice().sort(byExclusiveOrder);
-  const preferences = cardsInService(cards, now) > 1 ? `<div class="exclusive-preferences field">
-      <label class="checkbox-row">
-        <input type="checkbox" role="switch" data-exclusive-auto-switch
-          ${tenant.exclusiveAutoSwitch ? 'checked' : ''} ${busy ? 'disabled' : ''}>
-        <span>额度用完自动切换下一个账号</span>
-      </label>
-    </div>` : '';
-  return `<section class="panel" data-key="exclusive"><div class="panel__head">
-    <h2 class="panel__title">我的独享账号</h2><span class="field__hint">${cards.length} 个账号</span></div>
-    ${preferences}
-    ${cards.length
-      ? `<div class="exclusive-cards">${ordered.map((a) => portalCard(a, devices, now)).join('')}</div>`
-      : `<div class="empty"><h3 class="empty__title">暂无可用的独享账号</h3><div class="empty__desc">${tenant.hasExclusiveHistory ? '可在商店重新购买，或联系管理员核对有效期。' : '可在商店购买，或联系管理员开通。'}</div></div>`}
-  </section>`;
 }

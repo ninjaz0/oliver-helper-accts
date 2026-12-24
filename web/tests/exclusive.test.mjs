@@ -3,8 +3,11 @@ import { test } from 'node:test';
 import { editPayload, loginList, loginModeNote, openLogins } from '../admin/card-logins.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview, renderExclusiveAdmin } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
-import { cardsInService, exclusiveForUser, exclusivePortal, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
+import { cardsInService, exclusiveForUser, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
 
+import { cardWindows, exclusiveHome, trouble } from '../home.js';
+
+const exclusivePortal = (cards, clock, tenant = {}, busy = false, devices = [], market = null) => exclusiveHome({ cards, clock, tenant, busy, devices, market });
 const email = 'example@example.test';
 const now = Date.parse('2026-05-23T18:00:00Z');
 const later = new Date(now + 3600000).toISOString();
@@ -87,7 +90,7 @@ test('portal switches tenant safely and removes only the card at its exact deadl
   assert.deepEqual(exclusiveForUser(snap, 'u', Date.parse(later)), [next]);
   assert.deepEqual(exclusiveForUser(snap, '', now), []);
   assert.doesNotMatch(exclusivePortal([{ ...current, email: '<b>test</b>' }], now), /<b>/);
-  assert.match(exclusivePortal([], now), /暂无可用的独享账号/);
+  assert.match(exclusivePortal([], now), /还没有账号[^]*data-home-go="shop"/);
 });
 
 // Only the events and form controls used by the assignment dialog.
@@ -220,11 +223,14 @@ test('each computer has its own card, and only usable cards can be selected', ()
   const html = exclusivePortal(cards, now, tenant, false, devices);
   assert.match(html, /Mac &lt;b&gt;/);
   assert.match(html, /办公室/);
-  assert.doesNotMatch(html, /<img|<b>|旧电脑/);
-  assert.match(exclusivePortal([other], now, tenant, false, []), /没有电脑使用/);
-  assert.equal(html.match(/badge--warn">已耗尽/g).length, 2, 'exhausted cards carry a badge');
+  assert.doesNotMatch(html, /<img|<b>/);
+  assert.doesNotMatch(html, /data-home-device="d3"|data-p-revoke="d3"/, 'a removed computer offers nothing');
+  assert.match(exclusivePortal([other], now, tenant, false, []), /还没有电脑在用/);
+  assert.match(html, /额度用完了/, 'the account in use says that it is empty');
+  assert.match(html, /data-key="empty"[^]*?row-why">额度用完</, 'so does one that could be chosen');
+  assert.doesNotMatch(html, /data-card="(empty|blocked)"/, 'and neither can be switched to');
   assert.match(html, /data-exclusive-auto-switch[^>]*checked/);
-  assert.doesNotMatch(exclusivePortal([], now, user), /额度用完自动切换下一个账号/);
+  assert.doesNotMatch(exclusivePortal([], now, user), /额度用完自动切换/);
   assert.match(exclusivePortal(cards, now, tenant, true), /data-exclusive-auto-switch[^>]*disabled/);
 
   const first = exclusiveSelect(devices[0], cards, now);
@@ -271,17 +277,18 @@ test('current card and auto-switch requests omit tenantId for ordinary users and
   ]);
 });
 
-test('exclusive selection, dispatch, acknowledgment and revocation are separate evidence', () => {
-  const assigned = { ...card, status: 'assigned' };
-  const d = { id: 'd', status: 'active', name: 'Mac', hosting: true, exclusiveCurrentId: card.id };
-  for (const [exclusiveDeliveryState, label] of [
-    ['selected', '已选定，待同步'], ['pending_sync', '已下发，待客户端确认'],
-    ['confirmed', '托管已确认'], ['revoked', '已吊销'],
-  ]) {
-    const html = exclusivePortal([assigned], now, user, false, [{ ...d, exclusiveDeliveryState, exclusiveConfirmedAt: earlier }]);
-    assert.ok(html.includes(label));
-    assert.equal(html.includes('badge--success'), exclusiveDeliveryState === 'confirmed');
+test('a computer says in plain words how far a switch has come', () => {
+  const assigned = { ...card, status: 'assigned', quota: [] };
+  const d = { id: 'd', status: 'active', name: 'Mac', hosting: true, online: true, exclusiveCurrentId: card.id };
+  const page = (over) => exclusivePortal([assigned], now, user, false, [{ ...d, exclusiveConfirmedAt: earlier, ...over }]);
+  for (const exclusiveDeliveryState of ['selected', 'pending_sync']) {
+    assert.match(page({ exclusiveDeliveryState }), /正在切换账号/);
+    assert.match(page({ exclusiveDeliveryState, hosting: false, online: false }), /上线后切换账号/);
   }
+  assert.match(page({ exclusiveDeliveryState: 'confirmed' }), /dot--online"><\/span>在线</);
+  assert.match(page({ localState: 'conflict', hosting: false }), /请在这台电脑上打开 Oliver ACCTS/);
+  assert.match(page({ status: 'revoked' }), /已移除/);
+  assert.doesNotMatch(page({ exclusiveDeliveryState: 'selected' }), /待同步|待核验|托管/);
   const change = exclusiveWithChange(user, [{ ...d, exclusiveDeliveryState: 'confirmed', exclusiveConfirmedAt: earlier }],
     { deviceId: d.id, cardId: 'new' }).devices[0];
   assert.equal(change.exclusiveDeliveryState, 'selected');
@@ -291,7 +298,7 @@ test('exclusive selection, dispatch, acknowledgment and revocation are separate 
 test('automatic switching shows with two accounts in service, and uncertain readings never round to full', () => {
   const html = exclusivePortal([], now, { ...user, exclusiveAutoSwitch: true, hasExclusiveHistory: true });
   assert.doesNotMatch(html, /auto-switch|切换规则/);
-  assert.match(html, /商店重新购买/);
+  assert.match(html, /账号已到期[^]*去商店/);
   const one = { ...card, id: 'one', status: 'assigned', endsAt: later };
   for (const [cards, n] of [[[one], 1], [[one, { ...one, id: 'old', endsAt: earlier }], 1], [[one, { ...one, id: 'old', status: 'expired' }], 1],
     [[one, { ...one, id: 'two' }], 2], [[one, { ...one, id: 'two', status: 'needs_relogin' }], 2], [[one, { ...one, id: 'two', status: 'fault', endsAt: '' }], 2]]) {
@@ -316,13 +323,13 @@ test('a recent reading alone never certifies an assigned automatic candidate', (
   const assigned = { ...card, status: 'assigned', autoCandidate: false, quotaValidUntil: '',
     quotaUpdatedAt: new Date(now).toISOString(), quota: [{ seconds: 604800, remaining: 88 }] };
   const untrusted = exclusivePortal([assigned], now);
-  assert.match(untrusted, /读数待核验/);
-  assert.doesNotMatch(untrusted, /88%|已耗尽/);
+  assert.match(untrusted, /暂时读不到/);
+  assert.doesNotMatch(untrusted, /<span>88|额度用完/);
   const device = { id: 'd', exclusiveCurrentId: assigned.id, exclusiveAllExhausted: true };
   assert.doesNotMatch(exclusiveSelect(device, [assigned], now), /额度已用完|已耗尽/);
   const trusted = { ...assigned, autoCandidate: true, quotaValidUntil: new Date(now + 3000).toISOString() };
-  assert.match(exclusivePortal([trusted], now), /88%/);
-  assert.doesNotMatch(exclusivePortal([trusted], now + 3000), /88%/);
+  assert.match(exclusivePortal([trusted], now), /<span>88<\/span><small>%/);
+  assert.doesNotMatch(exclusivePortal([trusted], now + 3000), /<span>88/);
 });
 
 test('a card that its owner signs in to shows its computers, and what went wrong', () => {
@@ -371,18 +378,41 @@ test('editing a card sends only what was typed', () => {
 test('the portal marks computers that have to sign in first, and pauses a broken card', () => {
   const mine = { ...card, status: 'assigned', tenantId: 'u' };
   const device = { id: 'd', status: 'active', signsIn: true, exclusiveNeedsLogin: [mine.id] };
-  assert.match(exclusiveSelect(device, [mine], now), /value="e" disabled>Plus · 本机未登录[^]*点「一键上号」/);
-  assert.match(exclusiveSelect({ ...device, signsIn: false }, [mine], now), /value="e" disabled>Plus · 需更新客户端[^]*需要更新/);
+  assert.match(exclusiveSelect(device, [mine], now), /value="e" disabled>[^<]*Plus · 本机未登录[^]*点「一键上号」/);
+  assert.match(exclusiveSelect({ ...device, signsIn: false }, [mine], now), /value="e" disabled>[^<]*Plus · 需更新客户端[^]*需要更新/);
   assert.doesNotMatch(exclusiveSelect({ ...device, exclusiveNeedsLogin: undefined }, [mine], now), /一键上号|未登录/);
   const broken = { ...mine, id: 'broken', status: 'fault', endsAt: '' };
   // Correcting the card does not start its clock. The next sign-in does.
   const corrected = { ...broken, id: 'corrected', status: 'assigned' };
   assert.deepEqual(exclusiveForUser({ exclusiveAccounts: [broken, corrected, { ...broken, status: 'expired' }] }, 'u', now), [broken, corrected]);
-  assert.match(exclusivePortal([corrected], now, user), /已暂停计时，在电脑上登录后继续/);
+  assert.match(exclusivePortal([corrected], now, user), /已暂停计时[^]*在电脑上登录后继续/);
   const html = exclusivePortal([broken], now, user);
-  assert.match(html, /账号异常，等待管理员处理/);
+  assert.match(html, /账号异常[^]*请联系管理员处理/);
   assert.match(html, /已暂停计时/);
-  assert.doesNotMatch(html, /<time|到期 ·/);
+  assert.doesNotMatch(html, /<time/);
+});
+
+test('whoever has trouble with an account can report it from the first page', () => {
+  const mine = { ...card, status: 'assigned', tenantId: 'u' };
+  const order = { id: 'o', status: 'active', plan: 'plus', effect: 'exclusive', cardId: mine.id, endsAt: later };
+  const market = { shop: { products: [{ effect: 'exclusive_renew', plan: 'plus', price: 11800 }] }, orders: [order] };
+  const page = (over, m = market) => exclusivePortal([{ ...mine, ...over }], now, user, false, [], m);
+  assert.match(page({}), /data-home-renew="o">续费 ¥118</);
+  assert.doesNotMatch(page({}), /申请售后/);
+  const old = new Date(now - 2 * 3600000).toISOString();
+  for (const over of [{ status: 'fault', endsAt: '' }, { status: 'needs_relogin' }, { quotaError: '读取失败', quotaUpdatedAt: old }]) {
+    assert.match(page(over), /data-home-help="o">申请售后/);
+    assert.doesNotMatch(page(over), /data-home-renew/);
+  }
+  assert.equal(trouble({ ...mine, quotaError: '读取失败', quotaUpdatedAt: new Date(now - 60000).toISOString() }, now), '', 'one failed reading is nothing yet');
+  const asked = { ...market, orders: [{ ...order, help: '登录不了' }] };
+  assert.match(page({ status: 'fault' }, asked), /售后处理中/);
+  assert.doesNotMatch(page({ status: 'fault' }, asked), /data-home-help/);
+  assert.match(page({ status: 'fault' }, null), /请联系管理员处理/, 'without an order there is nothing to complain about');
+  const renewed = { ...market, orders: [{ ...order, renewalId: 'r' }] };
+  assert.match(page({}, renewed), /已续费/);
+  assert.doesNotMatch(page({}, renewed), /data-home-renew/);
+  assert.equal(cardWindows({ ...mine, planType: 'pro' }, now).length, 1);
 });
 
 test('the sign-in switch says when nobody could take part', () => {

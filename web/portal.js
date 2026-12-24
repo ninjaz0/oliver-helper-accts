@@ -3,17 +3,19 @@ import {
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
-import { createShop, inviteFrom } from './shop.js';
+import { createShop, inviteFrom, yuan } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
-import { describeDeviceStatus, formatDeviceLabel, renderDeviceCapacity } from './devices.js';
-import { buildActionConfirm, grantCounts, interpretDeliveryOutcome, rented, renderGrantTerm, validateGrantDraft } from './grants.js';
+import { describeDeviceStatus, formatDeviceLabel } from './devices.js';
+import { buildActionConfirm, interpretDeliveryOutcome, rented, renderGrantTerm, validateGrantDraft } from './grants.js';
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
-import { exclusiveForUser, exclusivePortal, exclusiveSelect, exclusiveWithChange } from './exclusive.js';
+import { exclusiveForUser, exclusiveWithChange } from './exclusive.js';
+import { accountAbout, chosenDevice, computers, exclusiveHome, hero, left, poolAccounts, poolsCard, poolWindows, tabs, weekHTML } from './home.js';
+import { startMenus } from './menu.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
-  esc, fmtDateTime, portalAccountModeMeta, grantStatusMeta, renderQuotaMini,
-  createToaster, reveal, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate, fmtSystem, fmtTime, ticked,
+  esc, fmtDateTime, grantStatusMeta,
+  createToaster, reveal, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate, fmtTime, ticked,
   USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio,
   renderUsageTrendChart, fmtPlan, toEpochMs,
 } from './format.js';
@@ -73,18 +75,15 @@ export function submitGrant(controller, draft) {
 
 function startPortal() {
   startMotion();
+  startMenus();
   toast = createToaster($('#toast-region'));
   tenantSelect = $('#portal-tenant-select');
   modal = createModalController({
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
-  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); remind(); } });
-  $('#portal-nav').onclick = e => {
-    const page = e.target.closest('[data-view]')?.dataset.view;
-    if (page) setPage(page);
-  };
-  $('#shop-notice').onclick = e => { if (e.target.closest('button') && state.soon) shop.renew(state.soon); };
+  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance });
+  $('#site-topup').onclick = () => setPage('wallet', { topup: true });
   takeInvite();
   window.addEventListener?.('hashchange', () => { if (takeInvite() && !$('#portal-login').hidden) useInvite(); });
   window.addEventListener?.('focus', () => shop.back());
@@ -128,11 +127,14 @@ function startPortal() {
   };
   document.addEventListener('click', e => {
     const trigger = e.target.closest('[data-open-download]');
-    if (trigger) openDownloadModal(trigger);
+    // The menu it may stand in closes, the button that opened that menu stays.
+    if (trigger) openDownloadModal(trigger.closest('.menu') ? $(`[popovertarget="${trigger.closest('.menu').id}"]`) : trigger);
+    const page = e.target.closest('button[data-view]')?.dataset.view;
+    if (page) setPage(page);
   });
   document.addEventListener('visibilitychange', () => {
     maskPassword();
-    if (!document.hidden) shop.back();
+    if (!document.hidden) { shop.back(); if (state.snap) loadMarket(); }
     if (!document.hidden && state.snap) {
       render();
       poller.refresh(true);
@@ -145,25 +147,29 @@ function startPortal() {
 
 // The shop and the account pages belong to customers. An administrator who
 // looks at a customer sees only their services.
+const steps = ['service', 'shop', 'wallet', 'invite'];
 function setPage(page, purchase) {
-  const steps = [...document.querySelectorAll('#portal-nav [data-view]')].map(btn => btn.dataset.view);
-  const side = Math.sign(steps.indexOf(page) - steps.indexOf(view));
-  view = page;
+  // Orders and money are one page now. What comes after a purchase asks for orders.
+  const name = page === 'orders' ? 'wallet' : page, place = p => steps.includes(p) ? steps.indexOf(p) : steps.length;
+  const side = Math.sign(place(name) - place(view));
+  const other = view !== name;
+  view = name;
   const nav = $('#portal-nav');
   for (const btn of document.querySelectorAll('#portal-nav [data-view]')) {
-    const on = btn.dataset.view === page;
+    const on = btn.dataset.view === name;
     btn.classList.toggle('is-active', on);
     if (on) btn.setAttribute('aria-current', 'page'); else btn.removeAttribute('aria-current');
     // The row scrolls sideways on a phone.
     if (on) nav.scrollTo?.({ left: btn.offsetLeft - 80, behavior: side && !still() ? 'smooth' : 'auto' });
   }
-  $('#portal-service').hidden = page !== 'service';
-  $('#portal-shop').hidden = page === 'service';
-  if (page === 'service') shop.hide(); else shop.show(page, purchase);
-  if (!side) return;
+  const shown = { service: '#portal-service', usage: '#portal-usage' }[name] || '#portal-shop';
+  for (const id of ['#portal-service', '#portal-usage', '#portal-shop']) $(id).hidden = id !== shown;
+  $('#site-money').classList.toggle('is-here', name === 'wallet');
+  if (shown !== '#portal-shop') shop.hide(); else shop.show(page, purchase);
+  if (!other) return;
   window.scrollTo?.(0, 0);
   // The page comes from the side its tab is on.
-  enter($(page === 'service' ? '#portal-service' : '#portal-shop'), { x: side * 16 });
+  enter($(shown), { x: side * 16 });
 }
 // An invitation fills in its code and then leaves the address bar.
 function takeInvite() {
@@ -289,13 +295,14 @@ function returnToLogin() {
   state.selectedTenantId = '';
   for (const id of ['toast-region', 'portal-tenant-select', 'portal-tenant-name', 'portal-tenant-meta',
     'preview-target', 'sync-warning', 'portal-boot-err-msg']) $('#' + id).replaceChildren();
-  reminderReads.abort();
+  marketReads.abort();
+  state.market = null;
+  showBalance();
   shop?.reset();
   view = 'service';
   delete state.firstPage;
   resetLogin();
   showView('login');
-  delete state.soon;
   if (state.invite) useInvite(); else setAuthMode('login');
 }
 
@@ -441,7 +448,7 @@ function resetScope() {
   modal.forceClose();
   for (const id of ['portal-content', 'portal-budgets', 'portal-history', 'pu-summary', 'pu-trend',
     'pu-breakdown', 'pu-sub']) $('#' + id).replaceChildren();
-  for (const id of ['portal-usage', 'portal-budgets', 'portal-history']) $('#' + id).hidden = true;
+  for (const id of ['portal-budgets', 'portal-history']) $('#' + id).hidden = true;
   setBusy($('#btn-portal-refresh'), false);
 }
 
@@ -540,7 +547,7 @@ function portalGrant(g, clock) {
 }
 
 // A selector for the focused control inside root, or '' when focus is elsewhere.
-const FOCUS_KEYS = ['data-exclusive-auto-switch', 'data-exclusive-device', 'data-p-action', 'data-p-assign', 'data-p-rotate', 'data-p-revoke', 'data-p-release', 'data-offset', 'data-open-download'];
+const FOCUS_KEYS = ['data-exclusive-auto-switch', 'data-card', 'data-exclusive-device', 'data-home-device', 'data-home-renew', 'data-home-help', 'data-home-go', 'data-p-action', 'data-p-assign', 'data-p-rotate', 'data-p-revoke', 'data-p-release', 'data-offset', 'data-open-download'];
 function focusKey(root) {
   const el = document.activeElement;
   if (!el || !root.contains(el)) return '';
@@ -579,24 +586,28 @@ function labelCells(root) {
 
 async function startCustomer(snap) {
   const customer = snap.role !== 'platform';
-  $('#portal-nav').hidden = !customer;
-  $('#shop-notice').hidden = true;
+  for (const id of ['#portal-nav', '#menu-security', '#foot-security']) $(id).hidden = !customer;
   setPage(customer && state.firstPage || 'service');
   delete state.firstPage;
   delete state.invite; // somebody who is signed in needs none
-  if (customer) await remind();
+  if (customer) await loadMarket();
 }
-const reminderReads = createLatestRequest();
-async function remind() {
+
+// What the first page needs from the shop: the balance, and which account can
+// be renewed or has an order to complain about.
+const marketReads = createLatestRequest();
+async function loadMarket() {
   if (!state.snap || state.snap.role === 'platform') return;
-  const task = reminderReads.next('renewal');
-  const soon = await shop.reminders(task);
-  if (!reminderReads.isCurrent(task)) return;
-  state.soon = soon[0];
-  if (!soon.length) { $('#shop-notice').hidden = true; return; }
-  $('#shop-notice').innerHTML = `<div class="banner__body">${soon.length === 1 ? `${esc(soon[0].name)} 将于 ${esc(fmtDateTime(soon[0].endsAt))} 到期` : `${soon.length} 个独享服务将在 3 天内到期`}
-    <button type="button" class="btn btn--sm">去续费</button></div>`;
-  $('#shop-notice').hidden = false;
+  const task = marketReads.next('market');
+  const market = await shop.market(task);
+  if (!marketReads.isCurrent(task) || !market) return;
+  state.market = market;
+  showBalance(market.shop.wallet);
+  if (state.scope) drawContent(state.scope);
+}
+function showBalance(wallet) {
+  $('#site-money').hidden = !wallet;
+  $('#site-balance').textContent = wallet ? yuan(wallet.cash + wallet.bonus) : '';
 }
 function render(snapshot = false) {
   const source = state.snap;
@@ -621,6 +632,7 @@ function render(snapshot = false) {
   const plan = tenant?.userKind !== 'exclusive' && tenant?.planName;
   $('#portal-tenant-meta').textContent = plan || '';
   $('#portal-tenant-meta').hidden = !plan;
+  $('#portal-initial').textContent = [...(tenant?.name || '').trim()][0] || '·';
   if (isPlatform) {
     if (id && !tenant) {
       state.invalidTarget = true;
@@ -636,14 +648,13 @@ function render(snapshot = false) {
       state.invalidTarget ? '原代看目标已失效，请重新选择' : '请选择要代看的用户';
   }
   if (!scope) {
-    $('#portal-content').innerHTML = '<section class="panel empty">暂无可用用户，请重新选择或联系管理员。</section>';
+    $('#portal-content').innerHTML = '<section class="wrap panel empty">暂无可用用户，请重新选择或联系管理员。</section>';
     return;
   }
   if (changed) {
     state.scope = { ...scope, controller: new AbortController(), report: createReportLoader(),
-      history: createLatestRequest(), offset: 0, days: 30, by: 'device',
+      history: createLatestRequest(), offset: 0, days: 7, by: 'device',
       reportAt: 0, switches: new Map() };
-    $('#portal-usage').hidden = false;
     loadUsage(state.scope);
   }
   const s = state.scope;
@@ -668,7 +679,7 @@ function render(snapshot = false) {
       s.swapSignature = signature;
     }
     if (s.by === 'account' && s.visible !== visibleAccounts()) loadUsage(s);
-    if (s.data && s.by === 'device') drawBreakdown(s);
+    if (s.data && !s.loadingReport && s.by === 'device') drawBreakdown(s);
   }
   drawContent(s);
   drawBudgets(s);
@@ -803,289 +814,86 @@ function swapBlock(account) {
   return rule?.canSwapOut ? '' : rule?.reason || '换号资格待核对';
 }
 
-function poolExpiry(pool) {
-  if (pool.expired) return { label: '已过期', cls: 'badge--danger' };
-  return { label: countdownText(pool.expiresAt, clock), cls: pool.pending ? 'badge--warn' : 'badge--neutral' };
-}
-
 function deviceName(id, fallback) {
   const { devices } = state.context;
   return formatDeviceLabel(devices.find(d => d.id === id) || { id, name: fallback }, devices);
 }
 
 function drawContent(s) {
-  const snap = state.context;
-  const { tenant } = snap;
-  const showExclusive = tenant.userKind === 'exclusive';
-  const exclusive = showExclusive ? exclusiveForUser(state.snap, tenant.id, clock) : [];
-  const uncertain = showExclusive && state.snap.exclusiveAccounts?.some(a =>
-    a.tenantId === tenant.id && clock.inBand(Date.parse(a.endsAt)));
-  const quotaHTML = renderQuotaCards(snap, showExclusive || snap.mode !== 'pool_free') +
-    (uncertain ? '<div class="sync-banner" role="status">独享账号临近到期，正在核验有效期。</div>' : '');
-  const saved = s.savedExclusive || snap;
-  const shown = exclusiveWithChange(saved.tenant, saved.devices, s.change);
-  const active = snap.devices.some(d => d.status === 'active');
-  const choices = new Map();
-  const rules = eligibility();
-  if (!showExclusive && snap.mode === 'pool_free') {
-    for (const a of grantDraft({ eligibility: rules }).accountOptions) {
-      if (a.disabled) {
-        choices.set(a.id, a.reason);
-        continue;
-      }
-      const devices = grantDraft({ accountId: a.id, accounts: [a], eligibility: rules }).deviceOptions;
-      choices.set(a.id, a.reason || (devices.some(d => !d.disabled) ? '' :
-        devices.find(d => d.status === 'active')?.reason || '请先接入设备'));
-    }
-  }
-  s.choices = choices;
-  const grantsByDev = new Map();
-  for (const g of snap.grants) {
-    if (g.pending) continue;
-    if (!grantsByDev.has(g.deviceId)) grantsByDev.set(g.deviceId, []);
-    grantsByDev.get(g.deviceId).push(g);
-  }
-  const accountsHTML = showExclusive ? exclusivePortal(exclusive, clock, shown.tenant, !!s.change, shown.devices) : snap.mode === 'pool_free' ? `
-    <section class="panel" data-key="pools">
-      <div class="panel__head">
-        <h2 class="panel__title">我的号池</h2>
-      </div>
-      ${snap.pools.length === 0
-        ? `<div class="empty"><div class="empty__title">暂未开通号池</div><div class="empty__desc">请联系管理员开通账号池。</div></div>`
-        : `<div class="portal-pool-grid">
-            ${snap.pools.map((b) => {
-              const { label, cls } = poolExpiry(b);
-              const members = snap.accounts.filter(a => a.poolIds.includes(b.poolId));
-              return `<div class="pool-card ${b.expired ? 'is-expired' : ''}" data-key="${esc(b.poolId)}">
-                <div class="pool-card__head">
-                  <span class="pool-card__name">${esc(b.poolName)}</span>
-                  <span class="badge ${cls}">${esc(label)}</span>
-                </div>
-                <div class="pool-card__meta">
-                  <span>${b.expired ? '续期后恢复可用' : `可见 ${members.length} 个 · 可选 ${members.filter(a => !choices.get(a.id)).length} 个`}</span>
-                  <span class="num">${b.expiresAt ? `${b.expired ? '已于' : '至'} ${esc(fmtDateTime(b.expiresAt))}` : '长期有效'}</span>
-                </div>
-              </div>`;
-            }).join('')}
-          </div>`}
-    </section>
-
-    <section class="panel" data-key="accounts">
-      <div class="panel__head">
-        <h2 class="panel__title">账号 · ${choices.size} 个</h2>
-        <button type="button" class="btn btn--primary btn--sm" ${active ? 'data-p-action="grant"' : 'data-open-download'} ${active && ![...choices.values()].includes('') ? 'disabled' : ''}>${active ? '分配授权' : '接入设备'}</button>
-      </div>
-      ${snap.accounts.length === 0
-        ? snap.activePools.length === 0
-          ? `<div class="empty"><div class="empty__title">当前暂无有效账号池</div><div class="empty__desc">请联系管理员开通或续期，已登记设备不受影响。</div></div>`
-          : `<div class="empty"><div class="empty__title">暂无可用账号</div></div>`
-        : `<div class="portal-account-grid">
-            ${snap.accounts.map((a) => {
-              const mm = ['leased', 'shared'].includes(a.mode) ? { label: '已分配', cls: 'badge--brand' } : portalAccountModeMeta(a.mode);
-              const hm = portalHealthMeta(accountFreshness(a, clock).healthStatus);
-              const reason = choices.get(a.id);
-              return `<div class="acc-tile" data-key="${esc(a.id)}">
-                <div class="acc-tile__head">
-                  <div>
-                    <div class="cell-main">${esc(a.email || a.label)}</div>
-                    <div class="cell-sub">${esc(fmtPlan(a.planType) || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · 已分配 ${a.activeUsers} 人` : ''}</div>
-                  </div>
-                  <div class="cell-badges">
-                    ${a.mode !== 'idle' ? `<span class="badge ${mm.cls}">${esc(mm.label)}</span>` : ''}
-                    ${hm ? `<span class="badge ${hm.cls}">${esc(hm.label)}</span>` : ''}
-                  </div>
-                </div>
-                ${renderQuotaMini(a.quota, s.refreshing, clock, a.rateLimitResetAt)}
-                ${a.quotaUpdatedAt ? `<div class="cell-sub">上次查额 ${fmtDateTime(a.quotaUpdatedAt)}</div>` : ''}
-                <div class="cell-sub">${a.dispatchMode === 'lease' ? '仅此设备使用，停用后账号会空出来' : '可共享'}${reason ? ' · ' + esc(reason) : ''}</div>
-                <div class="acc-tile__foot">
-                  <span class="acc-tile__pool" title="所属号池有效期">${esc(a.poolName)} · ${esc(countdownText(a.availableUntil, clock))}</span>
-                  <button type="button" class="btn btn--sm" data-p-assign="${esc(a.id)}" ${reason ? 'disabled' : ''}>分配</button>
-                </div>
-              </div>`;
-            }).join('')}
-          </div>`}
-    </section>
-
-` : renderMyAccount(snap);
-  const grantsHTML = !showExclusive && snap.mode === 'pool_free' ? `
-    <section class="panel" data-key="grants">
-      <div class="panel__head">
-        <h2 class="panel__title">已分配授权</h2>
-      </div>
-      ${snap.grants.length === 0
-        ? `<div class="empty"><div class="empty__title">暂无授权</div></div>`
-        : `<div class="table-wrap"><table class="portal-rows">
-            <thead><tr><th>设备</th><th>账号</th><th>状态</th><th>剩余</th><th class="actions-heading">操作</th></tr></thead>
-            <tbody>
-              ${snap.grants.map((g) => `<tr data-key="${esc(g.id)}">
-                <td>
-                  <div class="cell-main cell-status">
-                    <span class="dot ${g.deviceOnline ? 'dot--online' : 'dot--offline'}"></span>
-                    <span>${esc(deviceName(g.deviceId, g.deviceName))}</span>
-                  </div>
-                </td>
-                <td><div class="cell-main">${esc(g.accountEmail || g.accountLabel)}</div></td>
-                <td>
-                  ${g.pending ? '<span class="badge badge--warn">待核对</span>' :
-                    `<span class="badge ${grantStatusMeta(g.status).cls}">${esc(grantStatusMeta(g.status).label)}</span>`}
-                </td>
-                <td class="num">
-                  <div>${g.endsAt ? esc(countdownText(g.endsAt, clock)) : '永久'}</div>
-                  ${g.followPoolExpiry ? '<div class="cell-sub">跟随号池</div>' : ''}
-                </td>
-                <td>
-                  <div class="row-actions">
-                    ${!rented(g) ? `<button type="button" class="btn btn--sm" data-p-rotate="${esc(g.id)}" ${g.canRotate && rules[g.accountId]?.canSwapOut ? '' : 'disabled'}>换号</button>` : ''}
-                    <button type="button" class="btn btn--ghost-danger btn--sm" data-p-release="${esc(g.id)}">${g.status === 'returning' ? '再次通知归还' : rented(g) ? '归还' : '收回'}</button>
-                  </div>
-                </td>
-              </tr>`).join('')}
-            </tbody>
-          </table></div>`}
-    </section>
-
-` : '';
-  const devicesHTML = `
-    <section class="panel" data-key="devices">
-      <div class="panel__head">
-        <h2 class="panel__title">设备</h2>
-      </div>
-      ${snap.devices.length === 0
-        ? `<div class="empty">
-            <div class="empty__title">暂无设备</div>
-            <div class="empty__desc">在客户端使用账号密码登录。</div>
-            <button type="button" class="btn btn--primary btn--sm" data-open-download>
-              <svg class="icon"><use href="#i-download"></use></svg><span>下载客户端</span>
-            </button>
-          </div>`
-        : `<div class="table-wrap"><table class="device-table">
-            <thead><tr><th>设备</th><th>状态</th><th>环境</th><th>${showExclusive ? '选择的账号' : '授权'}</th><th class="actions-heading">操作</th></tr></thead>
-            <tbody>
-              ${shown.devices.map((d) => {
-                const devGrants = grantsByDev.get(d.id) || [];
-                const activeG = devGrants.find((x) => x.status !== 'standby') || null;
-                const standbyCount = devGrants.filter((x) => x.status === 'standby').length;
-                const ai = d.appInfo || {};
-                const envStr = [ai.desktopAppName && `${ai.desktopAppName} ${ai.desktopAppVersion || ''}`.trim(), ai.codexCliVersion && `CLI ${ai.codexCliVersion}`].filter(Boolean).join(' · ');
-                const dotCls = d.status === 'revoked' ? 'dot--revoked' : d.hosting ? 'dot--online' : 'dot--offline';
-                return `<tr data-key="${esc(d.id)}">
-                  <td><div class="cell-main">${esc(formatDeviceLabel(d, snap.devices))}</div><div class="cell-sub">${esc(fmtSystem(d))}</div></td>
-                  <td><span class="dot ${dotCls}"></span> ${esc(describeDeviceStatus(d).label)}${showExclusive ? exclusiveDetail(d, s) : ''}</td>
-                  <td data-label="环境">${envStr ? esc(envStr) : '<span class="muted">—</span>'}</td>
-                  ${showExclusive ? `<td data-label="选择的账号">${d.status === 'active' ? exclusiveSelect(d, exclusive, clock, !!s.change, snap.devices) : '<span class="muted">—</span>'}</td>` : `<td data-label="授权">${activeG ? `${esc(activeG.accountEmail || activeG.accountLabel)}${standbyCount > 0 ? ` · +${standbyCount}` : ''}` : standbyCount > 0 ? `<span class="muted">待命 ${standbyCount}</span>` : '<span class="muted">—</span>'}</td>`}
-                  <td>
-                    <div class="row-actions">
-                      ${d.status === 'active'
-                        ? `<button type="button" class="btn btn--ghost-danger btn--sm" data-p-revoke="${esc(d.id)}">吊销</button>`
-                        : '<span class="muted">已失效</span>'}
-                    </div>
-                  </td>
-                </tr>`;
-              }).join('')}
-            </tbody>
-          </table></div>`}
-    </section>
-
-`;
-
-  replacePanel($('#portal-content'), quotaHTML + accountsHTML + grantsHTML + devicesHTML);
+  const ctx = state.context, { tenant } = ctx;
+  let html;
+  if (tenant.userKind === 'exclusive') {
+    const cards = exclusiveForUser(state.snap, tenant.id, clock);
+    const uncertain = state.snap.exclusiveAccounts?.some(a => a.tenantId === tenant.id && clock.inBand(Date.parse(a.endsAt)));
+    const saved = s.savedExclusive || ctx;
+    const shown = exclusiveWithChange(saved.tenant, saved.devices, s.change);
+    html = (uncertain ? '<div class="notice-line" role="status">账号临近到期，正在核对有效期。</div>' : '') +
+      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, week: week(s), extra: d => lastSwitch(d, s) });
+  } else html = poolHome(ctx, s);
+  replacePanel($('#portal-content'), html);
   $('#portal-content').setAttribute('aria-busy', String(!!s.change));
   $('#pg-form')?.updateOptions?.();
   if (!modal.pending) $('#confirm-action')?.updateEligibility?.();
   const submit = $('#ps-ok');
-  if (submit && !modal.pending) submit.disabled = submit.dataset.conflict === 'true' || !snap.accounts[0] || !!swapBlock(snap.accounts[0]);
+  if (submit && !modal.pending) submit.disabled = submit.dataset.conflict === 'true' || !ctx.accounts[0] || !!swapBlock(ctx.accounts[0]);
 }
 
-function exclusiveDetail(d, s) {
-  if (d.status === 'revoked') return '';
+const week = s => s.reportError ? '' : `<section class="panel" data-key="week">${weekHTML(s.data, s.buckets || [], s.days, beijingDay(clock.now()))}</section>`;
+
+function lastSwitch(d, s) {
   const change = s.switches.get(d.id);
   if (change && change.id !== d.exclusiveCurrentId) s.switches.delete(d.id);
-  const reason = d.exclusiveLastSwitchReason
-    ? d.exclusiveLastSwitchReason + (d.exclusiveLastSwitchAt ? ' · ' + fmtDateTime(d.exclusiveLastSwitchAt) : '')
-    : s.switches.has(d.id) ? '手动选择 · ' + change.at : '';
-  return reason && `<div class="cell-sub">最近切换原因 · ${esc(reason)}</div>`;
+  const why = d.exclusiveLastSwitchReason || (s.switches.has(d.id) ? '手动选择' : ''), at = d.exclusiveLastSwitchReason ? d.exclusiveLastSwitchAt && fmtDateTime(d.exclusiveLastSwitchAt) : change?.at;
+  return why && `上次切换：${[why, at].filter(Boolean).join('，')}`;
 }
 
-function renderQuotaCards({ tenant, devices, grants }, compact) {
-  const active = devices.filter(d => d.status === 'active');
-  const hosting = active.filter(d => d.hosting).length;
-  const recent = active.filter(d => d.online && !d.hosting).length;
-  const counts = grantCounts(grants.filter(g => !g.pending));
-  const pending = grants.filter(g => g.pending).length;
-  const revoked = devices.filter(d => d.status === 'revoked').length;
-  const top = (label, value) => `<div class="quota-card__top"><span class="quota-card__label">${label}</span>
-      <span class="quota-card__num">${value}</span></div>`;
-  const rest = [counts.standby && `待命 ${counts.standby}`, counts.returning && `归还中 ${counts.returning}`, pending && `待核对 ${pending}`].filter(Boolean);
-  return `<section class="quota-cards" data-key="summary">
-    <div class="quota-card">${renderDeviceCapacity(active.length, tenant.maxDevices)}
-      ${revoked ? `<div class="quota-card__hint">已吊销 ${revoked} 台</div>` : ''}</div>
-    <div class="quota-card">${top('托管中', hosting)}
-      <div class="quota-card__hint"><span class="dot ${hosting ? 'dot--online' : 'dot--offline'}"></span>${recent ? `另有 ${recent} 台在线，未托管` : hosting ? '设备在线' : '暂无在线设备'}</div></div>
-    ${compact ? '' : `<div class="quota-card">${top('生效授权', counts.active)}
-      <div class="quota-card__hint">${rest.join(' · ') || `未结束 ${counts.total}`}</div></div>`}
-  </section>`;
-}
+const accountHealth = (a) => {
+  const meta = portalHealthMeta(accountFreshness(a, clock).healthStatus);
+  const until = a.healthStatus === 'rate_limited' && a.rateLimitResetAt ? `，${countdownText(a.rateLimitResetAt, clock)}后恢复`.replace('剩 ', '') : '';
+  return meta && meta.cls !== 'badge--success' ? meta.label + until : '';
+};
 
-function renderMyAccount(snap) {
-  const a = snap.accounts[0];
-  const managed = snap.mode === 'pool_managed';
-  const poolsHTML = managed && snap.pools.length > 0 ? `
-    <section class="panel" data-key="pools">
-      <div class="panel__head">
-        <h2 class="panel__title">我的号池</h2>
-      </div>
-      <div class="portal-pool-grid">
-        ${snap.pools.map((b) => {
-          const { label, cls } = poolExpiry(b);
-          return `<div class="pool-card ${b.expired ? 'is-expired' : ''}" data-key="${esc(b.poolId)}">
-            <div class="pool-card__head">
-              <span class="pool-card__name">${esc(b.poolName)}</span>
-              <span class="badge ${cls}">${esc(label)}</span>
-            </div>
-            <div class="pool-card__meta">
-              <span>${b.expired ? '续期后恢复可用' : b.pending ? '待复核' : '生效中'}</span>
-              <span class="num">${b.expiresAt ? `${b.expired ? '已于' : '至'} ${esc(fmtDateTime(b.expiresAt))}` : '长期有效'}</span>
-            </div>
-          </div>`;
-        }).join('')}
-      </div>
-    </section>` : '';
-  const reason = managed && a ? swapBlock(a) : '';
-  const swapBtn = managed && a ? `<button type="button" class="btn btn--primary btn--sm" data-p-action="swap"
-    ${reason ? 'disabled' : ''}>${esc(reason || '申请换号')}</button>` : '';
-  if (!a) {
-    const emptyTitle = managed && snap.activePools.length === 0 ? '当前暂无有效账号池' : (managed && state.scope.budget && managedStopReason(state.scope.budget, snap)) || '暂未分配账号';
-    const emptyDesc = managed && snap.activePools.length === 0
-      ? '<div class="empty__desc">请联系管理员开通或续期，已登记设备不受影响。</div>'
-      : '';
-    return `${poolsHTML}<section class="panel" data-key="mine">
-      <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
-      <div class="empty"><div class="empty__title" ${managed && snap.activePools.length ? 'id="managed-empty"' : ''}>${emptyTitle}</div>${emptyDesc}</div>
-    </section>`;
+// Somebody who uses accounts of a pool: chosen by themselves, by the
+// administrator, or one that never changes.
+function poolHome(ctx, s) {
+  const { tenant, devices, mode } = ctx, now = clock.now(), rules = eligibility();
+  const side = poolsCard(ctx.pools, clock);
+  if (mode !== 'pool_free') {
+    const a = ctx.accounts[0], managed = mode === 'pool_managed', reason = managed && a ? swapBlock(a) : '';
+    const none = managed && !ctx.activePools.length ? '号池还没有开通' : managed && s.budget && managedStopReason(s.budget, ctx) || '还没有分配账号';
+    return (a ? hero({ title: a.email || a.label, plan: accountAbout(a), note: accountHealth(a) && `<span class="is-wrong">${esc(accountHealth(a))}</span>`, windows: poolWindows(a, clock), now, side,
+      actions: managed ? `<button type="button" class="btn btn--primary btn--lg" data-p-action="swap" ${reason ? 'disabled' : ''}>${esc(reason || '申请换号')}</button>` : '' })
+      : hero({ title: none, note: managed && !ctx.activePools.length ? '请联系管理员' : '', now, side })) +
+      `<div class="wrap home"><div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, detail: d => esc(grantOf(ctx, d)?.accountEmail || '') })}${week(s)}</div></div>`;
   }
-  const hm = portalHealthMeta(accountFreshness(a, clock).healthStatus);
-  const footParts = a.quotaUpdatedAt ? ['上次查额 ' + fmtDateTime(a.quotaUpdatedAt)] : [];
-  if (managed && a.poolName) footParts.push(`${a.poolName} · ${countdownText(a.availableUntil, clock)}`);
-  if (a.healthStatus === 'rate_limited' && a.rateLimitResetAt) footParts.push(`限流恢复：${countdownText(a.rateLimitResetAt, clock)}`);
-  return `${poolsHTML}<section class="panel" data-key="mine">
-    <div class="panel__head"><h2 class="panel__title">我的账号</h2>${swapBtn}</div>
-    <div class="account-hero">
-      <div class="account-hero__id">
-        <span class="account-hero__avatar" aria-hidden="true">${esc(([...(a.email || a.label || '').trim()][0] || '?').toUpperCase())}</span>
-        <div class="account-hero__text">
-          <div class="account-hero__name">${esc(a.email || a.label)}</div>
-          <div class="cell-sub">${esc(fmtPlan(a.planType) || 'ChatGPT')}${a.showActiveUsers && a.dispatchMode === 'share' ? ` · 已分配 ${a.activeUsers} 人` : ''}</div>
-          ${hm ? `<div class="cell-badges account-hero__badges"><span class="badge ${hm.cls}">${esc(hm.label)}</span></div>` : ''}
-        </div>
-      </div>
-      <div class="account-hero__quota">
-        <div class="account-hero__label">账号窗口已用</div>
-        ${renderQuotaMini(a.quota, state.scope.refreshing, clock, a.rateLimitResetAt)}
-      </div>
-    </div>
-    ${footParts.length ? `<div class="account-hero__foot">${esc(footParts.join(' · '))}</div>` : ''}
-  </section>`;
+  const choices = s.choices = new Map();
+  for (const a of grantDraft({ eligibility: rules }).accountOptions) {
+    if (a.disabled) { choices.set(a.id, a.reason); continue; }
+    const options = grantDraft({ accountId: a.id, accounts: [a], eligibility: rules }).deviceOptions;
+    choices.set(a.id, a.reason || (options.some(d => !d.disabled) ? '' : options.find(d => d.status === 'active')?.reason || '请先接入电脑'));
+  }
+  const active = devices.filter(d => d.status === 'active');
+  const device = chosenDevice(devices.map(d => ({ ...d, exclusiveCurrentId: grantOf(ctx, d)?.id })), s.deviceId);
+  const grant = device && grantOf(ctx, device), account = grant && ctx.accounts.find(a => a.id === grant.accountId);
+  const above = tabs(active, devices, device?.id), sick = account && accountHealth(account);
+  const top = grant ? hero({ above, now, side, title: grant.accountEmail || grant.accountLabel, plan: account ? accountAbout(account) : '',
+    note: [sick && `<span class="is-wrong">${esc(sick)}</span>`, grant.endsAt ? `还能用 ${left(grant.endsAt, clock)}` : ''].filter(Boolean).join('，'), windows: account ? poolWindows(account, clock) : [], actions: grantActions(grant, rules, 'btn') })
+    : hero({ above, now, side, title: device ? '选一个账号' : '还没有电脑', note: device ? `给${esc(deviceName(device.id))}用` : '', actions: device ? '' : '<button type="button" class="btn btn--primary btn--lg" data-open-download>下载客户端</button>' });
+  const usable = [...choices.values()].includes('');
+  const list = poolAccounts(ctx.accounts, choices, clock, { health: accountHealth, empty: ctx.activePools.length ? '暂无可用账号' : '号池还没有开通，请联系管理员',
+    add: active.length ? `<button type="button" class="btn btn--primary" data-p-action="grant" ${usable ? '' : 'disabled'}>分配账号</button>` : '' });
+  // Every grant that is not over: the one in use and those that wait.
+  const below = d => ctx.grants.filter(g => g.deviceId === d.id).map(g => `<div class="computer__grant" data-key="${esc(g.id)}"><div class="row-title">${esc(g.accountEmail || g.accountLabel)}</div>
+    <div class="row-note">${g.pending ? '<span class="badge badge--warn">待核对</span>' : esc({ active: '使用中', standby: '备用', returning: '归还中' }[g.status] || grantStatusMeta(g.status).label)}，${g.pending || !g.endsAt ? g.endsAt ? '有效期待核对' : '长期有效' : '还剩 ' + left(g.endsAt, clock)}${g.followPoolExpiry ? '，跟随号池' : ''}</div>
+    <div class="row-actions">${grantActions(g, rules, 'btn btn--sm')}</div></div>`).join('');
+  return top + `<div class="wrap home">${list}<div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, below })}${week(s)}</div></div>`;
+}
+
+const grantOf = (ctx, d) => { const open = ctx.grants.filter(g => g.deviceId === d.id && !g.pending && ['active', 'returning', 'standby'].includes(g.status)); return open.find(g => g.status !== 'standby') || open[0]; };
+
+function grantActions(g, rules, cls) {
+  return `${rented(g) ? '' : `<button type="button" class="${cls}" data-p-rotate="${esc(g.id)}" ${g.canRotate && rules[g.accountId]?.canSwapOut ? '' : 'disabled'}>换号</button>`}
+    <button type="button" class="${cls} btn--ghost-danger" data-p-release="${esc(g.id)}">${g.status === 'returning' ? '再次归还' : rented(g) ? '归还' : '收回'}</button>`;
 }
 
 async function loadHistory(s, offset) {
@@ -1101,10 +909,10 @@ async function loadHistory(s, offset) {
     s.offset = offset;
     if (!offset) s.pendingSwap = rows.some(r => r.status === 'pending');
     section.hidden = !total;
-    replacePanel(section, `<div class="panel__head"><h2 class="panel__title">换号记录 · ${fmtExactInt(total)}</h2>
-      ${offset ? page(offset - limit, '上一页') : ''}${offset + limit < total ? page(offset + limit, '下一页') : ''}</div>
+    replacePanel(section, `<div class="panel__head"><h2 class="panel__title">换号记录</h2>
+      <span class="row-actions">${offset ? page(offset - limit, '上一页') : ''}${offset + limit < total ? page(offset + limit, '下一页') : ''}</span></div>
       <div class="table-wrap"><table class="portal-rows">
-      <thead><tr><th>申请时间</th><th>原账号 → 新账号</th><th>申请原因</th><th>状态</th><th>管理员处理意见</th></tr></thead>
+      <thead><tr><th>申请时间</th><th>账号</th><th>原因</th><th>状态</th><th>管理员回复</th></tr></thead>
       <tbody>${rows.map(r => {
         const status = swapStatusMeta(r.status);
         return `<tr data-key="${esc(r.id)}" class="${r.status === 'pending' ? 'pending-swap' : ''}">
@@ -1143,8 +951,8 @@ function openSwapModal(trigger) {
   const s = state.scope, account = state.context.accounts[0];
   if (!account || swapBlock(account)) return;
   openModal('申请换号', `<form id="ps-form" class="form-stack">
-    <p>${esc(state.context.tenant.name)} · ${esc(account.email || account.label)}</p>
-    <label for="ps-reason">申请原因（可选）</label><input id="ps-reason" autofocus class="input" maxlength="200">
+    <p>${esc(account.email || account.label)}</p>
+    <div class="field"><label class="field__label" for="ps-reason">原因（可选）</label><input id="ps-reason" autofocus class="input" maxlength="200"></div>
     <p id="ps-existing" role="status"></p></form>`, formFoot('ps-form', 'ps-ok'), trigger);
   $('#ps-form').onsubmit = async e => {
     e.preventDefault();
@@ -1181,10 +989,9 @@ function openSwapModal(trigger) {
 
 function openGrantModal(trigger, preselect = '') {
   const s = state.scope;
-  openModal('分配授权', `<form id="pg-form" class="form-stack" novalidate>
-    <label for="pg-acc">账号 · ${esc(state.context.tenant.name)}</label>
-    <select id="pg-acc" autofocus class="select"></select>
-    <label for="pg-dev">设备</label><select id="pg-dev" class="select"></select>
+  openModal('分配账号', `<form id="pg-form" class="form-stack" novalidate>
+    <div class="field"><label class="field__label" for="pg-acc">账号</label><select id="pg-acc" autofocus class="select"></select></div>
+    <div class="field"><label class="field__label" for="pg-dev">电脑</label><select id="pg-dev" class="select"></select></div>
     <div id="pg-hint" class="field__hint"></div>
     ${renderGrantTerm({ followPoolExpiry: true })}
     <input id="pg-min" class="input num" type="number" step="1" min="1" max="43200" value="1440"
@@ -1265,11 +1072,12 @@ function confirmAction(kind, id, trigger) {
   const s = state.scope;
   const detail = actionDetails(kind, id);
   if (!detail) return;
-  const { title, summary, cloud, local, warning, expectedStatus } = detail;
+  const { expectedStatus } = detail, { title, summary, cloud, local, warning } = kind === 'revoke' ? { title: '移除电脑', warning: detail.warning,
+    summary: deviceName(id), cloud: '这台电脑会退出登录，再用时需要重新登录客户端。', local: '' } : detail;
   openModal(title, `<p><strong>${esc(summary)}</strong></p><p>${esc(cloud)}</p>
     ${local ? `<p>${esc(local)}</p>` : ''}${warning ? `<p class="form-error">${esc(warning)}</p>` : ''}`,
     `<button type="button" autofocus class="btn" data-modal-cancel>取消</button>
-     <button type="button" class="btn btn--danger" id="confirm-action">确认${esc(title)}</button>`, trigger);
+     <button type="button" class="btn btn--danger" id="confirm-action">${kind === 'revoke' ? '移除' : `确认${esc(title)}`}</button>`, trigger);
   const confirm = $('#confirm-action');
   if (kind === 'rotate') confirm.updateEligibility = () => {
     const latest = state.context.grants.find(g => g.id === id);
@@ -1307,7 +1115,7 @@ function confirmAction(kind, id, trigger) {
       return;
     }
     if (outcome.ok) {
-      if (kind === 'revoke') toast('云端已吊销，本机清理尚未确认。请核对客户端，设备遗失请联系管理员。');
+      if (kind === 'revoke') toast('电脑已移除', 'success');
       else if (kind === 'rotate') toast(outcome.result.status === 'standby'
         ? '已替换待命授权，切换后才能使用。' : '已换号，请在设备上核对登录状态。');
       else {
@@ -1323,6 +1131,11 @@ function onAction(e) {
   const button = e.target.closest('button');
   if (!button || button.disabled || !state.scope || modal.pending) return;
   const d = button.dataset;
+  if (d.homeDevice) { state.scope.deviceId = d.homeDevice; drawContent(state.scope); }
+  if (d.card) saveExclusive(button);
+  if (d.homeGo) setPage(d.homeGo);
+  if (d.homeRenew) shop.renew(state.market?.orders.find(o => o.id === d.homeRenew));
+  if (d.homeHelp) shop.help(state.market?.orders.find(o => o.id === d.homeHelp));
   if (d.pAction === 'grant' || d.pAssign) openGrantModal(button, d.pAssign);
   if (d.pAction === 'swap') openSwapModal(button);
   if (d.pRelease) confirmAction('release', d.pRelease, button);
@@ -1353,11 +1166,12 @@ async function saveExclusive(control) {
   const current = () => deviceId ? saved().devices.find(d => d.id === deviceId)?.exclusiveCurrentId || '' : !!saved().tenant.exclusiveAutoSwitch;
   const undo = () => {
     if (!control.isConnected || s !== state.scope) return;
+    if (control.dataset.card) return;
     if (deviceId) control.value = current(); else control.checked = current();
   };
   if (state.context.tenant.userKind !== 'exclusive' || s.change || modal.pending) { undo(); return; }
   const tenantId = state.snap.role === 'platform' ? s.tenantId : undefined;
-  const change = deviceId ? { deviceId, cardId: control.value } : { enabled: control.checked };
+  const change = deviceId ? { deviceId, cardId: control.dataset.card || control.value } : { enabled: control.checked };
   const key = focusKey($('#portal-content')), before = current();
   if (deviceId) {
     const yes = await confirmSwitch(control, deviceId, change.cardId);
@@ -1497,7 +1311,6 @@ function loadUsage(s) {
   }
   s.day = beijingDay(clock.now());
   s.visible = visibleAccounts();
-  s.data = null;
   s.loadingReport = true;
   const trend = $('#pu-trend');
   const open = $('details', trend)?.open;
@@ -1508,6 +1321,8 @@ function loadUsage(s) {
   s.report.load(s, s.days, s.by, clock.now(), (data, buckets) => {
     s.reportAt = clock.now();
     s.loadingReport = false;
+    s.reportError = data.available === false;
+    s.buckets = buckets;
     stale(false);
     if (data.available === false) {
       s.data = null;
@@ -1515,10 +1330,12 @@ function loadUsage(s) {
       $('#pu-summary').innerHTML = usageSummaryHTML(data);
       trend.replaceChildren();
       $('#pu-breakdown').replaceChildren();
+      drawContent(s);
       return;
     }
     s.data = data;
-    $('#pu-sub').textContent = `${buckets[0]} 至 ${buckets.at(-1)}`;
+    drawContent(s);
+    $('#pu-sub').textContent = `${fmtSpan(buckets[0])}至 ${fmtSpan(buckets.at(-1))}`;
     // Nothing was used: one line says it, not four zeros and two empty tables.
     const none = !usageTotals(data.summary.formal).eventCount && !usageTotals(data.summary.estimated).eventCount;
     for (const el of document.querySelectorAll('.usage-portal__bar, #pu-breakdown')) el.hidden = none;
@@ -1534,8 +1351,10 @@ function loadUsage(s) {
     drawBreakdown(s);
   }, err => {
     s.loadingReport = false;
+    s.reportError = true;
     stale(false);
     s.data = null;
+    drawContent(s);
     $('#pu-sub').textContent = '';
     $('#pu-summary').innerHTML = retryHTML('report', err);
     trend.replaceChildren();
@@ -1547,34 +1366,33 @@ export function usageSummaryHTML({ summary, enabled, available }) {
   // Zeros would read as a real measurement.
   if (available === false) return retryHTML('report', new Error('用量统计暂不可用，已记录的数据不受影响，请稍后重试。'));
   const f = usageTotals(summary.formal);
-  const cell = (label, value, hint) => `<div class="quota-card">
-    <div class="quota-card__top"><span class="quota-card__label">${label}</span>
-      <span class="quota-card__num">${fmtExactInt(value)}</span></div>
-    <span class="quota-card__hint">${hint}</span></div>`;
-  return `<section class="quota-cards usage-portal__cards">
-      ${cell('正式总 Token', f.observedTotal, '')}
+  const cell = (label, value, hint) => `<div class="stat"><span class="stat__label">${label}</span>
+    <span class="stat__value quota-card__num num">${fmtExactInt(value)}</span><span class="stat__hint">${hint}</span></div>`;
+  return `<section class="stats">
+      ${cell('总量', f.observedTotal, '')}
       ${cell('输入', f.input, `非缓存 ${fmtExactInt(f.nonCachedInput)} · 缓存读取 ${fmtExactInt(f.cachedInput)} · 缓存写入 ${fmtExactInt(f.cacheWriteInput)}`)}
       ${cell('输出', f.output, `含推理 ${fmtExactInt(f.reasoningOutput)}`)}
       ${cell('请求次数', f.eventCount, enabled === false ? '平台已暂停统计' : '')}
     </section>`;
 }
 
+const fmtSpan = day => `${Number(day.slice(5, 7))} 月 ${Number(day.slice(8))} 日`;
+
 function drawBreakdown(s) {
   const root = $('#pu-breakdown');
-  const dim = { device: '设备', account: '账号', model: '模型' }[s.by];
+  const dim = { device: '电脑', account: '账号', model: '模型' }[s.by];
   const rows = s.data.breakdown;
   const total = usageTotals(s.data.summary.formal).observedTotal;
+  const old = rows.some(row => usageTotals(row.estimated).observedTotal > 0);
   const html = rows.length ? `<div class="table-scroll" data-key="${s.by}" tabindex="0" role="region" aria-label="按${dim}分布，可横向滚动">
-    <table><thead><tr><th>${dim}</th><th>正式总量 / 占比</th><th>输入 / 非缓存 / 缓存读 / 缓存写</th>
-    <th>输出 / 其中推理</th><th>请求次数</th><th>另列估算</th></tr></thead><tbody>
+    <table><thead><tr><th>${dim}</th><th>总量</th><th>占比</th><th>非缓存输入</th><th>缓存读取</th><th>缓存写入</th>
+    <th>输出</th><th>其中推理</th><th>次数</th>${old ? '<th>旧版估算</th>' : ''}</tr></thead><tbody>
     ${rows.map(row => {
       const f = usageTotals(row.formal);
       const name = s.by === 'device' ? deviceName(row.key, row.label) : row.label || '—';
       return `<tr data-key="${esc(row.key)}"><th scope="row">${esc(name)}${row.subLabel && !row.deleted ? '<div class="cell-sub">' + esc(row.subLabel) + '</div>' : ''}</th>
-        <td>${fmtExactInt(f.observedTotal)} · ${esc(fmtRatio(f.observedTotal, total))}</td>
-        <td>${[f.input, f.nonCachedInput, f.cachedInput, f.cacheWriteInput].map(fmtExactInt).join(' / ')}</td>
-        <td>${fmtExactInt(f.output)} / ${fmtExactInt(f.reasoningOutput)}</td>
-        <td>${fmtExactInt(f.eventCount)}</td><td>${fmtExactInt(usageTotals(row.estimated).observedTotal)}</td></tr>`;
+        <td><strong>${fmtExactInt(f.observedTotal)}</strong></td><td>${esc(fmtRatio(f.observedTotal, total))}</td>
+        ${[f.nonCachedInput, f.cachedInput, f.cacheWriteInput, f.output, f.reasoningOutput, f.eventCount, ...(old ? [usageTotals(row.estimated).observedTotal] : [])].map(n => `<td>${fmtExactInt(n)}</td>`).join('')}</tr>`;
     }).join('')}</tbody></table></div>` : '<div class="empty">所选范围内暂无记录</div>';
   if (s.breakdownHTML === html && root.firstChild) return;
   s.breakdownHTML = html;
