@@ -169,15 +169,16 @@ function setPage(page, purchase) {
 function takeInvite() {
   const code = inviteFrom(globalThis.location?.hash || '');
   if (!code) return false;
-  state.invite = code;
   history.replaceState(null, '', location.pathname + location.search);
+  if (state.snap || state.authenticated || !$('#auth-step').hidden) return false;
+  state.invite = code;
   return true;
 }
 function useInvite() {
   if (!state.invite) return;
-  setAuthMode('register');
   $('#reg-invite').value = state.invite;
-  $('#reg-user').focus();
+  delete state.invite;
+  setAuthMode('register');
 }
 function setAuthMode(mode) {
   for (const btn of document.querySelectorAll('#auth-mode [data-auth-mode]')) {
@@ -191,7 +192,8 @@ function setAuthMode(mode) {
   $('#register-form').hidden = mode !== 'register';
   if (mode !== 'step') $('#auth-step').replaceChildren();
   if (!$('#portal-login').hidden) refresh($({ login: '#portal-login-form', register: '#register-form', step: '#auth-step' }[mode]));
-  $(mode === 'register' ? '#reg-invite' : '#portal-user').focus();
+  if (mode === 'register') $($('#reg-invite').value ? '#reg-user' : '#reg-invite').focus();
+  if (mode === 'login') $('#portal-user').focus();
 }
 async function register(e) {
   e.preventDefault();
@@ -223,6 +225,7 @@ async function register(e) {
 }
 /** What a session has to do before it can be used: a new password, two-step codes. */
 function finishSteps(restricted) {
+  delete state.invite;
   showView('login');
   setAuthMode('step');
   const epoch = state.epoch;
@@ -290,9 +293,8 @@ function returnToLogin() {
   delete state.firstPage;
   resetLogin();
   showView('login');
-  setAuthMode('login');
   delete state.soon;
-  useInvite();
+  if (state.invite) useInvite(); else setAuthMode('login');
 }
 
 async function boot() {

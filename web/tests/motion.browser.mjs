@@ -552,3 +552,51 @@ test('a renewal belongs to one shop load and cannot fall back to another account
   });
   assert.deepEqual(result, ['-', '-', '-', '-', '-', '-', 'a', 0, '-', 1]);
 });
+
+// Run the real portal on the same offline routes as the component tests.
+async function openPortal(state, hash = '') {
+  page.setDefaultTimeout(4000);
+  const requests = [];
+  await page.route('https://motion.test/index.html', route => route.fulfill({ path: new URL('../index.html', import.meta.url).pathname }));
+  await page.route('https://motion.test/api/**', route => {
+    const req = route.request(), path = new URL(req.url()).pathname;
+    requests.push([req.url(), req.postData()]);
+    if (path === '/api/state') {
+      if (!state) return route.fulfill({ status: 401, json: {} });
+      return route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } });
+    }
+    const data = { '/api/usage/devices': { devices: [] }, '/api/usage/report': { by: 'device', summary: {}, breakdown: [], daily: [] },
+      '/api/shop/orders': { orders: [] }, '/api/auth/logout': {} };
+    return route.fulfill({ json: data[path] || {} });
+  });
+  await page.goto('https://motion.test/index.html' + hash);
+  await page.locator(state ? '#portal-app' : '#portal-login').waitFor();
+  return requests;
+}
+
+const customer = () => ({ role: 'tenant', tenantId: 't', tenants: [{ id: 't', name: '测试', userKind: 'exclusive' }],
+  devices: [], grants: [], accounts: [] });
+
+test('an invitation opened while signed in is discarded even on the same page', async () => {
+  const requests = await openPortal(customer(), '#invite=FIRST');
+  await page.evaluate(() => { location.hash = 'invite=SECOND'; });
+  await page.waitForFunction(() => !location.hash);
+  await page.locator('#btn-portal-logout').click();
+  await page.locator('#portal-login').waitFor();
+  assert.equal(await page.locator('#reg-invite').inputValue(), '');
+  assert.equal(await page.locator('#portal-login-form').isVisible(), true);
+  assert.doesNotMatch(JSON.stringify(requests), /FIRST|SECOND/);
+});
+
+test('an invitation is consumed once and registration skips the filled field on return', async () => {
+  const requests = await openPortal(null, '#invite=DEMO-123');
+  assert.equal(new URL(page.url()).hash, '');
+  assert.equal(await page.locator('#reg-invite').inputValue(), 'DEMO-123');
+  const focused = () => page.evaluate(() => document.activeElement.id);
+  assert.equal(await focused(), 'reg-user');
+  await page.locator('[data-auth-mode=login]').click();
+  assert.equal(await focused(), 'portal-user');
+  await page.locator('[data-auth-mode=register]').click();
+  assert.equal(await focused(), 'reg-user');
+  assert.doesNotMatch(JSON.stringify(requests), /DEMO-123/);
+});
