@@ -217,6 +217,15 @@ func (v cardView) card(id string) *store.ExclusiveCard {
 	return &v.state.ExclusiveAccounts[i]
 }
 
+// A pass over several cards can outlive the state that started it. Recheck
+// each login just before contacting the provider, including on a retry.
+func (k *cardKeeper) mayUse(l cardLogin) bool {
+	v, fresh := k.c.cardView()
+	a := v.card(l.CardID)
+	return fresh && v.paused == nil && v.device == l.DeviceID && a != nil &&
+		a.Login == store.LoginDevice && a.LoginVersion <= l.Version && l.Owed == ""
+}
+
 func (k *cardKeeper) nudge() {
 	select {
 	case k.wake <- struct{}{}:
@@ -380,7 +389,7 @@ func (k *cardKeeper) renew(ctx context.Context, l cardLogin) (cardLogin, error) 
 	err := k.change(l, func(l cardLogin) error {
 		// The computer may have slept for days since somebody decided this. The
 		// administrator can have renewed the login meanwhile.
-		if v, heard := k.c.cardView(); !heard || v.paused != nil || l.Owed != "" || k.paused(l.CardID) {
+		if !k.mayUse(l) || k.paused(l.CardID) {
 			return errCardTokens
 		}
 		return k.renewNow(ctx, l)
@@ -524,6 +533,9 @@ func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
 		k.mu.Unlock()
 	}()
 	ask := func() (oauth.UsageResult, error) {
+		if !k.mayUse(l) {
+			return oauth.UsageResult{}, errCardChanged
+		}
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		return k.c.OpenAI.FetchUsageResult(rctx, l.Tokens.AccessToken, l.Tokens.AccountID, "")
@@ -540,6 +552,9 @@ func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if errors.Is(err, errCardChanged) {
+		return err
 	}
 	body := map[string]any{"id": l.CardID, "plan": res.PlanType, "quota": res.Quota, "readAt": readAt.UnixMilli()}
 	if err != nil {
