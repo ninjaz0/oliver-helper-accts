@@ -185,7 +185,8 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	}
 	v, err := vault.New(make([]byte, 32))
 	check(err)
-	db, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"), v)
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	db, err := store.Open(path, v)
 	check(err)
 	t.Cleanup(func() { db.Close() })
 	oa := oauth.NewClient()
@@ -216,8 +217,7 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	t.Cleanup(srv.Wait)
 	t.Cleanup(ts.Close)
 	t.Cleanup(srv.Shutdown)
-	g.tenant, err = db.CreateTenant(store.TenantInput{Name: "demo", Username: "demo", Password: "password-managed-1", MaxDevices: 2, UserKind: "exclusive"}, "platform")
-	check(err)
+	g.tenant = addUser(t, path, "demo", "password-managed-1", store.UserKindExclusive)
 	var ids []string
 	for i, name := range cards {
 		email := name + "@example.test"
