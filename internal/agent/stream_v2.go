@@ -417,20 +417,17 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if denied {
 			terminal = true
 			err = errAccessDenied
-			// Nobody asks about the address any more, so nobody would say that
-			// a pause is over.
+			// A state request sent before the refusal must not bring the
+			// previous cards or pause back while cleanup is in progress.
 			c.mu.Lock()
-			c.address, c.pause, c.pauseOver = nil, nil, false
-			c.mu.Unlock()
+			c.supersedeGrantReadsLocked()
+			c.forgetCardsLocked()
 			if revoked {
 				err = errDeviceRevoked
-				c.mu.Lock()
-				c.supersedeGrantReadsLocked()
 				c.cloudGrants = nil
-				c.forgetCardsLocked()
 				c.budgets, c.budgetCleanup = nil, nil
-				c.mu.Unlock()
 			}
+			c.mu.Unlock()
 		}
 		if errors.Is(err, errDesktopBusy) {
 			c.confirm = nil
