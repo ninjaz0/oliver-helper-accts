@@ -11,8 +11,8 @@
 | | 做法 | 装不成时 |
 | --- | --- | --- |
 | Mac | 客户端自己下载 OpenAI 的安装包，断了接着下，核对后放进「应用程序」 | 用浏览器打开官方下载 |
-| Windows | 打开微软给 ChatGPT 做的安装程序，下载和安装由微软完成 | 第一版打开官网。以后加 OpenAI 的离线安装包 |
-| Codex CLI | 可选，放在设置的「环境」页，运行 OpenAI 的安装脚本 | 打开官方说明 |
+| Windows | 打开微软给 ChatGPT 做的安装程序，下载和安装由微软完成 | 打开商店里的 ChatGPT 页面，再不行打开官网 |
+| Codex CLI | 可选，放在设置的「环境」页，确认这台电脑没有 Codex 后运行 OpenAI 的安装脚本 | 打开官方说明 |
 
 - 默认只提示装 ChatGPT。它自带 Codex，多数客户不需要另装 CLI。
 - 全程不经过我们的服务器，服务端和数据库都不用改。
@@ -26,12 +26,12 @@
 
 ## 2. 现在没装时会怎样
 
-以下来自读代码，没有在真机上重现。
+以下来自读代码，没有在真机上重现。说的是「环境」页的检测。控制正在运行的 ChatGPT、登录时找 Codex 各有一套更准的判断（`desktop_proc_windows.go`、`desktop_control_darwin.go`、`internal/codexlogin`），修的时候合成一套。
 
 - **一键上号照样成功，但什么都不会打开。** 上号只负责写登录，只会重新打开原本开着的 ChatGPT（`internal/agent/desktop_transition.go`）。没装的客户会看到「托管中」，然后不知道该做什么。
 - **「环境」页在 Windows 上认不出 ChatGPT。** `detectWindowsDesktop` 只看 `%LOCALAPPDATA%\Programs` 下的两个文件，而官方版是商店包，不在那里。没运行时一律显示「未检测到」。
 - **Mac 会把旧版 ChatGPT Classic 当成新版。** `detectMacDesktop` 看到第一个 `ChatGPT.app` 就算装了，不核对是哪个应用。装在别的位置的也找不到。
-- **终端里的 Codex 可能认不出来。** 检测只按后台程序的 PATH 查找，Mac 图形程序的 PATH 通常不含 `~/.local/bin` 和 `/opt/homebrew/bin`。
+- **终端里的 Codex 可能认不出来。** 只按程序自己的 PATH 查找，Mac 图形程序的 PATH 通常不含 `~/.local/bin` 和 `/opt/homebrew/bin`。
 
 直接按现在的结果显示「安装」，会让已经装好的 Windows 客户再装一次，所以第一步是修这个判断。
 
@@ -66,7 +66,7 @@
 | 项目 | 查到的情况 |
 | --- | --- |
 | 官方推荐 | [微软的网页安装程序](https://get.microsoft.com/installer/download/9PLM9XGG6VKS?cid=website_cta_psi)，813 KB，由微软签名（实测） |
-| 它做什么 | 检查系统和地区，用商店的接口下载安装，装完自动打开应用（[微软说明](https://learn.microsoft.com/en-us/windows/apps/distribute-through-store/how-to-use-store-web-installer-for-distribution)）。不需要打开商店应用 |
+| 它做什么 | 检查系统和地区，用商店的接口下载安装，装完自动打开应用（[微软说明](https://learn.microsoft.com/en-us/windows/apps/distribute-through-store/how-to-use-store-web-installer-for-distribution)）。通常不用打开商店应用，条件不符时会转到商店页面 |
 | 命令行 | `winget install --id 9PLM9XGG6VKS -s msstore`。有的电脑[没有 winget](https://learn.microsoft.com/en-us/windows/package-manager/winget/) |
 | 离线包 | 有，地址固定：[x64](https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix) 855 MB，[ARM64](https://persistent.oaistatic.com/codex-app-prod/ChatGPT-arm64.msix) 878 MB，另有[许可文件](https://persistent.oaistatic.com/codex-app-prod/ChatGPT-License.xml)。没有 MSI 或普通 EXE |
 | 系统 | Windows 10 版本 2004（19041）以上，装好约 1.95 GB（实测安装包清单） |
@@ -96,8 +96,10 @@
 - Mac 会在 `~/.zprofile` 或 `~/.bash_profile` 加一段 PATH，Windows 改用户 PATH。两边都要新开终端才生效。
 - 重跑一次脚本就是更新。没有查到官方的独立版卸载命令。
 - Windows 原生支持 x64 和 ARM64，不用 WSL，也不用管理员。
-- **每个文件限时 5 分钟，不能续传。** 178 MB 要在 5 分钟内下完，需要约 5 Mbps。慢的网络会失败，再从 GitHub 重来。
-- `CODEX_NON_INTERACTIVE=1` 时不提问，不会卸载客户原有的 npm 或 Homebrew 版本。
+- **不能续传。** Mac 从 OpenAI 下载限时 5 分钟，178 MB 需要约 5 Mbps，超时就从 GitHub 重来，GitHub 那边不限时。Windows 也设了 300 秒，慢网络下的实际表现要试。
+- **会影响已有的 Codex。** `CODEX_NON_INTERACTIVE=1` 只是不提问、不卸载 npm 或 Homebrew 版本。Mac 会直接替换已有的 `~/.local/bin/codex`，两边都会把新版排到 PATH 前面，客户终端里用的版本就变了。
+
+所以只在确认没有 Codex 时才给「安装」。下面任何一种情况都不运行脚本：找到了 `codex`（包括坏的、超时的），目标位置已有文件，客户设了 `CODEX_HOME` 或 `CODEX_INSTALL_DIR`，或者检测失败。
 
 它和我们托管的登录在同一个 `~/.codex` 里，但脚本只写 `packages/`，不碰 `auth.json`。
 
@@ -121,11 +123,11 @@
 
 | 对象 | 核对什么 | 现有代码能不能用 |
 | --- | --- | --- |
-| Mac 应用 | OpenAI 的 Team ID `2DC432GLL2`、应用标识 `com.openai.codex`、签名完整、已公证 | `desktopTrusted` 的条件对得上新安装包。要加上：检查内部每个组件、确认是 Developer ID 签名、确认公证 |
-| 微软安装程序 | 有效的微软签名 | `authenticOpenAI` 只认 OpenAI，要改成能指定签名者。只能证明来自微软，装的是谁由下一行确认 |
-| 装好的 Windows 应用 | 包身份是 `OpenAI.Codex_2p2nqsd0c76g0` | 名单 `desktopPackages` 可以直接用。要加「按包身份查有没有装」，系统接口是 [GetPackagesByPackageFamily](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getpackagesbypackagefamily) |
+| Mac 应用 | OpenAI 的 Team ID `2DC432GLL2`、应用标识 `com.openai.codex`、签名完整、已公证 | `desktopTrusted` 的条件对得上新安装包。要加上：[严格检查内部每个组件和全部架构](https://developer.apple.com/documentation/security/static-code-validation-flags)、确认是 [Developer ID 签名](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)、确认公证。断网查不了公证时提示重试，不当成假的 |
+| 微软安装程序 | 有效的微软签名 | `authenticOpenAI` 只认 OpenAI，要改成能指定签名者。它不联网查证书有没有被吊销，新下载的程序要查。微软签名不能说明装的是谁，所以下载地址写死，再由下一行确认 |
+| 装好的 Windows 应用 | 包身份是 `OpenAI.Codex_2p2nqsd0c76g0` | 要新写。用 [GetPackagesByPackageFamily](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getpackagesbypackagefamily) 查当前用户，再用 [Package](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.package) 确认状态正常、有启动入口。`desktopPackages` 里还有 Beta 版：装了 Beta 也算有，但「装好了」只认正式版 |
 | Windows 离线包 | 商店签名有效，包名 `OpenAI.Codex`，发布者 `CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B` | 不能用 `authenticOpenAI`：离线包由微软商店签名，不是 OpenAI 的证书（实测）。发布者算出来的后缀正是 `2p2nqsd0c76g0`（实测） |
-| Codex 脚本 | Windows 脚本带 OpenAI OpCo, LLC 的签名（实测能读到）。Mac 脚本没有签名，只能靠 HTTPS 和固定域名 | 要试现有函数能不能验脚本，它是为程序文件写的 |
+| Codex 脚本 | Windows 脚本带 OpenAI OpCo, LLC 的签名（实测能读到）。Mac 脚本没有签名，只能靠 HTTPS 和固定域名 | 现有函数是为程序文件写的。先试系统自带的 [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature) |
 
 ## 7. 会遇到的问题
 
@@ -134,7 +136,7 @@
 | 问题 | 会不会常见 | 客户看到什么 | 我们怎么处理 | 还不行时 |
 | --- | --- | --- | --- | --- |
 | 国内下载慢或断掉 | 很常见 | 进度和剩余时间，断了显示「下载断了」 | Mac：自动重试并续传，关掉客户端下次也能接着下。跟随系统代理。Windows：由微软下载 | 「用浏览器下载」 |
-| 代理按网站分流 | 常见 | 同上 | 现在不支持自动代理脚本（PAC），会变成直连。安装下载要用系统接口问出该走哪个代理 | 「用浏览器下载」，浏览器会按客户的规则走 |
+| 代理按网站分流 | 常见 | 同上 | 现在不支持自动代理脚本（PAC），没有另设代理时会变成直连。安装下载要用系统接口问出该走哪个代理 | 「用浏览器下载」，浏览器会按客户的规则走 |
 | 下载期间官方换了新版 | 常见，几乎每天更新 | 进度回到 0 | 用 `If-Range` 判断。换了就从头下，不拼接两个版本 | 同上 |
 | 下载地址变了 | 少见 | 「用浏览器下载」 | 地址写在客户端里，不由服务器下发。404 直接给退路，下个版本更新地址 | 官方下载页 |
 | 磁盘不够 | 偶尔 | 还差多少 | 开始前检查。Mac 要 3 GB，Windows 要 4 GB | 清理后重试 |
@@ -143,10 +145,14 @@
 | Mac 拦截 | 少见，新版已公证 | 系统提示来自互联网，是否打开 | 装之前自己核对公证。不关闭系统检查，不删除系统加的下载标记 | 按系统提示处理 |
 | 公司电脑限制 | 少见 | 「没有装好」 | 不绕过 | 联系公司 IT |
 | 杀毒软件误报 | Windows 偶尔。我们的程序没有签名，再去启动安装程序更容易被盯上 | 杀毒软件弹窗 | 只启动带微软签名的安装程序，不改安全设置，不教客户关杀毒 | 打开官网自己装 |
-| Windows 商店不可用 | 国内常见 | 「ChatGPT 没有装好」 | 第一版给官网。第三步加离线安装包，它不经过商店下载 | 官网 |
+| Windows 商店不可用 | 国内常见 | 「ChatGPT 没有装好」 | 打开商店里的 ChatGPT 页面，商店会显示原因 | 官网，或由管理员按 OpenAI 的说明装离线包 |
 | 装在别的位置 | 偶尔 | 正常显示已安装 | 问系统，不只看固定位置。排除废纸篓和还没拷出来的安装盘 | |
+| 查不出有没有装 | 少见 | 不显示「安装」 | 查询失败不当成没装，下次打开窗口再查 | 「环境」页能看到「检测失败」 |
+| 下载期间客户自己装好了 | 偶尔 | 「ChatGPT 已装好」 | 每一步之前重查，查到就停下并清理 | |
+| 电脑睡眠、切换网络 | 常见 | 进度停住后继续 | 按断线处理，自动续传 | 「继续下载」 |
+| 先上了号，后来才装 | 偶尔 | 装好后直接是「打开 ChatGPT」 | 不用再上一次号 | |
 | 装的是旧版 | 偶尔 | 正常显示已安装 | 不插手，应用自己会更新 | |
-| 装的是 ChatGPT Classic | 常见 | 显示要安装 ChatGPT | 装新版，不动旧版。Mac 上旧版占着 `ChatGPT.app` 时，新版装到 `~/Applications` | |
+| 装的是 ChatGPT Classic | 常见 | 显示要安装 ChatGPT | 装新版，不动旧版。Mac 上旧版占着 `ChatGPT.app` 时，新版装到 `~/Applications`。两处都占着就不装 | 打开官方下载页 |
 | 安装时 ChatGPT 正在运行 | 少见，新版在运行就说明已装 | 不出现安装 | 动手前再查一次。旧版在运行不影响 | |
 | 装到一半断电或关掉 | 偶尔 | 再打开时接着下，或重新装 | 先放临时名字，核对后一步改名，不会留下半个应用 | 重试 |
 | Codex 装好但终端找不到 | 常见 | 旧终端里提示找不到 | 装好时提示「打开新的终端窗口使用」。检测时直接看安装位置 | 重启电脑 |
@@ -164,7 +170,7 @@
 - 设置的「环境」页给 ChatGPT 和 Codex CLI 各放一个「安装」。
 - 不自动安装，不在客户没点的时候下载。
 
-小字只留两处，都是不写就会卡住：Windows 的「请在 Microsoft 的安装窗口里继续，系统询问时点「是」」，和出错时的处理办法。
+小字只留两处，都是不写就会卡住：Windows 的「请在 Microsoft 的安装窗口里继续」，和出错时的处理办法。
 
 ### Mac 的步骤
 
@@ -176,20 +182,38 @@
 6. 用「目标已存在就失败」的方式改名为 `ChatGPT.app`，绝不覆盖。
 7. 推出安装盘，删掉缓存。
 
-重新启动后不相信记录里写的进度，从第 1 步重新判断。残留的临时文件和安装盘由下次启动清理，只清理带我们标记的。
+改名用系统的 `RENAME_EXCL`，不能照搬自更新里交换两个应用的 `RENAME_SWAP`。
 
 ### Windows 的步骤
 
 1. 查有没有装，查系统版本和磁盘。
 2. 下载微软的安装程序（813 KB），核对微软签名后打开。
-3. 每 2 秒按包身份查一次。查到就算装好，不看安装程序的返回值。
-4. 安装程序关了，再等 30 秒仍没有，就显示「没有装好」。
+3. 每 2 秒按包身份查一次。正式版已装给当前用户、状态正常、能启动，才算装好。不看安装程序的返回值。
+4. 安装程序关了，再等 30 秒仍没有，就显示「没有装好」。它可能已经转给商店继续下载，所以之后仍接着查，查到就改成已装好。
 
-微软的安装程序装完会自己打开 ChatGPT。客户这时点「一键上号」，走现有的「退出、写登录、重新打开」流程，刚打开 10 秒内不去关它的规则继续有效。
+### 和一键上号的衔接
+
+下载期间可以照常上号。微软的安装程序装完会自己打开 ChatGPT，如果客户正好在「刚装好、还没打开」的那几秒点上号，可能一边写登录一边启动（推断）。处理办法：查到装好后，等 ChatGPT 出现并过完现有的 10 秒启动保护，或 20 秒没出现，再执行客户点的上号。按钮显示「上号中…」，不用再点。
+
+反过来，上号正在写登录时，Mac 等它写完再做最后的改名。
+
+### 中断后怎么办
+
+重新启动后不相信记录里写的进度，先重新检测，再按下表处理。
+
+| 断在哪里 | 怎么恢复 |
+| --- | --- |
+| 正在下载 | 核对大小和 ETag，接着下 |
+| Mac 挂载或拷贝时 | 推出我们挂的安装盘，删掉我们的临时目录，用已下载的安装包重来 |
+| Mac 已改名，还没记成功 | 检测到已装好，只清理临时文件 |
+| Windows 已交给微软 | 先查结果，不自动再开一次安装程序 |
+| 客户点了取消 | 下载时停止并删除文件。微软的安装程序不由我们关，只是不再等它 |
+
+临时文件和安装盘都带我们的标记，只清理带标记的。
 
 ### 放在哪里
 
-在桌面客户端的进程里做，不放进管理登录的后台，也不占它的锁。安装状态存成客户端目录里的一个小文件。客户端自己要更新时，正在拷贝就等它拷完，正在下载可以打断，更新后接着下。
+在桌面客户端的进程里做，不放进管理登录的后台，也不占它的锁。安装状态存成客户端目录里的一个小文件。客户端自己要更新时，正在下载可以打断，更新后接着下。正在拷贝就先等。现有更新等久了会强制交接（`clients/desktop/updates.go`），那时停止拷贝，按上表恢复。
 
 ### 为什么不选别的
 
@@ -198,7 +222,8 @@
 | 放在我们服务器上 | 条款不允许 |
 | 下发第三方镜像地址 | 无法保证来源，条款问题一样 |
 | 只放一个官网链接 | 最省事，可以做退路。但 600 MB 在国内容易断，还要自己拖进「应用程序」 |
-| Windows 一律用离线包 | 855 MB 由我们下载，还要用没签名的程序申请管理员权限，系统会显示「未知发布者」 |
+| Windows 离线包 | 官方命令会[装给这台电脑上以后新建的用户](https://learn.microsoft.com/en-us/powershell/module/dism/add-appxprovisionedpackage)，超出客户自己点的范围。还要用没签名的程序申请管理员权限，系统会显示「未知发布者」 |
+| 只打开商店里的 ChatGPT 页面 | 要客户自己在商店里找按钮。[小窗口模式](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-store-app)已在 2026 年 2 月停用。留作退路 |
 | winget | 有的电脑没有，走的也是商店，出错信息更难懂 |
 | 微软安装程序的 `--silent` | 文件里有这个参数，公开说明里没有。用户也要求不静默安装 |
 | Mac 用更新清单里的压缩包 | 747 MB，更大，而且地址没有文档 |
@@ -212,16 +237,15 @@
 | --- | --- | --- |
 | 1 | 修好「有没有装」的判断。没装时显示「安装 ChatGPT」：Windows 打开微软安装程序，Mac 用浏览器下载官方安装包。装好后衔接上号 | 不再出现「上号成功却不知道去哪用」。最有用，先做 |
 | 2 | Mac 在客户端里下载和安装 | Mac 也点一下就装好 |
-| 3 | Windows 的离线安装包 | 商店不可用的客户也能装 |
-| 4 | 「环境」页安装 Codex CLI | 会用终端的客户省事 |
+| 3 | 「环境」页安装 Codex CLI，带上第 4 节的保护 | 会用终端的客户省事 |
 
-建议第 1、2 步一起放进 0.7.3。第 3 步先看真实情况：如果国内真机上微软安装程序大多能装，就不急。第 4 步最后做，并先实测国内 5 分钟内能不能下完。
+建议第 1、2 步一起放进 0.7.3。第 3 步之后再做，并先实测国内能不能下完。
 
-第 3 步要单独审查，因为它要管理员权限：安装包的核对必须由有权限的那个进程自己做，并且锁住文件，避免核对后被换掉。标准账户用别人的管理员密码时，要装给当前这位用户而不是管理员，官方命令 `Add-AppxProvisionedPackage` 之后可能要重新登录 Windows 才出现。
+Windows 离线安装包暂不做。先看国内真机上微软安装程序能不能装，装不上的多了再单独设计和审查：装给谁、管理员权限怎么申请、核对后怎么防止文件被换掉。
 
 ## 10. 怎么测
 
-**自动测试：** 续传、文件中途换版本、服务器不支持续传、断网、磁盘满、每一步中断后重来、目标已存在、签名不对、只有 Classic、重复点击、代理设置。用假服务器和假安装包。检测部分要在 Mac 和 Windows 的 CI 上跑。
+**自动测试：** 续传、文件中途换版本、服务器不支持续传、断网、磁盘满、每一步中断后重来、目标已存在、签名不对、只有 Classic、重复点击、代理设置、上号和安装以各种先后顺序同时发生、客户端更新打断安装。用假服务器和假安装包。检测部分要在 Mac 和 Windows 的 CI 上跑。
 
 **先做小试验再写正式代码：**
 
@@ -258,8 +282,28 @@
 | 1 | 由我们的软件从官方下载并安装，条款没有明说允许 | 接受。只用官方地址，客户自己点，不转存安装包 |
 | 2 | 默认装什么 | 只提示 ChatGPT，Codex CLI 放在「环境」页自选 |
 | 3 | 第一版做到哪 | 第 1、2 步一起，放进 0.7.3 |
-| 4 | Windows 用微软的安装窗口，会多一个别人的窗口 | 接受，官方推荐，也最不容易被杀毒软件拦 |
+| 4 | Windows 会弹出微软的安装窗口，还要管理员同意 | 接受，这是官方推荐的方式 |
 | 5 | Intel 芯片的 Mac | 只打开官方下载页，不单独做 |
 | 6 | 测试机器 | 要一台国内网络的 Windows 电脑和一台没装过 ChatGPT 的 Mac，虚拟机也行 |
 
 样图在主检出目录的 `dist/ui-install/`，不进 git。
+
+## 13. 审查
+
+2026-12-24 由 GPT-6.3 Astra 审了一轮，10 条意见，另有一个替代做法。
+
+| 意见 | 处理 |
+| --- | --- |
+| Codex 脚本会改变已有安装 | 采纳，读脚本核实。第 4 节加了保护 |
+| Windows 查到包不等于能用，名单含 Beta | 采纳，第 6、8 节 |
+| 微软自动打开和上号可能撞上 | 采纳，第 8 节「衔接」 |
+| 自更新和中断缺少处理步骤 | 采纳，第 8 节「中断后怎么办」 |
+| 离线安装影响其他用户 | 采纳，移出计划 |
+| 检测的描述要限定范围 | 采纳，第 2 节 |
+| 核对条件写清楚 | 采纳，第 6 节 |
+| 两处官方资料说得过满 | 采纳，第 3、4 节 |
+| 补充测试场景 | 采纳，第 7、10 节 |
+| 不要一律让客户点「是」 | 采纳，删掉这半句 |
+| 替代做法：Windows 用商店小窗口 | 不作首选。微软已停用小窗口，只当退路 |
+
+审查没有做真机安装，也没有重新检查安装包。
