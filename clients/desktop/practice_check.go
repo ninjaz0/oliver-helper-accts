@@ -27,7 +27,11 @@ func practiceCheckMain(args []string) int {
 	shots := f.String("shots", "", "directory for pictures of the window")
 	_ = f.Parse(args)
 	return practiceLoop(func() int {
-		if err := practiceCheck(*real, *shots); err != nil {
+		err := practiceCheck(*real, *shots)
+		if err == nil && !signinRemoved(15*time.Second) {
+			err = errors.New("窗口关闭后临时目录没有删除")
+		}
+		if err != nil {
 			fmt.Println("失败:", err)
 			return 1
 		}

@@ -56,7 +56,11 @@ func practiceMain(args []string) (code int, ran bool) {
 		if *looks {
 			run = practiceLooks
 		}
-		if err := run(); err != nil {
+		err := run()
+		if err == nil && !signinRemoved(15*time.Second) {
+			err = errors.New("窗口关闭后临时目录没有删除")
+		}
+		if err != nil {
 			fmt.Println("失败:", err)
 			return 1
 		}
