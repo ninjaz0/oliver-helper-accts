@@ -326,14 +326,16 @@ func (s *Store) quotaNames(column string) ([]string, error) {
 	return ids, rows.Err()
 }
 
-// probesThrough is the key in meta of the last check that importProbes has seen.
+// probesThrough is the key in meta of the last check that importProbes need not
+// look at again.
 const probesThrough = "quota_probes_through"
 
 // importProbes adds the checks of pool accounts that the history lacks: those
 // from before there was one, those of an earlier server that does not know it,
 // and any that could not be recorded at the time. It goes on where it stopped
 // before, in steps, and in the order in which the checks were stored. That
-// needs no sorting. The rows around a check may be older or newer.
+// needs no sorting. The rows around a check may be older or newer. One between
+// two equal readings counts as the same, because what is left only falls.
 func (s *Store) importProbes(ctx context.Context) error {
 	var through int64
 	// The numbers begin anew if all checks have aged out in the meantime.
@@ -343,10 +345,20 @@ func (s *Store) importProbes(ctx context.Context) error {
 		return err
 	}
 	exists := map[string]bool{}
+	var ahead int64
 	for !s.isStopping() && ctx.Err() == nil {
-		batch, last, err := s.probesAfter(ctx, through)
+		batch, last, early, err := s.probesAfter(ctx, through)
 		if err != nil || last == through {
 			return err
+		}
+		// If the clock is slow at the moment, checks seem to lie ahead. They
+		// are looked at again until it is right, and those after them, too.
+		if ahead == 0 {
+			ahead = early
+		}
+		done := last
+		if ahead > 0 {
+			done = ahead - 1
 		}
 		// accts.db is asked while nothing here is locked.
 		if err := s.findAccounts(ctx, batch, exists); err != nil {
@@ -363,7 +375,7 @@ func (s *Store) importProbes(ctx context.Context) error {
 					}
 				}
 			}
-			_, err := tx.Exec("INSERT INTO meta(k,v) VALUES(?1,CAST(CAST(?2 AS TEXT) AS BLOB)) ON CONFLICT(k) DO UPDATE SET v=excluded.v", probesThrough, last)
+			_, err := tx.Exec("INSERT INTO meta(k,v) VALUES(?1,CAST(CAST(?2 AS TEXT) AS BLOB)) ON CONFLICT(k) DO UPDATE SET v=excluded.v", probesThrough, done)
 			return err
 		})
 		if err != nil {
@@ -374,13 +386,13 @@ func (s *Store) importProbes(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// probesAfter returns the next checks that are young enough, and the number of
-// the last one it has looked at.
-func (s *Store) probesAfter(ctx context.Context, through int64) (batch []QuotaReading, last int64, err error) {
+// probesAfter returns the next checks that are young enough, the number of the
+// last one it has looked at, and that of the first one later than now, or 0.
+func (s *Store) probesAfter(ctx context.Context, through int64) (batch []QuotaReading, last, ahead int64, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT rowid,account_id,sampled_at,primary_percent,primary_window_seconds,primary_reset_at,
 		secondary_percent,secondary_window_seconds,secondary_reset_at FROM budget_probe WHERE rowid>? ORDER BY rowid LIMIT ?`, through, maintenanceBatch)
 	if err != nil {
-		return nil, through, err
+		return nil, through, 0, err
 	}
 	defer rows.Close()
 	now := s.Now().Unix()
@@ -389,13 +401,18 @@ func (s *Store) probesAfter(ctx context.Context, through int64) (batch []QuotaRe
 		var q QuotaSample
 		if err := rows.Scan(&last, &q.AccountID, &q.SampledAt, &q.PrimaryPercent, &q.PrimaryWindowSeconds, &q.PrimaryResetAt,
 			&q.SecondaryPercent, &q.SecondaryWindowSeconds, &q.SecondaryResetAt); err != nil {
-			return nil, through, err
+			return nil, through, 0, err
 		}
-		if q.SampledAt >= now-quotaHistoryDays*86400 && q.SampledAt <= now {
+		switch {
+		case q.SampledAt > now:
+			if ahead == 0 {
+				ahead = last
+			}
+		case q.SampledAt >= now-quotaHistoryDays*86400:
 			batch = append(batch, q.Reading())
 		}
 	}
-	return batch, last, rows.Err()
+	return batch, last, ahead, rows.Err()
 }
 
 // findAccounts notes which accounts of a batch still exist.

@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -603,5 +604,42 @@ func TestQuotaHistoryDenseChartKeepsResets(t *testing.T) {
 	first, last := rows[0], rows[len(rows)-1]
 	if int64(first[3]) != reset || int64(last[3]) != reset+fiveHours || last[2] != 56 || int64(last[1]) != start+890 {
 		t.Fatal(rows)
+	}
+}
+
+// While the clock is slow, checks seem to lie ahead. They are not lost for that.
+func TestQuotaHistoryWaitsForTheRightTime(t *testing.T) {
+	c := &quotaClock{t: t, s: newStore(t)}
+	for i := range int64(2*maintenanceBatch + 10) {
+		at := baseNow.Unix() + (i-2000)*60
+		if i%100 == 7 {
+			at = baseNow.Unix() - 3000*60 // stored late, long past in any case
+		}
+		if err := c.s.RecordQuotaSample(probe("p"+strconv.FormatInt(i%100, 10), at, 10, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checks := func() int64 {
+		t.Helper()
+		if err := c.s.importProbes(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return count(t, c.s, `SELECT count(*) FROM budget_probe p WHERE EXISTS(SELECT 1 FROM quota_history h
+			WHERE h.account_id=p.account_id AND h.from_at<=p.sampled_at AND h.to_at>=p.sampled_at)`)
+	}
+	marked := func() int64 { return count(t, c.s, "SELECT CAST(v AS INTEGER) FROM meta WHERE k='"+probesThrough+"'") }
+	const all = 2*maintenanceBatch + 10
+	c.at(-1800) // the first two hundred are over
+	if got := checks(); got < 200 || got == all || marked() != 201 {
+		t.Fatal(got, marked())
+	}
+	if n := count(t, c.s, "SELECT count(*) FROM quota_history WHERE account_id='p7'"); n != 1 {
+		t.Fatal("what comes after them waits, too", n)
+	}
+	c.at(0)
+	for range 2 {
+		if got := checks(); got != all || marked() != all {
+			t.Fatal(got, marked())
+		}
 	}
 }
