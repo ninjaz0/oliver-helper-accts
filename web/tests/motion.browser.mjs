@@ -643,3 +643,17 @@ test('consecutive accepted changes survive a failed read-back and cancelling ano
   await page.waitForSelector('#portal-content[aria-busy=false]');
   assert.deepEqual([cancelled, await choice.inputValue(), await toggle.isChecked()], ['b', 'b', true]);
 });
+
+test('a device that disappeared while asking cannot be switched', async () => {
+  const state = exclusiveCustomer();
+  state.devices[0].exclusiveCurrentId = '';
+  const requests = await openPortal(state);
+  const choice = page.locator('[data-exclusive-device=d]');
+  await choice.selectOption('b');
+  state.devices = [];
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await choice.waitFor({ state: 'detached' });
+  await page.locator('#switch-ok').click();
+  await page.waitForSelector('#portal-content[aria-busy=false]');
+  assert.equal(requests.some(([url]) => url.endsWith('/exclusive/current')), false);
+});

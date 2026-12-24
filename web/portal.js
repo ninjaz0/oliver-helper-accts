@@ -1350,7 +1350,9 @@ async function saveExclusive(control) {
   if (deviceId) {
     const yes = await confirmSwitch(control, deviceId, change.cardId);
     if (s !== state.scope) return;
-    if (!yes || s.change || current() !== before) {
+    const target = control.options && [...control.options].find(option => option.value === change.cardId);
+    if (!yes || s.change || current() !== before || !control.isConnected ||
+        control.dataset.exclusiveDevice !== deviceId || (control.options && (!target || target.disabled))) {
       undo();
       if (yes) toast('账号已变化，请重新选择', 'error');
       return;
