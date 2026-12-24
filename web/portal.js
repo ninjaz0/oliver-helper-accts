@@ -278,6 +278,7 @@ function resetLogin() {
 
 function returnToLogin() {
   state.epoch++;
+  clearLogout();
   state.authenticated = false;
   state.invalidTarget = false;
   poller?.stop();
@@ -405,15 +406,23 @@ async function login(e) {
   boot();
 }
 
+function clearLogout() {
+  if (!state.logout) return;
+  state.logout.controller.abort();
+  setBusy(state.logout.btn, false);
+  delete state.logout;
+}
+
 async function logout(e) {
-  const btn = e.currentTarget, epoch = state.epoch;
-  if (btn.disabled || modal.pending) return;
+  const btn = e.currentTarget;
+  if (state.logout || btn.disabled || modal.pending) return;
+  const task = state.logout = { btn, controller: new AbortController() };
   poller?.stop();
   setBusy(btn, true, btn.textContent.trim());
   let error;
-  try { await api.logout(); } catch (err) { error = err; }
-  setBusy(btn, false);
-  if (epoch !== state.epoch) return;
+  try { await api.logout({ signal: task.controller.signal }); } catch (err) { error = err; }
+  if (state.logout !== task) return;
+  clearLogout();
   if (!error || error.status === 401) { returnToLogin(); return; }
   toast('还没有退出，登录可能仍有效，请重试', 'error');
   if (state.snap) poller.start();

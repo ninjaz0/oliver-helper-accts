@@ -230,3 +230,32 @@ test('the budget timer hides old adjustments and stops an open rotation before g
   assert.match($('#portal-budgets').innerHTML, /新周期待核对/);
   assert.doesNotMatch($('#portal-budgets').innerHTML, /下期生效|本期补额/);
 });
+
+test('an interrupted logout cannot keep the next session busy or unlock its pending logout', async t => {
+  const { $ } = await portal(t);
+  const first = Promise.withResolvers(), next = Promise.withResolvers();
+  const button = Object.assign($('#btn-portal-logout'), { textContent: '退出', disabled: false });
+  const out = t.mock.method(api, 'logout', () => next.promise);
+  out.mock.mockImplementationOnce(() => first.promise);
+  const old = button.onclick({ currentTarget: button });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({}, { status: 401 }));
+  await assert.rejects(api.invite(), { status: 401 });
+  assert.equal($('#portal-login').hidden, false);
+  t.mock.method(api, 'signIn', async () => ({ role: 'tenant' }));
+  t.mock.method(api, 'orders', async () => ({ orders: [] }));
+  $('#portal-user').value = 'sample';
+  $('#portal-key').value = 'sample';
+  $('#portal-code').value = '';
+  await $('#portal-login-form').onsubmit({ preventDefault() {} });
+  await drain();
+  assert.equal($('#portal-app').hidden, false);
+  assert.equal(button.disabled, false);
+  const current = button.onclick({ currentTarget: button });
+  first.resolve({});
+  await old;
+  assert.ok(button.disabled);
+  assert.equal($('#portal-app').hidden, false);
+  next.resolve({});
+  await current;
+  assert.equal($('#portal-login').hidden, false);
+});
