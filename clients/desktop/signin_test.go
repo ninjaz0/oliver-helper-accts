@@ -24,6 +24,7 @@ type signinCore struct {
 	err   error // of the next calls
 	mail  bool  // codes can be had
 	cards store.ExclusiveState
+	hold  chan struct{} // no answer before this is closed
 }
 
 func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -31,6 +32,11 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 	_ = json.Unmarshal(raw, &p)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if hold := c.hold; hold != nil {
+		c.mu.Unlock()
+		<-hold
+		c.mu.Lock()
+	}
 	if method != "exclusive_login_status" && method != "get_snapshot" {
 		c.calls = append(c.calls, strings.TrimSpace(method+" "+p.ID+p.Field+p.Fault))
 	}
@@ -517,7 +523,7 @@ func TestSigninOffersAnotherTry(t *testing.T) {
 	f.window.mu.Lock()
 	n := len(f.window.said)
 	f.window.mu.Unlock()
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(3 * time.Second)
 	f.window.mu.Lock()
 	for _, s := range f.window.said[n:] {
 		if s.Step == signin.StepMailWait {
@@ -566,5 +572,70 @@ func TestSigninClosedWhileTheCoreIsAway(t *testing.T) {
 	f.core.mu.Unlock()
 	if s := f.wait("failed"); !strings.Contains(s.Error, "关闭") {
 		t.Fatalf("%+v", s)
+	}
+}
+
+func (c *signinCore) holdUp() (release func()) {
+	hold := make(chan struct{})
+	c.mu.Lock()
+	c.hold = hold
+	c.mu.Unlock()
+	return sync.OnceFunc(func() {
+		c.mu.Lock()
+		c.hold = nil
+		c.mu.Unlock()
+		close(hold)
+	})
+}
+
+// The core can take long to answer. The window still does what it is told.
+func TestSigninWindowDoesNotWaitForTheCore(t *testing.T) {
+	quick := func(f *signinFixture) {
+		t.Helper()
+		begun := time.Now()
+		f.window.happen <- signinClosed
+		if s := f.wait("failed"); !strings.Contains(s.Error, "关闭") || time.Since(begun) > closeLimit+2*time.Second {
+			t.Fatalf("%+v after %s", s, time.Since(begun))
+		}
+	}
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	release := f.core.holdUp()
+	defer release()
+	time.Sleep(2 * signinTick) // it is asked, and does not answer
+	quick(f)
+
+	f = newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/email-verification","state":"complete","born":5,"text":"检查您的收件箱",
+ "fields":[{"i":0,"type":"text","name":"code","ac":"one-time-code","max":6}],"buttons":[{"i":0,"tag":"button","type":"submit","text":"继续"}]}`
+	f.core.mail = true
+	f.begin()
+	for until := time.Now().Add(15 * time.Second); f.current().Show != signin.ShowLate; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("%+v", f.current())
+		}
+	}
+	release = f.core.holdUp()
+	defer release()
+	f.window.happen <- signinRetry
+	for until := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+		f.window.mu.Lock()
+		last := f.window.said[len(f.window.said)-1]
+		f.window.mu.Unlock()
+		if last.Show == signin.ShowCover && f.current().Show == signin.ShowCover {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatalf("the button does nothing: %+v", last)
+		}
+	}
+	quick(f)
+	// What the core has begun by then is not left open.
+	release()
+	for until := time.Now().Add(5 * time.Second); !f.core.called("exclusive_login_cancel"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal(f.core.calls)
+		}
 	}
 }
