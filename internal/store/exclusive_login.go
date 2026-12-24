@@ -793,6 +793,11 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 	if err != nil {
 		return err
 	}
+	if in.InboxURL != nil {
+		if err = checkInboxOwner(*in.InboxURL, a.Email); err != nil {
+			return err
+		}
+	}
 	old := p
 	var changed []string
 	if in.Password != "" {

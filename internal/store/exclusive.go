@@ -62,20 +62,20 @@ func (in *ExclusiveInput) validate() error {
 	if in.Line != "" {
 		// A single trailing line ending is common when copying a spreadsheet row.
 		in.Line = strings.TrimSuffix(strings.TrimSuffix(in.Line, "\n"), "\r")
-		pieces := strings.Split(in.Line, "----")
-		if len(pieces) != 3 && len(pieces) != 4 || strings.ContainsAny(in.Line, "\r\n") || in.Email != "" || in.Password != "" || in.TOTPSecret != "" || in.InboxURL != "" {
+		pieces, ok := splitLine(in.Line)
+		if !ok || in.Email != "" || in.Password != "" || in.TOTPSecret != "" || in.InboxURL != "" {
 			return fmt.Errorf("%w: 请只粘贴一行账号----密码----2FA密钥，后面可以再加----取信链接，包含额外分隔符时请分栏填写", ErrInvalid)
 		}
-		in.Email, in.Password, in.TOTPSecret = pieces[0], pieces[1], pieces[2]
-		if len(pieces) == 4 {
-			in.InboxURL = pieces[3]
-		}
+		in.Email, in.Password, in.TOTPSecret, in.InboxURL = pieces[0], pieces[1], pieces[2], pieces[3]
 		in.Line = ""
 	}
 	in.Email = strings.TrimSpace(in.Email)
 	addr, err := mail.ParseAddress(in.Email)
 	if err != nil || addr.Address != in.Email || len(in.Email) > 254 || strings.ContainsAny(in.Email, "\r\n") {
 		return fmt.Errorf("%w: 请输入有效的账号邮箱", ErrInvalid)
+	}
+	if err = checkInboxOwner(in.InboxURL, in.Email); err != nil {
+		return err
 	}
 	if in.Plan != "" && in.Plan != "plus" && in.Plan != "pro" {
 		return fmt.Errorf("%w: 请选择 Plus 或 Pro", ErrInvalid)

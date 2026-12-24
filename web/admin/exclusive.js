@@ -2,17 +2,12 @@ import { api } from '../api.js';
 import { bindMethods, methodPicker } from './account-login.js';
 import { esc, setBusy } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
+import { parseLine } from './paste-line.js';
 import { createCardLogins, daysError, daysField, enteredDays, fullDays } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
 import { bindSource, createAddresses, sourceError, sourceOptions } from './mail-sources.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
-function parseLine(line) {
-  const parts = line.replace(/\r?\n$/, '').split('----');
-  if (parts.length !== 3 && parts.length !== 4 || parts.some((part) => /[\r\n]/.test(part))) return null;
-  const [email, password, totpSecret, inboxUrl = ''] = parts;
-  return { email: email.trim(), password, totpSecret, inboxUrl: inboxUrl.trim() };
-}
 
 function entryError(entry) {
   if (!entry) return '请填写一行，分隔符有歧义时请用分栏填写。';

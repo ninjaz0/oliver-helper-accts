@@ -569,7 +569,7 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 		again := s.store.ReissueOrder
 		if in.Unused {
 			if again = s.store.ReissueUnused; s.signins.busy(in.CardID, true, s.store.Now()) {
-				writeCodedErr(w, http.StatusConflict, "code_given", "验证码刚填好，请过 2 分钟再看", nil)
+				writeCodedErr(w, http.StatusConflict, "code_given", "验证码刚填好，请稍后再看", nil)
 				return
 			}
 		}
