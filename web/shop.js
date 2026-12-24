@@ -211,13 +211,16 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   // date in place. Prices and balances are checked by the server on every order.
   async function load(name, read, draw) {
     const task = requests.next(name);
+    // A direct payment may be the first visit, before any wallet is cached.
+    const offer = () => name === 'wallet' && watching && newest?.t.no === watching.no
+      ? paymentSlot(newest.t) : '';
     if (root.dataset.view !== name) {
       const cached = seen.get(name);
       if (cached) {
         ({ shop, orders, orderNext, bills } = cached);
         root.dataset.view = name;
       } else delete root.dataset.view;
-      root.innerHTML = cached?.html || '<section class="wrap empty is-late" role="status">载入中…</section>';
+      root.innerHTML = cached?.html || offer() + '<section class="wrap empty is-late" role="status">载入中…</section>';
       if (name === 'wallet') {
         const no = $('[data-check-topup]')?.dataset.checkTopup;
         if (no && !watching) watching = { no };
@@ -229,7 +232,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     } catch (err) {
       if (!requests.isCurrent(task) || err.status === 401) return;
       if (root.dataset.view === name) { toast(err.message, 'error'); return; }
-      root.innerHTML = `<section class="wrap empty" role="alert"><p>${esc(err.message)}</p><button type="button" class="btn" data-reload>重试</button></section>`;
+      root.innerHTML = offer() + `<section class="wrap empty" role="alert"><p>${esc(err.message)}</p><button type="button" class="btn" data-reload>重试</button></section>`;
     }
   }
 
@@ -340,6 +343,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       more: ['order', 'order_refund', 'topup', 'topup_refund'].includes(e.kind) && e.ref ? menuItem(`data-copy="${esc(e.ref)}"`, '复制单号', { icon: 'i-copy' }) : '', head: `余额 ${yuan(e.cashAfter + e.bonusAfter)}` }) };
   }
 
+  const paymentSlot = t => `<div class="wrap" id="topup-status" aria-live="polite">${t ? waiting(t) : ''}</div>`;
   function drawBills() {
     const w = bills.wallet, { topups, entries, more } = bills;
     const rows = { all: () => entries.map(entryRow), orders: () => orders.map(orderRow), topups: () => topups.map(topupRow), rebates: () => entries.filter(e => e.kind.startsWith('rebate')).map(entryRow) }[kind]();
@@ -350,7 +354,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
           <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${plainRange(shop)}" ${shop.paused ? 'disabled' : ''}></div>
           <button type="submit" class="btn btn--primary btn--lg" ${shop.paused ? 'disabled' : ''}>支付宝充值</button><div class="form-error" id="topup-error" role="alert" hidden></div><p class="topup__note">余额不能提现</p></form>`
           : '<p class="lead__note">在线充值还没开通，请联系管理员加款</p>'}</div>
-        <div class="wrap" id="topup-status" aria-live="polite">${bills.open ? waiting(bills.open) : ''}</div></div>
+        ${paymentSlot(bills.open)}</div>
       ${paused()}<div class="wrap home home--bills"><div class="segmented" id="bill-kinds" role="group" aria-label="记录种类" data-key="kinds">${kinds.map(([id, name]) => `<button type="button" class="segmented__item${id === kind ? ' is-active' : ''}" aria-pressed="${id === kind}" data-key="${id}" data-bills="${id}">${name}</button>`).join('')}</div>
       ${bills.partial ? '<div class="banner banner--warn" role="alert" data-key="partial"><div class="banner__body">订单暂时读不到<button type="button" class="btn btn--sm" data-reload>重试</button></div></div>' : ''}<div id="bill-list" data-key="list">${rows.length ? byMonth(rows, !rest) : `<div class="empty"><div class="empty__title">${{ orders: '还没有订单', topups: '还没有充值', rebates: '还没有返利' }[kind] || '还没有记录'}</div>${kind === 'orders' || kind === 'all' ? '<button type="button" class="btn" data-go="shop">去商店</button>' : ''}</div>`}${next}</div></div>`);
   }
@@ -588,7 +592,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         if (newest?.t.no === t.no) newest = null;
         if (bills) bills.open = null;
         seen.delete('wallet');
-        if (slot.isConnected) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
+        if ($('#topup-status')) $('#topup-status').innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
         return;
       }
       if (latest?.status === 'paid') watch(latest); // the order is still being placed

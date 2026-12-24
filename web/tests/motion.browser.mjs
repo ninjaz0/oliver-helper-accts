@@ -874,3 +874,30 @@ test('a verified renewal removes the reminder and retries only the original paym
   await page.locator('.due').getByText('已续费').waitFor({ timeout: 1500 });
   assert.equal(await page.locator('[data-home-renew]').count(), 0);
 });
+
+test('the first wallet visit keeps a payment available through a failed read and retry', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const payment = { no: 'first', amount: 100, status: 'pending', expiresAt: '2030-01-01' };
+    api.shop = async () => ({ products: [] });
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => { throw Error('offline'); };
+    const checked = [];
+    api.checkTopup = async no => { checked.push(no); return payment; };
+    const shop = createShop({ root, toast() {}, now: () => 0 });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const offer = () => root.querySelector('#topup-status a')?.getAttribute('href');
+    shop.show('wallet', { payment });
+    const offers = [offer()];
+    await flush();
+    offers.push(offer());
+    root.querySelector('[data-reload]').click();
+    await flush();
+    offers.push(offer());
+    root.querySelector('[data-check-topup]')?.click();
+    await flush();
+    shop.reset();
+    return [offers, checked];
+  });
+  assert.deepEqual(result, [Array(3).fill('/pay/first'), ['first']]);
+});
