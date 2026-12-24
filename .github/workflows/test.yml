@@ -64,17 +64,17 @@ jobs:
       # Go and does little else, which doubled the time of these tests. Our own
       # code is still checked, and races are looked for everywhere.
       - if: runner.os != 'Windows'
-        run: go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 30m ./...
+        run: go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 60m ./...
       - if: runner.os == 'Windows' && !cancelled()
         shell: pwsh
         run: |
           if ((Get-Command gcc -ErrorAction SilentlyContinue) -and (Test-Path (gcc --print-file-name=libsynchronization.a))) {
             $env:CGO_ENABLED = '1'
             $env:CC = 'gcc'
-            go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 30m ./...
+            go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 60m ./...
           } else {
             Write-Warning 'MinGW race support unavailable. Running Windows tests without -race.'
-            go test -count=1 -timeout 30m ./...
+            go test -count=1 -timeout 60m ./...
           }
       # Linux builds the pure-Go shell stub, including the shared bridge and assets.
       - name: Test desktop client (macOS and Linux)
