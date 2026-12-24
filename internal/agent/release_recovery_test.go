@@ -146,3 +146,29 @@ func TestReleaseOpenSave(t *testing.T) {
 	}
 	wantFile(t, kept[0], personalLogin+" ")
 }
+
+func TestReleaseResumesConfig(t *testing.T) {
+	c, h := releaseFixture(t)
+	path := filepath.Join(h, "auth.json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(h, "config.toml")
+	c.daemon.Writer.beforeWrite = func(p string) error {
+		if p == cfg {
+			return errors.New("interrupted")
+		}
+		return nil
+	}
+	c.queueReturn(c.daemon.state, "stop")
+	c.life.PendingReturn.ReceiptStatus = "revoked"
+	if err := c.cleanup(c.daemon, true); err != nil || len(c.life.Conflicts) == 0 {
+		t.Fatal("missed interruption", err)
+	}
+	wantFile(t, path, personalLogin)
+	c.daemon.Writer.beforeWrite = nil
+	if err := c.cleanup(c.daemon, true); err != nil || len(c.life.Conflicts) != 0 {
+		t.Fatal(err, c.life.Conflicts)
+	}
+	wantAbsent(t, cfg)
+}

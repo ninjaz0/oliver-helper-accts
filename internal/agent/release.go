@@ -84,6 +84,16 @@ func (c *Core) releaseHome(h string, d *Daemon, st LocalState, probe bool) (touc
 		var back []byte
 		if original {
 			back = saved
+			// On restart this exact login means the restore has begun.
+			// Otherwise takenBack would archive the still-needed config.
+			if marked && m.Phase != phaseRestoring {
+				m.Phase = phaseRestoring
+				next, err := json.Marshal(m)
+				if err != nil || w.changeFrom(markerPath, rawMarker, next, false) != nil {
+					return true, unknown
+				}
+				rawMarker = next
+			}
 		}
 		if auth != nil || back != nil {
 			// Never over a login that somebody saves at this moment.
@@ -91,10 +101,10 @@ func (c *Core) releaseHome(h string, d *Daemon, st LocalState, probe bool) (touc
 				return true, unknown
 			}
 		}
-		if marked {
-			if err := w.releaseConfig(h, stash, m); err != nil {
-				return true, unknown
-			}
+	}
+	if marked && (!keep || m.Phase == phaseRestoring && optionalSHA(auth) == m.OriginalAuthSHA) {
+		if err := w.releaseConfig(h, stash, m); err != nil {
+			return true, unknown
 		}
 	}
 	if rawMarker != nil && !marked {
