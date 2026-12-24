@@ -153,3 +153,8 @@ test('address headings use only numeric percentages, as in the overview', () => 
   assert.match(render(0, 100), />0<.*>100</s);
   assert.doesNotMatch(render(-1, 101, 1e20), /RangeError|>101<|>-1</);
 });
+
+test('a zero-score continuation survives the omitted zero in the changes response', () => {
+  const html = timelineHTML(page, { changes: [{ id: 7, kind: 'continue', at: now / 1000 }] });
+  assert.match(html, /评分 0，用户确认继续使用/);
+});

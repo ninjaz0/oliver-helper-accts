@@ -185,7 +185,7 @@ function noteOf(r, changes) {
   const c = pause || hit;
   return c ? { bad: !!pause, text: `${pause ? '已停用' : '会停用'}，${clockOf(c.at * 1000)} 起` } : null;
 }
-const events = { ban: c => [`${c.detail} 被封`, 'is-wrong', 'dot--revoked'], pass: c => [`放行${c.detail === '一直' ? '' : ' ' + c.detail}`, '', 'dot--online'], unpass: () => ['取消放行', '', 'dot--offline'], continue: c => [`评分 ${c.score}，用户确认继续使用`, 'is-warn', 'dot--warn'] };
+const events = { ban: c => [`${c.detail} 被封`, 'is-wrong', 'dot--revoked'], pass: c => [`放行${c.detail === '一直' ? '' : ' ' + c.detail}`, '', 'dot--online'], unpass: () => ['取消放行', '', 'dot--offline'], continue: c => [`评分 ${c.score ?? 0}，用户确认继续使用`, 'is-warn', 'dot--warn'] };
 
 function dayName(at, now) {
   const [y, m, d] = beijing(at).slice(0, 10).split('-').map(Number), today = beijing(now).slice(0, 10).split('-').map(Number);
