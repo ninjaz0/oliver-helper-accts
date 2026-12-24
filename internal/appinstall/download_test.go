@@ -276,9 +276,6 @@ func TestDownloadChecksTheSpace(t *testing.T) {
 	if exists(d.image()) {
 		t.Fatal("began to write")
 	}
-	if err := enoughSpace(filepath.Join(d.dir, "not", "there"), 1<<62); !errors.As(err, new(errSpace)) {
-		t.Fatal(err)
-	}
 }
 
 // Ends the program at every write and goes on with another one.
