@@ -326,6 +326,18 @@ type cardAnswer struct {
 // settle tells the server what it does not know yet. Called with work held.
 func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error) {
 	var out cardAnswer
+	// The computer may have been off since it renewed the login. The server takes
+	// no access token that has ended, and its refusal would throw the login away.
+	// Only this computer has the refresh token, and that still works.
+	if l.Owed == owedRenewal && l.expires().Sub(k.c.serverClock()) < time.Minute {
+		v, heard := k.c.cardView()
+		if a := v.card(l.CardID); a != nil && a.Login == store.LoginDevice {
+			if !heard || v.paused != nil || k.paused(l.CardID) {
+				return out, errCardTokens
+			}
+			return out, k.renewNow(ctx, l)
+		}
+	}
 	body := map[string]any{"id": l.CardID, "version": l.Version}
 	if l.Owed != owedEnd {
 		body["accessToken"], body["refreshToken"], body["idToken"] = l.Tokens.AccessToken, l.Tokens.RefreshToken, l.Tokens.IDToken
@@ -473,7 +485,7 @@ func (k *cardKeeper) fill(ctx context.Context, m *hub.ServerMessage) error {
 		if l, ok = usable(); !ok {
 			if l.Version < m.Generation || l.Owed == owedEnd {
 				_ = k.fetch(ctx, m.AccountID, 0)
-			} else if l.Owed == "" {
+			} else if v, _ := k.c.cardView(); l.Owed == "" && v.paused == nil && ctx.Err() == nil {
 				_ = k.renewNow(ctx, l)
 			}
 			l, ok = usable()
