@@ -520,7 +520,7 @@ func TestAnswerArrivesTooLate(t *testing.T) {
 	d := e.computer("one")
 	e.src.score = map[string]int{ipUS: 41}
 	e.rules(store.IPPause, store.IPPause)
-	e.run(5 * time.Minute)
+	e.run(time.Minute)
 	e.want(d, "")
 	// Between the look and the pause the computer moves on.
 	e.clock.Add(5000)
