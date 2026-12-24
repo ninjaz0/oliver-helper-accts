@@ -150,6 +150,32 @@ func TestRenewalUnderWay(t *testing.T) {
 	})
 }
 
+// The computer renewed its login, could not tell the server, and was off until
+// the new access token had ended as well.
+func TestRenewalReportedTooLate(t *testing.T) {
+	g := newRestingGateway(t)
+	answer := g.halfway()
+	g.cut.Store(true)
+	g.server.CloseClientConnections()
+	answer()
+	g.until("not kept", func() bool { v, _ := g.file(g.id); return v == 2 && g.busy.Load() == 0 })
+	g.later(renewalDue + 11*24*time.Hour)
+	g.cut.Store(false)
+	g.slow("lost the login", func(agent.LocalSnapshot) bool {
+		g.core.TriggerGrantsRefresh()
+		v, _ := g.file(g.id)
+		if v == 0 {
+			t.Fatal("threw the login away")
+		}
+		return v == 3 && g.installed("one")
+	})
+	own, err := g.db.OwnLogins(g.id)
+	g.must(err)
+	if len(own) != 1 || own[0].Version != 3 || g.refreshed() != 2 || g.openai.open() != 1 {
+		t.Fatal("not one good login", len(own), g.refreshed(), g.openai.open())
+	}
+}
+
 // The login changes on the server while the computer rests.
 func TestLoginChangesWhilePaused(t *testing.T) {
 	if testing.Short() {
