@@ -814,7 +814,7 @@ tbody tr:last-child :is(td, th) {
   width: 100%;
   border: 0;
   border-radius: var(--radius-sm);
-  background: var(--field, var(--canvas));
+  background-color: var(--field, var(--canvas));
   box-shadow: inset 0 0 0 1px var(--border);
   color: var(--ink);
   font-family: inherit;
@@ -830,15 +830,26 @@ tbody tr:last-child :is(td, th) {
   box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 .input:disabled, .select:disabled, .textarea:disabled {
-  background: var(--surface-2);
+  background-color: var(--surface-2);
   color: var(--ink-muted);
+}
+/* The same list button in every browser. */
+.select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%237C8598' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  text-overflow: ellipsis;
+  cursor: pointer;
 }
 .select--sm {
   width: auto;
   max-width: 220px;
   min-height: 36px;
   font-size: var(--text-sm);
-  padding: 6px 10px;
+  padding: 6px 32px 6px 12px;
   border-radius: 10px;
 }
 .input:focus, .select:focus, .textarea:focus {
@@ -1870,6 +1881,8 @@ tr[data-usage-drill] {
   outline: 2px solid var(--web-focus-color);
   outline-offset: 2px;
 }
+/* A field has its ring inside. */
+:root :is(.input, .select, .textarea):focus-visible { outline: none; }
 .modal[data-phase="pending"], .modal[data-phase="checking"] { cursor: progress; }
 .modal[data-phase] :disabled { cursor: not-allowed; }
 .modal__live:not(:empty), .sync-banner, .quota-stale {
