@@ -77,6 +77,9 @@ var (
 	uAbove         = user32.NewProc("GetWindow")
 	uDPI           = user32.NewProc("GetDpiForWindow")
 	uSetProp       = user32.NewProc("SetPropW")
+	uZoomed        = user32.NewProc("IsZoomed")
+	uStyle         = user32.NewProc("GetWindowLongW")
+	uSetStyle      = user32.NewProc("SetWindowLongW")
 	uSystem        = user32.NewProc("SystemParametersInfoW")
 	gFont          = gdi32.NewProc("CreateFontW")
 	gBrush         = gdi32.NewProc("CreateSolidBrush")
@@ -239,8 +242,18 @@ func (c *signinCover) client() (w, h int) {
 	return int(r.Right), int(r.Bottom)
 }
 
-// resize keeps the middle of the top edge where it is.
+// resize keeps the middle of the top edge where it is. There is nothing to
+// enlarge about the cover, so only the page can fill the screen.
 func (c *signinCover) resize() {
+	const styleIndex, maximizeBox, restore, frameChanged = ^uintptr(15), 0x00010000, 9, 0x20
+	if zoomed, _, _ := uZoomed.Call(c.main); zoomed != 0 {
+		uShow.Call(c.main, restore)
+	}
+	style, _, _ := uStyle.Call(c.main, styleIndex)
+	if style |= maximizeBox; c.covered() {
+		style &^= maximizeBox
+	}
+	uSetStyle.Call(c.main, styleIndex, style)
 	var outer winRect
 	uRect.Call(c.main, uintptr(unsafe.Pointer(&outer)))
 	cw, ch := c.client()
@@ -258,7 +271,7 @@ func (c *signinCover) resize() {
 		x, y = clampInt(x, room.X, room.right()-w), clampInt(y, room.Y, room.bottom()-h)
 	}
 	c.props()
-	uPlace.Call(c.main, 0, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpNoZOrder|swpNoAct)
+	uPlace.Call(c.main, 0, uintptr(x), uintptr(y), uintptr(w), uintptr(h), swpNoZOrder|swpNoAct|frameChanged)
 }
 
 // props tells the changed Wails where the page belongs, see cmd/wailspatch. It
