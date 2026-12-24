@@ -312,9 +312,6 @@ func (c *Core) continueResumed() {
 	c.lifeMu.Lock()
 	resumed := c.resumed && (c.confirm != nil || c.asking != nil) && c.permitted()
 	c.resumed = c.resumed && !resumed
-	if resumed && c.asking != nil {
-		c.asking.until = c.NowMono().Add(c.AskFirst) // A session had to wait for its shell.
-	}
 	c.lifeMu.Unlock()
 	if !resumed {
 		return

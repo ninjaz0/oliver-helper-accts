@@ -112,3 +112,21 @@ func TestColdCheckCannotRestartWithoutConfirmation(t *testing.T) {
 	}
 	wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
 }
+
+func TestCheckUsesOneAwakeInterval(t *testing.T) {
+	for _, sleep := range []time.Duration{0, time.Hour} {
+		c, _ := managedShare(t, "")
+		if !c.askFirstLocked(c.daemon, nil) {
+			t.Fatal("no check")
+		}
+		now := c.asking.seen
+		for i := 1; i <= 4; i++ {
+			now.wall = now.wall.Add(2500*time.Millisecond + sleep)
+			now.mono = now.mono.Add(2500 * time.Millisecond)
+			if ended := c.askedEnoughLocked(now); ended != (i == 4) {
+				t.Errorf("sleep=%v after %v awake: ended=%v", sleep, time.Duration(i)*2500*time.Millisecond, ended)
+				break
+			}
+		}
+	}
+}
