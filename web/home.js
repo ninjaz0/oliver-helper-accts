@@ -72,11 +72,13 @@ export const small = w => `<div class="mini" data-key="${esc(w.name)}"><div clas
 
 // ---------- the top of the page ----------
 
-export function tabs(devices, all, chosen) {
+const lamp = (d, paused) => paused?.[d.id] ? 'dot--warn' : d.online || d.hosting ? 'dot--online' : 'dot--offline';
+/** paused: what the server says about computers that may not go on now, by id. */
+export function tabs(devices, all, chosen, paused) {
   if (devices.length < 2) return '';
   return `<div class="segmented hero__computers" id="home-computers" role="group" aria-label="电脑">${devices.map(d =>
     `<button type="button" class="segmented__item${d.id === chosen ? ' is-active' : ''}" aria-pressed="${d.id === chosen}" data-key="${esc(d.id)}" data-home-device="${esc(d.id)}">
-      <span class="dot ${d.online || d.hosting ? 'dot--online' : 'dot--offline'}"></span><span>${esc(formatDeviceLabel(d, all))}</span></button>`).join('')}</div>`;
+      <span class="dot ${lamp(d, paused)}"></span><span>${esc(formatDeviceLabel(d, all))}</span></button>`).join('')}</div>`;
 }
 
 /** title: whose numbers these are. side: the card on the right. */
@@ -88,7 +90,14 @@ export function hero({ above = '', title, plan = '', note = '', windows = [], ac
       ${actions ? `<div class="hero__actions">${actions}</div>` : ''}</div>${side}</div></section>`;
 }
 
-const helpButton = (order, cls) => order.help ? '<p class="due__text">售后处理中</p>'
+/** Why a computer is paused, and what its user can do. name: when several could be meant. */
+export function pausedCard(id, p, name = '', cardId = '') {
+  return `<aside class="due due--paused" data-key="due"><h2 class="due__title">已暂停</h2>
+    <p class="due__text">${name ? `${esc(name)}：` : ''}${esc(p.text)}${p.restart ? '，没恢复就关掉 ChatGPT 再打开' : ''}。</p>
+    ${p.canContinue && cardId && cardId === p.cardId && p.heldAt ? `<button type="button" class="btn btn--lg btn--block" data-ip-continue="${esc(id)}">继续使用</button>` : ''}</aside>`;
+}
+
+const helpButton = (order, cls) => order.excluded ? '' : order.help ? '<p class="due__text">售后处理中</p>'
   : `<button type="button" class="btn ${cls}" data-home-help="${esc(order.id)}">申请售后</button>`;
 
 /** What is wrong with an account, in words for its owner, or nothing. */
@@ -113,7 +122,7 @@ function dueCard(card, market, clock) {
   const renew = can ? `<button type="button" class="btn btn--primary btn--lg btn--block" data-home-renew="${esc(order.id)}">续费 ${yuan(product.price).replace(/\.00$/, '')}</button>` : '';
   const answer = order?.helpReply ? `<p class="due__text">管理员回复：${esc(order.helpReply)}</p>` : '';
   if (wrong) {
-    return `<aside class="due due--wrong" data-key="due"><h2 class="due__title">${wrong}</h2>
+    return `<aside class="due due--wrong" data-key="due"><h2 class="due__title">${order?.excluded ? '账号被封' : wrong}</h2>${order?.excluded ? '<p class="due__text">不在质保内</p>' : ''}
       ${card.endsAt ? `<p class="due__text">还剩 ${left(card.endsAt, clock)}</p>` : '<p class="due__text">已暂停计时</p>'}${answer}
       ${order ? helpButton(order, 'btn--primary btn--lg btn--block') : '<p class="due__text">请联系管理员处理</p>'}</aside>`;
   }
@@ -130,9 +139,10 @@ function dueCard(card, market, clock) {
 // ---------- computers ----------
 
 /** One computer in words for its owner. */
-export function computerState(d, clock) {
+export function computerState(d, clock, paused) {
   if (d.status !== 'active') return { on: false, text: '已移除' };
   const on = !!(d.online || d.hosting);
+  if (paused?.[d.id]) return { on, warn: true, paused: true, text: '已暂停' };
   const seen = d.lastSeenAt ? fmtRelative(d.lastSeenAt, at(clock)) : '还没连上过';
   if (['stopped_cleanup', 'cleanup', 'conflict', 'unconfirmed'].includes(d.localState) && !d.hosting) return { on, warn: true, text: '请在这台电脑上打开 Oliver ACCTS' };
   if (['selected', 'pending_sync'].includes(d.exclusiveDeliveryState) || d.localState === 'switching') return { on, text: on ? '正在切换账号' : '上线后切换账号' };
@@ -141,16 +151,16 @@ export function computerState(d, clock) {
 }
 
 /** detail(d): what the computer uses. Its rarer facts are in its menu. */
-export function computers({ devices, all, max, clock, detail = () => '', below = () => '', extra = () => '' }) {
+export function computers({ devices, all, max, clock, detail = () => '', below = () => '', extra = () => '', paused }) {
   const active = devices.filter(d => d.status === 'active').length;
   return `<section class="panel" data-key="devices"><div class="panel__head"><h2 class="panel__title">电脑 <span class="panel__count num${active > max ? ' is-over' : ''}" aria-label="已登录 ${active} 台，最多 ${esc(max)} 台">${active} / ${esc(max)}</span></h2>
       <button type="button" class="link-btn" data-open-download><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg><span>下载客户端</span></button></div>
     ${devices.length ? devices.map(d => {
-      const now = computerState(d, clock), app = d.appInfo || {};
+      const now = computerState(d, clock, paused), app = d.appInfo || {};
       const facts = [fmtSystem(d), app.desktopAppName && `${app.desktopAppName} ${app.desktopAppVersion || ''}`.trim(), app.codexCliVersion && `CLI ${app.codexCliVersion}`, extra(d)].filter(Boolean);
       return `<div class="computer${d.status === 'active' ? '' : ' is-gone'}" data-key="${esc(d.id)}"><svg class="icon computer__icon" aria-hidden="true"><use href="#i-laptop"></use></svg>
         <div class="computer__name"><div class="row-title">${esc(formatDeviceLabel(d, all))}</div>
-          <div class="row-note${now.warn ? ' is-warn' : ''}"><span class="dot ${now.on ? 'dot--online' : 'dot--offline'}"></span>${esc(now.text)}</div></div>
+          <div class="row-note${now.warn ? ' is-warn' : ''}"><span class="dot ${now.paused ? 'dot--warn' : now.on ? 'dot--online' : 'dot--offline'}"></span>${esc(now.text)}</div></div>
         <div class="computer__use">${d.status === 'active' ? detail(d) : ''}</div>
         ${d.status === 'active' ? menu('pc-' + d.id, `${formatDeviceLabel(d, all)} 的更多操作`, menuItem(`data-p-revoke="${esc(d.id)}"`, '移除这台电脑', { icon: 'i-trash', danger: true }), { head: facts.map(esc).join('<br>') }) : '<span></span>'}
         ${below(d)}</div>`;
@@ -176,11 +186,11 @@ function useButton(card, device, cards, busy, clock) {
     : `<button type="button" class="btn" data-exclusive-device="${esc(device.id)}" data-card="${esc(card.id)}" ${busy ? 'disabled' : ''}>切换</button>`;
 }
 
-export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices = [], deviceId = '', market = null, customer = true, week = '', extra }) {
+export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices = [], deviceId = '', market = null, customer = true, week = '', extra, paused }) {
   const now = at(clock), ordered = cards.slice().sort(inUseOrder);
   const active = devices.filter(d => d.status === 'active'), device = chosenDevice(devices, deviceId);
   const main = ordered.find(c => c.id === device?.exclusiveCurrentId) || (device && active.length ? null : ordered[0]);
-  const above = tabs(active, devices, device?.id);
+  const above = tabs(active, devices, device?.id, paused);
   let top;
   if (!ordered.length) {
     top = hero({ above, now, title: tenant.hasExclusiveHistory ? '账号已到期' : '还没有账号', actions: customer ? '<button type="button" class="btn btn--primary btn--lg" data-home-go="shop">去商店</button>' : '' });
@@ -188,11 +198,11 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
     top = hero({ above, now, title: '选一个账号', note: `给${esc(formatDeviceLabel(device, devices))}用` });
   } else {
     const state = device && computerState(device, clock), wrong = trouble(main, clock);
-    const note = wrong ? '' : main.status === 'renewing' ? '正在恢复登录' : !device ? '还没有电脑在用'
+    const note = wrong || device && paused?.[device.id] ? '' : main.status === 'renewing' ? '正在恢复登录' : !device ? '还没有电脑在用'
       : device.exclusiveAllExhausted && exclusiveExhausted(main, clock) ? '<span class="is-warn">额度用完了，其他账号也没有额度</span>'
         : exclusiveExhausted(main, clock) ? '<span class="is-warn">额度用完了</span>' : state.warn || /切换/.test(state.text) ? `<span class="${state.warn ? 'is-warn' : ''}">${esc(state.text)}</span>` : '';
     top = hero({ above, now, title: main.email, plan: exclusivePlan(main), note, windows: wrong && wrong !== '一直读不到额度' ? [] : cardWindows(main, clock),
-      actions: device ? '' : '<button type="button" class="btn" data-open-download>下载客户端</button>', side: dueCard(main, market, clock) });
+      actions: device ? '' : '<button type="button" class="btn" data-open-download>下载客户端</button>', side: device && paused?.[device.id] && !wrong ? pausedCard(device.id, paused[device.id], '', busy ? '' : main.id) : dueCard(main, market, clock) });
   }
   const rest = ordered.filter(c => c !== main);
   const auto = cardsInService(cards, clock) > 1 ? `<label class="switch-row"><span>额度用完自动切换</span><input type="checkbox" role="switch" data-exclusive-auto-switch
@@ -201,13 +211,13 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
     const users = exclusiveDevices(c, devices).filter(d => d.id !== device?.id), wrong = trouble(c, clock), { order, can } = renewalOf(c, market);
     const about = [exclusivePlan(c), users.length && `${users.map(d => formatDeviceLabel(d, devices)).join('、')}在用`].filter(Boolean).join('，');
     return `<article class="account-row" data-key="${esc(c.id)}"><div class="account-row__name"><div class="row-title">${esc(c.email)}</div><div class="row-note">${esc(about)}</div></div>
-      <div class="account-row__left">${wrong ? `<span class="is-wrong">${wrong}</span>` : c.status === 'renewing' ? '<span class="row-note">正在恢复登录</span>' : cardWindows(c, clock).map(small).join('')}</div>
+      <div class="account-row__left">${wrong ? `<span class="is-wrong">${order?.excluded ? '账号被封，不在质保内' : wrong}</span>` : c.status === 'renewing' ? '<span class="row-note">正在恢复登录</span>' : cardWindows(c, clock).map(small).join('')}</div>
       <div class="account-row__end${urgent(c.endsAt, clock) ? ' is-warn' : ''}">${c.endsAt ? order?.renewalId ? '已续费' : `${left(c.endsAt, clock)}后到期` : '已暂停计时'}</div>
       <div class="account-row__do">${wrong && order ? helpButton(order, '') : useButton(c, device, cards, busy, clock)}
         ${!wrong && can && urgent(c.endsAt, clock) ? `<button type="button" class="btn btn--primary" data-home-renew="${esc(order.id)}">续费</button>` : ''}</div></article>`;
   };
   return top + `<div class="wrap home">${rest.length || auto ? `<section class="panel" data-key="accounts"><div class="panel__head"><h2 class="panel__title">${main ? '其他账号' : '我的账号'}</h2>${auto}</div>${rest.map(row).join('')}</section>` : ''}
-    <div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, extra,
+    <div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, extra, paused,
       detail: d => exclusiveSelect(d, cards, clock, busy, devices) })}${week}</div></div>`;
 }
 

@@ -92,6 +92,11 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 	if !ok || !s.admit(w, "登录过于频繁，请过几分钟再试", usageQuota{"exclusive-login:" + d.ID, 6, 10 * time.Minute}) {
 		return
 	}
+	// Only the start: what is under way has to end properly, or the client takes
+	// the refusal for the last word and drops the login.
+	if s.refuseIP(w, r, d) {
+		return
+	}
 	start, err := s.store.StartDeviceLogin(d.TenantID, d.ID, body.ID)
 	if err != nil {
 		writeStoreErr(w, err)

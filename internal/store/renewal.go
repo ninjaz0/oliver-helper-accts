@@ -239,6 +239,11 @@ func followCardTx(tx *sql.Tx, tenant, from, to, reason string, now int64) error 
 // administrator, who is not bound by them.
 func (s *Store) loseOrderTx(tx *sql.Tx, card, note string, lost bool, now int64) (FaultOutcome, error) {
 	out := FaultOutcome{Outcome: FaultManual}
+	if lost && note == NoteBlocked {
+		if excluded, err := excludeOrderTx(tx, card, now); err != nil || excluded {
+			return out, err
+		}
+	}
 	// An order that waited before is in somebody's hands, whether or not the
 	// switch has been turned on since.
 	id, err := pauseOrderTx(tx, card, note, now)

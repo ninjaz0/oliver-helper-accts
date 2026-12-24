@@ -158,7 +158,7 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	}
 	verifyBy := store.FormatTime(v.VerifyBy)
 	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: v.ServerTime.UTC().Format(streamTime), EndsAt: store.FormatTime(v.EndsAt)}
-	if v.OwnLogin {
+	if v.OwnLogin && !v.IPPaused {
 		reply.GraceSeconds = ownLoginGrace
 	}
 	switch kind {

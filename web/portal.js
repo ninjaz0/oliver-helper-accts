@@ -10,7 +10,7 @@ import { describeDeviceStatus, formatDeviceLabel } from './devices.js';
 import { buildActionConfirm, interpretDeliveryOutcome, rented, renderGrantTerm, validateGrantDraft } from './grants.js';
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusiveWithChange } from './exclusive.js';
-import { accountAbout, chosenDevice, computers, exclusiveHome, hero, left, poolAccounts, poolsCard, poolWindows, tabs, weekHTML } from './home.js';
+import { accountAbout, chosenDevice, computers, exclusiveHome, hero, left, poolAccounts, poolsCard, pausedCard, poolWindows, tabs, weekHTML } from './home.js';
 import { menuTrigger, startMenus } from './menu.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
@@ -325,6 +325,7 @@ async function boot() {
       const first = !state.snap;
       if (first) state.selectedTenantId = snap.tenantId || '';
       state.snap = snap;
+      if (state.samePause && !state.samePause()) modal.close();
       showView('app');
       render(true);
       if (first) startCustomer(snap);
@@ -547,7 +548,7 @@ function portalGrant(g, clock) {
 }
 
 // A selector for the focused control inside root, or '' when focus is elsewhere.
-const FOCUS_KEYS = ['data-exclusive-auto-switch', 'data-card', 'data-exclusive-device', 'data-home-device', 'data-home-renew', 'data-home-help', 'data-home-go', 'data-p-action', 'data-p-assign', 'data-p-rotate', 'data-p-revoke', 'data-p-release', 'data-offset', 'data-open-download'];
+const FOCUS_KEYS = ['data-exclusive-auto-switch', 'data-card', 'data-exclusive-device', 'data-home-device', 'data-home-renew', 'data-home-help', 'data-ip-continue', 'data-home-go', 'data-p-action', 'data-p-assign', 'data-p-rotate', 'data-p-revoke', 'data-p-release', 'data-offset', 'data-open-download'];
 function focusKey(root) {
   const el = document.activeElement;
   if (!el || !root.contains(el)) return '';
@@ -830,7 +831,7 @@ function drawContent(s) {
     const saved = s.savedExclusive || ctx;
     const shown = exclusiveWithChange(saved.tenant, saved.devices, s.change);
     html = (uncertain ? '<div class="notice-line" role="status">账号临近到期，正在核对有效期。</div>' : '') +
-      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, customer: state.snap.role !== 'platform', week: week(s), extra: d => lastSwitch(d, s) });
+      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, customer: state.snap.role !== 'platform', week: week(s), extra: d => lastSwitch(d, s), paused: state.snap.ipPaused });
   } else html = poolHome(ctx, s);
   replacePanel($('#portal-content'), html);
   $('#portal-content').setAttribute('aria-busy', String(!!s.change));
@@ -859,14 +860,17 @@ const accountHealth = (a) => {
 // administrator, or one that never changes.
 function poolHome(ctx, s) {
   const { tenant, devices, mode } = ctx, now = clock.now(), rules = eligibility();
-  const side = poolsCard(ctx.pools, clock);
+  const paused = state.snap.ipPaused, here = devices.filter(d => d.status === 'active');
+  let side = poolsCard(ctx.pools, clock);
   if (mode !== 'pool_free') {
+    const held = here.find(d => paused?.[d.id]);
+    if (held) side = pausedCard(held.id, paused[held.id], here.length > 1 ? deviceName(held.id) : '');
     const a = ctx.accounts[0], managed = mode === 'pool_managed', reason = managed && a ? swapBlock(a) : '';
     const none = managed && !ctx.activePools.length ? '号池还没有开通' : managed && s.budget && managedStopReason(s.budget, ctx) || '还没有分配账号';
     return (a ? hero({ title: a.email || a.label, plan: accountAbout(a), note: accountHealth(a) && `<span class="is-wrong">${esc(accountHealth(a))}</span>`, windows: poolWindows(a, clock), now, side,
       actions: managed ? `<button type="button" class="btn btn--primary btn--lg" data-p-action="swap" ${reason ? 'disabled' : ''}>${esc(reason || '申请换号')}</button>` : '' })
       : hero({ title: none, note: managed && !ctx.activePools.length ? '请联系管理员' : '', now, side })) +
-      `<div class="wrap home"><div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, detail: d => esc(grantOf(ctx, d)?.accountEmail || '') })}${week(s)}</div></div>`;
+      `<div class="wrap home"><div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, paused, detail: d => esc(grantOf(ctx, d)?.accountEmail || '') })}${week(s)}</div></div>`;
   }
   const choices = s.choices = new Map();
   for (const a of grantDraft({ eligibility: rules }).accountOptions) {
@@ -877,7 +881,8 @@ function poolHome(ctx, s) {
   const active = devices.filter(d => d.status === 'active');
   const device = chosenDevice(devices.map(d => ({ ...d, exclusiveCurrentId: grantOf(ctx, d)?.id })), s.deviceId);
   const grant = device && grantOf(ctx, device), account = grant && ctx.accounts.find(a => a.id === grant.accountId);
-  const above = tabs(active, devices, device?.id), sick = account && accountHealth(account);
+  if (device && paused?.[device.id]) side = pausedCard(device.id, paused[device.id]);
+  const above = tabs(active, devices, device?.id, paused), sick = account && accountHealth(account);
   const top = grant ? hero({ above, now, side, title: grant.accountEmail || grant.accountLabel, plan: account ? accountAbout(account) : '',
     note: [sick && `<span class="is-wrong">${esc(sick)}</span>`, grant.endsAt ? `还能用 ${left(grant.endsAt, clock)}` : ''].filter(Boolean).join('，'), windows: account ? poolWindows(account, clock) : [], actions: grantActions(grant, rules, 'btn') })
     : hero({ above, now, side, title: device ? '选一个账号' : '还没有电脑', note: device ? `给${esc(deviceName(device.id))}用` : '', actions: device ? '' : '<button type="button" class="btn btn--primary btn--lg" data-open-download>下载客户端</button>' });
@@ -889,7 +894,7 @@ function poolHome(ctx, s) {
   const below = d => ctx.grants.filter(g => g.deviceId === d.id && g.id !== grant?.id).map(g => `<div class="computer__grant" data-key="${esc(g.id)}"><div class="row-title">${esc(g.accountEmail || g.accountLabel)}</div>
     <div class="row-note">${g.pending ? '<span class="badge badge--warn">待核对</span>' : esc({ active: '使用中', standby: '备用', returning: '归还中' }[g.status] || grantStatusMeta(g.status).label)}，${g.pending || !g.endsAt ? g.endsAt ? '有效期待核对' : '长期有效' : '还剩 ' + left(g.endsAt, clock)}${g.followPoolExpiry ? '，跟随号池' : ''}</div>
     <div class="row-actions">${grantActions(g, rules, 'btn btn--sm')}</div></div>`).join('');
-  return top + `<div class="wrap home">${list}<div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, below })}${week(s)}</div></div>`;
+  return top + `<div class="wrap home">${list}<div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, below, paused })}${week(s)}</div></div>`;
 }
 
 const grantOf = (ctx, d) => { const open = ctx.grants.filter(g => g.deviceId === d.id && !g.pending && ['active', 'returning', 'standby'].includes(g.status)); return open.find(g => g.status !== 'standby') || open[0]; };
@@ -1139,11 +1144,39 @@ function onAction(e) {
   if (d.homeGo) setPage(d.homeGo);
   if (d.homeRenew) shop.renew(state.market?.orders.find(o => o.id === d.homeRenew));
   if (d.homeHelp) shop.help(state.market?.orders.find(o => o.id === d.homeHelp));
+  if (d.ipContinue) goOn(d.ipContinue, button);
   if (d.pAction === 'grant' || d.pAssign) openGrantModal(button, d.pAssign);
   if (d.pAction === 'swap') openSwapModal(button);
   if (d.pRelease) confirmAction('release', d.pRelease, button);
   if (d.pRotate) confirmAction('rotate', d.pRotate, button);
   if (d.pRevoke) confirmAction('revoke', d.pRevoke, button);
+}
+
+// The user goes on with an address of a low score, and has read what that means.
+function goOn(deviceId, control) {
+  const p = state.snap.ipPaused?.[deviceId];
+  const samePause = () => {
+    const now = state.snap?.ipPaused?.[deviceId];
+    return now?.canContinue && now.cardId === p.cardId && now.heldAt === p.heldAt &&
+      now.title === p.title && now.notice === p.notice &&
+      state.snap.devices.some(d => d.id === deviceId && d.status === 'active' && d.exclusiveCurrentId === p.cardId);
+  };
+  if (!p?.canContinue || !samePause()) return;
+  const task = openModal(p.title, `<p>${esc(p.notice)}</p>`, '<button type="button" class="btn" id="ip-go-on">仍要继续</button><button type="button" autofocus class="btn btn--primary" data-modal-cancel>换 IP</button>', control,
+    { onClose: () => { delete state.samePause; } });
+  if (!task) return;
+  state.samePause = samePause;
+  const ok = $('#ip-go-on');
+  if (ok) ok.onclick = async () => {
+    if (!samePause()) { modal.close(task); return; }
+    const result = await modal.runPending(() => api.ipContinue({ deviceId, cardId: p.cardId, heldAt: p.heldAt }), { verify: async () => {
+      const { adopted } = await poller.refresh(true);
+      // Only the same pause can be retried. Retire a superseded prompt silently.
+      return { adopted, committed: !samePause() };
+    } });
+    if (result?.ok) toast('正在恢复', 'success');
+    if (result) poller.refresh(true);
+  };
 }
 
 // No page can know whether ChatGPT is open on that computer now, so changing

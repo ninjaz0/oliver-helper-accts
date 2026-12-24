@@ -59,6 +59,9 @@ type EgressConfig struct {
 	Entries map[egress.Family]string
 	Source  EgressSource
 	Geo     *geoip.DB
+	// CheckTLS is for tests: what the self-check trusts instead of the
+	// certificates of this host.
+	CheckTLS *tls.Config
 }
 
 // Collects reports whether there is an entry to report to.
@@ -180,7 +183,7 @@ func newEgressServer(cfg *EgressConfig) *egressServer {
 	if cfg == nil {
 		return nil
 	}
-	e := &egressServer{cfg: *cfg, store: cfg.Store}
+	e := &egressServer{cfg: *cfg, store: cfg.Store, checkTLS: cfg.CheckTLS}
 	for _, fam := range egress.Families {
 		u, err := url.Parse(cfg.Entries[fam])
 		if err != nil || u.Host == "" {

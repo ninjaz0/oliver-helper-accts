@@ -214,6 +214,9 @@ func (s *Server) handleAgentExclusive(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "请选择独享账号")
 			return
 		}
+		if s.refuseIP(w, r, d) {
+			return
+		}
 		err = s.store.SetExclusiveCurrent(d.TenantID, d.ID, id, actor)
 	} else {
 		var body struct {
@@ -263,6 +266,9 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 	}
 	if body.Field == "mail" {
 		s.mailCode(w, r, d, body.ID, body.Flow)
+		return
+	}
+	if s.refuseIP(w, r, d) {
 		return
 	}
 	// A window reads one code per period, plus one each time it regains focus.

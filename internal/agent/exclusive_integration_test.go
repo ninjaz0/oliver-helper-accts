@@ -29,6 +29,7 @@ var gatewayConfig func(*server.Config)
 
 type exclusiveGateway struct {
 	server         *httptest.Server
+	srv            *server.Server
 	db             *store.Store
 	sched          *scheduler.Coordinator
 	core           *agent.Core
@@ -210,7 +211,7 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	g.server = ts
+	g.server, g.srv = ts, srv
 	g.hub = h
 	t.Cleanup(srv.Wait)
 	t.Cleanup(ts.Close)

@@ -60,6 +60,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/answer", s.requireAuth(true, s.handleOrderAction))
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/complete", s.requireAuth(true, s.handleOrderAction))
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/reissue", s.requireAuth(true, s.handleOrderAction))
+	mux.HandleFunc("POST /api/admin/shop/orders/{id}/cover", s.requireAuth(true, s.handleOrderAction))
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/cancel", s.requireFresh(s.handleOrderAction))
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/refund", s.requireFresh(s.handleOrderAction))
 	mux.HandleFunc("GET /api/admin/shop/wallets/{id}", s.requireAuth(true, s.handleAdminWallet))
@@ -526,6 +527,12 @@ func (s *Server) handleAdminOrder(w http.ResponseWriter, r *http.Request, _ auth
 		return
 	}
 	out := map[string]any{"events": events}
+	if x, err := s.store.OrderExclusion(id); err != nil {
+		writeStoreErr(w, err)
+		return
+	} else if x != nil {
+		out["exclusion"] = x
+	}
 	if quote, err := s.store.RefundQuote(id); err == nil {
 		out["refund"] = quote
 	} else if errors.Is(err, store.ErrNotFound) {
@@ -558,6 +565,8 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 		err = s.store.CompleteOrder(id, in.Note, actor)
 	case "reissue":
 		err = s.store.ReissueOrder(id, in.CardID, in.Note, actor)
+	case "cover":
+		err = s.store.CoverOrder(id, actor)
 	case "cancel":
 		err = s.store.CancelOrder(id, "", actor, in.Note)
 	case "refund":
