@@ -5,6 +5,7 @@ import { api } from '../api.js';
 import { esc, fmtDateTime } from '../format.js';
 
 const URGENT = 60000;
+const USE = 120000; // for the steps after a code, as on the server
 
 /** Minutes and seconds until a moment, never below zero. */
 export function timeLeft(until, now) {
@@ -28,9 +29,21 @@ export function mailRow(m, now, list = []) {
 export const missedRow = m => `<div class="todo" data-key="missed:${esc(m.cardId)}"><div><div class="row-title">${esc(m.customer || '用户')}没等到验证码</div><div class="row-note">${esc(m.email)}，${esc(fmtDateTime(m.at))}</div></div>
     ${swap(m, m.cardId) || `<button type="button" class="btn" data-account-show="exclusive:${esc(m.cardId)}">查看</button>`}</div>`;
 
+/**
+ * Gives a customer another account, unless one can sign in by now. key is the
+ * sign-in or the card that the question was asked for.
+ */
+export async function swapAccount(m, key, { refresh, waits, change }) {
+  if (!(await refresh())?.ok) throw new Error('读不到最新情况，请重试');
+  if (!waits(key) && !waits(m.cardId)) throw new Error('这个客户已经不在等验证码，请刷新后再看');
+  await change('POST', `/orders/${encodeURIComponent(m.orderId)}/reissue`, { cardId: m.cardId, note: '收不到邮箱验证码', unused: true });
+  return '已转入补发';
+}
+
 /** Follows who waits. changed is called when the list is another one. */
 export function createMailCodes({ clock, changed, workspace }) {
   let run = null, list = [], timer;
+  const entered = new Map();
   const pause = ms => new Promise(done => setTimeout(done, ms));
   const waiting = () => list.filter(m => m.until > clock.now());
   function show(next) {
@@ -68,14 +81,19 @@ export function createMailCodes({ clock, changed, workspace }) {
     run?.abort();
     run = null;
     list = [];
+    entered.clear();
     clearInterval(timer);
   }
   return {
     waiting, stop,
     start() { if (!run) { run = new AbortController(); follow(run); } },
+    /** Whether a card has just got a code, whatever an older snapshot says. */
+    served: card => clock.now() - entered.get(card) < USE,
     find: flow => list.find(m => m.flow === flow),
     async enter(flow, code) {
+      const card = list.find(m => m.flow === flow)?.cardId;
       await api.enterMailCode(flow, code);
+      if (card) entered.set(card, clock.now());
       show(list.filter(m => m.flow !== flow));
     },
   };

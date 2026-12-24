@@ -326,6 +326,7 @@ func (k *cardKeeper) lookForMail(s *cardSignin) {
 	defer cancel()
 	k.mu.Lock()
 	body, plain := map[string]any{"id": s.CardID, "field": "mail", "flow": s.remote}, s.plain
+	resent := s.resent
 	if s.visit == "" && plain == 0 {
 		plain = 1
 	}
@@ -343,13 +344,21 @@ func (k *cardKeeper) lookForMail(s *cardSignin) {
 	}
 	err := k.c.exclusiveRequest(ctx, http.MethodPost, "secret", body, &out)
 	var no *refusal
-	if errors.As(err, &no) && no.status == http.StatusBadRequest && plain < 2 {
+	old := errors.As(err, &no) && no.status == http.StatusBadRequest && plain < 2
+	if old {
 		plain, err = plain+1, nil // an older server does not know what it was asked
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if s.visit != "" || plain > 1 {
 		s.plain = max(s.plain, plain)
+	}
+	if s.resent != resent { // OpenAI has sent another mail since
+		s.mail = mailbox{}
+		return
+	}
+	if err == nil && !old && plain < 2 && out.Value == "" && out.WaitMs <= 0 {
+		out.WaitMs = -1 // the time is over, unlike without an answer
 	}
 	// For a code of an email, the time is how much longer to wait for it.
 	s.mail = mailbox{code: store.ExclusiveSecret{Value: out.Value, ExpiresInMs: out.WaitMs, Visit: out.Visit}, err: err}
@@ -365,7 +374,9 @@ func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refus
 		return nil, errNoSignin
 	}
 	s.refused = s.refused || refused
-	s.resent = max(s.resent, resent)
+	if resent > s.resent { // what was found is the code of an older mail
+		s.resent, s.mail.code, s.mail.err = resent, store.ExclusiveSecret{}, nil
+	}
 	if field == "mail" {
 		s.visit = visit
 	}

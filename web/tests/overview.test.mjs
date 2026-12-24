@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { api } from '../api.js';
-import { createMailCodes, timeLeft } from '../admin/mail-codes.js';
+import { createMailCodes, swapAccount, timeLeft } from '../admin/mail-codes.js';
+import { createAddresses } from '../admin/mail-sources.js';
 import { endingWeek, overviewHTML, todos } from '../admin/overview.js';
 import { gather, plainDetail, targetName, withRaw } from '../admin/words.js';
 
@@ -77,7 +78,7 @@ test('the page keeps asking who waits, and starts anew after a failure', async t
   const codes = createMailCodes({ clock: Date, workspace: () => null, changed: () => { drawn++; } });
   codes.start(); codes.start();
   assert.deepEqual(asked, ['']);
-  answers[0].ok({ known: 'a', waiting: [{ flow: 'x', until: now + 5000 }, { flow: 'y', until: now + 100000 }] });
+  answers[0].ok({ known: 'a', waiting: [{ flow: 'x', until: now + 5000 }, { flow: 'y', cardId: 'e', until: now + 100000 }] });
   await settle();
   assert.deepEqual([asked, codes.waiting().length, drawn], [['', 'a'], 2, 1]);
   t.mock.timers.tick(6000);
@@ -89,6 +90,11 @@ test('the page keeps asking who waits, and starts anew after a failure', async t
   assert.equal(asked[2], '');
   await codes.enter('y', '123456');
   assert.equal(codes.waiting().length, 0);
+  // An older snapshot may still say that nobody got a code for it.
+  const late = { ...snap, exclusiveAccounts: [], accounts: [], summary: {}, mailMissed: [{ cardId: 'e', at: at(-2) }] };
+  assert.deepEqual(todos(late, { served: codes.served }, clock), []);
+  t.mock.timers.tick(120000);
+  assert.equal(todos(late, { served: codes.served }, clock).length, 1);
   answers[2].no(Object.assign(new Error('over'), { status: 401 }));
   await settle();
   t.mock.timers.tick(10000);
@@ -114,4 +120,37 @@ test('a website for the codes opens without anything about the account', () => {
   assert.match(page('https://codes.example.test/?a=1&b=2'), /href="https:\/\/codes.example.test\/\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer"/);
   assert.match(page('https://codes.example.test/'), /data-copy-mail="a@example.test"/);
   for (const bad of ['', undefined, 'javascript:alert(1)', 'http://codes.example.test']) assert.doesNotMatch(page(bad), /打开取件网站/);
+});
+
+test('another account is only for somebody who still cannot sign in', async () => {
+  const m = { flow: 'sgn_1', cardId: 'e', orderId: 'ord/1' }, sent = [];
+  const ask = (ok, still) => swapAccount(m, 'sgn_1', { refresh: async () => ({ ok }), waits: key => still.includes(key), change: async (...a) => { sent.push(a); } });
+  await assert.rejects(ask(false, ['sgn_1']), /请重试/); // what is on the screen may be old
+  await assert.rejects(ask(true, []), /已经不在等/);
+  assert.equal(sent.length, 0);
+  await ask(true, ['sgn_1']);
+  await ask(true, ['e']); // the wait is over, and it did not work
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[0].slice(0, 2), ['POST', '/orders/ord%2F1/reissue']);
+  assert.deepEqual([sent[0][2].cardId, sent[0][2].unused], ['e', true]);
+});
+
+test('an address that came with one account does not go along with the next', () => {
+  const a = createAddresses();
+  a.open();
+  const one = 'https://one.example.test/box', typed = 'https://codes.example.test/';
+  assert.equal(a.pasted(one, '', 'link'), one);
+  assert.equal(a.pasted('', one, 'link'), '');
+  assert.equal(a.pasted('', typed, 'site'), typed); // by hand, so it stays
+  assert.equal(a.saved('site', typed), typed);
+  assert.equal(a.chosen('link', typed), '');
+  assert.equal(a.chosen('site', ''), typed);
+  // Pasted, and then saved as a website: only for that account.
+  assert.equal(a.pasted(one, typed, 'site'), one);
+  assert.equal(a.saved('site', one), typed);
+  assert.equal(a.pasted('', typed, 'site'), typed);
+  assert.equal(a.pasted(one, '', 'link'), one);
+  assert.equal(a.saved('link', one), '');
+  a.forget();
+  assert.equal(a.chosen('site', ''), '');
 });

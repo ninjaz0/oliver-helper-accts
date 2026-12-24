@@ -12,6 +12,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -576,6 +577,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 			writeStoreErr(w, err)
 			return
 		}
+		missed = slices.DeleteFunc(missed, func(m store.MailMissed) bool { return s.signins.busy(m.CardID, false, s.store.Now()) })
 	}
 	writeJSON(w, http.StatusOK, struct {
 		store.DashboardSnapshot

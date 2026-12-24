@@ -26,6 +26,8 @@ type Chromium struct {
 	wait map[int]chan json.RawMessage
 }
 
+var errGone = errors.New("the browser is gone")
+
 func Start(t *testing.T) *Chromium {
 	t.Helper()
 	path := os.Getenv("CHROMIUM")
@@ -81,10 +83,16 @@ func Start(t *testing.T) *Chromium {
 					ID     int
 					Result json.RawMessage
 				}
-				if wsjson.Read(context.Background(), conn, &m) != nil {
+				err := wsjson.Read(context.Background(), conn, &m)
+				c.mu.Lock()
+				if err != nil { // nobody will get an answer any more
+					for _, ch := range c.wait {
+						close(ch)
+					}
+					c.wait = nil
+					c.mu.Unlock()
 					return
 				}
-				c.mu.Lock()
 				if ch := c.wait[m.ID]; ch != nil {
 					ch <- m.Result
 					delete(c.wait, m.ID)
@@ -101,6 +109,10 @@ func Start(t *testing.T) *Chromium {
 
 func (c *Chromium) Call(ctx context.Context, session, method string, params, out any) error {
 	c.mu.Lock()
+	if c.wait == nil {
+		c.mu.Unlock()
+		return errGone
+	}
 	c.n++
 	id, ch := c.n, make(chan json.RawMessage, 1)
 	c.wait[id] = ch
@@ -108,7 +120,10 @@ func (c *Chromium) Call(ctx context.Context, session, method string, params, out
 	if session != "" {
 		msg["sessionId"] = session
 	}
-	err := wsjson.Write(ctx, c.conn, msg)
+	// All tabs share the connection, and it ends with a write that is given up.
+	write, done := context.WithTimeout(context.Background(), 10*time.Second)
+	err := wsjson.Write(write, c.conn, msg)
+	done()
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -116,7 +131,10 @@ func (c *Chromium) Call(ctx context.Context, session, method string, params, out
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case raw := <-ch:
+	case raw, ok := <-ch:
+		if !ok {
+			return errGone
+		}
 		if out == nil || len(raw) == 0 {
 			return nil
 		}
@@ -138,6 +156,8 @@ func (w *Tab) Go(ctx context.Context, link string) error {
 func (c *Chromium) Open(t *testing.T, link string) *Tab {
 	t.Helper()
 	w := &Tab{c: c}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
 	var own struct{ BrowserContextID, TargetID, SessionID string }
 	// A context of its own has its own cookies, like a private window.
 	for _, step := range []struct {
@@ -148,7 +168,7 @@ func (c *Chromium) Open(t *testing.T, link string) *Tab {
 		{"Target.createTarget", func() any { return map[string]any{"url": link, "browserContextId": own.BrowserContextID} }},
 		{"Target.attachToTarget", func() any { return map[string]any{"targetId": own.TargetID, "flatten": true} }},
 	} {
-		if err := c.Call(t.Context(), "", step.method, step.params(), &own); err != nil {
+		if err := c.Call(ctx, "", step.method, step.params(), &own); err != nil {
 			t.Fatal(err)
 		}
 	}

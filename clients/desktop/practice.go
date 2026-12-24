@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
@@ -149,6 +150,7 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	n := 0
+	var keys atomic.Bool // they reach the page although it is covered
 	g := &signin.Guide{Window: w, Rules: signinRules(""), Email: practice.Email, Mail: strings.Contains(scene, "mailbox"), Mailbox: strings.Contains(scene, "mailbox"), Again: func() { w.load(link) },
 		Secret: func(_ context.Context, field string) (string, time.Duration, error) {
 			if field == "password" {
@@ -167,6 +169,12 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 		Say: func(s signin.Status) {
 			fmt.Printf("  %5.1f 秒 %s %s\n", time.Since(begin).Seconds(), s.Step, s.Note)
 			w.say(s)
+			if s.Show == signin.ShowCover {
+				time.Sleep(200 * time.Millisecond)
+				if has, _, err := w.Eval(ctx, "String(document.hasFocus())"); err == nil && has == "true" {
+					keys.Store(true)
+				}
+			}
 			if shots != "" && round == 1 {
 				n++
 				time.Sleep(200 * time.Millisecond)
@@ -184,6 +192,9 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 			fmt.Printf("  %5.1f 秒 登录完成\n", time.Since(begin).Seconds())
 			w.say(signin.Status{Step: stepSignedIn})
 			time.Sleep(500 * time.Millisecond)
+			if keys.Load() {
+				return errors.New("盖着的时候，键盘会打进网页")
+			}
 			if keep {
 				for event := range w.events() {
 					fmt.Println("  窗口:", event)

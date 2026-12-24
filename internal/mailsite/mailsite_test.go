@@ -170,6 +170,65 @@ func TestOnlyWhatTheRulesNameIsFilled(t *testing.T) {
 	}
 }
 
+// The website goes on showing the mail of an earlier sign-in until the new one
+// is there.
+func TestOldMailIsNotTaken(t *testing.T) {
+	zone := time.FixedZone("", 8*3600)
+	at := func(s string) time.Time { v, _ := time.ParseInLocation("2006-01-02 15:04:05", s, zone); return v }
+	for text, want := range map[string]string{"12-24 17:05:09": "2026-12-24 17:05:09", "2026/12/24 17:05": "2026-12-24 17:05:59", "收件时间 12月24日 17:05:09": "2026-12-24 17:05:09",
+		"2026-12-24T17:05:09Z": "2026-12-24 17:05:09", "-": "", "17:05:09": ""} {
+		got, ok := mailTime(text, at("2026-12-24 18:00:00"))
+		if ok != (want != "") || ok && !got.Equal(at(want)) {
+			t.Error(text, got, ok)
+		}
+	}
+	if got, _ := mailTime("12-31 23:59:00", at("2027-01-01 00:01:00")); !got.Equal(at("2026-12-31 23:59:00")) {
+		t.Error(got)
+	}
+
+	w := newScreen(t)
+	w.v.Job.Site.Time, w.v.Since = "#time", w.now
+	w.page.Refresh = true
+	show := func(when time.Time) { w.page.Time = when.In(w.now.Location()).Format("01-02 15:04:05") }
+	w.page.Text = "111111"
+	show(w.now.Add(-5 * time.Minute))
+	if code, err := w.pass(40 * time.Second); code != "" || err != nil {
+		t.Fatal(code, err)
+	}
+	w.page.Time = "?"
+	if code, err := w.pass(2 * time.Second); code != "" || err != nil {
+		t.Fatal(code, err)
+	}
+	w.page.Text = "222222"
+	show(w.now)
+	if code, err := w.pass(2 * time.Second); code != "222222" || err != nil {
+		t.Fatal(code, err)
+	}
+}
+
+// A website can want everything in one field, and take its check away once that
+// has passed.
+func TestOneLineForEverything(t *testing.T) {
+	w := newScreen(t)
+	w.v.Job.Site.Email, w.v.Job.Site.Password, w.v.Job.Site.Secret, w.v.Job.Site.Line = "", "", "", "#line"
+	raw, _ := json.Marshal(w.v.Job.Site)
+	if s, err := ParseSite(raw); err != nil || !s.NeedsPassword() || !s.NeedsSecret() {
+		t.Fatal(err)
+	}
+	w.page = Page{Fields: []string{"line"}, Empty: []string{"line"}, Check: &Check{Hole: signin.Rect{W: 300, H: 65}, Whole: true}}
+	w.pass(8 * time.Second)
+	if !slices.Equal(w.acts, []string{"fill line a@example.test----test-pass----test-key"}) || w.shown().Show != signin.ShowHole {
+		t.Fatal(w.acts, w.shown())
+	}
+	w.page.Check, w.page.Submit = nil, true
+	w.pass(2 * time.Second)
+	// The fields go as well, and the mail takes its time.
+	w.page = Page{Refresh: true}
+	if _, err := w.pass(40 * time.Second); err != nil || w.shown().Show != signin.ShowCover || w.acts[1] != "click submit" || !slices.Contains(w.acts, "click refresh") {
+		t.Fatal(err, w.acts)
+	}
+}
+
 func TestVisitInARealBrowser(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")

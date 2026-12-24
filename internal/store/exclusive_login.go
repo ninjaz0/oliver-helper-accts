@@ -244,7 +244,7 @@ func (DeviceLoginStart) GoString() string { return "[REDACTED DeviceLoginStart]"
 const maxFaults = 2
 
 // signinLife is how long after its start the result of a sign-in counts. A
-// computer gives up after 15 minutes.
+// computer gives up after 18 minutes.
 const signinLife = 60 * 60
 
 func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart, error) {

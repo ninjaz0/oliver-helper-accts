@@ -348,7 +348,14 @@ func (s *Server) handleExclusiveEdit(w http.ResponseWriter, r *http.Request, a a
 		writeStoreErr(w, err)
 		return
 	}
-	s.signins.end(func(_ string, f signinFlow) bool { return f.card == id })
+	// If nothing was changed, sign-ins go on.
+	s.signins.end(func(device string, f signinFlow) bool {
+		if f.card != id {
+			return false
+		}
+		_, err := s.store.SigninBegan(device, id, f.id)
+		return errors.Is(err, store.ErrNotFound)
+	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

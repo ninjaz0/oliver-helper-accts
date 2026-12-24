@@ -13,11 +13,11 @@
   // an answer counts, or else the first of all.
   const answers = Array.from(document.querySelectorAll('[name="cf-turnstile-response"]'));
   const answer = answers.find((e) => !e.value) || answers[0], box = answer && answer.parentElement;
-  const names = ['email', 'password', 'secret', 'otp'];
+  const names = ['email', 'password', 'secret', 'line', 'otp'];
 
   if (cmd.do === 'look') {
     const r = box && shown(box) ? box.getBoundingClientRect() : null, seen = r && r.height >= 40 && r.width >= 120;
-    const code = at('code'), submit = at('submit');
+    const code = at('code'), submit = at('submit'), time = at('time');
     return JSON.stringify({
       url: location.origin + location.pathname, state: document.readyState, born: performance.timeOrigin, visible: document.visibilityState,
       check: answer ? {
@@ -29,7 +29,7 @@
       other: Array.from(document.querySelectorAll('iframe')).some((e) => /\/recaptcha\/|hcaptcha\./.test(e.src) && shown(e)),
       fields: names.filter((n) => { const e = at(n); return e && !off(e); }), empty: names.filter((n) => { const e = at(n); return e && !off(e) && !e.value; }),
       submit: !!submit && !off(submit), refresh: !!at('refresh'),
-      text: code ? String(code.innerText || code.value || '').slice(0, 2000) : '',
+      text: code ? String(code.innerText || code.value || '').slice(0, 2000) : '', time: time ? String(time.innerText || '').slice(0, 60) : '',
     });
   }
   const done = (ok) => JSON.stringify({ ok: !!ok });

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -29,14 +30,23 @@ var pageScript string
 // never gets to the website, nor to a computer.
 type Site struct {
 	URL      string `json:"url"`
-	Email    string `json:"email"`
+	Email    string `json:"email,omitempty"`
 	Password string `json:"password,omitempty"`
 	Secret   string `json:"secret,omitempty"` // the key of the two-step codes
-	OTP      string `json:"otp,omitempty"`    // or just the current one
-	Submit   string `json:"submit"`
-	Refresh  string `json:"refresh,omitempty"`
-	Code     string `json:"code"` // the latest mail, or its code
+	// Line takes all three at once, as email----password----key.
+	Line    string `json:"line,omitempty"`
+	OTP     string `json:"otp,omitempty"` // or just the current one
+	Submit  string `json:"submit"`
+	Refresh string `json:"refresh,omitempty"`
+	Code    string `json:"code"` // the latest mail, or its code
+	// Time is when that mail came. Without it, the code of an earlier sign-in may
+	// be taken for the new one.
+	Time string `json:"time,omitempty"`
 }
+
+// NeedsPassword and NeedsSecret say what a visit takes besides the address.
+func (s Site) NeedsPassword() bool { return s.Password != "" || s.Line != "" }
+func (s Site) NeedsSecret() bool   { return s.Secret != "" || s.Line != "" }
 
 // Job is what a computer needs for one visit.
 type Job struct {
@@ -66,7 +76,8 @@ func ParseSite(raw []byte) (s Site, err error) {
 	for _, f := range []struct {
 		name, value string
 		must        bool
-	}{{"email", s.Email, true}, {"password", s.Password, false}, {"secret", s.Secret, false}, {"otp", s.OTP, false}, {"submit", s.Submit, true}, {"refresh", s.Refresh, false}, {"code", s.Code, true}} {
+	}{{"email", s.Email, s.Line == ""}, {"password", s.Password, false}, {"secret", s.Secret, false}, {"line", s.Line, false}, {"otp", s.OTP, false}, {"submit", s.Submit, true}, {"refresh", s.Refresh, false},
+		{"code", s.Code, true}, {"time", s.Time, false}} {
 		if f.must && strings.TrimSpace(f.value) == "" {
 			return s, fmt.Errorf("取件网站的设置缺少 %s", f.name)
 		}
@@ -98,6 +109,7 @@ type Page struct {
 	Submit  bool     `json:"submit"`
 	Refresh bool     `json:"refresh"`
 	Text    string   `json:"text"`
+	Time    string   `json:"time"`
 }
 
 // Check is Cloudflare's check for people.
@@ -144,6 +156,8 @@ type Visitor struct {
 	OTP func(context.Context) (string, error)
 	// Used has codes that OpenAI did not take. The website may still show them.
 	Used []string
+	// Since is when the sign-in began. Older mails are not about it.
+	Since time.Time
 	// Until is when the sign-in stops waiting, for the countdown.
 	Until time.Time
 	Say   func(signin.Status)
@@ -170,6 +184,8 @@ const (
 	answerLimit   = 15 * time.Second // from the button to the code
 	refreshEvery  = 8 * time.Second
 	maxPresses    = 3
+	// The clocks of this computer and of the mail server differ a little.
+	clockApart = 90 * time.Second
 )
 
 // Why a visit came to nothing. None of it is for the person: the administrator
@@ -182,6 +198,42 @@ var (
 )
 
 var sixDigits = regexp.MustCompile(`(?:^|\D)(\d{6})(?:$|\D)`)
+
+var dayAndTime = regexp.MustCompile(`(?:(\d{4})\D)?(\d{1,2})\D(\d{1,2})\D{1,3}(\d{1,2}):(\d{2})(?::(\d{2}))?`)
+
+// mailTime reads the time that a website shows, which leaves out the year and
+// perhaps the seconds.
+func mailTime(text string, now time.Time) (time.Time, bool) {
+	m := dayAndTime.FindStringSubmatch(text)
+	if m == nil {
+		return time.Time{}, false
+	}
+	n := make([]int, 7)
+	for i := 1; i < 7; i++ {
+		n[i], _ = strconv.Atoi(m[i])
+	}
+	if m[1] == "" {
+		n[1] = now.Year()
+	}
+	if m[6] == "" {
+		n[6] = 59
+	}
+	at := time.Date(n[1], time.Month(n[2]), n[3], n[4], n[5], n[6], 0, now.Location())
+	if m[1] == "" && at.Sub(now) > 24*time.Hour {
+		at = at.AddDate(-1, 0, 0) // from before New Year
+	}
+	return at, true
+}
+
+// fresh says whether a mail is about this sign-in. One that does not say when it
+// came is not trusted: a wrong code costs one of a few tries.
+func (v *Visitor) fresh(p Page) bool {
+	if v.Job.Site.Time == "" {
+		return true
+	}
+	at, ok := mailTime(p.Time, v.now())
+	return ok && at.After(v.Since.Add(-clockApart))
+}
 
 func (v *Visitor) now() time.Time {
 	if v.clock != nil {
@@ -246,10 +298,10 @@ func (v *Visitor) turn(ctx context.Context) (string, error) {
 	if p.Other {
 		return "", errOther
 	}
-	if m := sixDigits.FindStringSubmatch(p.Text); m != nil && !slices.Contains(v.Used, m[1]) {
+	if m := sixDigits.FindStringSubmatch(p.Text); m != nil && !slices.Contains(v.Used, m[1]) && v.fresh(p) {
 		return m[1], nil
 	}
-	if len(p.Fields) > 0 || p.Check != nil || p.Submit || p.Text != "" {
+	if len(p.Fields) > 0 || p.Check != nil || p.Submit || p.Refresh || p.Text != "" {
 		v.known = now
 	} else if now.Sub(v.known) > silentLimit {
 		return "", errChanged
@@ -310,6 +362,9 @@ func (v *Visitor) person(ctx context.Context, c *Check, now time.Time) error {
 func (v *Visitor) fill(ctx context.Context, p Page) (bool, error) {
 	for _, name := range p.Empty {
 		value := map[string]string{"email": v.Job.Email, "password": v.Job.Password, "secret": v.Job.Secret}[name]
+		if name == "line" && v.Job.Password != "" && v.Job.Secret != "" {
+			value = strings.Join([]string{v.Job.Email, v.Job.Password, v.Job.Secret}, "----")
+		}
 		if name == "otp" {
 			if v.OTP == nil {
 				return false, errChanged

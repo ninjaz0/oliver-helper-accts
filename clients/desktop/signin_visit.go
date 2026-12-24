@@ -27,6 +27,7 @@ type mailVisits struct {
 	mu     sync.Mutex
 	stop   context.CancelFunc // nil if none is under way
 	n      int
+	since  time.Time // the sign-in began
 	failed bool
 	code   string
 	used   []string
@@ -97,7 +98,7 @@ func (c *signinController) mailCode(ctx context.Context, flow string, v *mailVis
 	} else if got.Visit {
 		if ctx, used, ok := v.begin(ctx); ok {
 			go func() {
-				code, err := c.visitMail(ctx, flow, used, time.Now().Add(left))
+				code, err := c.visitMail(ctx, flow, used, v.since, time.Now().Add(left))
 				if err != nil && ctx.Err() == nil {
 					c.note("取件网站：" + err.Error())
 				}
@@ -110,7 +111,7 @@ func (c *signinController) mailCode(ctx context.Context, flow string, v *mailVis
 
 // visitMail opens the website and returns the code that it shows. What it takes
 // is only in memory, for as long as this runs.
-func (c *signinController) visitMail(ctx context.Context, flow string, used []string, until time.Time) (string, error) {
+func (c *signinController) visitMail(ctx context.Context, flow string, used []string, since, until time.Time) (string, error) {
 	raw, _, err := c.secret(ctx, flow, "visit", signin.MailAsk{})
 	if err != nil {
 		return "", err
@@ -142,7 +143,7 @@ func (c *signinController) visitMail(ctx context.Context, flow string, used []st
 		}
 	}()
 	asked := false
-	visitor := &mailsite.Visitor{Window: w, Job: job, Used: used, Until: until,
+	visitor := &mailsite.Visitor{Window: w, Job: job, Used: used, Since: since, Until: until,
 		OTP: func(ctx context.Context) (string, error) {
 			code, _, err := c.secret(ctx, flow, "code", signin.MailAsk{})
 			return code, err

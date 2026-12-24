@@ -820,6 +820,16 @@ func detachCardTx(tx *sql.Tx, card string, now int64) error {
 // the one to be replaced. Sending a request again after a lost reply must not
 // take away the card that came of it.
 func (s *Store) ReissueOrder(id, card, note, actor string) error {
+	return s.reissueOrder(id, card, note, actor, false)
+}
+
+// ReissueUnused does the same unless somebody has signed in to the card. Whoever
+// asks for it saw a customer who could not.
+func (s *Store) ReissueUnused(id, card, note, actor string) error {
+	return s.reissueOrder(id, card, note, actor, true)
+}
+
+func (s *Store) reissueOrder(id, card, note, actor string, unused bool) error {
 	if card == "" {
 		return fmt.Errorf("%w: 请刷新页面后重试", ErrInvalid)
 	}
@@ -829,6 +839,15 @@ func (s *Store) ReissueOrder(id, card, note, actor string) error {
 		}
 		if o.CardID != card {
 			return conflict("card_changed", "这个订单已换成别的账号，请刷新后重试")
+		}
+		if unused {
+			var open bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.id=? AND `+unusedCard+`)`, card).Scan(&open); err != nil {
+				return err
+			}
+			if !open {
+				return conflict("signed_in", "这个客户已经登录成功，不用换账号")
+			}
 		}
 		return s.reissueTx(tx, o, note, actor, now)
 	})

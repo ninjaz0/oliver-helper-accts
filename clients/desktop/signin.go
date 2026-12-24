@@ -48,6 +48,7 @@ const (
 	signinTick  = 500 * time.Millisecond
 	finishLimit = 30 * time.Second // to get the login once OpenAI has agreed
 	retryLimit  = 10 * time.Minute // for somebody to start again
+	closeLimit  = 3 * time.Second  // for the core to say how it went once the window is closed
 	browserNote = "用下面的按钮复制邮箱、密码和两步码。浏览器里如果已经登录了别的账号，请先选择「使用其他账号」。"
 )
 
@@ -265,6 +266,41 @@ func (c *signinController) ask(ctx context.Context, method string, params map[st
 	return s, nil
 }
 
+type signinAnswer struct {
+	agent.CardSignin
+	err error
+}
+
+// later asks the core without waiting for it.
+func (c *signinController) later(ctx context.Context, method string, params map[string]any) <-chan signinAnswer {
+	got := make(chan signinAnswer, 1)
+	go func() {
+		s, err := c.ask(ctx, method, params)
+		got <- signinAnswer{s, err}
+	}()
+	return got
+}
+
+// meanwhile waits for an answer. The core can take long, and the window has to
+// react to being closed all the same.
+func (c *signinController) meanwhile(ctx context.Context, events <-chan string, got <-chan signinAnswer) (agent.CardSignin, error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return agent.CardSignin{}, errSigninStopped
+		case a := <-got:
+			return a.CardSignin, a.err
+		case event := <-events:
+			switch event {
+			case signinClosed:
+				return agent.CardSignin{}, errSigninClosed
+			case signinCancel:
+				go c.stop()
+			}
+		}
+	}
+}
+
 func (c *signinController) secret(ctx context.Context, flow, field string, about signin.MailAsk) (string, time.Duration, error) {
 	res, err := c.call(ctx, "exclusive_login_secret", map[string]any{"flow": flow, "field": field, "passwordRefused": about.Refused, "resent": about.Resent})
 	if err != nil {
@@ -333,35 +369,55 @@ func (c *signinController) offerRetry(ctx context.Context, why string) bool {
 // came by email, showing is the page that the window was left with.
 func (c *signinController) attempt(ctx context.Context, id string, leaving float64) (late bool, showing float64, newID string, err error) {
 	fail := func(newID string, err error) (bool, float64, string, error) { return false, 0, newID, err }
-	c.set(func(s *signinState) {
-		if s.Phase == "window" { // another try in the same window
-			s.Status = signin.Status{Step: "正在打开登录页"}
-		}
-	})
-	s, err := c.ask(ctx, "exclusive_login_start", map[string]any{"id": id})
+	c.mu.Lock()
+	w := c.window
+	c.mu.Unlock()
+	var events <-chan string
+	if w != nil { // another try in the same window
+		events = w.events()
+		opening := signin.Status{Step: "正在打开登录页"}
+		w.say(opening)
+		c.set(func(s *signinState) { s.Status = opening })
+	}
+	leave := func(flow string) {
+		end, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, _ = c.ask(end, "exclusive_login_cancel", map[string]any{"flow": flow})
+	}
+	begun := c.later(context.WithoutCancel(ctx), "exclusive_login_start", map[string]any{"id": id})
+	s, err := c.meanwhile(ctx, events, begun)
+	if errors.Is(err, errSigninStopped) || errors.Is(err, errSigninClosed) {
+		go func() {
+			if a := <-begun; a.err == nil {
+				leave(a.Flow)
+			}
+		}()
+	}
 	if err != nil {
 		return fail("", err)
 	}
 	flow := map[string]any{"flow": s.Flow}
 	over := false // the core knows how it ended
 	defer func() {
-		if !over {
-			end, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			defer cancel()
-			_, _ = c.ask(end, "exclusive_login_cancel", flow)
+		if over {
+			return
+		}
+		left := make(chan struct{})
+		go func() { leave(s.Flow); close(left) }()
+		select {
+		case <-left:
+		case <-time.After(500 * time.Millisecond): // it still hears of it
 		}
 	}()
 	tick := time.NewTicker(signinTick)
 	defer tick.Stop()
 	for s.Phase == agent.SigninPreparing {
-		select {
-		case <-ctx.Done():
-			return fail("", errSigninStopped)
-		case <-tick.C:
-		}
-		if s, err = c.ask(ctx, "exclusive_login_status", flow); err != nil {
+		<-tick.C
+		now, err := c.meanwhile(ctx, events, c.later(ctx, "exclusive_login_status", flow))
+		if err != nil {
 			return fail("", err)
 		}
+		s = now
 	}
 	if s.Phase == agent.SigninFailed {
 		over = true
@@ -369,16 +425,15 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	}
 
 	link, email := s.Link, s.Email
-	guide, leave := context.WithCancel(ctx)
-	defer leave()
+	guide, rest := context.WithCancel(ctx)
+	defer rest()
 	var guided chan error
-	var events <-chan string
 	var g *signin.Guide
 	var agreed atomic.Bool // OpenAI has, and the core gets the login
-	var visits mailVisits
+	visits := mailVisits{since: time.Now()}
 	var closed time.Time
 	browse := func() error {
-		leave()
+		rest()
 		guided = nil
 		c.drop()
 		if err := c.browse(link); err != nil {
@@ -389,11 +444,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 		})
 		return nil
 	}
-	c.mu.Lock()
-	w := c.window
-	c.mu.Unlock()
 	if w != nil {
-		w.say(signin.Status{Step: "正在打开登录页"})
 		w.load(link)
 	} else if w, err = c.open(link); err != nil {
 		c.note("打不开登录窗口：" + err.Error())
@@ -411,15 +462,13 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 		asked := false
 		g = &signin.Guide{Window: w, Rules: signinRules(s.Rules), Email: email, Mail: s.Mail, Mailbox: s.Mailbox, Leaving: leaving, Log: c.note, Again: func() { w.load(link) },
 			Secret: func(ctx context.Context, field string) (string, time.Duration, error) {
-				return c.secret(ctx, flow["flow"].(string), field, signin.MailAsk{})
+				return c.secret(ctx, s.Flow, field, signin.MailAsk{})
 			},
 			MailCode: func(ctx context.Context, about signin.MailAsk) (string, time.Duration, error) {
-				return c.mailCode(ctx, flow["flow"].(string), &visits, about)
+				return c.mailCode(ctx, s.Flow, &visits, about)
 			},
 			Say: func(status signin.Status) {
-				if status.Step == signin.StepFinish {
-					agreed.Store(true)
-				}
+				agreed.Store(status.Step == signin.StepFinish)
 				w.say(status)
 				if status.Ask && !asked {
 					w.show() // it may be behind other windows
@@ -435,6 +484,8 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 		go func() { result <- now.Run(guide) }()
 	}
 
+	var asked <-chan signinAnswer
+	var askedAt time.Time
 	for misses := 0; ; {
 		select {
 		case <-ctx.Done():
@@ -442,12 +493,13 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 		case event := <-events:
 			switch event {
 			case signinClosed:
-				leave()
+				rest()
 				events, closed = nil, time.Now()
 				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
 			case signinCancel:
 				go c.stop() // like the button on the card, which leaves nothing behind
 			case signinRetry:
+				w.say(signin.Status{Step: "正在重新打开登录页"})
 				g.Retry()
 			case signinBrowser:
 				events = nil
@@ -455,7 +507,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 					return fail("", err)
 				}
 			default:
-				c.copyField(ctx, flow["flow"].(string), event, email)
+				go c.copyField(ctx, s.Flow, event, email)
 			}
 		case err := <-guided:
 			guided = nil
@@ -471,7 +523,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
 				c.drop()
 			}
-			s, err := c.ask(ctx, "exclusive_login_fail", map[string]any{"flow": flow["flow"], "fault": no.Fault})
+			s, err := c.meanwhile(ctx, events, c.later(ctx, "exclusive_login_fail", map[string]any{"flow": s.Flow, "fault": no.Fault}))
 			if err != nil {
 				return fail("", err)
 			}
@@ -482,22 +534,35 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 			}
 			return fail(s.NewID, errors.New(s.Error))
 		case <-tick.C:
-			s, err := c.ask(ctx, "exclusive_login_status", flow)
-			if err != nil {
+			// The core may take long, or not answer at all.
+			limit := closeLimit
+			if agreed.Load() {
+				limit = finishLimit
+			}
+			if !closed.IsZero() && time.Since(closed) > limit {
+				return fail("", errSigninClosed)
+			}
+			if asked == nil {
+				asked, askedAt = c.later(ctx, "exclusive_login_status", flow), time.Now()
+			}
+		case a := <-asked:
+			asked = nil
+			if a.err != nil {
 				if misses++; misses < 6 && ctx.Err() == nil {
 					continue
 				}
-				return fail("", err)
+				return fail("", a.err)
 			}
 			misses = 0
-			switch s.Phase {
+			switch s := a.CardSignin; s.Phase {
 			case agent.SigninOpen:
 				// The page may have done its work before the window was closed.
-				if !closed.IsZero() && (!agreed.Load() || time.Since(closed) > finishLimit) {
-					return fail("", errors.New("登录窗口关闭了，还没有登录成功"))
+				if !closed.IsZero() && askedAt.After(closed) && !agreed.Load() {
+					return fail("", errSigninClosed)
 				}
 			case agent.SigninSaving:
-				leave()
+				rest()
+				closed = time.Time{} // the core goes on by itself
 				events = nil
 				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "登录成功，正在保存"} })
 				c.finish()
@@ -512,7 +577,10 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	}
 }
 
-var errSigninStopped = errors.New("已取消登录")
+var (
+	errSigninStopped = errors.New("已取消登录")
+	errSigninClosed  = errors.New("登录窗口关闭了，还没有登录成功")
+)
 
 func (c *signinController) note(text string) {
 	if c.log != nil {
