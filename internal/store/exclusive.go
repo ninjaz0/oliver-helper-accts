@@ -24,7 +24,9 @@ var errExclusiveIdentity = fmt.Errorf("%w: 该账号已存在于独享账号中"
 const ExclusiveSampleTTL = 60
 
 const (
-	// DefaultServiceDays is how long a card serves its owner after delivery.
+	// DefaultServiceDays is how long a card serves its owner after delivery, and
+	// what the shop sells. An administrator can enter a card with fewer days left
+	// and assign it by hand, but the shop never delivers one, see stockSQL.
 	DefaultServiceDays = 28
 	// stockEndsAt marks a card whose service has not started. Maintenance
 	// treats it as live, and delivery replaces it with the real end.
@@ -47,12 +49,12 @@ type ExclusiveInput struct {
 func (ExclusiveInput) String() string   { return "[REDACTED ExclusiveInput]" }
 func (ExclusiveInput) GoString() string { return "[REDACTED ExclusiveInput]" }
 
-func (in *ExclusiveInput) validate(now int64) error {
+func (in *ExclusiveInput) validate() error {
 	if in.ValidDays == 0 {
 		in.ValidDays = DefaultServiceDays
 	}
-	if in.ValidDays < 1 || in.ValidDays > (253402300799-now)/86400 {
-		return fmt.Errorf("%w: 有效天数必须为正整数，到期年份不能超过 9999", ErrInvalid)
+	if err := CheckServiceDays(in.ValidDays); err != nil {
+		return err
 	}
 	if in.Line != "" {
 		// A single trailing line ending is common when copying a spreadsheet row.
@@ -83,6 +85,14 @@ func (in *ExclusiveInput) validate(now int64) error {
 	}
 	in.InboxURL, err = cleanInbox(in.InboxURL)
 	return err
+}
+
+// CheckServiceDays limits what an administrator can enter.
+func CheckServiceDays(days int64) error {
+	if days < 1 || days > DefaultServiceDays {
+		return fmt.Errorf("%w: 有效天数请填 1 到 %d 的整数", ErrInvalid, DefaultServiceDays)
+	}
+	return nil
 }
 
 func checkPassword(p string) error {
@@ -133,7 +143,7 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 			return "", err
 		}
 	}
-	if err = in.validate(now); err != nil {
+	if err = in.validate(); err != nil {
 		return "", err
 	}
 	var exists bool
@@ -157,6 +167,7 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 	if in.Plan != "" {
 		detail = "独享账号已入库，" + in.Plan + "，由用户首次登录时验证"
 	}
+	detail += fmt.Sprintf("，有效 %d 天", in.ValidDays)
 	if err = s.recordAuditTx(tx, "", actor, "exclusive.add", "exclusive", id, detail, now); err != nil {
 		return "", err
 	}
@@ -653,6 +664,12 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 
 // AssignExclusive gives a card in stock to a user and starts its service.
 func (s *Store) AssignExclusive(id, tenantID, actor string) error {
+	return s.AssignExclusiveDays(id, tenantID, 0, actor)
+}
+
+// AssignExclusiveDays fails if the card no longer has the days that the
+// administrator has agreed to. 0 takes any.
+func (s *Store) AssignExclusiveDays(id, tenantID string, days int64, actor string) error {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
@@ -681,6 +698,9 @@ func (s *Store) AssignExclusive(id, tenantID, actor string) error {
 			return nil
 		}
 		return conflict("already_assigned", "账号已有归属")
+	}
+	if days != 0 && days != a.ServiceDays {
+		return conflict("days_changed", fmt.Sprintf("有效天数已改为 %d 天，请重新确认后再分配", a.ServiceDays))
 	}
 	if !a.CanAssign {
 		return conflict("not_assignable", "账号未完成授权、需要重新授权或正在续签，暂时不能分配")

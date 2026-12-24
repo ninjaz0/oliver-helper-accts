@@ -288,9 +288,9 @@
 
 | 路径 | 请求与成功响应 |
 | --- | --- |
-| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（能否读取邮箱验证码）和可选的 `rules`（页面规则）。 |
-| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 读取这次登录之后收到的邮箱验证码，还没收到时 `value` 为空，同一个验证码只返回一次。`flow` 20 分钟有效。 |
-| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。套餐不符时，成功的登录也按 `plan` 处理。 |
+| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）和可选的 `rules`（页面规则）。 |
+| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`。`flow` 20 分钟有效。 |
+| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。套餐不符时，成功的登录也按 `plan` 处理。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
 | `/agent/v1/exclusive/login/lost` | 提交 `version`，报告 OpenAI 不再接受这份登录。 |
@@ -298,13 +298,17 @@
 
 409 的 `code`：`wrong_account`（登录的不是这张卡）、`login_reused`（这份登录已在别处使用）、`login_ended`、`login_outdated`（服务器有更新的，先取回）、`card_fault`、`client_login_off`（不需要在电脑上登录）、`flow_missing`、`no_inbox`。
 
-流式消息里，`token_push` 带 `login: "device"` 时没有令牌，`generation` 是登录的版本。有效授权的确认带 `graceSeconds`，是断网后还能继续使用的秒数。
+流式消息里，`token_push` 带 `login: "device"` 时没有令牌，`generation` 是登录的版本。有效授权的确认带 `graceSeconds`，是断网后还能继续使用的秒数，没有或为 0 时是 120 秒。
+
+流上的 `error` 表示服务器拒绝了请求，客户端会结束托管。服务器自己出错时不发 `error`，只断开连接，由客户端重试。
 
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
 
 独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。独享设备的 `exclusiveLastSwitchReason` 和 `exclusiveLastSwitchAt` 给出最近一次换卡的原因和时间，从未更换时省略。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
-独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
+独享录入 `POST /api/admin/exclusive` 的 `validDays` 是分配后的有效天数，1 到 28 的整数，省略或 `null` 时为 28，超出范围返回 400。分配前可用 `PATCH /api/admin/exclusive/{id}/profile` 的 `validDays` 修改，分配后返回 409 `days_fixed`。到期时间从分配时算起。天数少于 28 的账号只能手动分配，商店接口的 `stock` 不计入，自动交付、补发和续费换新也不使用。
+
+独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`，可加 `validDays`（管理员确认时看到的天数），和现在不同时返回 409 `days_changed`。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
 
 以下三种方式新增账号时，`label` 去除首尾空白后最多 64 个字符。旧备注超长但未修改时，仍可编辑其他字段。
 

@@ -67,11 +67,12 @@ func (p *Product) validate() error {
 	return nil
 }
 
-// stockSQL matches cards (alias x) that can be delivered now. A buyer who signs
+// stockSQL matches cards (alias x) that the shop can deliver now. It sells full
+// terms, so a card with fewer days is left to the administrator. A buyer who signs
 // in on their own computer can have any of them. Others need one that the server
 // is signed in to. signsIn is the condition for that. Parameters: now, now.
 func stockSQL(signsIn string) string {
-	return `x.tenant_id IS NULL AND x.fault='' AND x.needs_relogin=0 AND x.ends_at>? AND (` + signsIn + ` OR x.generation>0 AND x.enc_tokens IS NOT NULL AND x.at_expires_at>?)`
+	return `x.tenant_id IS NULL AND x.fault='' AND x.needs_relogin=0 AND x.service_days>=` + fmt.Sprint(DefaultServiceDays) + ` AND x.ends_at>? AND (` + signsIn + ` OR x.generation>0 AND x.enc_tokens IS NOT NULL AND x.at_expires_at>?)`
 }
 
 // buyerSignsIn answers that for one user, or without one, for any user.
