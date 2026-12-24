@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"log"
 	"net/http"
 	"strconv"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -53,6 +55,19 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	fail := func() (*hub.ServerMessage, bool) {
 		return &hub.ServerMessage{Type: "error", ReqID: msg.ReqID, Error: "请求与当前连接或授权不匹配"}, true
 	}
+	// A client takes an error for the end of its grant: it closes ChatGPT and
+	// puts the own login back. A database that fails has not decided anything, so
+	// the connection ends instead, and the client asks again on the next one.
+	refuse := func(err error) (*hub.ServerMessage, bool) {
+		if store.IsRefusal(err) {
+			return fail()
+		}
+		if ctx.Err() == nil {
+			s.errors.Record(ctx, "error", "agent_gateway", "核对授权失败: "+err.Error(), map[string]string{"deviceId": dev.ID, "tenantId": dev.TenantID})
+			log.Printf("agent %s %s: %s", dev.ID, msg.Type, oauth.SanitizeError(err))
+		}
+		return nil, false
+	}
 	if msg.Type == "sync_upload" || msg.Type == "rt_upload" {
 		if !validReason(msg.Reason) {
 			return fail()
@@ -65,7 +80,10 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		}
 		if msg.DeviceSeq != 0 && msg.DeviceSeq != session.Seq {
 			d, err := s.store.DispatchState(dev.ID)
-			if err != nil || msg.DeviceSeq != d.Seq {
+			if err != nil {
+				return refuse(err)
+			}
+			if msg.DeviceSeq != d.Seq {
 				return fail()
 			}
 		}
@@ -97,7 +115,7 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		}
 		stream.budgetResumeID = msg.BudgetResumeID
 		if err := s.store.BudgetCapability(dev.ID, msg.BudgetCapable); err != nil {
-			return fail()
+			return refuse(err)
 		}
 		if msg.Intent == "replace" {
 			if !s.hub.TakeChange(dev.ID, dev.TenantID, stream.id, msg) {
@@ -151,7 +169,7 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	v, err := s.store.CheckContact(dev.ID, contact)
 	if err != nil {
 		s.hub.Deactivate(dev.ID, stream.id)
-		return fail()
+		return refuse(err)
 	}
 	if stream.budgetResumeID != "" && v.Decision == "active" && (v.Mode != store.GrantShare || !s.store.CanResumeBudget(dev.TenantID, dev.ID, stream.budgetResumeID)) {
 		return fail()

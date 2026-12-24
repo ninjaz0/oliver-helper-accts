@@ -40,6 +40,7 @@ type exclusiveGateway struct {
 	dir            string
 	ctx            context.Context
 	hub            *hub.Hub
+	data           string        // folder of the server
 	openai         *oauth.Client // of the server
 	// hold, when set, keeps new streams waiting until it is closed.
 	hold    atomic.Pointer[chan struct{}]
@@ -185,11 +186,12 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	}
 	v, err := vault.New(make([]byte, 32))
 	check(err)
-	db, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"), v)
+	data := t.TempDir()
+	db, err := store.Open(filepath.Join(data, "gateway.db"), v)
 	check(err)
 	t.Cleanup(func() { db.Close() })
 	oa := oauth.NewClient()
-	g := &exclusiveGateway{db: db, offset: new(atomic.Int64), openai: oa}
+	g := &exclusiveGateway{db: db, data: data, offset: new(atomic.Int64), openai: oa}
 	db.SetClock(func() time.Time { return time.Now().Add(time.Duration(g.offset.Load())) })
 	t.Cleanup(oa.CloseIdleConnections)
 	h := hub.New()

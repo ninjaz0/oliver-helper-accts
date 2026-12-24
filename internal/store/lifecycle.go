@@ -246,6 +246,9 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	}
 	if v.Decision == "active" && v.Mode == GrantShare {
 		applies, until, check := grantBudgetGate(tx, v.GrantID, id, now, c.Type == "heartbeat")
+		if check != nil && !IsRefusal(check) {
+			return v, check
+		}
 		if check != nil {
 			v.Decision = "none"
 		} else if applies {
