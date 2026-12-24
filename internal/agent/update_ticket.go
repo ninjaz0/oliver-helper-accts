@@ -253,7 +253,7 @@ func (c *Core) ticketLocked(r UpdateRecord) updateTicket {
 		Format: ticketFormat, Builds: [2]int{r.FromBuild, r.Build}, WrittenAt: c.Now().Round(0), Uptime: int64(c.uptime()), HostMode: c.HostMode,
 		Epoch: c.life.Epoch, Intent: c.life.Intent, Target: *c.life.TargetGrant,
 		AccountID: st.AccountID, DeviceSeq: st.DeviceSeq, Generation: st.Generation,
-		ConfirmedFor: int64(max(0, min(a.deadlineWall.Sub(now.wall), a.deadlineMono.Sub(now.mono)))), ConfirmedAge: int64(now.wall.Sub(a.sent.wall)),
+		ConfirmedFor: int64(max(0, min(a.deadlineWall.Sub(now.wall), a.deadlineMono.Sub(now.mono)))), ConfirmedAge: int64(now.since(a.sent)),
 		ServerTime: a.serverTime, SecondsOnly: a.secondsOnly, ServerEndsAt: a.serverEndsAt, VerifyBy: a.verifyBy, ConfirmSeq: a.deviceSeq, ConfirmGen: a.generation, ConfirmedMode: a.mode,
 		CheckSpent: spent,
 	}

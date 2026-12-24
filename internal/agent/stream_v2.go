@@ -33,6 +33,12 @@ var errReturning = errors.New("授权需要归还")
 // sleep, wall goes on.
 type sentAt struct{ wall, mono time.Time }
 
+// since is how long ago a moment was. Either clock may lag, one during sleep, the
+// other by its steps of 16 ms on Windows. So the one that shows more counts.
+func (now sentAt) since(then sentAt) time.Duration {
+	return max(now.wall.Sub(then.wall), now.mono.Sub(then.mono))
+}
+
 func (c *Core) clock() sentAt { return sentAt{c.Steady().Round(0), c.NowMono()} }
 
 // Process-local authorization. Neither persisted contact timestamps nor
@@ -130,7 +136,7 @@ func (c *Core) deadlineLocked(a *confirmation, now sentAt) cleanupDeadline {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	passed := func(end, server time.Time, sent sentAt) bool {
-		return !end.IsZero() && !now.wall.Before(sent.wall.Add(end.Sub(server)))
+		return !end.IsZero() && now.since(sent) >= end.Sub(server)
 	}
 	term, ok := activeTerm(c.cloudGrants, a.grantID)
 	if ok && !c.listServerTime.IsZero() && c.listNewerLocked(a) {
@@ -162,9 +168,11 @@ func (c *Core) listNewerLocked(a *confirmation) bool {
 }
 
 // ended reports that the server's own deadline has passed, as opposed to a
-// confirmation that lapsed without contact.
+// confirmation that lapsed without contact. It must go by both clocks like
+// valid: a lapse that only one of them has seen would be taken for a loss of
+// contact, and a paused computer would ask again and keep the login.
 func (a *confirmation) ended(now sentAt) bool {
-	return !a.serverEndsAt.IsZero() && !now.wall.Before(a.sent.wall.Add(a.serverEndsAt.Sub(a.serverTime)))
+	return !a.serverEndsAt.IsZero() && now.since(a.sent) >= a.serverEndsAt.Sub(a.serverTime)
 }
 func (a *confirmation) valid(now sentAt) bool {
 	if a == nil || now.wall.Before(a.last.wall) || now.mono.Before(a.last.mono) {
