@@ -225,7 +225,7 @@
 | Windows 离线包 | 官方命令会[装给这台电脑上以后新建的用户](https://learn.microsoft.com/en-us/powershell/module/dism/add-appxprovisionedpackage)，超出客户自己点的范围。还要用没签名的程序申请管理员权限，系统会显示「未知发布者」 |
 | 只打开商店里的 ChatGPT 页面 | 要客户自己在商店里找按钮。[小窗口模式](https://learn.microsoft.com/en-us/windows/apps/develop/launch/launch-store-app)已在 2026 年 2 月停用。留作退路 |
 | winget | 有的电脑没有，走的也是商店，出错信息更难懂 |
-| 微软安装程序的 `--silent` | 文件里有这个参数，公开说明里没有。用户也要求不静默安装 |
+| 微软安装程序的 `--silent` | 文件里有这个参数，公开说明里没有。静默安装也不符合这个功能的要求 |
 | Mac 用更新清单里的压缩包 | 747 MB，更大，而且地址没有文档 |
 | 直接用 ChatGPT 自带的 Codex 当 CLI | 官方没有这样的用法，更新后路径可能变 |
 
