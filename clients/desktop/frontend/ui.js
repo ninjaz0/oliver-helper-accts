@@ -1400,7 +1400,7 @@ export function confirmationKey(snap, item, includeWarning = true) {
     v?.hasActiveLease, snap?.activeAccount, isReadOnly(v), accountsLocked(v),
     v?.installedEmail, v?.exclusiveSwitching, v?.exclusiveAccounts?.map(a => [a.id, a.status, a.isCurrent]), v?.accountCard?.canLogout, v?.lifecycle?.state,
     v?.primaryActions?.map(a => [a.id, a.disabled, a.confirm]), target?.source, target?.targetId,
-    item && includeWarning ? switchNote(v) : null]);
+    item && includeWarning ? switchNote(v, snap) : null]);
 }
 
 /** Which account a question is about, by the names the list shows. */
@@ -1415,10 +1415,18 @@ export const leaveNote = v => v?.hasActiveLease ? '将先归还当前账号。' 
   v?.hasActiveRental ? '当前账号会空出来，之后可能被别人租用。' : '';
 
 /** What switching the account costs, or nothing. Only a cost is worth a question. */
-export const switchNote = v => leaveNote(v) +
-  (v?.restartsDesktop || v?.restoreRestartsDesktop ? '会重启 ChatGPT，运行中的任务会中断。' : '');
+export function switchNote(v, snap) {
+  const leave = leaveNote(v);
+  // The hosting flags can be absent on a personal switch. An idle Mac
+  // without a resident helper only has a cached snapshot until the switch.
+  if (snap?.cached) return leave + '切换可能会重启 ChatGPT，运行中的任务可能中断。';
+  if (v?.restartsDesktop || v?.restoreRestartsDesktop || snap?.desktopRunning) {
+    return leave + '会重启 ChatGPT，运行中的任务会中断。';
+  }
+  return leave;
+}
 
-// One choice per window. A skipped read, cached snapshot or changed account
+// One choice per window. A skipped read or changed account
 // cannot authorize a switch. Decide the warning from the new view only.
 export function createSwitchCheck(session, notices) {
   let checking = false;
@@ -1429,7 +1437,7 @@ export function createSwitchCheck(session, notices) {
     let snap;
     try { snap = await session.refresh(); } finally { checking = false; }
     if (epoch !== session.epoch || !session.visible) return;
-    if (!key || !snap?.version || snap !== session.snap || snap.stale || snap.cached ||
+    if (!key || !snap?.version || snap !== session.snap || snap.stale ||
         accountsLocked(snap.view) || key !== confirmationKey(snap, item, false)) {
       if (!session.readError) notices.error('状态已变化，请重新选择账号');
       return;

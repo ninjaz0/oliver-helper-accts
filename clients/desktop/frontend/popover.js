@@ -136,7 +136,7 @@ function render() {
     ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。' + leaveNote(v), confirmLabel: '确认停止' }
     : { text: accountSummary(snap) + '。将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
   switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
-    '。' + switchNote(v), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
+    '。' + switchNote(v, snap), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
   if (S.drawer) slot.inert = true;
 }
@@ -408,7 +408,7 @@ async function onRowClick(item) {
   const snap = await checkSwitch(item);
   if (!snap || snap !== session.snap || S.busy || S.drawer || quitLocked() || !session.visible) return;
   if (item.source === 'cloud' && updateHeld()) return;
-  if (switchNote(snap.view)) openDrawer({ type: 'switch', item });
+  if (switchNote(snap.view, snap)) openDrawer({ type: 'switch', item });
   else await runSwitch(item, snap.version);
 }
 

@@ -330,12 +330,36 @@ test('two settings clicks cannot switch from a discarded read', async () => {
   const replies = [state(1), first.promise, second.promise];
   const { app, calls } = await page('settings', m => m === 'get_snapshot' ? replies.shift() : undefined);
   const a = app.switchTo(items[0]), b = app.switchTo(items[1]);
-  first.resolve({ ...state(2), cached: true });
+  first.resolve(state(2));
   await flush();
   second.resolve(state(3));
   await Promise.all([a, b]);
-  assert.equal(calls.filter(([m]) => m === 'switch_account_if_match').length, 0);
+  assert.deepEqual(calls.filter(([m]) => m === 'switch_account_if_match').map(([,params]) => params.id), ['a']);
   assert.equal(calls.filter(([m]) => m === 'get_snapshot').length, 2);
+});
+
+test('a personal switch asks before restarting a running desktop even without a cloud login', async () => {
+  const item = { id: 'b', title: 'B', source: 'personal', targetId: 'b' };
+  let revision = 0;
+  const { app, calls } = await page('popover', m => m === 'get_snapshot' ? snap(++revision, {
+    enrolled: false, desktopRunning: true, view: { lifecycle: {}, switcherItems: [item] },
+  }) : undefined);
+  await app.onRowClick(item);
+  assert.equal(calls.some(([m]) => m === 'switch_account_if_match'), false);
+  assert.match(app.overlay.textContent, /重启 ChatGPT/);
+});
+
+test('an idle Mac with only a matching cached snapshot can still switch after a warning', async () => {
+  const item = { id: 'b', title: 'B', source: 'cloud', targetId: 'b' };
+  let revision = 0;
+  const { app, calls } = await page('popover', m => m === 'get_snapshot' ? snap(++revision, {
+    enrolled: true, cached: true, view: { lifecycle: {}, switcherItems: [item] },
+  }) : undefined);
+  await app.onRowClick(item);
+  assert.equal(calls.some(([m]) => m === 'switch_account_if_match'), false);
+  assert.match(app.overlay.textContent, /重启 ChatGPT/);
+  await app.doSwitch(item);
+  assert.equal(calls.filter(([m]) => m === 'switch_account_if_match').length, 1);
 });
 
 test('a rental switch reads again and retires the question if the restart warning changes', async () => {

@@ -215,7 +215,7 @@ async function switchTo(item) {
   if (!session.view || S.busy || quitLocked() || modalOpen()) return;
   const snap = await checkSwitch(item);
   if (!snap || snap !== session.snap || S.tab !== 'accounts' || S.busy || quitLocked() || modalOpen() || !session.visible) return;
-  const expectedVersion = snap.version, note = switchNote(snap.view);
+  const expectedVersion = snap.version, note = switchNote(snap.view, snap);
   const ok = !note || await confirmDialog({ title: '切换账号？', body: note, confirmLabel: '切换' }, item);
   if (ok) op('switch:' + item.id, () => call('switch_account_if_match', { expectedVersion, source: item.source, id: item.targetId }));
 }
