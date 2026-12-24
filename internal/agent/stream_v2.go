@@ -246,6 +246,7 @@ type v2Stream struct {
 	target     TargetGrant
 	verified   hub.ServerMessage
 	change     *hub.ServerMessage
+	wiped      bool // The server explicitly ended the verified grant.
 	waitID     string
 	resumeID   string
 	firstLease *leaseDelivery
@@ -444,7 +445,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		// A replacement confirmation authorizes only the new grant. A
 		// network failure before delivery cannot extend the displaced login.
 		if !terminal && c.life.ReplacingGrant != "" && c.life.Op == nil {
-			if e := c.cleanup(d, true); e != nil {
+			if e := c.cleanupFor(d, true, false); e != nil {
 				c.lifeMu.Unlock()
 				return e
 			}
@@ -467,7 +468,9 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.life.TargetGrant = nil
 			}
 			// An outdated server says nothing about the grant.
-			if e := c.cleanup(d, terminal && status != 404); e != nil {
+			// A terminal connection error (e.g. TLS failure) does not end hosting.
+			ended := revoked || s.wiped || errors.Is(err, errNoGrant) || errors.Is(err, errReturning)
+			if e := c.cleanupFor(d, terminal && status != 404, ended); e != nil {
 				err = e
 			}
 			// The existing revoked notification asserts that local cleanup
@@ -1036,6 +1039,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 			case "wipe":
 				if m.GrantID == v.GrantID && (m.DeviceSeq == 0 || m.DeviceSeq >= v.DeviceSeq) {
 					c.retireCloudGrant(ctx, d, v.GrantID)
+					s.wiped = true
 					if v.Mode == "share" && m.DeviceSeq > 0 {
 						switch m.Reason {
 						case "budget_wait":
@@ -1139,7 +1143,7 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 			return ack, errVerdict
 		}
 		if st.GrantID != "" && st.GrantID != m.GrantID && !st.OfflineWiped {
-			if err = c.restoreHomes(d, true, true); err != nil || !s.current(ctx) {
+			if err = c.restoreHomes(d, true, true, false); err != nil || !s.current(ctx) {
 				return ack, errVerdict
 			}
 			if !c.confirm.valid(c.clock()) {

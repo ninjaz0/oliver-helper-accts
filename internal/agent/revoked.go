@@ -62,16 +62,18 @@ func (c *Core) settleRevoked(ctx context.Context) {
 	}
 	c.lifeMu.Lock()
 	grant := d.CurrentState().GrantID
+	recorded := false
 	if p := c.life.PendingReturn; p != nil {
 		if p.DeviceID != device {
 			c.lifeMu.Unlock()
 			return
 		}
 		grant = p.GrantID
+		recorded = p.ReceiptStatus == "revoked"
 	}
-	blocked := c.invalidLife
+	blocked := c.invalidLife || grant == "" && len(c.life.Conflicts) == 0
 	c.lifeMu.Unlock()
-	if grant == "" || blocked || !c.deviceRevoked(ctx, grant) {
+	if blocked || !recorded && !c.deviceRevoked(ctx, grant) {
 		return
 	}
 	c.stopDaemonLocked()
@@ -85,13 +87,25 @@ func (c *Core) settleRevoked(ctx context.Context) {
 	c.life.Intent, c.life.TargetGrant = "stopped", nil
 	// Journal the verdict before detaching a marker or retiring private files.
 	// Restart can then finish even if the last state write failed.
-	c.queueReturn(st, "stop")
-	p := c.life.PendingReturn
-	if p == nil || p.DeviceID != device || p.GrantID != grant || st.GrantID != "" && st.AccountID != p.AccountID {
-		return
+	// Installation writes the marker before local state. When interrupted
+	// there, the confirmed device verdict still needs a journal entry.
+	if grant == "" && c.life.PendingReturn == nil {
+		for _, h := range c.lifeHomes() {
+			m, err := ReadMarker(h)
+			if err == nil && m.ManagedBy == managedBy && m.Mode == "lease" && m.GrantID != "" && m.AccountID != "" {
+				grant = m.GrantID
+				c.queueReturn(LocalState{GrantID: grant, AccountID: m.AccountID}, "stop")
+				break
+			}
+		}
 	}
-	p.ReceiptStatus = "revoked"
-	c.dropSolvedConflicts(st)
+	c.queueReturn(st, "stop")
+	if p := c.life.PendingReturn; p != nil {
+		if p.DeviceID != device || p.GrantID != grant || st.GrantID != "" && st.AccountID != p.AccountID {
+			return
+		}
+		p.ReceiptStatus = "revoked"
+	}
 	if c.saveLife() != nil || c.cleanup(d, true) != nil || len(c.life.Conflicts) != 0 || c.life.Op != nil || d.keepPark() != nil || d.ClearLocalState() != nil {
 		return // whatever is in the way shows itself, and the next time goes on
 	}
