@@ -21,7 +21,7 @@ function splitThree(line) {
   if (links.length > 1) return null;
   const link = links.length ? rest.slice(links[0].index + 3) : '';
   if (links.length) rest = rest.slice(0, links[0].index);
-  const last = rest.lastIndexOf('---');
-  if (last < 0 || !validTOTPSeed(rest.slice(last + 3))) return null;
-  return [line.slice(0, first), rest.slice(0, last), rest.slice(last + 3), link];
+  const parts = rest.split('---');
+  if (parts.length !== 2 || !validTOTPSeed(parts[1])) return null;
+  return [line.slice(0, first), ...parts, link];
 }

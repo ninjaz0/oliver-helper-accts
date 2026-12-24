@@ -1,11 +1,13 @@
 package inbox
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -23,6 +25,9 @@ type quickSite struct {
 	status  int    // of the list, if not 0
 	wait    string // Retry-After
 	calls   []string
+	closed  bool // the cookie opens nothing
+	slow    bool // no list before the client gives up
+	mu      sync.Mutex
 }
 
 func newQuickSite(t *testing.T) *quickSite {
@@ -37,6 +42,8 @@ func (s *quickSite) link() string {
 }
 
 func (s *quickSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	path, ok := strings.CutPrefix(r.URL.Path, "/quick/api")
 	if !ok || strings.Contains(r.URL.String()+r.Header.Get("Referer")+r.Header.Get("Cookie"), testKey) {
 		s.t.Error("asked for", r.URL)
@@ -59,11 +66,13 @@ func (s *quickSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch id, one := strings.CutPrefix(path, "/mailboxes/42/emails/"); {
 	case path == "/config":
-		reply(map[string]any{"authenticated": true, "access_mode": "private_link", "mailbox": map[string]any{"mailbox_id": 42, "full_address": s.address}})
+		reply(map[string]any{"authenticated": !s.closed, "access_mode": "private_link", "mailbox": map[string]any{"mailbox_id": 42, "full_address": s.address}})
 	case r.URL.Query().Get("address") != s.address:
 		s.t.Error("asked for the wrong address")
 	case one:
 		reply(map[string]any{"email": s.bodies[id]})
+	case s.slow:
+		<-r.Context().Done()
 	case s.status != 0:
 		w.Header().Set("Retry-After", s.wait)
 		w.WriteHeader(s.status)
@@ -79,7 +88,7 @@ func (s *quickSite) read() (Mail, error) {
 	s.t.Helper()
 	later(s.link())
 	m, err := Read(s.t.Context(), s.Client(), s.link(), "one@example.test")
-	if err != nil && (strings.Contains(err.Error(), testKey) || strings.Contains(err.Error(), s.URL)) {
+	if err != nil && (strings.Contains(err.Error(), testKey) || strings.Contains(err.Error(), strings.TrimPrefix(s.URL, "https://")) || strings.Contains(err.Error(), "example.test")) {
 		s.t.Error("quotes the link:", err)
 	}
 	return m, err
@@ -110,7 +119,7 @@ func TestQuickSite(t *testing.T) {
 		map[string]any{"id": "c3", "subject": "Your temporary ChatGPT code", "sender": openAI, "received_at": ago(2 * time.Second)},
 		map[string]any{"id": "c4", "subject": "New sign-in", "sender": openAI, "received_at": ago(time.Second)})
 	s.bodies = map[string]map[string]any{
-		"c3": {"subject": "Your temporary ChatGPT code", "body_html": `<head><title>654321</title></head><style>a{color:#123456}</style><p>Enter&nbsp;<b>482913</b></p><a href="https://example.test/777777">x</a>`},
+		"c3": {"subject": "Your temporary ChatGPT code", "body_html": `<head><title>654321</title></head><style>a{color:#123456;width: 123456 }</style><script>x = 234567 ;</script><!-- 345678 --><p>Enter&nbsp;<b>482913</b></p><a href="https://example.test/777777">x</a>`},
 		"c4": {"body_text": "See https://example.test/?id=888888 for more"},
 	}
 	m, err := s.read()
@@ -238,7 +247,9 @@ func TestWhoIsOpenAI(t *testing.T) {
 		"openai.com":                   {},
 		"":                             {},
 		"OpenAI <noreply_at_tm_openai_com_ab12cd34_9f8e7d6c@icloud.com>":   {false, true},
-		"noreply_at_openai_com_ab12cd34@privaterelay.appleid.com":          {false, true},
+		"noreply_at_openai_com_ab12cd34_9f8e7d6c@privaterelay.appleid.com": {false, true},
+		"noreply_at_openai_com_ab12cd34@icloud.com":                        {},
+		"noreply_at_openai_com_cn_ab12cd34_9f8e7d6c@icloud.com":            {},
 		"noreply_at_tm_openai_com_ab12cd34@mail.icloud.com":                {},
 		"noreply_at_tm_openai_com_ab12cd34@evil.test":                      {},
 		"noreply_at_tm_openai_com@icloud.com":                              {},
@@ -257,6 +268,115 @@ func TestWhoIsOpenAI(t *testing.T) {
 	}
 	if relayed.Text = "OpenAI"; relayed.code() != "482913" {
 		t.Error("did not find the code of a relayed mail")
+	}
+}
+
+func TestARelayedMailThatDoesNotNameOpenAI(t *testing.T) {
+	s := newQuickSite(t)
+	s.mails = []map[string]any{{"id": 1, "subject": "Your code is 482913", "sender": "noreply_at_openai_com_ab12cd34_9f8e7d6c@icloud.com", "received_at": ago(0)}}
+	s.bodies = map[string]map[string]any{"1": {"subject": "Your code is 482913", "body_text": "Hello"}}
+	if m, err := s.read(); err != nil || m.Code() != "" {
+		t.Fatal(m, err)
+	}
+}
+
+func TestQuickSiteThatIsClosed(t *testing.T) {
+	s := newQuickSite(t)
+	s.closed = true
+	if _, err := s.read(); err != errQuickClosed {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := s.read(); err == nil {
+		t.Fatal("read from a server that is gone")
+	}
+}
+
+func TestOneQuestionAtATime(t *testing.T) {
+	s := newQuickSite(t)
+	s.mails = []map[string]any{{"id": 1, "subject": "Your ChatGPT code is 482913", "sender": openAI, "received_at": ago(0)}}
+	var all sync.WaitGroup
+	for range 10 {
+		all.Go(func() {
+			if m, err := Read(t.Context(), s.Client(), s.link(), "one@example.test"); err != nil || m.Code() != "482913" {
+				t.Error(m, err)
+			}
+		})
+	}
+	all.Wait()
+	if len(s.calls) != 3 {
+		t.Error(s.calls)
+	}
+}
+
+func TestATimeoutIsNotAnAnswer(t *testing.T) {
+	s := newQuickSite(t)
+	if _, err := s.read(); err != nil {
+		t.Fatal(err)
+	}
+	set := func(slow bool) { s.mu.Lock(); s.slow = slow; s.mu.Unlock() }
+	set(true)
+	later(s.link())
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := Read(ctx, s.Client(), s.link(), "one@example.test"); err == nil {
+		t.Fatal("no error")
+	}
+	set(false)
+	if _, err := Read(t.Context(), s.Client(), s.link(), "one@example.test"); err != nil {
+		t.Error("the next one has to wait for nothing:", err)
+	}
+}
+
+func TestUnusedMailboxesAreForgotten(t *testing.T) {
+	old, used := quickBoxOf("old"), quickBoxOf("used")
+	quickMu.Lock()
+	old.used, used.used = time.Now().Add(-quickIdle-time.Second), time.Now().Add(-quickIdle/2)
+	quickMu.Unlock()
+	if quickBoxOf("used") != used || quickBoxOf("old") == old {
+		t.Error("kept the wrong one")
+	}
+}
+
+func TestLargeAnswers(t *testing.T) {
+	s := newQuickSite(t)
+	long := func(size int) {
+		s.mails = []map[string]any{
+			{"id": 1, "subject": "ChatGPT: 482913", "sender": openAI, "received_at": ago(0)},
+			{"id": 2, "sender": "x@example.test", "body_text": strings.Repeat("a ", size/2)},
+		}
+	}
+	long(2 << 20)
+	if m, err := s.read(); err != nil || m.Code() != "482913" {
+		t.Error("a long list", m.Code(), err)
+	}
+	long(quickListMax)
+	if _, err := s.read(); err != errQuickFormat {
+		t.Error("no limit for a list:", err)
+	}
+	s.mails = []map[string]any{{"id": 1, "subject": "ChatGPT", "sender": openAI, "received_at": ago(0)}}
+	s.bodies = map[string]map[string]any{"1": {"body_text": "482913 " + strings.Repeat("a ", quickMailMax/2)}}
+	if _, err := s.read(); err != errQuickFormat {
+		t.Error("no limit for a mail:", err)
+	}
+	if c := (quickMail{Text: loose(strings.Repeat("a ", quickMailMax/2) + ": 482913")}).code(); c != "" {
+		t.Error("no limit for a mail in a list")
+	}
+}
+
+// The time that a mail takes must not grow with the square of its length.
+func TestUnclosedTagsTakeNoTime(t *testing.T) {
+	for tag, size := range map[string]int{"<style>": quickListMax, "<script>": quickMailMax, "<head>": quickMailMax, "<!--": quickMailMax, "<": quickMailMax} {
+		text, start := strings.Repeat(tag, size/len(tag)), time.Now()
+		if left := notText.ReplaceAllString(text, ""); tag != "<" && left != "" {
+			t.Errorf("%s left %d bytes", tag, len(left))
+		}
+		if took := time.Since(start); took > time.Minute {
+			t.Errorf("%s took %v", tag, took)
+		}
+	}
+	if c := (quickMail{HTML: "<head><title>x</title><body><p>482913</p>"}).code(); c != "482913" {
+		t.Error("a head that ends with the body", c)
 	}
 }
 
