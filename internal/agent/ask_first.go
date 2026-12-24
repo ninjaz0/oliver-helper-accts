@@ -233,7 +233,8 @@ const keepWaitingEvery = 5 * time.Minute
 
 // keepWaitingLogin gives up a cleanup that still waits for ChatGPT to quit when
 // the server lists the grant as good. Nothing has been changed yet, so the login
-// can stay as soon as the server confirms it.
+// can stay as soon as the server confirms it. A paused computer connects as well:
+// its grant is listed too, and only a connection says that the login has to go.
 func (c *Core) keepWaitingLogin(ctx context.Context, read grantRead) bool {
 	good := func() bool {
 		t := &c.desk
@@ -246,7 +247,7 @@ func (c *Core) keepWaitingLogin(ctx context.Context, read grantRead) bool {
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if read.gen != c.identityGen || read.seq != c.appliedStateRefreshSeq || c.pauseLocked() != nil {
+		if read.gen != c.identityGen || read.seq != c.appliedStateRefreshSeq {
 			return false
 		}
 		_, active := activeTerm(c.cloudGrants, c.life.TargetGrant.GrantID)
