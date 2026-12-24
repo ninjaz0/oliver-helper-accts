@@ -449,7 +449,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       if (form.isConnected) {
         requests.abort(); // an earlier wallet read predates this payment
         if (afterTopup) afterTopup.no = topup.no;
-        watch(topup);
+        paying(topup);
       }
     } catch (err) {
       page?.close();
@@ -491,6 +491,12 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       active.timer = setTimeout(poll, document.hidden ? 15000 : 3000);
     };
     active.timer = setTimeout(poll, 3000);
+  }
+
+  // A payment was just made, so what the wallet showed before is out of date.
+  function paying(t) {
+    seen.delete('wallet');
+    watch(t);
   }
 
   // The button and both return events share one check per payment. A new
@@ -603,13 +609,13 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   return {
     show(name, purchase) {
       if (name !== 'wallet' || purchase) afterTopup = null;
-      if (view !== name) stopWatching();
+      if (view !== name || purchase?.payment) stopWatching();
       if (purchase?.payment) watching = { no: purchase.payment.no };
       view = name;
       views[name](purchase);
-      // The remembered page may still offer another payment, and stays if the
+      // The page on screen may still offer another payment, and stays if the
       // read fails.
-      if (purchase?.payment) watch(purchase.payment);
+      if (purchase?.payment) paying(purchase.payment);
     },
     hide() { afterTopup = null; view = ''; stopWatching(); requests.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
