@@ -29,6 +29,9 @@ func practiceLoop(do func() int) int {
 	return code
 }
 
+// practiceShown: there it is on the screen before its page begins to load.
+func practiceShown(signinWindow) bool { return true }
+
 func practiceShot(w signinWindow, name string) error {
 	mac, ok := w.(*macSignin)
 	if !ok {

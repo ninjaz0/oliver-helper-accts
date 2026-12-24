@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
@@ -64,26 +65,47 @@ func onScreen(pid uint32) (problem error) {
 	return problem
 }
 
+// practiceWindow finds the window of the other process, if it is on the screen.
+func practiceWindow(w signinWindow) (main uintptr) {
+	child, ok := w.(*signinChild)
+	if !ok {
+		return 0
+	}
+	practiceLook.Lock()
+	defer practiceLook.Unlock()
+	practiceLook.pid, practiceLook.found = uint32(child.cmd.Process.Pid), 0
+	if windows.EnumWindows(practiceEach, nil) != nil {
+		return 0
+	}
+	return practiceLook.found
+}
+
+// Go can only make a limited number of these, so all looks share one.
+var practiceEach = windows.NewCallback(func(h windows.HWND, _ uintptr) uintptr {
+	var owner uint32
+	var r winRect
+	if _, err := windows.GetWindowThreadProcessId(h, &owner); err != nil || owner != practiceLook.pid || !windows.IsWindowVisible(h) {
+		return 1
+	}
+	if uRect.Call(uintptr(h), uintptr(unsafe.Pointer(&r))); r.Right-r.Left >= 300 {
+		practiceLook.found = uintptr(h)
+	}
+	return 1
+})
+
+var practiceLook struct {
+	sync.Mutex
+	pid   uint32
+	found uintptr
+}
+
+func practiceShown(w signinWindow) bool { return practiceWindow(w) != 0 }
+
 // practiceClick clicks into the hole of the cover like somebody with a mouse. It
 // is for the button of this program's own practice page.
 func practiceClick(w signinWindow, hole signin.Rect) bool {
-	child, ok := w.(*signinChild)
-	if !ok {
-		return false
-	}
-	var main uintptr
-	look := windows.NewCallback(func(h windows.HWND, _ uintptr) uintptr {
-		var owner uint32
-		var r winRect
-		if _, err := windows.GetWindowThreadProcessId(h, &owner); err != nil || owner != uint32(child.cmd.Process.Pid) || !windows.IsWindowVisible(h) {
-			return 1
-		}
-		if uRect.Call(uintptr(h), uintptr(unsafe.Pointer(&r))); r.Right-r.Left >= 300 {
-			main = uintptr(h)
-		}
-		return 1
-	})
-	if windows.EnumWindows(look, nil) != nil || main == 0 {
+	main := practiceWindow(w)
+	if main == 0 {
 		return false
 	}
 	dpi, _, _ := uDPI.Call(main)

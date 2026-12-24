@@ -10,6 +10,8 @@ import (
 
 func practiceLoop(do func() int) int { return do() }
 
+func practiceShown(signinWindow) bool { return true }
+
 func practiceShot(signinWindow, string) error { return errors.New("only on macOS") }
 
 // practiceClick is left to the person in front of the window.
