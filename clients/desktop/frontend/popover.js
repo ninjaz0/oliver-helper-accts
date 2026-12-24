@@ -1,7 +1,7 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
   carry, pressing,
-  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, switchesFreely, reconcile, setDrawer, preserveFocus, spinner,
+  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, createSwitchCheck, reconcile, setDrawer, preserveFocus, spinner,
   statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -402,17 +402,14 @@ async function doReturn() {
 const runSwitch = (item, expectedVersion) => op('switch:' + item.id, () =>
   call('switch_account_if_match', { expectedVersion, source: item.source, id: item.targetId }));
 
-let choosing = false;
+const checkSwitch = createSwitchCheck(session, notices);
 async function onRowClick(item) {
-  const v = session.view;
-  if (!v || S.busy || choosing || item.isActive || accountsLocked(v)) return;
-  if (switchNote(v)) { openDrawer({ type: 'switch', item }); return; }
-  choosing = true;
-  let free;
-  try { free = await switchesFreely(session, item); } finally { choosing = false; }
-  if (S.busy || S.drawer || quitLocked() || !session.visible) return;
-  if (free) await runSwitch(item, session.snap.version);
-  else openDrawer({ type: 'switch', item });
+  if (!session.view || S.busy || S.drawer || quitLocked()) return;
+  const snap = await checkSwitch(item);
+  if (!snap || snap !== session.snap || S.busy || S.drawer || quitLocked() || !session.visible) return;
+  if (item.source === 'cloud' && updateHeld()) return;
+  if (switchNote(snap.view)) openDrawer({ type: 'switch', item });
+  else await runSwitch(item, snap.version);
 }
 
 async function doSwitch(item) {

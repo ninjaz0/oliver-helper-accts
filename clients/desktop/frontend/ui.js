@@ -1262,7 +1262,7 @@ export function createSession(render) {
         if (seq !== requestSeq || epoch !== sessionEpoch) return;
         if (rev !== hostRevision && (!snap?.view || identityKey(snap) !== identityKey(s.snap))) return;
         if (!snap?.view || !snap.hostRevision) throw new Error('请更新后台组件并重试');
-        receive(snap, health);
+        if (receive(snap, health)) return s.snap;
       } catch (e) {
         if (seq !== requestSeq || epoch !== sessionEpoch || rev !== hostRevision) return;
         s.readError = (s.snap ? '刷新失败，显示上次状态。' : '加载失败。') + e.message;
@@ -1390,7 +1390,7 @@ export function createOperation(state, session, notices, render, blocked) {
   };
 }
 
-export function confirmationKey(snap, item) {
+export function confirmationKey(snap, item, includeWarning = true) {
   const v = snap?.view, g = snap?.grant;
   const target = item && v?.switcherItems?.find(i => i.id === item.id && i.source === item.source &&
     i.targetId === item.targetId && i.title === item.title && !i.isActive);
@@ -1399,7 +1399,8 @@ export function confirmationKey(snap, item) {
   return JSON.stringify([identityKey(snap), snap?.version, snap?.homesVersion, g?.grantId, g?.generation,
     v?.hasActiveLease, snap?.activeAccount, isReadOnly(v), accountsLocked(v),
     v?.installedEmail, v?.exclusiveSwitching, v?.exclusiveAccounts?.map(a => [a.id, a.status, a.isCurrent]), v?.accountCard?.canLogout, v?.lifecycle?.state,
-    v?.primaryActions?.map(a => [a.id, a.disabled, a.confirm]), target?.source, target?.targetId]);
+    v?.primaryActions?.map(a => [a.id, a.disabled, a.confirm]), target?.source, target?.targetId,
+    item && includeWarning ? switchNote(v) : null]);
 }
 
 /** Which account a question is about, by the names the list shows. */
@@ -1417,16 +1418,24 @@ export const leaveNote = v => v?.hasActiveLease ? '将先归还当前账号。' 
 export const switchNote = v => leaveNote(v) +
   (v?.restartsDesktop || v?.restoreRestartsDesktop ? '会重启 ChatGPT，运行中的任务会中断。' : '');
 
-/**
- * Whether item can be switched to without a question. ChatGPT may have been
- * started since the last push, so it looks again before it says yes.
- */
-export async function switchesFreely(session, item) {
-  if (switchNote(session.view)) return false;
-  const epoch = session.epoch, key = confirmationKey(session.snap, item);
-  await session.refresh();
-  return !!key && epoch === session.epoch && !session.readError && !session.snap.stale && !!session.snap.version &&
-    key === confirmationKey(session.snap, item) && !accountsLocked(session.view) && !switchNote(session.view);
+// One choice per window. A skipped read, cached snapshot or changed account
+// cannot authorize a switch. Decide the warning from the new view only.
+export function createSwitchCheck(session, notices) {
+  let checking = false;
+  return async item => {
+    if (checking || !session.visible || item.isActive || accountsLocked(session.view)) return;
+    const epoch = session.epoch, key = confirmationKey(session.snap, item, false);
+    checking = true;
+    let snap;
+    try { snap = await session.refresh(); } finally { checking = false; }
+    if (epoch !== session.epoch || !session.visible) return;
+    if (!key || !snap?.version || snap !== session.snap || snap.stale || snap.cached ||
+        accountsLocked(snap.view) || key !== confirmationKey(snap, item, false)) {
+      if (!session.readError) notices.error('状态已变化，请重新选择账号');
+      return;
+    }
+    return snap;
+  };
 }
 
 export function reportButton(title, category, loginSite) {

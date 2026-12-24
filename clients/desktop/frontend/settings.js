@@ -1,6 +1,6 @@
 // settings.js — settings window (docs/desktop-ui-design.md §6.2).
 import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
-  h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, switchesFreely, reconcile, setDrawer, preserveFocus, isMac, setTheme,
+  h, fill, icon, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, createSwitchCheck, reconcile, setDrawer, preserveFocus, isMac, setTheme,
   statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog as ask, modalOpen, exitText, copyText, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -210,13 +210,13 @@ async function doSwap(reason) {
   }
 }
 
+const checkSwitch = createSwitchCheck(session, notices);
 async function switchTo(item) {
-  const v = session.view;
-  if (!v || S.busy || accountsLocked(v)) return;
-  const free = await switchesFreely(session, item);
-  if (S.busy || quitLocked() || modalOpen() || !session.visible) return;
-  const expectedVersion = session.snap.version;
-  const ok = free || await confirmDialog({ title: '切换账号？', body: switchNote(session.view), confirmLabel: '切换' }, item);
+  if (!session.view || S.busy || quitLocked() || modalOpen()) return;
+  const snap = await checkSwitch(item);
+  if (!snap || snap !== session.snap || S.tab !== 'accounts' || S.busy || quitLocked() || modalOpen() || !session.visible) return;
+  const expectedVersion = snap.version, note = switchNote(snap.view);
+  const ok = !note || await confirmDialog({ title: '切换账号？', body: note, confirmLabel: '切换' }, item);
   if (ok) op('switch:' + item.id, () => call('switch_account_if_match', { expectedVersion, source: item.source, id: item.targetId }));
 }
 

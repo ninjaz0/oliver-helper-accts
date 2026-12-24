@@ -92,7 +92,7 @@ async function page(name, respond = () => undefined) {
   let app;
   if (name) {
     const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
-    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
+    const exports = { login: 'doLogin, session', settings: 'session, switchTo, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
     app = await import(moduleURL(replaceUI(source(name + '.js'))
       .replace("'./exclusive.js'", JSON.stringify(moduleURL(replaceUI(source('exclusive.js')))))
@@ -271,18 +271,20 @@ test('directory confirmation captures homesVersion and reloads on conflict', asy
 
 test('popover withdraws a changed lease and closing the drawer does not release the operation', async () => {
   const item = { id: 'row', source: 'cloud', targetId: 'other', title: '目标账户' };
-  const lease = revision => snap(revision, { version: 'v' + revision, enrolled: true,
+  let rev = 0, generation = 1;
+  const lease = revision => snap(++rev, { version: 'v' + revision, enrolled: true,
     grant: { grantId: 'g', generation: revision }, view: { hasActiveLease: true, switcherItems: [item] } });
   const task = Promise.withResolvers();
   const { app, calls, emit } = await page('popover', m => {
-    if (m === 'get_snapshot') return lease(1);
+    if (m === 'get_snapshot') return lease(generation);
     if (m === 'switch_account_if_match') return task.promise;
   });
-  app.onRowClick(item);
+  await app.onRowClick(item);
   assert.equal(document.activeElement.textContent, '取消');
+  generation = 2;
   emit('core:push', { event: 'snapshot', data: lease(2) });
   assert.equal(app.overlay.hidden, true);
-  app.onRowClick(item);
+  await app.onRowClick(item);
   const done = app.doSwitch(item);
   app.closeDrawers();
   app.onRowClick(item);
@@ -319,6 +321,56 @@ test('switching asks only when it costs something, also when ChatGPT was started
     app.closeDrawers();
   }
   assert.equal(switched().length, 1);
+});
+
+test('two settings clicks cannot switch from a discarded read', async () => {
+  const items = ['a', 'b'].map(id => ({ id, title: id, targetId: id, source: 'personal' }));
+  const state = n => snap(n, { view: { lifecycle: {}, switcherItems: items } });
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const replies = [state(1), first.promise, second.promise];
+  const { app, calls } = await page('settings', m => m === 'get_snapshot' ? replies.shift() : undefined);
+  const a = app.switchTo(items[0]), b = app.switchTo(items[1]);
+  first.resolve({ ...state(2), cached: true });
+  await flush();
+  second.resolve(state(3));
+  await Promise.all([a, b]);
+  assert.equal(calls.filter(([m]) => m === 'switch_account_if_match').length, 0);
+  assert.equal(calls.filter(([m]) => m === 'get_snapshot').length, 2);
+});
+
+test('a rental switch reads again and retires the question if the restart warning changes', async () => {
+  const item = { id: 'a', title: 'A', source: 'personal', targetId: 'a' };
+  const state = n => snap(n, { view: { lifecycle: {}, switcherItems: [item], hasActiveRental: true, restoreRestartsDesktop: n === 2 } });
+  let rev = 0;
+  const { app, emit } = await page('popover', m => m === 'get_snapshot' ? state(++rev) : undefined);
+  await app.onRowClick(item);
+  assert.match(app.overlay.textContent, /空出来.*重启 ChatGPT/);
+  emit('core:push', { event: 'snapshot', data: state(3) });
+  assert.equal(app.S.drawer, null);
+});
+
+test('failed, changed and hidden switch reads never become a new confirmation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const item = { id: 'a', title: 'A', source: 'personal', targetId: 'a' };
+  const state = n => snap(n, { view: { lifecycle: {}, switcherItems: [item] } });
+  let read = () => state(1);
+  const { app, calls, emit } = await page('popover', m => m === 'get_snapshot' ? read() : undefined);
+  read = () => { throw Error('offline'); };
+  await app.onRowClick(item);
+  assert.equal(app.S.drawer, null);
+  read = () => ({ ...state(2), grant: { grantId: 'other', generation: 2 } });
+  await app.onRowClick(item);
+  assert.equal(app.S.drawer, null);
+  const late = Promise.withResolvers();
+  read = () => late.promise;
+  const pending = app.onRowClick(item);
+  emit('ui:hidden', { window: 'popover' });
+  read = () => state(4);
+  emit('ui:shown', { window: 'popover' });
+  late.resolve(state(3));
+  await pending;
+  assert.equal(app.S.drawer, null);
+  assert.equal(calls.filter(([m]) => m === 'switch_account_if_match').length, 0);
 });
 
 test('pending stop requires a separate explicit choice and keeps the confirmed version', async () => {
