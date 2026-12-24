@@ -67,7 +67,7 @@ func TestLoginWaitsForChatGPT(t *testing.T) {
 	b, core, _ := newTestBridge(t)
 	job := &fakeJob{settle: errors.New("not yet")}
 	b.install = job
-	calls := map[string]string{"set_exclusive_current": `{"id":"a"}`, "restore_personal": `{}`}
+	calls := map[string]string{"set_exclusive_current": `{"id":"a"}`, "restore_personal": `{}`, "ip_continue": `{}`}
 	for method, params := range calls {
 		before := times(core, method)
 		if _, err := b.callCore(t.Context(), method, json.RawMessage(params)); err == nil || times(core, method) != before {
@@ -83,7 +83,7 @@ func TestLoginWaitsForChatGPT(t *testing.T) {
 			t.Fatal(method, err)
 		}
 	}
-	if _, err := b.callCore(t.Context(), "pull_now", json.RawMessage(`{}`)); err != nil || len(job.calls) != 2 {
+	if _, err := b.callCore(t.Context(), "pull_now", json.RawMessage(`{}`)); err != nil || len(job.calls) != len(calls) {
 		t.Fatal("others wait as well", job.calls, err)
 	}
 }

@@ -58,7 +58,7 @@ func (b *Bridge) installCall(params json.RawMessage) (any, error) {
 // settle waits before a login changes if ChatGPT is about to open for the first
 // time.
 func (b *Bridge) settle(ctx context.Context, method string, params json.RawMessage) error {
-	if b.install == nil || method != "restore_personal" && !startsHosting(method, params) {
+	if b.install == nil || method != "restore_personal" && method != "ip_continue" && !startsHosting(method, params) {
 		return nil
 	}
 	return b.install.Settle(ctx)
