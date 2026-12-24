@@ -349,9 +349,10 @@ var (
 	webLink = regexp.MustCompile(`(?i)https?://\S+`)
 
 	saysOpenAI = regexp.MustCompile(`(?i)openai|chatgpt`)
-	// noreply@tm.openai.com becomes noreply_at_tm_openai_com_ and two
-	// random parts. With more it is another domain that only looks like it.
-	relayName = regexp.MustCompile(`^.+_at_([a-z0-9-]+_)*openai_com(_[a-z0-9]+){2}$`)
+	// noreply@tm.openai.com becomes noreply_at_tm_openai_com_ and one or two
+	// random parts, it is not known which. With more it is another domain that
+	// only looks like it.
+	relayName = regexp.MustCompile(`^.+_at_([a-z0-9-]+_)*openai_com(_[a-z0-9]+){1,2}$`)
 )
 
 func (m quickMail) code() string {
