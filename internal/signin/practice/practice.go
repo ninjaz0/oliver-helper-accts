@@ -154,7 +154,7 @@ func (s *Site) step(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tries[in.Kind]++
-	ok := false
+	ok, expired := false, false
 	switch in.Kind {
 	case "email":
 		if ok = strings.HasSuffix(in.Value, "@example.test"); ok {
@@ -177,8 +177,11 @@ func (s *Site) step(w http.ResponseWriter, r *http.Request) {
 		s.mail = fmt.Sprintf("%06d", 100000+s.tries["mail-send"]*37)
 	case "mail":
 		ok = s.mail != "" && in.Value == s.mail
+		if strings.Contains(s.scene, "mail-expire") && s.tries["mail"] == 1 {
+			ok, expired = false, true
+		}
 	}
-	reply := map[string]any{"ok": ok}
+	reply := map[string]any{"ok": ok, "expired": expired}
 	if ok && in.Kind == "consent" {
 		reply["to"] = s.redirect + "?" + url.Values{"code": {"practice-code"}, "state": {s.state}}.Encode()
 	}

@@ -35,10 +35,10 @@
     const parts = fields.length ? fields : buttons.filter((e) => e.tagName !== 'A');
     const count = (q) => document.querySelectorAll(q).length;
     return JSON.stringify({
-      busy: parts.length > 0 && parts.every(off) || count('[aria-busy=true]') > 0,
+      busy: parts.length > 0 && parts.every(off) || Array.from(document.querySelectorAll('[aria-busy=true]')).some(shown),
       marks: `disabled ${count(':disabled')}, fieldset ${count('fieldset:disabled')}, aria-disabled ${count('[aria-disabled=true]')}, aria-busy ${count('[aria-busy=true]')}, inert ${count('[inert]')}`,
       url: location.origin + location.pathname, title: clean(document.title, 120), lang: document.documentElement.lang,
-      state: document.readyState, agent: navigator.userAgent,
+      state: document.readyState, born: performance.timeOrigin, agent: navigator.userAgent,
       text: clean(document.body && document.body.innerText, 1500),
       heads: Array.from(document.querySelectorAll('h1,h2')).filter(shown).slice(0, 6).map((e) => clean(e.innerText, 120)),
       alerts: Array.from(document.querySelectorAll('[role=alert],[aria-live=assertive],[aria-live=polite],[id$=error],[id$=error-message],[class*=error i]'))
@@ -48,6 +48,7 @@
       open: Array.from(document.querySelectorAll('input[name="cf-turnstile-response"]')).some((e) => !e.value),
       // The check itself is out of reach, but not the room that it takes.
       box: Array.from(document.querySelectorAll('input[name="cf-turnstile-response"]')).some((e) => {
+        if (e.value) return false;
         const r = (e.parentElement || e).getBoundingClientRect();
         return r.height >= 40 && r.width >= 120;
       }),

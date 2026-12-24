@@ -202,8 +202,9 @@ func practise(t *testing.T, c *chromium, scene string, mail bool) (*practice.Sit
 	var steps, notes, asked []string
 	link := site.URL + "/oauth/authorize?state=s&redirect_uri=" + url.QueryEscape(redirect)
 	window := c.open(t, link)
-	g := &Guide{Window: window, Again: func() { _ = c.call(ctx, window.session, "Page.navigate", map[string]any{"url": link}, nil) }, Rules: RulesOr(nil).On(site.URL), Email: practice.Email, Mail: mail,
-		Secret: func(_ context.Context, field string, refused bool) (string, time.Duration, error) {
+	g := &Guide{Window: window, Again: func() { _ = c.call(ctx, window.session, "Page.navigate", map[string]any{"url": link}, nil) }, Rules: RulesOr(nil).On(site.URL), Email: practice.Email, Mail: mail, Mailbox: mail,
+		MailCode: func(context.Context, MailAsk) (string, time.Duration, error) { return site.Mail(), 0, nil },
+		Secret: func(_ context.Context, field string) (string, time.Duration, error) {
 			asked = append(asked, field)
 			switch field {
 			case "password":
@@ -211,12 +212,15 @@ func practise(t *testing.T, c *chromium, scene string, mail bool) (*practice.Sit
 			case "code":
 				code, left := practice.Code(time.Now())
 				return code, left, nil
-			case "mail":
-				return site.Mail(), 0, nil
 			}
 			return "", 0, errors.New("unknown field")
 		},
-		Say: func(s Status) { steps = append(steps, s.Step) },
+		Say: func(s Status) {
+			steps = append(steps, s.Step)
+			if s.Show != ShowCover {
+				steps = append(steps, "["+s.Show+"]")
+			}
+		},
 		Log: func(s string) { notes = append(notes, s) }}
 	ended := make(chan error, 1)
 	go func() { ended <- g.Run(ctx) }()
@@ -241,20 +245,24 @@ func TestGuideInARealBrowser(t *testing.T) {
 		steps []string // in this order
 		never string
 	}{
-		"":                        {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
-		"password-first,en":       {false, []string{StepEmail, StepPassword, StepCode, StepConsent}, "mail"},
-		"disabled,split,choose":   {false, []string{StepEmail, StepUsePassword, StepPassword, StepChoose, StepCode, StepConsent}, "mail"},
-		"skip,en":                 {false, []string{StepCode, StepSkip, StepConsent}, "mail"},
-		"code-once-wrong":         {false, []string{StepCode, "等下一个两步码", StepCode, StepConsent}, "mail"},
-		"human,self":              {false, []string{StepCheck, StepEmail, StepConsent}, "mail"},
-		"human,self,long":         {false, []string{StepCheck, StepHuman, StepEmail, StepConsent}, "mail"},
-		"strange,self":            {false, []string{StepCode, "需要你帮一下", StepConsent}, "mail"},
-		"notice":                  {false, []string{StepCode, StepNext, StepConsent}, "mail"},
-		"error-once,en":           {false, []string{StepCode, StepNext, StepConsent}, "mail"},
-		"dead":                    {false, []string{"正在重新打开登录页", StepEmail, StepConsent}, "mail"},
-		"slow":                    {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
-		"mailbox,refuse-password": {true, []string{StepPassword, StepUseMail, StepMail, StepCode, StepConsent}, ""},
-		"mailbox,no-password":     {true, []string{StepEmail, StepMail, StepCode, StepConsent}, "password"},
+		"":                                {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
+		"password-first,en":               {false, []string{StepEmail, StepPassword, StepCode, StepConsent}, "mail"},
+		"disabled,split,choose":           {false, []string{StepEmail, StepUsePassword, StepPassword, StepChoose, StepCode, StepConsent}, "mail"},
+		"skip,en":                         {false, []string{StepCode, StepSkip, StepConsent}, "mail"},
+		"code-once-wrong":                 {false, []string{StepCode, "等下一个两步码", StepCode, StepConsent}, "mail"},
+		"human,self":                      {false, []string{StepCheck, StepEmail, StepConsent}, "mail"},
+		"human,self,long":                 {false, []string{StepCheck, "[check]", StepHuman, StepEmail, StepConsent}, "mail"},
+		"beside,self":                     {false, []string{StepPassword, StepCode, StepConsent}, "mail"},
+		"beside,self,long":                {false, []string{StepPassword, "[check]", StepPassword, StepCode, StepConsent}, "mail"},
+		"late-box,self":                   {false, []string{StepPassword, StepHuman, "[check]", StepPassword, StepCode, StepConsent}, "mail"},
+		"strange,self":                    {false, []string{StepCode, "需要你帮一下", StepConsent}, "mail"},
+		"notice":                          {false, []string{StepCode, StepNext, StepConsent}, "mail"},
+		"error-once,en":                   {false, []string{StepCode, StepNext, StepConsent}, "mail"},
+		"dead":                            {false, []string{"正在重新打开登录页", StepEmail, StepConsent}, "mail"},
+		"slow":                            {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
+		"mailbox,refuse-password":         {true, []string{StepPassword, StepUseMail, StepMail, StepCode, StepConsent}, ""},
+		"mailbox,no-password":             {true, []string{StepEmail, StepMail, StepCode, StepConsent}, "password"},
+		"mailbox,no-password,mail-expire": {true, []string{StepMail, StepResend, StepMail, StepCode, StepConsent}, "password"},
 	} {
 		t.Run(scene, func(t *testing.T) {
 			t.Parallel()
@@ -270,8 +278,11 @@ func TestGuideInARealBrowser(t *testing.T) {
 				}
 				at += i + 1
 			}
-			if scene == "human,self" && slices.Contains(steps, StepHuman) {
+			if (scene == "human,self" || scene == "beside,self") && (slices.Contains(steps, StepHuman) || slices.Contains(steps, "[check]")) {
 				t.Fatal("asked for help with a check that passed by itself")
+			}
+			if n := site.Tries("password"); n > 1 && !strings.Contains(scene, "refuse") {
+				t.Fatal("sent the password", n, "times")
 			}
 			if want.never != "" && site.Tries(want.never) != 0 {
 				t.Fatal("sent", want.never)
@@ -353,70 +364,405 @@ func (s *scripted) Eval(context.Context, string) (string, string, error) {
 	return string(raw), s.page.origin(), err
 }
 
+// screen plays pages against a guide by a clock of its own, one look after the
+// other as in Run.
+type screen struct {
+	t      *testing.T
+	g      *Guide
+	page   Page
+	broken bool // the page cannot be read
+	now    time.Time
+	said   Status
+	shows  []Status
+	acts   []string
+	opened int
+	secret func(field string) (string, time.Duration, error)
+	mail   func(MailAsk) (string, time.Duration, error)
+	log    []string
+}
+
+func newScreen(t *testing.T) *screen {
+	w := &screen{t: t, now: time.Unix(1000, 0)}
+	w.secret = func(string) (string, time.Duration, error) { return "secret", time.Minute, nil }
+	w.mail = func(MailAsk) (string, time.Duration, error) { return "", 0, nil }
+	w.g = &Guide{Window: w, Rules: RulesOr(nil), Email: "a@example.test", clock: func() time.Time { return w.now },
+		Say:      func(s Status) { w.said = s; w.shows = append(w.shows, s) },
+		Secret:   func(_ context.Context, field string) (string, time.Duration, error) { return w.secret(field) },
+		MailCode: func(_ context.Context, ask MailAsk) (string, time.Duration, error) { return w.mail(ask) },
+		Again:    func() { w.opened++ },
+		Log:      func(s string) { w.log = append(w.log, s) }}
+	w.g.begin()
+	return w
+}
+
+func (w *screen) Eval(_ context.Context, script string) (string, string, error) {
+	if w.broken {
+		return "", "", errors.New("no page")
+	}
+	cmd := script[strings.LastIndex(script, "(")+1 : len(script)-1]
+	var in struct{ Do, Name, Text, Value string }
+	if json.Unmarshal([]byte(cmd), &in) == nil && in.Do != "look" {
+		w.acts = append(w.acts, in.Do+" "+in.Name+in.Text)
+		return `{"ok":true}`, w.page.origin(), nil
+	}
+	raw, err := json.Marshal(w.page)
+	return string(raw), w.page.origin(), err
+}
+
+// pass lets time go by on a page.
+func (w *screen) pass(p Page, d time.Duration) error {
+	w.t.Helper()
+	w.page = p
+	for end := w.now.Add(d); w.now.Before(end); {
+		w.now = w.now.Add(lookEvery)
+		if err := w.g.turn(w.t.Context()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// within says when a page shows something other than what it does now.
+func (w *screen) within(p Page, limit time.Duration, show string) time.Duration {
+	w.t.Helper()
+	w.page = p
+	for from := w.now; w.now.Sub(from) < limit; {
+		if err := w.pass(p, lookEvery); err != nil {
+			w.t.Fatal(err)
+		}
+		if w.said.Show == show {
+			return w.now.Sub(from)
+		}
+	}
+	w.t.Fatalf("after %s still %+v, want %q", limit, w.said, show)
+	return 0
+}
+
+func (w *screen) stays(p Page, d time.Duration, show string) {
+	w.t.Helper()
+	n := len(w.shows)
+	if err := w.pass(p, d); err != nil {
+		w.t.Fatal(err)
+	}
+	for _, s := range append(w.shows[n:], w.said) {
+		if s.Show != show {
+			w.t.Fatalf("%+v, want %q all the time", s, show)
+		}
+	}
+}
+
+const site = "https://auth.openai.com"
+
+// checkPage is nothing but a check, filled a form that is ready to be sent.
+func checkPage() Page {
+	return Page{URL: site + "/log-in", Title: "Just a moment...", State: "complete", Check: true, Open: true, Box: true}
+}
+
+func filled(p Page) Page {
+	p.Fields = slices.Clone(p.Fields)
+	for i := range p.Fields {
+		p.Fields[i].Filled = true
+	}
+	return p
+}
+
+func beside(p Page, box bool) Page {
+	p.Check, p.Open, p.Box = true, true, box
+	return p
+}
+
 // The page stays covered, but never when a person has something to do on it.
 func TestWhatTheWindowShows(t *testing.T) {
-	const at = "https://auth.openai.com/log-in"
-	w := &scripted{}
-	var said Status
-	g := &Guide{Window: w, Rules: RulesOr(nil), Email: "a@example.test", Say: func(s Status) { said = s },
-		Secret: func(context.Context, string, bool) (string, time.Duration, error) {
-			return "", 0, errors.New("offline")
-		}}
-	g.flow, g.logged, g.known = NewFlow(g.Rules), map[string]bool{}, time.Now()
-	turn := func(p Page, want string, ask bool) Status {
-		t.Helper()
-		w.page = p
-		g.wait, g.flow.quiet = time.Time{}, time.Time{}
-		g.flow.path = p.path()
-		if err := g.turn(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if said.Show != want || said.Ask != ask {
-			t.Fatalf("shows %+v, want %q %v", said, want, ask)
-		}
-		return said
+	w := newScreen(t)
+	if d := w.within(checkPage(), 20*time.Second, ShowCheck); d < 6*time.Second || d > 9*time.Second || w.said.Note != checkNote || w.said.Ask {
+		t.Fatal(d, w.said)
 	}
-	check := Page{URL: at, State: "complete", Check: true, Open: true}
-	password := Page{URL: at + "/password", State: "complete", Fields: []Field{{Type: "password", Name: "password"}}}
-
-	turn(check, ShowCover, false)
-	g.flow.check, g.checking = time.Now().Add(-8*time.Second), time.Now().Add(-8*time.Second)
-	if s := turn(check, ShowCheck, false); s.Note != checkNote {
-		t.Fatal(s)
+	w.stays(checkPage(), 15*time.Second, ShowCheck)
+	if !w.said.Ask {
+		t.Fatal("does not come forward", w.said)
 	}
-	g.flow.check = time.Now().Add(-16 * time.Second)
-	turn(check, ShowCheck, true)
-	turn(Page{URL: at, State: "loading"}, ShowCover, false)
+	w.within(passwordPage(), 2*time.Second, ShowCover)
 
-	// A check beside the form.
-	turn(password, ShowCover, false)
-	beside := password
-	beside.Check, beside.Open = true, true
-	turn(beside, ShowCover, false)
-	g.checking = time.Now().Add(-4 * time.Second)
-	turn(beside, ShowCover, false) // most have passed by then, the window must not flicker
-	g.checking = time.Now().Add(-8 * time.Second)
-	turn(beside, ShowCheck, false)
-	turn(password, ShowCover, false)
-	// Its box comes only when it wants a click. Then there is no waiting.
-	turn(beside, ShowCover, false)
-	g.boxless = time.Now().Add(-2 * time.Second)
-	beside.Box = true
-	turn(beside, ShowCheck, true)
-	turn(password, ShowCover, false)
-	turn(beside, ShowCover, false) // this one had a box from the start
-	turn(password, ShowCover, false)
+	// The person has seen one before, so the next one shows at once.
+	if d := w.within(checkPage(), 5*time.Second, ShowCheck); d > 3*time.Second {
+		t.Fatal(d)
+	}
+	// It is taking long: there are other ways.
+	w.within(checkPage(), 70*time.Second, ShowPage)
+
+	// Beside a form it gets the same time, unless its box appears late.
+	w = newScreen(t)
+	w.stays(beside(filled(passwordPage()), true), 5*time.Second, ShowCover)
+	w.within(beside(filled(passwordPage()), true), 5*time.Second, ShowCheck)
+	w = newScreen(t)
+	w.stays(beside(filled(passwordPage()), false), 4*time.Second, ShowCover)
+	if d := w.within(beside(filled(passwordPage()), true), 5*time.Second, ShowCheck); d > time.Second || !w.said.Ask {
+		t.Fatal(d, w.said)
+	}
 
 	// Nobody can fill in a page behind the cover.
-	strange := Page{URL: at + "/other", State: "complete", Text: "?", Fields: []Field{{Type: "text", Name: "pet"}}}
-	turn(strange, ShowCover, false)
-	g.flow.unknown = time.Now().Add(-time.Minute)
-	turn(strange, ShowPage, true)
-	turn(password, ShowCover, false)
+	w = newScreen(t)
+	strange := Page{URL: site + "/other", State: "complete", Text: "?", Fields: []Field{{Type: "text", Name: "pet"}}}
+	w.within(strange, 20*time.Second, ShowPage)
+	w.within(passwordPage(), 3*time.Second, ShowCover)
+}
 
-	// Nothing to see on a page that does not open.
-	g.known, g.flow.unknown = time.Now().Add(-time.Minute), time.Time{}
-	if s := turn(Page{URL: at, State: "loading"}, ShowError, true); s.Note == "" {
-		t.Fatal(s)
+// However a page fails to go on, somebody gets to see it.
+func TestNoPageStaysCoveredForGood(t *testing.T) {
+	grey := filled(passwordPage())
+	grey.Buttons = slices.Clone(grey.Buttons)
+	for i := range grey.Buttons {
+		grey.Buttons[i].Disabled = true
+	}
+	busy := passwordPage()
+	busy.Busy = true
+	for name, c := range map[string]struct {
+		page Page
+		show string
+	}{
+		"a button that stays grey": {grey, ShowPage},
+		"busy from the start":      {busy, ShowPage},
+		"loading for ever":         {Page{URL: site + "/log-in", State: "loading", Buttons: []Button{{Tag: "button", Text: "?"}}}, ShowPage},
+		"a check while loading":    {Page{URL: site + "/log-in", State: "loading", Check: true}, ShowCheck},
+		"a busy check":             {Page{URL: site + "/log-in", State: "complete", Check: true, Busy: true}, ShowCheck},
+	} {
+		w := newScreen(t)
+		w.within(c.page, 35*time.Second, c.show)
+		if w.said.Note == "" {
+			t.Fatal(name, w.said)
+		}
+	}
+	// Blank pages have nothing to fill in. After two more tries it says so.
+	w := newScreen(t)
+	w.within(Page{URL: site + "/log-in", State: "complete"}, 80*time.Second, ShowError)
+	if w.opened != maxRestarts {
+		t.Fatal(w.opened)
+	}
+	// This network is not wanted here, and there is no box to click.
+	w = newScreen(t)
+	w.within(Page{URL: site + "/log-in", State: "complete", Title: "Attention Required! | Cloudflare", Heads: []string{"Sorry, you have been blocked"}}, 5*time.Second, ShowError)
+}
+
+// Nothing may get in the way of a person who is passing a check.
+func TestACheckIsLeftAlone(t *testing.T) {
+	w := newScreen(t)
+	bare := Page{URL: site + "/log-in", State: "loading", Check: true, Open: true}
+	w.within(bare, 10*time.Second, ShowCheck)
+	w.stays(bare, 40*time.Second, ShowCheck)
+	if w.opened != 0 {
+		t.Fatal("opened the page again under the person's hands")
+	}
+
+	// One look that fails says nothing about the check.
+	w = newScreen(t)
+	open := beside(filled(passwordPage()), true)
+	w.within(open, 10*time.Second, ShowCheck)
+	w.acts = nil
+	w.broken = true
+	w.stays(open, 5*time.Second, ShowCheck)
+	w.broken = false
+	w.stays(open, 5*time.Second, ShowCheck)
+	if len(w.acts) != 0 {
+		t.Fatal("went on by itself", w.acts)
+	}
+
+	// It comes forward once, whatever is filled in meanwhile.
+	w = newScreen(t)
+	n, asked := 0, false
+	for i := range 60 {
+		p := beside(passwordPage(), i%2 == 0)
+		if err := w.pass(p, lookEvery); err != nil {
+			t.Fatal(err)
+		}
+		if w.said.Ask && !asked {
+			n++
+		}
+		asked = w.said.Ask
+	}
+	if n != 1 {
+		t.Fatal("came forward", n, "times")
+	}
+}
+
+// While it waits for the next code of the authenticator, a check can appear.
+func TestWaitingForACodeSeesTheCheck(t *testing.T) {
+	w := newScreen(t)
+	w.secret = func(string) (string, time.Duration, error) { return "123456", 3 * time.Second, nil }
+	at := codePage()
+	w.g.flow.passwordSent = true
+	w.stays(at, 2*time.Second, ShowCover)
+	if w.said.Step != "等下一个两步码" {
+		t.Fatal(w.said)
+	}
+	w.g.wait = w.now.Add(29 * time.Second)
+	w.within(beside(at, true), 9*time.Second, ShowCheck)
+	// And the person can start again at any time.
+	w.g.Retry()
+	if err := w.pass(at, lookEvery); err != nil || w.opened != 1 || !w.g.wait.IsZero() {
+		t.Fatal(err, w.opened)
+	}
+}
+
+// A complaint about the check is not one about the password.
+func TestACheckNeverBlamesThePassword(t *testing.T) {
+	w := newScreen(t)
+	w.g.flow.passwordSent, w.g.flow.lastKey, w.g.flow.lastAt = true, StepPassword, w.now
+	p := beside(filled(passwordPage()), true)
+	p.Alerts = []string{"请先完成验证"}
+	if err := w.pass(p, 40*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	p.Check, p.Open, p.Box = false, false, false // passed, and the text still stands there
+	w.acts = nil
+	if err := w.pass(p, 5*time.Second); err != nil || !slices.Contains(w.acts, "fill current-password") {
+		t.Fatal(err, w.acts)
+	}
+	p.Alerts = []string{"电子邮件地址或密码不正确"}
+	var no *Refused
+	if err := w.pass(p, 5*time.Second); !errors.As(err, &no) || no.Fault != FaultPassword {
+		t.Fatal(err)
+	}
+	// Before it has passed, nothing is sent.
+	w = newScreen(t)
+	if err := w.pass(beside(filled(passwordPage()), true), 30*time.Second); err != nil || len(w.acts) != 0 {
+		t.Fatal(err, w.acts)
+	}
+	// One that never shows a box may wait for just that.
+	w = newScreen(t)
+	if err := w.pass(beside(filled(passwordPage()), false), 12*time.Second); err != nil || len(w.acts) != 1 {
+		t.Fatal(err, w.acts)
+	}
+}
+
+// Another try begins with nothing of the last one, except what could lock the
+// account.
+func TestAnotherTryStartsClean(t *testing.T) {
+	w := newScreen(t)
+	p := passwordPage()
+	p.Born = 1
+	w.g.Mail, w.g.flow.Mail = true, true
+	if err := w.pass(p, 3*time.Second); err != nil || len(w.acts) == 0 {
+		t.Fatal(err, w.acts)
+	}
+	w.g.mail, w.g.mailSeen = "111111", true
+	tries := w.g.flow.fills["password"]
+	w.g.restarts = maxRestarts
+	w.g.Retry()
+	w.acts = nil
+	if err := w.pass(beside(p, true), 10*time.Second); err != nil || len(w.acts) != 0 {
+		t.Fatal("works on the old page", err, w.acts)
+	}
+	if w.opened != 1 || w.g.restarts != 1 || w.g.mail != "" || w.g.flow.fills["password"] != tries || tries == 0 || !w.g.check.IsZero() {
+		t.Fatal(w.opened, w.g.restarts, w.g.flow.fills)
+	}
+	p = emailPage()
+	p.Born = 2
+	if err := w.pass(p, 3*time.Second); err != nil || len(w.acts) == 0 {
+		t.Fatal("does not go on", err)
+	}
+}
+
+func mailPage() Page {
+	p := emailCodePage("")
+	p.Buttons = append(slices.Clone(p.Buttons), Button{I: 9, Tag: "button", Type: "button", Text: "重新发送电子邮件", Form: -1})
+	return p
+}
+
+// The server says how long to wait. Nothing starts that time again.
+func TestWaitingForAMailCode(t *testing.T) {
+	w := newScreen(t)
+	w.g.Mail, w.g.flow.Mail = true, true
+	end := w.now.Add(10 * time.Minute)
+	var asks []MailAsk
+	code := ""
+	w.mail = func(a MailAsk) (string, time.Duration, error) {
+		asks = append(asks, a)
+		c := code
+		code = ""
+		return c, end.Sub(w.now), nil
+	}
+	w.stays(mailPage(), 3*time.Minute, ShowCover)
+	if w.said.Step != StepMailWait || time.UnixMilli(w.said.Until).Sub(end).Abs() > 2*time.Second || len(w.acts) != 0 {
+		t.Fatalf("%+v %v", w.said, w.acts)
+	}
+	n := len(w.shows)
+	w.stays(mailPage(), time.Minute, ShowCover)
+	if len(w.shows) != n {
+		t.Fatal("says the same again and again")
+	}
+	code = "222222"
+	if err := w.pass(mailPage(), 5*time.Second); err != nil || !slices.Contains(w.acts, "fill code") {
+		t.Fatal(err, w.acts)
+	}
+	if err := w.pass(filled(mailPage()), 3*time.Second); err != nil || w.acts[len(w.acts)-1] != "click 继续" {
+		t.Fatal(err, w.acts)
+	}
+	// Too old: another one is sent, once, and what stands in the field is over.
+	late := filled(mailPage())
+	late.Alerts = []string{"验证码已过期"}
+	w.acts, asks = nil, nil
+	if err := w.pass(late, 20*time.Second); err != nil || !slices.Equal(w.acts, []string{"click 重新发送电子邮件"}) || asks[len(asks)-1].Resent != 1 {
+		t.Fatal(err, w.acts, asks)
+	}
+	if w.said.Step != StepMailWait || time.UnixMilli(w.said.Until).Sub(end).Abs() > 2*time.Second {
+		t.Fatalf("%+v", w.said)
+	}
+	// Time is up. The account is not to blame.
+	var no *Refused
+	if err := w.pass(filled(mailPage()), 10*time.Minute); !errors.As(err, &no) || no.Fault != FaultMail || w.now.Sub(end) > 5*time.Second || w.now.Before(end) {
+		t.Fatal(err, w.now.Sub(end))
+	}
+}
+
+// A page that has to be opened again sends another mail as well.
+func TestReopenedPageSendsAnotherMail(t *testing.T) {
+	w := newScreen(t)
+	w.g.Mail, w.g.flow.Mail = true, true
+	var last MailAsk
+	w.mail = func(a MailAsk) (string, time.Duration, error) { last = a; return "", 0, nil }
+	w.stays(mailPage(), 10*time.Second, ShowCover)
+	if last.Resent != 0 {
+		t.Fatal(last)
+	}
+	if err := w.pass(emailPage(), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	w.stays(mailPage(), 10*time.Second, ShowCover)
+	if last.Resent != 1 {
+		t.Fatal(last)
+	}
+	// A server that does not say how long gets two minutes.
+	var no *Refused
+	if err := w.pass(mailPage(), 3*time.Minute); !errors.As(err, &no) {
+		t.Fatal(err)
+	}
+}
+
+func TestLogNamesNobody(t *testing.T) {
+	w := newScreen(t)
+	p := Page{URL: site + "/workspace", State: "complete", Text: "choose a workspace", Buttons: []Button{{Tag: "button", Text: "Personal owner@example.test"}}}
+	if err := w.pass(p, 5*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.log) == 0 || strings.Contains(strings.Join(w.log, " "), "owner") {
+		t.Fatal(w.log)
+	}
+}
+
+// A person who enters codes is no way around a wrong password: every try would
+// send it once more. The server gives the customer another account instead.
+func TestWrongPasswordWithoutAMailbox(t *testing.T) {
+	for _, mailbox := range []bool{false, true} {
+		w := newScreen(t)
+		w.g.Mail, w.g.Mailbox = true, mailbox
+		w.g.begin()
+		w.g.flow.passwordSent = true
+		p := realPasswordPage()
+		p.Alerts = []string{"Incorrect email address or password"}
+		var no *Refused
+		err := w.pass(p, 5*time.Second)
+		if refused := errors.As(err, &no) && no.Fault == FaultPassword; refused == mailbox || w.g.flow.PasswordRefused != mailbox {
+			t.Fatal(mailbox, err, w.acts)
+		}
 	}
 }
