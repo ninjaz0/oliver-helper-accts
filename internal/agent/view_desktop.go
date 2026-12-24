@@ -231,7 +231,7 @@ func transitionNotice(s LocalSnapshot) DesktopNotice {
 		n.Icon = "alert-triangle"
 		n.Action = "retry_desktop"
 	}
-	if s.PauseOver && s.Lifecycle.DesktopPhase == "waiting_install" {
+	if s.returnsAfterPause() {
 		// Nobody clicked anything: say why this comes up now.
 		n.ActionLabel, n.Text = "恢复", "IP 已合格。ChatGPT 未退出，请先处理它的提示。"
 		if desktopCannotAsk {

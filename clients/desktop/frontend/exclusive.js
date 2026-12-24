@@ -610,19 +610,21 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       stopTick();
       forget();
     }
+    // Nothing of this can be used now. The notice above says why, and what to do.
+    const resting = v.pause || v.pauseOver;
     const nodes = [
       progress(list),
       v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
         list.every(a => exclusiveExhausted(a, now)) ? '所有账号的额度都已用完，恢复后会自动使用。' :
           '当前账号额度已用完，暂无已确认可用的替代账号。') : null,
-      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(v.pause ? [] : details(card, now))),
-      v.pause ? null : quota(card, now),
+      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting ? [] : details(card, now))),
+      resting ? null : quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
           h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + (card.renewed ? ' 换新账号' : ' 到期') : '已暂停计时，登录成功后继续')),
         h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
       addressRow(v.address),
-      !v.pause ? login(card, now) : v.pause.canContinue && v.pause.cardId === card.id ? h('div', { class: 'xc-login' },
+      !resting ? login(card, now) : v.pause?.canContinue && v.pause.cardId === card.id ? h('div', { class: 'xc-login' },
         btn({ label: '继续使用', block: true, variant: 'secondary', fkey: 'xc:go-on', busy: busy === 'ip-continue', busyLabel: '恢复中…', disabled: !!busy, onClick: () => goOn(v.pause) })) : null,
     ].filter(Boolean);
     queueMicrotask(startTick);

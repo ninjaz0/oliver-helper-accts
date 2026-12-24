@@ -97,6 +97,10 @@ func (s LocalSnapshot) shownPause() *AddressPause {
 	return s.Pause
 }
 
+func (s LocalSnapshot) returnsAfterPause() bool {
+	return s.PauseOver && s.Lifecycle.DesktopPhase == "waiting_install"
+}
+
 func pauseNotice(p *AddressPause) DesktopNotice {
 	return DesktopNotice{ID: "ip_pause", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: strings.TrimSuffix(p.Text, "。") + "。"}
 }

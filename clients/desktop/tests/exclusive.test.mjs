@@ -692,6 +692,9 @@ test('a paused card shows no secrets, and only a low score has a way on', async 
   await settle();
   assert.deepEqual(calls.filter(([name]) => name === 'ip_continue'), [['ip_continue', { cardId: 'a', heldAt: 8 }]]);
 
+  const back = mount({ exclusiveAccounts: [plus()], pauseOver: true, exclusiveSwitching: true, lifecycle: { desktopPhase: 'waiting_install' } }).text();
+  assert.match(back, /a@example\.test.*服务有效期/);
+  assert.doesNotMatch(back, /操作受限|正在将此账号|取消上号|剩余额度|密码/);
   assert.ok(!mount({ exclusiveAccounts: [plus()], pause: { rule: 'region', text: 'x' } }).text().includes('继续使用'));
   assert.ok(!mount({ exclusiveAccounts: [plus()], pause: { ...pause, cardId: 'b' } }).text().includes('继续使用'), 'the question is about another account');
 });

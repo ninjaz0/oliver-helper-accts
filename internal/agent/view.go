@@ -51,6 +51,8 @@ type SnapshotView struct {
 	Address *AddressQuality `json:"address,omitempty"`
 	// Pause: no account may be used here now because of the address.
 	Pause *AddressPause `json:"pause,omitempty"`
+	// PauseOver: only an open ChatGPT keeps the account from coming back.
+	PauseOver bool `json:"pauseOver,omitempty"`
 
 	// The cloud rows are the start controls when a choice is required.
 	ChooseHostingAccount bool `json:"chooseHostingAccount,omitempty"`
@@ -104,6 +106,7 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 		SwitcherItems:     switcherItems(s, now),
 		SwapControl:       swapControl(s),
 		Pause:             s.shownPause(),
+		PauseOver:         s.returnsAfterPause(),
 	}
 	v.HasActiveRental = v.HasActiveShare && slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.Rental && c.ID == g.GrantID })
 	v.StatusText = v.statusText(s)
