@@ -146,6 +146,7 @@ export async function ordersWith(status, opts) {
 export function createShop({ root, open, modal, toast, refresh, now, go }) {
   const requests = createLatestRequest();
   let view = '', shop, orders = [], orderNext = 0, afterTopup, watching, returning, draws = 0, session = 0;
+  let newest, turns = 0; // the payment asked for last, and when: { t, turn }
   const seen = new Map(); // what each view showed last, until the session ends
   const $ = sel => root.querySelector(sel);
   const panel = (title, body, extra = '') => `<section class="panel" data-key="${title}"><div class="panel__head"><h2 class="panel__title">${title}</h2>${extra}</div>${body}</section>`;
@@ -217,6 +218,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       const pending = t => t.status === 'pending' && Date.parse(t.expiresAt) > now();
       const open = current && (pending(current) || current.purchase?.status === 'waiting' && current.status === 'paid')
         ? current : w.topups.find(pending);
+      if (current && current.no === newest?.t.no) {
+        if (open === current) newest.t = current;
+        else newest = null;
+      }
       paint(panel('账户余额', balance(w.wallet) + `<p class="field__hint shop-note">余额不能提现。</p>` +
         (data.canTopup ? `<form class="shop-topup" id="topup-form" novalidate><div class="field"><label class="field__label" for="topup-amount">充值金额（元）</label>
           <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${yuan(data.topupMin)} 至 ${yuan(data.topupMax)}" ${data.paused ? 'disabled' : ''}></div>
@@ -361,9 +366,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   /** Pays for one product. The server orders it once the money has arrived. */
   async function payDirectly(body) {
     // Open during the click, or the browser blocks it.
+    const turn = ++turns, owner = session;
     let page = null, made;
     try { page = window.open('about:blank', '_blank'); } catch { /* the wallet shows a link */ }
-    const send = async () => { made = await api.createTopup(body); };
+    const send = async () => { made = await api.createTopup(body); if (owner === session) prefer(made.topup, turn); };
     const result = await modal.runPending(send, { message: '正在打开支付宝…', async verify(task) {
       try {
         await send();
@@ -378,7 +384,6 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       go('wallet', { payment: made.topup });
       return;
     }
-    if (made) seen.delete('wallet');
     page?.close();
     if (['price_changed', 'amount_changed', 'balance_enough', 'sold_out', 'renewal_exists', 'not_renewable'].includes(result?.error?.code)) {
       toast(result.error.message, 'error');
@@ -441,18 +446,19 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     let page = null;
     try { page = window.open('about:blank', '_blank'); } catch { /* the link below remains */ }
     setBusy(button, true, '正在创建…');
+    const turn = ++turns;
     if (retries.get(form)?.amount !== amount) retries.set(form, { amount, idem: newIdem() });
     try {
       const { topup, payUrl } = await api.createTopup(retries.get(form));
       if (owner !== session) { page?.close(); return; }
       retries.delete(form);
-      seen.delete('wallet'); // it offers an older payment, even if the user has left
       if (page && !page.closed) page.location.replace(payUrl);
-      if (view === 'wallet') {
+      if (prefer(topup, turn) && view === 'wallet') {
         // An earlier wallet read predates this payment.
-        if (form.isConnected) requests.abort();
-        else views.wallet(); // left and came back in the meantime
-        if (afterTopup) afterTopup.no = topup.no;
+        if (form.isConnected) {
+          requests.abort();
+          if (afterTopup) afterTopup.no = topup.no;
+        } else views.wallet(); // left and came back in the meantime
         watch(topup);
       }
     } catch (err) {
@@ -468,6 +474,14 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   const waiting = t => t.status === 'paid' ? `<p role="status">${esc(purchaseNote(t))}</p>` : `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${esc(fmtDateTime(t.expiresAt))} 前有效。${t.purchase ? `到账后自动购买「${esc(t.purchase.name)}」。` : '到账后这里会自动更新。'}
       <div class="toolbar"><a class="btn btn--sm btn--primary" href="/pay/${esc(t.no)}" target="_blank" rel="noopener">打开付款页</a>
       <button type="button" class="btn btn--sm" data-check-topup="${esc(t.no)}">我已付款</button></div></div></div>`;
+
+  // The wallet offers the payment asked for last. Replies can arrive in another
+  // order, and the server may answer with one it made earlier.
+  function prefer(t, turn) {
+    if (newest && turn < newest.turn) return false;
+    newest = { t, turn };
+    return true;
+  }
 
   function stopWatching() {
     clearTimeout(watching?.timer);
@@ -489,6 +503,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       if (watching !== active || (latest && settle(latest))) return;
       if (latest?.status === 'expired') {
         stopWatching();
+        if (newest?.t.no === t.no) newest = null;
         if (slot.isConnected) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
         return;
       }
@@ -537,6 +552,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   function settle(t) {
     if (t.status !== 'paid' || t.purchase?.status === 'waiting') return false;
     stopWatching();
+    if (newest?.t.no === t.no) newest = null;
     seen.delete('wallet');
     if (t.purchase) {
       const placed = t.purchase.status === 'placed';
@@ -607,13 +623,15 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   return {
     show(name, purchase) {
       if (name !== 'wallet' || purchase) afterTopup = null;
-      if (view !== name || purchase?.payment) stopWatching();
-      if (purchase?.payment) watching = { no: purchase.payment.no };
+      if (purchase?.payment) prefer(purchase.payment, turns);
+      const enters = view !== name || purchase?.payment;
+      if (enters) stopWatching();
+      const mine = enters && name === 'wallet' && newest && Date.parse(newest.t.expiresAt) > now() ? newest.t : null;
+      if (mine) watching = { no: mine.no };
       view = name;
       views[name](purchase);
-      // The page on screen may still offer another payment, and stays if the
-      // read fails.
-      if (purchase?.payment) { seen.delete('wallet'); watch(purchase.payment); }
+      // The remembered page may offer another payment, and stays if the read fails.
+      if (mine) watch(mine);
     },
     hide() { afterTopup = null; view = ''; stopWatching(); requests.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
@@ -623,7 +641,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     },
     /** Opens the renewal of this order. Paying still needs a click. */
     renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
-    reset() { session++; asked.clear(); this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; },
+    reset() { session++; newest = null; asked.clear(); this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; },
     async reminders(task) {
       try { return endingSoon(await ordersWith('active', task), now()); } catch { return []; }
     },

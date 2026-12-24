@@ -188,6 +188,61 @@ test('a payment made while the wallet was left replaces the older one, before or
   assert.deepEqual(result, ['/pay/new', 'new', '/pay/new', 'new']);
 });
 
+test('the wallet follows the payment asked for last, not the last reply or the newest number', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 };
+    const make = no => ({ no, amount: 200, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01' });
+    const product = { id: 'p', name: 'Plus', plan: 'plus', effect: 'exclusive', price: 200, days: 28, stock: 1 };
+    let topups = [], hold, gate, bought = 'bought';
+    const checked = [];
+    api.shop = async () => ({ products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 50000 });
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => { if (gate) await gate; return { wallet, topups: [...topups], entries: [] }; };
+    api.createTopup = body => body.buy ? Promise.resolve({ topup: make(bought), payUrl: '/pay/' + bought })
+      : new Promise(resolve => { hold = no => { const topup = make(no); topups.unshift(topup); resolve({ topup, payUrl: '/pay/' + no }); }; });
+    api.checkTopup = async no => { checked.push(no); return make(no); };
+    window.open = () => null;
+    const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    const shop = createShop({ root, modal: controller, toast() {}, now: () => 0, refresh() {}, go: (...args) => shop.show(...args),
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const offers = () => root.querySelector('#topup-status a')?.getAttribute('href');
+    const topUp = () => { root.querySelector('#topup-amount').value = '2'; root.querySelector('#topup-form [type=submit]').click(); };
+    const buy = async () => { shop.show('shop'); await flush(); root.querySelector('[data-buy]').click(); document.querySelector('#buy-form').requestSubmit(); await flush(); };
+    const results = [];
+    // A top-up is still being created when a product is bought.
+    shop.show('wallet'); await flush(); topUp();
+    topups.unshift(make('bought'));
+    await buy(); results.push(offers());
+    hold('late'); await flush(); results.push(offers());
+    shop.show('orders'); await flush(); shop.show('wallet'); await flush(); results.push(offers());
+    root.querySelector('[data-check-topup]').click(); await flush(); results.push(checked.join());
+    // Buying the same again returns the record made before the top-up. The
+    // wallet is left before it has been read.
+    shop.reset(); topups = [make('bought')];
+    shop.show('wallet'); await flush(); topUp(); hold('later'); await flush(); results.push(offers());
+    shop.show('shop'); await flush(); root.querySelector('[data-buy]').click();
+    let open; gate = new Promise(resolve => { open = resolve; });
+    document.querySelector('#buy-form').requestSubmit(); await flush(); results.push(offers());
+    shop.show('orders'); await flush(); gate = null; open(); await flush();
+    shop.show('wallet'); results.push(offers()); await flush(); results.push(offers());
+    // Once it is settled, the one that is left may be offered.
+    topups = [make('later'), { ...make('bought'), status: 'paid', purchase: { status: 'placed', name: 'Plus' } }];
+    shop.show('orders'); await flush(); shop.show('wallet'); await flush(); results.push(root.dataset.view);
+    shop.show('wallet'); await flush(); results.push(offers());
+    // Signing out while a purchase is sent leaves nothing for the next user.
+    let answer; topups = [];
+    api.createTopup = () => new Promise(resolve => { answer = resolve; });
+    await buy(); controller.close(); shop.reset();
+    answer({ topup: make('foreign'), payUrl: '/pay/foreign' }); await flush();
+    shop.show('wallet'); await flush(); results.push(offers() ?? 'none');
+    shop.reset();
+    return results;
+  });
+  assert.deepEqual(result, ['/pay/bought', '/pay/bought', '/pay/bought', 'bought', '/pay/later',
+    '/pay/bought', '/pay/bought', '/pay/bought', 'orders', '/pay/later', 'none']);
+});
+
 test('a refresh cannot retarget a focused action or drop the action next to a busy button', async () => {
   assert.deepEqual(await page.evaluate(async () => {
     const { morph } = await import('/motion.js'), { setBusy } = await import('/format.js');
