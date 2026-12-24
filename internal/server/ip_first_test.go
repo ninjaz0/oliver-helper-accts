@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,5 +67,30 @@ func TestOneLookupForOneSignin(t *testing.T) {
 	e.s.nextIPLookup(t.Context()) // it was told to, during the first one
 	if n := len(e.src.calls); n != 1 {
 		t.Fatal("asked", n, "times")
+	}
+}
+
+// Waiting for an answer is no reason to look at everything over and over.
+func TestWaitingDoesNotSpin(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.waiting("one")
+	e.rules(store.IPOff, store.IPPause)
+	e.sample(d)
+	e.must(e.st.RecordClientPresence(d.id, "clean"))
+	if !e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("did not wait")
+	}
+	// The answer does not come, and only what the rounds ask for wakes them.
+	var rounds atomic.Int64
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	e.s.eachIPTick(ctx, time.Hour, func() {
+		if rounds.Add(1); e.s.watchIP(ctx) != nil && ctx.Err() == nil {
+			t.Error("a round failed")
+		}
+	})
+	if n := rounds.Load(); n > 5 {
+		t.Fatal(n, "rounds within two seconds")
 	}
 }

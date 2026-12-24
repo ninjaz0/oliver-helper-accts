@@ -881,7 +881,7 @@ func (s *Server) waitsForScore(ctx context.Context, c *ipComputer, rules store.I
 		return false
 	}
 	i.mu.Lock()
-	known, may := i.canScore(now, len(charged)), i.atOnce(c, charged)
+	known, may, seen := i.canScore(now, len(charged)), i.atOnce(c, charged), i.now[c.ID]
 	i.mu.Unlock()
 	switch {
 	case !known:
@@ -891,7 +891,11 @@ func (s *Server) waitsForScore(ctx context.Context, c *ipComputer, rules store.I
 	case !may || waited >= ipHoldBackWait:
 		return false
 	}
-	i.nudge()
+	// Once a round has seen the address, another one changes nothing. Each ends
+	// here, so they would follow one another without a break.
+	if seen == nil || !seen.Fresh || seen.Addr != c.Addr {
+		i.nudge()
+	}
 	return true
 }
 
