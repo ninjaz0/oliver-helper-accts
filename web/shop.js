@@ -282,8 +282,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       buy(product, parent);
     }),
     wallet: () => load('wallet', (task) => { readOrders(); return Promise.all([api.wallet({}, task), api.shop(task)]); }, ([w, data]) => {
-      // What the page says about the balance is what a renewal reckons with.
-      shop = { ...data, wallet: w.wallet };
+      shop = data;
       const open = w.topups.find(t => t.status === 'pending' && Date.parse(t.expiresAt) > now());
       bills = { wallet: w.wallet, topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
       // Orders carry actions, so none are offered before they were read.
@@ -673,6 +672,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     else if (d.bills) { kind = d.bills; drawBills(); }
     else if ('reload' in d) views[view]();
     else if (d.buy) buy(shop.products.find(p => p.id === d.buy));
+    // The bills show orders and money read apart. What a renewal costs is read together, in the shop.
+    else if (d.renew && view === 'wallet') go('shop', { plan: orders.find(o => o.id === d.renew)?.plan, parent: d.renew });
     else if (d.renew) buy(shop.products.find(p => p.effect === 'exclusive_renew' && p.plan === orders.find(o => o.id === d.renew)?.plan), d.renew);
     else if (d.cancelOrder) cancelOrder(orders.find(o => o.id === d.cancelOrder));
     else if (d.help) requestHelp(orders.find(o => o.id === d.help));

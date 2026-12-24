@@ -1380,22 +1380,35 @@ test('a slow home read cannot replace the wallet balance shown in the header', a
   assert.deepEqual(balances, ['¥2.00', '¥2.00']);
 });
 
-test('renewal from bills uses the balance currently displayed on the page', async () => {
+test('renewing from the bills reckons with a balance read after the click, not with the one on the page', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
-    const product = { id: 'r', name: '续费', effect: 'exclusive_renew', plan: 'plus', price: 200 };
-    api.shop = async () => ({ products: [product], wallet: { cash: 0, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 5000 });
-    api.orders = async () => ({ orders: [{ id: 'o', plan: 'plus', effect: 'exclusive', status: 'active' }] });
-    api.wallet = async () => ({ wallet: { cash: 200, bonus: 0 }, entries: [], topups: [] });
-    let foot;
-    const shop = createShop({ root, toast() {}, open: (_, body, actions) => { foot = actions; } });
-    shop.show('wallet');
-    await new Promise(resolve => setTimeout(resolve, 0));
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    const product = { id: 'r', name: '续费', effect: 'exclusive_renew', plan: 'plus', price: 500, days: 28 };
+    const order = { id: 'b', name: 'Plus', plan: 'plus', effect: 'exclusive', endsAt: '2030-01-01', paidAt: '2026-12-01', cash: 0, bonus: 0 };
+    let cash = 0, status = 'queued', gate = null;
+    api.shop = async () => ({ products: [product], wallet: { cash, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [{ ...order, status }] });
+    api.wallet = async () => { const answer = { wallet: { cash, bonus: 0 }, entries: [], topups: [] }; if (gate) await gate; return answer; };
+    const sent = [];
+    api.createTopup = async body => { sent.push(['topup', body.amount]); return { topup: {}, payUrl: '' }; };
+    api.placeOrder = async body => { sent.push(['order', body.price, body.parentId]); return { status: 'queued' }; };
+    const shop = createShop({ root, modal: controller, toast() {}, now: () => 0, refresh() {}, go: (...args) => shop.show(...args),
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    shop.show('wallet'); await flush();
     root.querySelector('[data-bills=orders]').click();
-    root.querySelector('[data-renew]').click();
-    return [root.querySelector('.lead__sum').textContent, foot.includes('支付宝支付')];
+    // A refund arrives and the order starts. The orders say so before the wallet does.
+    cash = 500; status = 'active';
+    let open; gate = new Promise(resolve => { open = resolve; });
+    shop.show('wallet'); await flush();
+    const seen = root.querySelector('.lead__sum').textContent;
+    root.querySelector('[data-renew=b]').click(); await flush();
+    const paying = document.querySelector('[form="buy-form"]').textContent;
+    document.querySelector('#buy-form').requestSubmit(); gate = null; open(); await flush();
+    shop.reset();
+    return [seen, paying, sent];
   });
-  assert.deepEqual(result, ['¥2.00', false]);
+  assert.deepEqual(result, ['¥0.00', '付款 ¥5.00', [['order', 500, 'b']]]);
 });
 
 test('keyboard focus stays on the visible account at phone width and returns on Escape', async () => {
