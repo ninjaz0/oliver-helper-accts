@@ -510,12 +510,20 @@ func TestSettleIsGivenUpForGood(t *testing.T) {
 	if err := d.Settle(t.Context()); err != nil {
 		t.Fatal("the next one:", err)
 	}
+	// It all happens while the system is asked whether ChatGPT is open.
+	d.Running = func() bool { d.MakeWay(true); d.GoOn(); return true }
+	if err := d.Settle(t.Context()); !errors.Is(err, errLeaving) {
+		t.Fatal(err)
+	}
 }
 
 func TestNothingBeginsAfterClose(t *testing.T) {
-	for _, system := range []string{"darwin", "windows"} {
+	for _, system := range []string{"darwin", "windows", "intel"} {
 		o := newOrigin(t, 50_000)
 		d := newDesk(t, system, o)
+		if system == "intel" {
+			d.system, d.silicon = "darwin", func() bool { return false }
+		}
 		d.Prepare()
 		looking, goOn := make(chan struct{}), make(chan struct{})
 		d.find = func() Found { looking <- struct{}{}; <-goOn; return Found{State: Missing} }
