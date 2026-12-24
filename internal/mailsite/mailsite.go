@@ -88,12 +88,17 @@ func ParseSite(raw []byte) (s Site, err error) {
 	return s, nil
 }
 
+// origin is the address as a browser names it.
 func (s Site) origin() string {
 	u, err := url.Parse(s.URL)
 	if err != nil {
 		return ""
 	}
-	return u.Scheme + "://" + u.Host
+	host := strings.ToLower(u.Host)
+	if u.Scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	}
+	return u.Scheme + "://" + host
 }
 
 // Page is what page.js reports.

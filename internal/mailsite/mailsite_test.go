@@ -24,6 +24,11 @@ func TestSiteIsChecked(t *testing.T) {
 	if s, err := ParseSite(good); err != nil || s != rules || s.origin() != "https://codes.example.test" {
 		t.Fatal(s, err)
 	}
+	for link, want := range map[string]string{"https://Codes.Example.test:443/Mail": "https://codes.example.test", "https://codes.example.test:8443/": "https://codes.example.test:8443", "http://127.0.0.1:443/": "http://127.0.0.1:443"} {
+		if got := (Site{URL: link}).origin(); got != want {
+			t.Fatal(link, got)
+		}
+	}
 	for _, bad := range []string{"", "[]", `{"url":"https://codes.example.test/"}`, strings.Replace(string(good), "https", "http", 1), strings.Replace(string(good), "https://", "https://a:b@", 1),
 		strings.Replace(string(good), `"code"`, `"kode"`, 1), strings.Replace(string(good), "#go", "", 1), string(good) + "{}"} {
 		if _, err := ParseSite([]byte(bad)); err == nil {
