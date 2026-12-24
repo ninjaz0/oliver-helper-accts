@@ -469,7 +469,7 @@ func (k *cardKeeper) fill(ctx context.Context, m *hub.ServerMessage) error {
 		if l, ok = usable(); !ok {
 			if l.Version < m.Generation || l.Owed == owedEnd {
 				_ = k.fetch(ctx, m.AccountID, 0)
-			} else if l.Owed == "" {
+			} else if v, _ := k.c.cardView(); l.Owed == "" && v.paused == nil && ctx.Err() == nil {
 				_ = k.renewNow(ctx, l)
 			}
 			l, ok = usable()
