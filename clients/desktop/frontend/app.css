@@ -710,6 +710,8 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .xc-ip__score { flex: none; display: flex; align-items: baseline; gap: 5px; }
 .xc-ip__score b { font-size: 18px; line-height: 24px; font-weight: var(--fw-semibold); letter-spacing: -.01em; }
 .xc-ip__score span { font-weight: var(--fw-medium); color: var(--ink-2); }
+.xc-ip__waits { flex: none; align-self: center; width: 28px; height: 8px; border-radius: 4px; background: var(--surface-3); animation: waits 2.4s ease-in-out infinite alternate; }
+@keyframes waits { to { opacity: .55; } }
 .xc-ip.is-low b { color: var(--warn-ink); }
 .acct-list + .xc-ip, .list-empty + .xc-ip { margin: 10px 0 4px; padding: 0 12px; }
 .xc-status { margin-top: 6px; text-align: center; color: var(--ink-2); font-size: var(--fs-caption); line-height: 16px; overflow-wrap: anywhere; }

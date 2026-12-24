@@ -443,10 +443,14 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 	kept := time.NewTicker(c.KeptReturnInterval)
 	defer kept.Stop()
 	retry := false
+	var soon <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-soon:
+			soon = nil
+			c.triggerGrantsRefresh()
 		case <-ticker.C:
 			c.expireUpdateLock()
 			c.refreshIdlePresence()
@@ -481,6 +485,12 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		case <-c.grantsRefreshCh:
 			changed, read, err := c.readCloudGrants(ctx)
 			retry = err != nil
+			soon = nil
+			c.mu.Lock()
+			if q := c.addressLocked(); !retry && c.connectionState == "online" && q != nil && q.Soon {
+				soon = time.After(addressSoon)
+			}
+			c.mu.Unlock()
 			if read.answer == grantsRefused {
 				c.lifeMu.Lock()
 				pending := c.life.PendingReturn != nil || len(c.life.Conflicts) != 0 ||

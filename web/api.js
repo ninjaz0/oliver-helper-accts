@@ -392,7 +392,7 @@ export function createServerClock({ monotonic = () => performance.now(), wall = 
 // lasts until one succeeds.
 export function createStatePoller({
   canPoll = () => true, onSnapshot, onError, onStatusChange, clock,
-  intervalMs = 8000, staleMs = 24000, slowMs = 10000, loadState = api.state,
+  interval = () => 8000, staleMs = 24000, slowMs = 10000, loadState = api.state,
 }) {
   let version = 0;
   let session;
@@ -415,7 +415,7 @@ export function createStatePoller({
   }
   function schedule(s) {
     if (s !== session) return;
-    arm(s, intervalMs, () => {
+    arm(s, interval(), () => {
       if (slept(s)) calm();
       if (canPoll()) refresh(true);
       else schedule(s);

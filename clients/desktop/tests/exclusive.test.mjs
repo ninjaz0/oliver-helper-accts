@@ -658,6 +658,9 @@ test('the address of the computer is under the account, as far as it is known', 
   assert.match(text({ place: '日本 东京' }), /IP 纯净度日本 东京/);
   assert.match(text({ score: 0, low: true }), /IP 纯净度0/);
   assert.doesNotMatch(text(undefined), /IP 纯净度/);
+  // One that is still to come is not one that is missing.
+  const waits = address => mount({ exclusiveAccounts: [plus()], address }).nodes().some(n => /xc-ip__waits/.test(n.className));
+  assert.deepEqual([{ asking: true }, { place: '日本 东京', asking: true }, { place: '日本 东京' }, { score: 83 }].map(waits), [true, true, false, false]);
   const classes = low => mount({ exclusiveAccounts: [plus()], address: { score: 41, low } }).nodes().map(n => n.className).join(' ');
   assert.match(classes(true), /xc-ip is-low/);
   assert.doesNotMatch(classes(false), /is-low/);

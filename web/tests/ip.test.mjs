@@ -46,6 +46,21 @@ test('the list has those that need a look first, and counts what the rules did',
   assert.doesNotMatch(listHTML(data([pc(cn)]), arrange(data([pc(cn)]))), /的所有电脑/);
 });
 
+test('a score on its way is not a missing one', () => {
+  const show = extra => { const d = data([pc(extra)]), sorted = arrange(d); return [listHTML(d, sorted), detailHTML(sorted.fine[0], d)]; };
+  for (const html of show({ lookup: undefined, asking: true })) {
+    assert.match(html, /class="waits"/);
+    assert.doesNotMatch(html, /—/);
+  }
+  for (const html of show({ lookup: undefined })) {
+    assert.match(html, /—/);
+    assert.doesNotMatch(html, /class="waits"/);
+  }
+  assert.doesNotMatch(show({ asking: true })[0], /class="waits"/);
+  assert.match(qualityLine({ place: '美国 洛杉矶', asking: true }), /class="waits".*美国 洛杉矶/s);
+  assert.doesNotMatch(qualityLine({ place: '美国 洛杉矶' }), /class="waits"/);
+});
+
 test('the pane tells how long and what the computer has now', () => {
   const c = { ...pc({ ...cn, held: [{ rule: 'region', text: '当前 IP 在中国大陆', since: ago(3) }], account: 'card@example.com', endsAt: '2027-01-10T12:00:00Z' }) };
   c.is = situation(c, rules('pause'), now);

@@ -379,7 +379,7 @@ test('a stale snapshot is observable while polling is suspended, and a declined 
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let accept = true;
   const poller = createStatePoller({ loadState: async () => ({}), canPoll: () => false,
-    onSnapshot: () => accept, intervalMs: 100, staleMs: 50 });
+    onSnapshot: () => accept, interval: () => 100, staleMs: 50 });
   poller.start();
   t.after(poller.stop);
   assert.ok((await poller.refresh()).adopted);
