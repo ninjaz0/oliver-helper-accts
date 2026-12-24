@@ -419,6 +419,11 @@ func (c *Core) verifyFiles(d *Daemon) error {
 }
 
 func (c *Core) beginOp(kind, gid string, homes []string) error {
+	c.recordOp(kind, gid, homes)
+	return c.saveLife()
+}
+
+func (c *Core) recordOp(kind, gid string, homes []string) {
 	c.freezeUsage()
 	if c.life.Op == nil {
 		c.life.Op = &LocalOp{ID: rand.Text(), Kind: kind, Phase: kind, Homes: map[string]HomeOpState{}}
@@ -428,7 +433,6 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 			c.life.Op.Homes[h] = HomeOpState{kind, gid}
 		}
 	}
-	return c.saveLife()
 }
 
 // cleanup is resumable even if the previous process never ran a shutdown
@@ -466,7 +470,13 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) err
 	}
 	homes := c.lifeHomes()
 	st := d.CurrentState()
-	if err := c.beginOp("restoring", st.GrantID, homes); err != nil {
+	c.recordOp("restoring", st.GrantID, homes)
+	// Only a deferred loss of contact may be reconsidered. Remember an
+	// escalation before asking the desktop to quit, including across a crash.
+	if interrupt && c.life.Op.Kind == "restoring" {
+		c.life.Op.Kind = "required_restore"
+	}
+	if err := c.saveLife(); err != nil {
 		return err
 	}
 	op := c.life.Op

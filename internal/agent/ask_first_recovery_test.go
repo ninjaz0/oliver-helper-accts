@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 // The last heartbeat may have shortened the term since the last delivery.
@@ -39,5 +41,48 @@ func TestUpdatePreservesKnownCutoff(t *testing.T) {
 			wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
 			wantFile(t, filepath.Join(h, "config.toml"), "model = 'mine'\n")
 		})
+	}
+}
+
+// The account list can still show an active subscription after a usage
+// verification deadline. It cannot withdraw a mandatory cleanup.
+func TestRequiredRestoreSurvivesActiveList(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		c, h := managedShare(t, "")
+		app := desktopForTest(c)
+		app.refuse = true
+		c.runCtx = t.Context()
+		c.life.Intent = "auto"
+		configureLife(t, c, "http://127.0.0.1:1")
+		c.life.TargetGrant = &TargetGrant{c.cfg.ServerURL, "ten", "dev", "g", "share"}
+		saveFixture(t, c.daemon.stateFilePath(), c.daemon.state)
+		c.lifeMu.Lock()
+		err := c.cleanupFor(c.daemon, true, false)
+		c.lifeMu.Unlock()
+		if err != nil || c.desk.phase != "waiting_cleanup" {
+			t.Fatal(err, c.desk.phase)
+		}
+		if restart {
+			c.desk.phase = ""
+			defer c.locks.release()
+			if err := c.initializeLocal(nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c.cloudGrants = []store.DeviceGrantView{{ID: "g", Status: "active"}}
+		read := grantRead{answer: grantsListed, gen: c.identityGen, seq: c.appliedStateRefreshSeq}
+		if c.keepWaitingLogin(t.Context(), read) || c.asking != nil || c.life.Op == nil {
+			c.stopDaemonLocked()
+			t.Errorf("required cleanup discarded, restart=%v", restart)
+			continue
+		}
+		app.running.Store(false)
+		c.lifeMu.Lock()
+		err = c.cleanupFor(c.daemon, true, false)
+		c.lifeMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
 	}
 }
