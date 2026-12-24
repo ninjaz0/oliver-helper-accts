@@ -22,6 +22,7 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/clients/desktop/internal/brand"
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/appinstall"
 )
 
 const (
@@ -60,6 +61,7 @@ type Shell struct {
 	core      desktopCore
 	bridge    *Bridge
 	updates   *updateController
+	job       *appinstall.Job
 	runtime   runtimeInfo
 	autostart autostarter
 	notifier  notifier
@@ -145,6 +147,8 @@ func run() int {
 	s.bridge.signin.log = func(text string) {
 		_ = agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Line("INFO", "signin", text)
 	}
+	s.job = newInstallJob(s)
+	s.bridge.install = s.job
 	s.bridge.signin.ended = func() {
 		// The window has covered or replaced the page that started it.
 		if sw := s.window(windowSettings); !s.quitting.Load() && (sw == nil || !sw.w.IsVisible()) {
@@ -315,6 +319,7 @@ func (s *Shell) onStarted() {
 	go s.checkCrashes()
 	drillSignin(s)
 	go s.updates.run(s.coreCtx, s.accepted, s.coreReady)
+	go followInstall(s.coreCtx, s.job, shellWorld{s: s}.windowOpen)
 	go watchAccessibility(s.stopWatch, s.broadcastEnv)
 	go migrateAutostart(s.autostart)
 	// A hand-started launch shows the main panel: the tray icon may be hidden
@@ -1087,6 +1092,7 @@ func (s *Shell) shutdownCore() {
 		s.updates.left()
 		s.bridge.clip.flush()
 		s.bridge.signin.stop() // the core still has to hear about it
+		s.bridge.install.Close()
 		s.coreCancel()
 		select {
 		case <-s.coreDone:

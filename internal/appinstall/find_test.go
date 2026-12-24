@@ -105,3 +105,21 @@ func TestFindHere(t *testing.T) {
 		t.Fatal("this computer cannot say")
 	}
 }
+
+func TestOurs(t *testing.T) {
+	m := &placer{uid: 501}
+	if p := filepath.Join(m.stage("/Applications"), appName); !ours(p) || ours("/Applications/"+appName) {
+		t.Fatal(p)
+	}
+}
+
+// For a computer that is known to have it, see .github/workflows/install.yml.
+func TestFindInstalled(t *testing.T) {
+	want := os.Getenv("ACCTS_EXPECT_CHATGPT")
+	if want == "" {
+		t.Skip("ACCTS_EXPECT_CHATGPT is not set")
+	}
+	if f := Find(); f.State != Installed || !strings.HasPrefix(f.Version, want) {
+		t.Fatalf("%+v", f)
+	}
+}

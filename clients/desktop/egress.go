@@ -14,6 +14,9 @@ func (b *Bridge) desktopState() desktopState {
 	b.mu.Lock()
 	s.ThemeSessionOnly = b.sessionTheme != ""
 	b.mu.Unlock()
+	if b.install != nil {
+		s.Install = b.install.State()
+	}
 	s.PreferencesReason = snap.View.Lifecycle.ReadOnlyText
 	if !s.Background.Connected && (s.Background.SystemStatus == "requiresApproval" || s.Background.SystemStatus == "enabled") {
 		s.PreferencesReason = "请先批准并连接系统后台"

@@ -142,6 +142,9 @@ func (w shellWorld) downloadURL(ctx context.Context) string {
 }
 
 func (w shellWorld) handOver(ctx context.Context, r agent.UpdateRecord, force bool) error {
+	if !w.s.bridge.install.MakeWay(force) && !force {
+		return agent.ErrUpdateBusy
+	}
 	if !w.s.bridge.signin.makeWay(force) && !force {
 		return agent.ErrUpdateBusy
 	}
