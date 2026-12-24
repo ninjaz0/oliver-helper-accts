@@ -34,7 +34,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: clients/desktop/go.mod
-      - run: go test -count=1 -v -run 'TestFindHere|TestPackagesOf' ./internal/appinstall
+      - run: go test -count=1 -v ./internal/appinstall
       - shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'

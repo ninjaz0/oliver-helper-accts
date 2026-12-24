@@ -456,3 +456,20 @@ func TestAssessment(t *testing.T) {
 		}
 	}
 }
+
+func TestOurs(t *testing.T) {
+	m := &placer{uid: 501}
+	if p := filepath.Join(m.stage("/Applications"), appName); !ours(p) || ours("/Applications/"+appName) {
+		t.Fatal(p)
+	}
+}
+
+func TestEnoughSpace(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "not", "there")
+	if err := enoughSpace(dir, 1<<62); !errors.As(err, new(errSpace)) {
+		t.Fatal(err)
+	}
+	if err := enoughSpace(dir, 1); err != nil {
+		t.Fatal(err)
+	}
+}
