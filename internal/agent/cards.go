@@ -347,9 +347,14 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 	}
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	begun := k.c.clock().wall
 	err := k.c.exclusiveRequest(rctx, http.MethodPost, "login/"+l.Owed, body, &out)
 	var no *refusal
 	switch {
+	case errors.As(err, &no) && k.c.clock().wall.Sub(begun) > time.Minute:
+		// The computer slept on the way. The server judged tokens by a time that
+		// had not come when they were sent, so ask again.
+		return out, err
 	case err == nil && l.Owed == owedEnd:
 		k.files.drop(l.CardID)
 	case err == nil && out.OK:

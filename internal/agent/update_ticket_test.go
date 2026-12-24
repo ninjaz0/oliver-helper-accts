@@ -53,7 +53,7 @@ func (u *updating) boot(build string) {
 	c, err := agent.NewCore(u.dir, []string{u.home})
 	u.must(err)
 	c.OpenAI.AuthBaseURL, c.OpenAI.ChatGPTBaseURL = u.openai.URL, u.openai.URL
-	agent.SignsIn(c, u.page)
+	u.t.Cleanup(agent.SignsIn(c, u.page))
 	c.DesktopRunning = u.app.running.Load
 	c.Desktop = agent.NewDesktopManager(u.app)
 	c.HostMode = u.mode
