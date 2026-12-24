@@ -994,3 +994,32 @@ test('the device menu takes keyboard focus back after cancelling a dialog at 320
   assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
+
+test('paying on a cached wallet keeps the intended product before the fresh read returns', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 };
+    api.shop = async () => ({ products: [], wallet, canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => ({ wallet, entries: [], topups: [] });
+    api.createTopup = async () => ({ topup: { no: 'a', amount: 200, status: 'pending', expiresAt: '2030-01-01' } });
+    api.checkTopup = async () => ({ no: 'a', amount: 200, status: 'paid' });
+    window.open = () => null;
+    const sent = [];
+    const shop = createShop({ root, toast() {}, now: () => 0, go: (page, item) => sent.push([page, item.id, item.parent]) });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    shop.show('wallet');
+    await flush();
+    shop.hide();
+    api.wallet = () => new Promise(() => {});
+    shop.show('wallet', { short: 200, id: 'p', parent: 'o' });
+    root.querySelector('#topup-amount').value = '2';
+    root.querySelector('#topup-form button').click();
+    await flush();
+    root.querySelector('[data-check-topup]').click();
+    await flush();
+    shop.reset();
+    return sent;
+  });
+  assert.deepEqual(result, [['shop', 'p', 'o']]);
+});

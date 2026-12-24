@@ -306,7 +306,6 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       drawBills();
       // Settlement can start another read. Keep this complete snapshot if it fails.
       if (current && settle(current)) return;
-      if (wanted?.short && !data.paused) afterTopup = wanted;
       if (wanted?.short && $('#topup-amount') && !$('#topup-amount').value) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (wanted?.short || wanted?.topup) $('#topup-amount')?.focus();
       if (open) watch(open);
@@ -733,7 +732,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     show(name, purchase) {
       // Orders are a part of the bills. Who asks for them has finished with a payment.
       if (name === 'orders') { name = 'wallet'; purchase = null; afterTopup = null; }
-      if (name !== 'wallet' || purchase) afterTopup = null;
+      // A cached top-up form can be submitted before the wallet read returns.
+      if (name !== 'wallet' || purchase) afterTopup = name === 'wallet' && purchase?.short ? { ...purchase } : null;
       if (purchase?.payment) prefer(purchase.payment, turns);
       const enters = view !== name || purchase?.payment;
       if (enters) stopWatching();
