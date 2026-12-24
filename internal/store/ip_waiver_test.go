@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"net/netip"
 	"strings"
 	"sync"
@@ -384,5 +385,34 @@ func TestBansAreWrittenOnce(t *testing.T) {
 	exclusiveOK(t, err)
 	if len(list) != 1 || list[0].Kind != "ban" || list[0].Detail != "one@example.test" {
 		t.Fatalf("%+v", list)
+	}
+}
+
+// A sign-in in spite of a low score is agreed to for a card of one's own.
+func TestGoingOnWithASigninNeedsOnesOwnCard(t *testing.T) {
+	f, user, device, o := ipShop(t)
+	f.ipRules(IPObserve, IPPause)
+	in := IPContinue{DeviceID: device, TenantID: user, CardID: o.CardID, Addr: netip.MustParseAddr("8.8.8.8"), Actor: "user"}
+	other := f.readyCard("two", "plus").ID
+	for name, change := range map[string]func(*IPContinue){
+		"card": func(in *IPContinue) { in.CardID = other }, "user": func(in *IPContinue) { in.TenantID = "ten_other" }, "computer": func(in *IPContinue) { in.DeviceID = "dev_other" },
+	} {
+		wrong := in
+		change(&wrong)
+		if err := f.st.ContinueIPSignin(wrong, 41, 60); !errors.Is(err, ErrNotFound) {
+			t.Error(name, err)
+		}
+	}
+	if err := f.st.ContinueIPSignin(in, 41, 50); !errors.Is(err, ErrIPChanged) {
+		t.Error("another line", err)
+	}
+	if yes, err := f.st.IPWaived(user, device, o.CardID); err != nil || yes {
+		t.Fatal(yes, err)
+	}
+	if err := f.st.ContinueIPSignin(in, 41, 60); err != nil {
+		t.Fatal(err)
+	}
+	if yes, err := f.st.IPWaived(user, device, o.CardID); err != nil || !yes {
+		t.Fatal(yes, err)
 	}
 }
