@@ -710,3 +710,7 @@ dialog.modal.modal--compact {
   .usage-portal__body { padding-inline: 12px; }
 }
 .toast { overflow-wrap: anywhere; }
+
+/* What a tab showed last fades only if the answer takes a moment. */
+#portal-shop { transition: opacity var(--dur-2) var(--ease-standard); }
+#portal-shop.is-stale { transition-delay: 300ms; }

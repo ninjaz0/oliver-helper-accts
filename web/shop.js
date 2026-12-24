@@ -147,60 +147,44 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   const requests = createLatestRequest();
   let view = '', shop, orders = [], orderNext = 0, watching, returning, draws = 0, session = 0;
   let request, wanted; // a purchase to open in the shop, and one that waits for a top-up
-  let stale = false, pressed; // a remembered page is on screen, and the button that waits for its data
+  let retry; // the last top-up that failed, for the same request number
   const seen = new Map(); // what each view showed last, until the session ends
   const $ = sel => root.querySelector(sel);
   const panel = (title, body, extra = '') => `<section class="panel" data-key="${title}"><div class="panel__head"><h2 class="panel__title">${title}</h2>${extra}</div>${body}</section>`;
 
   function paint(html, remembered = html) {
     draws++;
-    stale = false;
-    // A cached button must look up its own order and cursor, even if a
-    // different tab has loaded another subset of orders in the meantime.
-    seen.set(view, { html: remembered, shop, orders, orderNext });
+    seen.set(view, remembered);
+    remember(false);
     if (root.dataset.view === view) morph(root, html);
     else { root.dataset.view = view; root.innerHTML = html; }
   }
 
-  // Nothing is bought or paid from a remembered page. The button waits until the
-  // page has been read again and then works with what the server said.
-  function whenFresh(btn, run) {
-    if (!stale) { run(); return; }
-    release();
-    request = null;
-    pressed = { btn, run };
-    setBusy(btn, true, '载入中…');
-  }
-  function release() {
-    if (pressed) setBusy(pressed.btn, false);
-    pressed = null;
+  // A remembered page with prices or payments can be looked at, not used.
+  function remember(on) {
+    root.inert = on;
+    root.classList?.toggle('is-stale', on);
   }
 
   // A view that was open before shows what it showed then, without the payment
   // that was open, and is brought up to date in place.
+  const paying = name => ['shop', 'orders', 'wallet'].includes(name);
   async function load(name, read, draw) {
     const task = requests.next(name);
     if (root.dataset.view !== name) {
       const cached = seen.get(name);
-      release();
-      stale = !!cached;
-      if (cached) {
-        ({ shop, orders, orderNext } = cached);
-        root.dataset.view = name;
-      } else delete root.dataset.view;
-      root.innerHTML = cached?.html || '<section class="panel empty is-late" role="status">载入中…</section>';
+      if (cached) root.dataset.view = name;
+      else delete root.dataset.view;
+      remember(!!cached && paying(name));
+      root.innerHTML = cached || '<section class="panel empty is-late" role="status">载入中…</section>';
     }
     try {
       const data = await read(task);
-      if (!requests.isCurrent(task)) return;
-      draw(data);
-      const { btn, run } = pressed || {};
-      release();
-      if (btn && !btn.disabled) run();
+      if (requests.isCurrent(task)) draw(data);
     } catch (err) {
       if (!requests.isCurrent(task) || err.status === 401) return;
-      if (root.dataset.view === name && !['shop', 'orders', 'wallet'].includes(name)) { toast(err.message, 'error'); return; }
-      release();
+      if (root.dataset.view === name && !paying(name)) { toast(err.message, 'error'); return; }
+      remember(false);
       seen.delete(name);
       delete root.dataset.view;
       root.innerHTML = `<section class="panel empty" role="alert"><p>${esc(err.message)}</p><button type="button" class="btn" data-reload>重试</button></section>`;
@@ -217,8 +201,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         panel('商店', shop.products.length ? `<div class="shop-grid">${shop.products.map(p => productCard(p, shop, orders)).join('')}</div>`
           : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>',
         `<span class="field__hint">账户余额 ${yuan(shop.wallet.cash + shop.wallet.bonus)} <button type="button" class="btn btn--sm" data-go="wallet">充值</button></span>`));
-      // The requested purchase opens once. Another one that was chosen on the
-      // remembered page supersedes it.
+      // The requested purchase opens once.
       const { id, plan, parent } = request || {}, asked = !!request;
       request = null;
       if (!asked || shop.paused || modal?.instanceId) return;
@@ -247,6 +230,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         }).join('')}</tbody></table></div>`) : '') +
         panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`);
       paint(page(open ? waiting(open) : ''), page(''));
+      retry = null;
       const input = $('#topup-amount');
       if (wanted && input && (!input.value || input.value === wanted.filled)) {
         input.value = wanted.filled = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
@@ -447,12 +431,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
 
   // --- Topping up ---
 
-  // morph reconciles markup, so the retry key lives with the form object.
-  const retries = new WeakMap();
   async function startTopup(form) {
     const button = form.querySelector('[type="submit"]'), error = $('#topup-error');
     if (button.disabled) return;
-    const owner = session;
+    const owner = session, drawn = draws;
     const amount = parseYuan($('#topup-amount').value);
     const bad = !(amount >= shop.topupMin && amount <= shop.topupMax);
     error.textContent = bad ? `请输入 ${yuan(shop.topupMin)} 至 ${yuan(shop.topupMax)}，最多两位小数` : '';
@@ -462,16 +444,16 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     let page = null;
     try { page = window.open('about:blank', '_blank'); } catch { /* the link below remains */ }
     setBusy(button, true, '正在创建…');
-    if (retries.get(form)?.amount !== amount) retries.set(form, { amount, idem: newIdem() });
+    if (retry?.amount !== amount) retry = { amount, idem: newIdem() };
     try {
-      const { topup, payUrl } = await api.createTopup(retries.get(form));
+      const { topup, payUrl } = await api.createTopup(retry);
       if (owner !== session) { page?.close(); return; }
-      retries.delete(form);
       if (page && !page.closed) page.location.replace(payUrl);
-      if (form.isConnected) {
+      if (form.isConnected && drawn === draws) {
+        retry = null;
         requests.abort(); // an earlier wallet read predates this payment
         watch(topup);
-      } else if (view === 'wallet') views.wallet(); // left and came back in the meantime
+      } else if (view === 'wallet') views.wallet(); // drawn again in the meantime
     } catch (err) {
       page?.close();
       if (!form.isConnected) return;
@@ -496,9 +478,8 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   function watch(t) {
     if (watching && watching.no !== t.no) stopWatching();
     const active = watching ??= { no: t.no };
-    const slot = $('#topup-status');
-    if (!slot) return;
-    morph(slot, waiting(t));
+    if (!$('#topup-status')) return;
+    morph($('#topup-status'), waiting(t));
     if (active.timer) return;
     const poll = async () => {
       let latest;
@@ -506,7 +487,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       if (watching !== active || (latest && settle(latest))) return;
       if (latest?.status === 'expired') {
         stopWatching();
-        if (slot.isConnected) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
+        if ($('#topup-status')) $('#topup-status').innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
         return;
       }
       active.timer = setTimeout(poll, document.hidden ? 15000 : 3000);
@@ -517,18 +498,16 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   // The button and both return events share one check per payment. A new
   // visit has its own timers even if the same payment is still pending.
   const asked = new Map();
+  const offered = () => watching && $('[data-check-topup]')?.dataset.checkTopup === watching.no;
   async function lookUp(manual = false, last = false) {
     const active = watching;
-    if (!active) return;
+    if (!active || !manual && !offered()) return;
     if (active.checking) {
       if (manual) active.manual = true;
       return active.checking;
     }
     const { no } = active;
-    if (asked.has(no) && now() - asked.get(no) < 10000) {
-      if (manual) toast('还没有查到付款，请稍候再试', '');
-      return;
-    }
+    if (!manual && asked.has(no) && now() - asked.get(no) < 10000) return;
     clearTimeout(active.again);
     asked.set(no, now());
     active.manual = manual;
@@ -570,19 +549,19 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
 
   root.addEventListener('submit', (event) => {
     event.preventDefault();
-    const form = event.target;
-    if (form.id === 'topup-form') whenFresh(form.querySelector('[type="submit"]'), () => startTopup(form));
-    if (form.id === 'password-form') savePassword(form);
+    if (root.inert) return;
+    if (event.target.id === 'topup-form') startTopup(event.target);
+    if (event.target.id === 'password-form') savePassword(event.target);
   });
 
   root.addEventListener('click', async (event) => {
     const btn = event.target.closest('button');
-    if (!btn) return;
+    if (!btn || root.inert) return;
     const d = btn.dataset;
     if (d.go) go(d.go);
     else if ('reload' in d) views[view]();
-    else if (d.buy) whenFresh(btn, () => buy(shop.products.find(p => p.id === d.buy)));
-    else if (d.renew) whenFresh(btn, () => buy(shop.products.find(p => p.effect === 'exclusive_renew' && p.plan === orders.find(o => o.id === d.renew)?.plan), d.renew));
+    else if (d.buy) buy(shop.products.find(p => p.id === d.buy));
+    else if (d.renew) buy(shop.products.find(p => p.effect === 'exclusive_renew' && p.plan === orders.find(o => o.id === d.renew)?.plan), d.renew);
     else if (d.cancelOrder) cancelOrder(orders.find(o => o.id === d.cancelOrder));
     else if (d.help) requestHelp(orders.find(o => o.id === d.help));
     else if (d.copy) copyFrom(btn, d.copy);
@@ -630,15 +609,15 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       view = name;
       views[name]();
     },
-    hide() { release(); request = null; view = ''; stopWatching(); requests.abort(); root.replaceChildren(); delete root.dataset.view; },
+    hide() { remember(false); request = null; view = ''; stopWatching(); requests.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
     back() {
-      if (watching) lookUp();
+      if (offered()) lookUp();
       else if (view === 'wallet') returning = true;
     },
     /** Opens the renewal of this order. Paying still needs a click. */
     renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
-    reset() { session++; asked.clear(); this.hide(); wanted = null; orderNext = 0; seen.clear(); shop = undefined; orders = []; },
+    reset() { session++; asked.clear(); this.hide(); wanted = retry = null; orderNext = 0; seen.clear(); shop = undefined; orders = []; },
     async reminders(task) {
       try { return endingSoon(await ordersWith('active', task), now()); } catch { return []; }
     },

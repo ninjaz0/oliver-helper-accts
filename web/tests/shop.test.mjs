@@ -153,7 +153,7 @@ test('coming back from the payment page asks at most twice, and settles once', a
   t.after(() => { delete globalThis.document; });
   const pending = { no: 't1', amount: 100, status: 'pending', createdAt: at(0), expiresAt: new Date(clock + 9e5).toISOString() };
   const slot = {}, went = [], said = [];
-  const root = { dataset: {}, childElementCount: 0, addEventListener() {}, replaceChildren() {}, querySelector: sel => sel === '#topup-status' ? slot : null };
+  const root = { dataset: {}, childElementCount: 0, addEventListener() {}, replaceChildren() {}, querySelector: sel => sel === '#topup-status' ? slot : sel === '[data-check-topup]' && /data-check/.test(slot.innerHTML) ? { dataset: { checkTopup: 't1' } } : null };
   t.mock.method(api, 'wallet', async () => ({ wallet: { cash: 0, bonus: 0 }, topups: [pending], entries: [] }));
   t.mock.method(api, 'shop', async () => ({ products: [], wallet: { cash: 0, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 1000 }));
   t.mock.method(api, 'topup', async () => pending);
@@ -190,7 +190,7 @@ async function walletPage(t) {
     addEventListener(name, fn) { if (name === 'click') click = fn; },
     querySelector(sel) {
       if (sel === '#topup-status') return slot;
-      const no = sel === '[data-check-topup]' && /data-check-topup="(\w+)"/.exec(this.innerHTML)?.[1];
+      const no = sel === '[data-check-topup]' && /data-check-topup="(\w+)"/.exec(slot.innerHTML)?.[1];
       return no ? { dataset: { checkTopup: no } } : null;
     } };
   t.mock.timers.enable({ apis: ['setTimeout'] });
