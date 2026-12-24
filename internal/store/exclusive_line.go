@@ -14,10 +14,9 @@ var (
 )
 
 // splitLine takes a pasted line apart: email, password, seed and maybe a link.
-// Some sellers put four dashes in between, others three, and then a password
-// can have dashes of its own. So three are read from both ends, and what is
-// left is the password. It gives up instead of guessing. web/admin/paste-line.js
-// does the same, and testdata/paste-lines.json has the examples for both.
+// Some sellers put four dashes in between, others three. With another part than
+// these it gives up instead of guessing. web/admin/paste-line.js does the same,
+// and testdata/paste-lines.json has the examples for both.
 func splitLine(line string) (parts [4]string, ok bool) {
 	if strings.ContainsAny(line, "\r\n") {
 		return parts, false
@@ -39,14 +38,14 @@ func splitLine(line string) (parts [4]string, ok bool) {
 	default:
 		return parts, false
 	}
-	at := strings.LastIndex(rest, "---")
-	if at < 0 || !lineEmail.MatchString(strings.TrimSpace(email)) {
+	pieces := strings.Split(rest, "---")
+	if len(pieces) != 2 || !lineEmail.MatchString(strings.TrimSpace(email)) {
 		return parts, false
 	}
-	if _, err := cleanSeed(rest[at+3:]); err != nil {
+	if _, err := cleanSeed(pieces[1]); err != nil {
 		return parts, false
 	}
-	return [4]string{email, rest[:at], rest[at+3:], link}, true
+	return [4]string{email, pieces[0], pieces[1], link}, true
 }
 
 // checkInboxOwner refuses the link of another account's mailbox.

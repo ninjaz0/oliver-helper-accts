@@ -46,6 +46,9 @@ const (
 	quickIdle = 10 * time.Minute
 	// How many mails from OpenAI are looked at. The newest may not be the code.
 	quickMails = 5
+	// A list has the text of every mail in it.
+	quickListMax = 8 << 20
+	quickMailMax = 1 << 20
 )
 
 var (
@@ -175,7 +178,7 @@ func (b *quickBox) latest(ctx context.Context, hc *http.Client, q quickLink) (m 
 	}
 	path, query := "/mailboxes/"+url.PathEscape(b.id)+"/emails", "?address="+url.QueryEscape(b.address)
 	var list struct{ Data []quickMail }
-	if err = q.call(ctx, hc, b.jar, path+query, nil, &list); err != nil {
+	if err = q.call(ctx, hc, b.jar, path+query, nil, &list, quickListMax); err != nil {
 		return Mail{}, err
 	}
 	var mails []quickMail
@@ -202,7 +205,7 @@ func (b *quickBox) latest(ctx context.Context, hc *http.Client, q quickLink) (m 
 			known := false
 			if code, known = b.codes[id]; !known {
 				var full struct{ Email *quickMail }
-				if err = q.call(ctx, hc, b.jar, path+"/"+url.PathEscape(id)+query, nil, &full); err != nil {
+				if err = q.call(ctx, hc, b.jar, path+"/"+url.PathEscape(id)+query, nil, &full, quickMailMax); err != nil {
 					return Mail{}, err
 				}
 				if full.Email == nil {
@@ -214,14 +217,15 @@ func (b *quickBox) latest(ctx context.Context, hc *http.Client, q quickLink) (m 
 			opened[id] = code
 		}
 		if code != "" {
-			return m.mail(b.address, code), nil
+			return Mail{Address: b.address, Subject: string(m.Subject), SentAt: m.sentAt(), Digits: code}, nil
 		}
 	}
 	if undated {
 		return Mail{}, errQuickFormat
 	}
 	if len(mails) > 0 {
-		return mails[0].mail(b.address, ""), nil
+		// Without its subject, in which Mail.Code would look for one again.
+		return Mail{Address: b.address, SentAt: mails[0].sentAt()}, nil
 	}
 	return Mail{Address: b.address}, nil
 }
@@ -231,7 +235,7 @@ func (b *quickBox) open(ctx context.Context, hc *http.Client, q quickLink) error
 	if err != nil {
 		return err
 	}
-	if err = q.call(ctx, hc, jar, "/token-auth", map[string]string{"token": q.key}, &struct{}{}); err != nil {
+	if err = q.call(ctx, hc, jar, "/token-auth", map[string]string{"token": q.key}, &struct{}{}, quickMailMax); err != nil {
 		return err
 	}
 	var is struct {
@@ -241,7 +245,7 @@ func (b *quickBox) open(ctx context.Context, hc *http.Client, q quickLink) error
 			Address loose `json:"full_address"`
 		}
 	}
-	if err = q.call(ctx, hc, jar, "/config", nil, &is); err != nil {
+	if err = q.call(ctx, hc, jar, "/config", nil, &is, quickMailMax); err != nil {
 		return err
 	}
 	switch {
@@ -268,7 +272,7 @@ func (s quickStatus) refused() bool {
 }
 
 // call never returns an error that quotes the address or what was sent.
-func (q quickLink) call(ctx context.Context, hc *http.Client, jar http.CookieJar, path string, body, out any) error {
+func (q quickLink) call(ctx context.Context, hc *http.Client, jar http.CookieJar, path string, body, out any, limit int64) error {
 	method, sent := http.MethodGet, io.Reader(nil)
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -302,7 +306,7 @@ func (q quickLink) call(ctx context.Context, hc *http.Client, jar http.CookieJar
 		}
 		return status
 	}
-	if json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(out) != nil {
+	if json.NewDecoder(io.LimitReader(res.Body, limit)).Decode(out) != nil {
 		return errQuickFormat
 	}
 	return nil
@@ -336,23 +340,27 @@ type quickMail struct {
 	relayed    bool
 }
 
-// What is kept of a mail in memory is its subject and code.
-func (m quickMail) mail(address, code string) Mail {
-	return Mail{Address: address, Subject: string(m.Subject), SentAt: m.at.UTC().Format(time.RFC3339Nano), Digits: code}
-}
+func (m quickMail) sentAt() string { return m.at.UTC().Format(time.RFC3339Nano) }
 
 var (
-	notText = regexp.MustCompile(`(?is)<style\b.*?</style>|<script\b.*?</script>|<head\b.*?</head>|<!--.*?-->|<[^>]*>`)
+	// What is not closed goes on to the end. Otherwise a mail with many of them
+	// would be read to its end for each one, which takes hours.
+	notText = regexp.MustCompile(`(?is)<style\b.*?(?:</style>|$)|<script\b.*?(?:</script>|$)|<head\b.*?(?:</head>|<body\b|$)|<!--.*?(?:-->|$)|<[^>]*>`)
 	webLink = regexp.MustCompile(`(?i)https?://\S+`)
 
 	saysOpenAI = regexp.MustCompile(`(?i)openai|chatgpt`)
 	// noreply@tm.openai.com becomes noreply_at_tm_openai_com_ and one or two
-	// random parts. More than that is another domain that only looks like it.
+	// random parts, it is not known which. With more it is another domain that
+	// only looks like it.
 	relayName = regexp.MustCompile(`^.+_at_([a-z0-9-]+_)*openai_com(_[a-z0-9]+){1,2}$`)
 )
 
 func (m quickMail) code() string {
-	texts := []string{string(m.Subject), string(m.Text), html.UnescapeString(notText.ReplaceAllString(string(m.HTML), " "))}
+	texts := []string{string(m.Subject), string(m.Text), string(m.HTML)}
+	for i, text := range texts {
+		texts[i] = text[:min(len(text), quickMailMax)] // in a list it can be longer
+	}
+	texts[2] = html.UnescapeString(notText.ReplaceAllString(texts[2], " "))
 	if m.relayed && !slices.ContainsFunc(texts, saysOpenAI.MatchString) {
 		return ""
 	}
