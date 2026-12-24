@@ -1208,6 +1208,32 @@ test('refresh on usage reloads the report without opening a shop view', async ()
   assert.equal(await page.locator('#portal-usage').isVisible(), true);
 });
 
+test('coming back to the portal after a while says nothing unless the server really stays away', async () => {
+  await page.clock.install();
+  await page.addInitScript(() => { window.away = false; Object.defineProperty(document, 'hidden', { get: () => away }); });
+  await openPortal(customer());
+  const show = away => page.evaluate((away) => { window.away = away; document.dispatchEvent(new Event('visibilitychange')); }, away);
+  const said = () => page.locator('#sync-warning').evaluate(el => el.hidden ? '' : el.textContent);
+  let answers = [], reads = 0;
+  await page.route('https://motion.test/api/state', async (route) => {
+    reads++;
+    if (answers.shift() === 'fail') return route.abort();
+    return route.fulfill({ json: { ...customer(), serverTime: new Date(Date.now() + 36e5).toISOString() } });
+  });
+  const read = async n => { while (reads < n) await new Promise(resolve => setTimeout(resolve, 10)); await page.evaluate(() => fetch('/api/invite').catch(() => {})); };
+  await show(true); await page.clock.runFor(300000);
+  assert.deepEqual([reads, await said()], [0, '']);
+  answers = ['fail', 'ok'];
+  await show(false); await read(1); assert.equal(await said(), '');
+  await page.clock.runFor(8000); await read(2); assert.equal(await said(), '');
+  await show(true); await page.clock.runFor(300000); answers = ['fail', 'fail', 'ok'];
+  await show(false); await read(3); assert.equal(await said(), '');
+  await page.clock.runFor(8000); await read(4);
+  await page.locator('#sync-warning').getByText('正在自动重试').waitFor();
+  await page.clock.runFor(8000); await read(5);
+  await page.locator('#sync-warning').waitFor({ state: 'hidden' });
+});
+
 test('an administrator previewing an empty customer stays on services', async () => {
   await openPortal({ ...customer(), role: 'platform', tenantId: '' });
   await page.locator('#portal-tenant-select').selectOption('t');

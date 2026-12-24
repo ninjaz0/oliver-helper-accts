@@ -131,14 +131,14 @@ function startPortal() {
     const page = e.target.closest('button[data-view]')?.dataset.view;
     if (page) setPage(page);
   });
+  window.addEventListener?.('online', () => { if (state.snap) poller.wake(); });
   document.addEventListener('visibilitychange', () => {
     maskPassword();
     if (!document.hidden) { shop.back(); if (state.snap) loadMarket(); }
     if (!document.hidden && state.snap) {
       render();
-      poller.refresh(true);
-      const s = state.scope;
-      if (s && clock.now() - s.reportAt >= 60000) loadUsage(s);
+      state.reportDue = true; // once the server answers again
+      poller.wake();
     }
   });
   boot();
@@ -329,6 +329,9 @@ async function boot() {
       showView('app');
       render(true);
       if (first) startCustomer(snap);
+      const s = state.scope;
+      if (state.reportDue && s && clock.now() - s.reportAt >= 60000) loadUsage(s);
+      state.reportDue = false;
     },
     onStatusChange(status) {
       const health = snapshotFreshness(status);

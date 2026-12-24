@@ -387,31 +387,65 @@ export function createServerClock({ monotonic = () => performance.now(), wall = 
 
 // Coalesce invalidated snapshots into a follow-up. Only the most recent
 // refresh caller can claim adoption, even when callers share a fetch loop.
+// A page that was hidden or slept is only old: wake() reads again and forgets
+// what failed before. slow means that a read has been out for slowMs, and
+// lasts until one succeeds.
 export function createStatePoller({
   canPoll = () => true, onSnapshot, onError, onStatusChange, clock,
-  intervalMs = 8000, staleMs = 24000, loadState = api.state,
+  intervalMs = 8000, staleMs = 24000, slowMs = 10000, loadState = api.state,
 }) {
   let version = 0;
   let session;
-  const initial = () => ({ lastSyncedAt: null, consecutiveFailures: 0, stale: true, offline: false, lastError: null });
+  const initial = () => ({ lastSyncedAt: null, consecutiveFailures: 0, slow: false, stale: true, offline: false, lastError: null });
   let status = initial();
   function publish(next) {
     status = next;
     onStatusChange?.({ ...status });
   }
+  // Either the next read or the watch over the present one is always due soon.
+  // Long overdue means that the computer slept, with or without the page hidden.
+  function arm(s, ms, fn) {
+    clearTimeout(s.timer);
+    s.due = Date.now() + ms;
+    s.timer = setTimeout(fn, ms);
+  }
+  const slept = s => Date.now() > s.due + 5000;
+  function calm() {
+    if (status.consecutiveFailures || status.slow) publish({ ...status, consecutiveFailures: 0, slow: false, offline: false });
+  }
   function schedule(s) {
     if (s !== session) return;
-    s.timer = setTimeout(() => {
+    arm(s, intervalMs, () => {
+      if (slept(s)) calm();
       if (canPoll()) refresh(true);
       else schedule(s);
-    }, intervalMs);
+    });
+  }
+  function watch(s) {
+    arm(s, slowMs, () => {
+      if (slept(s)) { wake(); return; }
+      watch(s);
+      if (!status.slow) publish({ ...status, slow: true });
+    });
+  }
+  function wake() {
+    const s = session;
+    calm();
+    if (!s || !s.flight && !canPoll()) return Promise.resolve({ adopted: false, version, ok: false, error: null });
+    // Nothing may ever answer a read that began before. It is asked again.
+    const before = s.flight && s.read;
+    const done = refresh(true);
+    before?.abort();
+    return done;
   }
   async function load(s) {
     while (session === s) {
       const seq = version;
       const sent = performance.now();
+      s.read = new AbortController();
+      watch(s);
       try {
-        const snap = await loadState({ signal: s.controller.signal });
+        const snap = await loadState({ signal: s.read.signal });
         if (seq !== version) continue;
         const received = performance.now();
         const calibrated = clock?.record(snap.serverTime, sent, received);
@@ -423,10 +457,11 @@ export function createStatePoller({
             if (session === s && !status.stale) publish({ ...status, stale: true });
           }, staleMs);
           publish({ ...initial(), lastSyncedAt: Date.now(), stale: false });
-        }
+        } else calm(); // the server answers
         if (seq === version) return { adopted, version: seq, ok: true, error: null };
       } catch (error) {
         if (seq !== version) continue;
+        if (slept(s)) calm();
         const failures = status.consecutiveFailures + 1;
         publish({ ...status, stale: true, offline: error.status === 0 || globalThis.navigator?.onLine === false,
           consecutiveFailures: failures, lastError: error });
@@ -440,7 +475,7 @@ export function createStatePoller({
     const seq = ++version;
     const skipped = { adopted: false, version: seq, ok: false, error: null };
     if (!s) return skipped;
-    clearTimeout(s.timer);
+    if (!s.flight) clearTimeout(s.timer);
     if (!silent) s.report = true;
     s.flight ??= load(s);
     let result = await s.flight;
@@ -464,12 +499,12 @@ export function createStatePoller({
     clearTimeout(s.timer);
     clearTimeout(s.expiry);
     status = initial();
-    s.controller.abort();
+    s.read?.abort();
   }
   function start() {
     stop();
-    session = { controller: new AbortController() };
+    session = {};
     schedule(session);
   }
-  return { start, stop, refresh, get status() { return { ...status }; } };
+  return { start, stop, refresh, wake, get status() { return { ...status }; } };
 }

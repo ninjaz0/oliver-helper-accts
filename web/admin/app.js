@@ -234,6 +234,8 @@ const poller = createStatePoller({
   onError: (err) => toast(err.message || '刷新失败', 'error'),
 });
 const refreshState = poller.refresh;
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poller.wake(); });
+window.addEventListener?.('online', () => poller.wake());
 const deletions = createDeletionAdmin({
   snapshot: () => state.snap, openModal, closeModal, setModalLocked, toast, refreshState,
 });
