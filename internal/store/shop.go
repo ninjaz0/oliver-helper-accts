@@ -226,6 +226,9 @@ type Order struct {
 	Help      string `json:"help,omitempty"`
 	HelpNo    int64  `json:"helpNo,omitempty"`
 	HelpReply string `json:"helpReply,omitempty"`
+	// Excluded says that the account was closed after its user chose to go on
+	// with a bad address, so that the order is not replaced or refunded.
+	Excluded bool `json:"excluded,omitempty"`
 
 	rebateBP, paid, started, ends, paused, closed int64
 	lastCard                                      string // the one before the last replacement
@@ -233,12 +236,13 @@ type Order struct {
 
 const orderColumns = `o.seq,o.id,o.tenant_id,o.product_id,o.name,o.effect,o.plan,o.days,o.rebate_bp,o.cash,o.bonus,o.refunded_cash,o.refunded_bonus,
 o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at,o.help,o.help_no,o.help_reply,o.last_card_id,
-(SELECT count(*) FROM shop_auto_reissues ar WHERE ar.order_id=o.id)`
+(SELECT count(*) FROM shop_auto_reissues ar WHERE ar.order_id=o.id),
+EXISTS(SELECT 1 FROM ip_exclusions ie WHERE ie.order_id=o.id AND ie.card_id=o.card_id AND ie.lifted_at=0)`
 
 func scanOrder(row interface{ Scan(...any) error }, extra ...any) (Order, error) {
 	var o Order
 	err := row.Scan(append([]any{&o.Seq, &o.ID, &o.TenantID, &o.ProductID, &o.Name, &o.Effect, &o.Plan, &o.Days, &o.rebateBP, &o.Cash, &o.Bonus, &o.RefundedCash, &o.RefundedBonus,
-		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues}, extra...)...)
+		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues, &o.Excluded}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("%w: 订单不存在", ErrNotFound)
 	}

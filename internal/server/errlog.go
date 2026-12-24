@@ -107,6 +107,9 @@ func (e *ErrorRecorder) enqueue(level, component, msg, stack string, kv map[stri
 	if e == nil {
 		return
 	}
+	if level != "panic" {
+		level = "error" // the table has no other, and refuses the whole batch
+	}
 	now := e.st.Now().Unix()
 	msg = report.Limit(report.Diagnostic(msg), 2000)
 	stack = report.Bytes(report.Diagnostic(stack), 32<<10)

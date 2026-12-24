@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { APIError } from '../api.js';
-import { beijing, createExitModel, credit, currentRow, deviceOptions, exitCell, exitNotes, recordRow } from '../admin/egress.js';
+import { beijing, createExitModel, credit, deviceChoices, exitCell, exitNotes } from '../admin/egress.js';
 
 const at = '2026-12-21T16:30:05.120Z';
 const seen = (family, ip, extra = {}) => ({ family, state: 'seen', ip, record: family, lastSeen: at, place: { country: '中国', region: '浙江', city: '杭州', version: 'DBIP-City-Lite 2026-12-01' }, ...extra });
@@ -71,7 +71,7 @@ test('the first read of a screen is an access, those that follow are refreshes',
   const first = await s.next('current');
   assert.deepEqual(first.params, { tenantId: 'anna', poll: false });
   const history = await s.next('history');
-  assert.deepEqual(history.params, { tenantId: 'anna', deviceId: 'd1', family: 0, days: 180, limit: 20, cursor: '', poll: false });
+  assert.deepEqual(history.params, { tenantId: 'anna', deviceId: 'd1', family: 0, days: 180, limit: 100, cursor: '', poll: false });
   s.model.read(true);
   assert.equal(s.calls.length, 0, 'requests overlap');
   first.answer(present('1.1.1.1'));
@@ -390,39 +390,20 @@ test('states are told apart and full addresses are shown', () => {
   // IPv6 without an entry is not part of the deployment.
   const only = exitCell([seen(4, '1.1.1.1'), { family: 6, state: 'unconfigured' }]);
   assert.ok(only.includes('1.1.1.1') && !only.includes('IPv6'), only);
-  assert.doesNotMatch(currentRow({ name: 'PC', families: [{ family: 4, state: 'stopped' }, { family: 6, state: 'unconfigured' }] }), /IPv6|未配置/);
   assert.match(exitCell([{ family: 4, state: 'unconfigured' }, { family: 6, state: 'unconfigured' }]), /入口未配置/);
   for (const [state, label] of [['unknown', '本轮未知'], ['stopped', '已停止'], ['never', '未上报']]) {
     const same = exitCell([{ family: 4, state }, { family: 6, state }]);
     assert.ok(same.includes(label) && !same.includes('IPv'), same);
     assert.match(exitCell([seen(4, '1.1.1.1'), { family: 6, state }]), new RegExp(`IPv6</span>.*${label}`, 's'));
   }
-  assert.match(currentRow({ name: '<b>', os: 'darwin', families: [{ family: 6, state: 'unknown', since: at }] }), /&lt;b&gt;.*macOS.*未收到有效样本，自 12-22 00:30:05 起/s);
   assert.equal(beijing(at), '2026-12-22 00:30:05');
   assert.equal(beijing(''), '');
 });
 
-test('records explain changes, gaps and cut starts without inventing anything', () => {
-  const before = { ip: '1.1.1.1', lastSeen: '2026-12-21T16:29:00.000Z' };
-  const changed = recordRow(record({ event: 'change', before }), true);
-  assert.match(changed, /地址变化.*MacBook · 已退出.*223\.5\.5\.42.*前次地址.*1\.1\.1\.1.*前次末见.*2026-12-22 00:29:00.*首次看到.*末次看到.*00:40:05/s);
-  assert.match(recordRow(record({ event: 'resume', before })), /恢复观测，地址已变/);
-  assert.match(recordRow(record({ event: 'resume', before: { ...before, ip: '223.5.5.42' } })), /<b>恢复观测<\/b>/);
-  const gap = recordRow(record({ kind: 'gap', event: 'gap', ip: undefined, before }));
-  assert.match(gap, /观测断档.*至 00:40:05.*无观测.*断档开始.*恢复时间/s);
-  assert.match(recordRow(record({ kind: 'gap', event: 'absent', ip: undefined, open: true, end: '' })), /未观测到.*持续至今.*尚未恢复/s);
-  const cut = recordRow(record({ startedBeforeWindow: true, before }));
-  assert.match(cut, /窗口前已观测.*窗口起点/s);
-  assert.doesNotMatch(cut, /1\.1\.1\.1|首次看到/);
-  // The end of an open segment is filled in, the row itself does not change.
-  assert.equal(recordRow(record({ open: true })), recordRow(record({ open: true, end: at })));
-  assert.doesNotMatch(recordRow(record({ deviceName: '<img src=x>' })), /<img/);
-});
-
 test('devices of the same name are told apart and region data is credited', () => {
-  const options = deviceOptions({ devices: [{ id: 'dev_aaaaaaaaaaaa1', name: 'PC' }], past: [{ id: 'dev_bbbbbbbbbbbb2', name: 'PC' }, { id: 'dev_cccccccccccc3', name: 'PC' }] }, 'dev_cccccccccccc3');
-  assert.match(options, />PC<.*>PC · 已退出 · dev_bbb.*>PC · 已退出 · dev_ccc/s);
-  assert.equal(options.match(/selected/g).length, 1);
+  const choices = deviceChoices({ devices: [{ id: 'dev_aaaaaaaaaaaa1', name: 'PC' }], past: [{ id: 'dev_bbbbbbbbbbbb2', name: 'PC' }, { id: 'dev_cccccccccccc3', name: 'PC' }] }, 'dev_cccccccccccc3');
+  assert.match(choices, />PC<.*>PC · 已移除 · dev_bbb.*>PC · 已移除 · dev_ccc.*>全部</s);
+  assert.equal(choices.match(/aria-pressed="true"/g).length, 1);
   assert.match(credit({ loaded: true, version: 'DBIP-City-Lite 2026-12-01', stale: true }), /db-ip\.com.*creativecommons\.org\/licenses\/by\/4\.0.*2026-12-01.*已过期/s);
   assert.match(credit({ loaded: false, problem: '尚未安装地区库' }), /^尚未安装地区库，地区暂时未知/);
   assert.match(credit({ loaded: false, problem: '地区库缺少 IPv6 数据' }), /^地区库缺少 IPv6 数据，/);
