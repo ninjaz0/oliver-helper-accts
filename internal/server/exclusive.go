@@ -271,19 +271,26 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 		Field string `json:"field"`
 		Flow  string `json:"flow"` // the sign-in that a code sent by email is for
 		// About such a code, see mailAsk. Older clients leave them out.
-		PasswordRefused bool `json:"passwordRefused"`
-		Waits           bool `json:"waits"`
-		Resent          int  `json:"resent"`
+		PasswordRefused bool   `json:"passwordRefused"`
+		Waits           bool   `json:"waits"`
+		Resent          int    `json:"resent"`
+		Visit           string `json:"visit"`
 	}
 	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
 	if !ok {
 		return
 	}
 	if body.Field == "mail" {
-		s.mailCode(w, r, d, body.ID, body.Flow, mailAsk{body.PasswordRefused, body.Waits, body.Resent})
+		s.mailCode(w, r, d, body.ID, body.Flow, mailAsk{body.PasswordRefused, body.Waits, body.Resent, body.Visit})
 		return
 	}
 	if s.refuseIP(w, r, d) {
+		return
+	}
+	if body.Field == "visit" {
+		if s.admit(w, "查看过于频繁，请稍后再试", usageQuota{"exclusive-visit:" + d.ID, 12, 10 * time.Minute}) {
+			s.mailVisit(w, d, body.ID, body.Flow)
+		}
 		return
 	}
 	// A window reads one code per period, plus one each time it regains focus.

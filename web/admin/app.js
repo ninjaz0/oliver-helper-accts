@@ -15,6 +15,7 @@ import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin } from './exclusive.js';
 import { accountDetail, accountItems, accountList, accountStates, chooseAccounts } from './accounts.js';
 import { reportReads } from './report-reads.js';
+import { swapAccount } from './mail-codes.js';
 import { createOverview } from './overview.js';
 import { gather, names, plainDetail, sourceName, targetName, withRaw } from './words.js';
 import { menu, menuItem, menuTrigger, startMenus } from '../menu.js';
@@ -624,7 +625,7 @@ const AUDIT_ACTIONS = {
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
   'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
-  'exclusive.password_view': '查看独享账号密码', 'exclusive.mail_code': '读取独享账号的邮箱验证码', 'exclusive.mail_enter': '填写独享账号的邮箱验证码',
+  'exclusive.password_view': '查看独享账号密码', 'exclusive.mail_code': '读取独享账号的邮箱验证码', 'exclusive.mail_enter': '填写独享账号的邮箱验证码', 'exclusive.mail_visit': '取得查邮件用的资料', 'exclusive.mail_site': '修改取件网站',
   'exclusive.login_start': '开始在电脑上登录', 'exclusive.device_login': '电脑登录成功', 'exclusive.login_failed': '电脑登录失败',
   'exclusive.device_renew': '电脑上的登录续签', 'exclusive.device_fetch': '电脑取回登录', 'exclusive.device_lost': '电脑上的登录失效', 'exclusive.device_revoke': '撤销电脑上的登录',
   'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',
@@ -3050,12 +3051,14 @@ $('#workspace').addEventListener('click', async (e) => {
     if (found) shopAdmin.order(found);
     return;
   }
+  const copyMail = e.target.closest('[data-copy-mail]');
+  if (copyMail) { copyFrom(copyMail, copyMail.dataset.copyMail); return; }
   const swapCode = e.target.closest('[data-mail-swap]');
   if (swapCode) {
-    const m = overview.codes.find(swapCode.dataset.mailSwap);
+    const key = swapCode.dataset.mailSwap, m = overview.waits(key);
     if (m) openConfirmDialog({
       title: '换一个账号 · ' + m.customer, message: '收回当前的卡，按剩余时间补发一张新卡。没有库存时排在队首。', confirmLabel: '换一个账号',
-      onConfirm: () => api.shopChange('POST', `/orders/${encodeURIComponent(m.orderId)}/reissue`, { cardId: m.cardId, note: '收不到邮箱验证码' }).then(() => '已转入补发'),
+      onConfirm: () => swapAccount(m, key, { refresh: refreshState, waits: overview.waits, change: api.shopChange }),
     });
     return;
   }

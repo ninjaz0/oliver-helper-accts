@@ -5,6 +5,9 @@
 // Without it, every request of a window carries the number of that window and a
 // changed User-Agent, also on its way to other sites. There, the User-Agent no
 // longer matches the one that scripts see, which OpenAI's sign-in may refuse.
+//
+// It also lets the sign-in window lay a cover over its page: the page keeps the
+// size, or begins below the bar, that the window has noted in its properties.
 package main
 
 import (
@@ -22,6 +25,7 @@ import (
 const (
 	module = "github.com/wailsapp/wails/v3"
 	source = "pkg/application/webview_window_windows.go"
+	sizing = "internal/webview2/pkg/edge/chromium.go"
 )
 
 func main() {
@@ -59,6 +63,16 @@ func run(out string) error {
 	}
 	patched, err := patch(string(raw))
 	if err != nil {
+		return err
+	}
+	if err = os.WriteFile(file, []byte(patched), 0644); err != nil {
+		return err
+	}
+	file = filepath.Join(copied, filepath.FromSlash(sizing))
+	if raw, err = os.ReadFile(file); err != nil {
+		return err
+	}
+	if patched, err = patchSize(string(raw)); err != nil {
 		return err
 	}
 	if err = os.WriteFile(file, []byte(patched), 0644); err != nil {
@@ -105,4 +119,31 @@ func patch(s string) (string, error) {
 		return "", fmt.Errorf("Wails has changed, look at processRequest in %s again", source)
 	}
 	return rest[:k] + block + rest[k:], nil
+}
+
+// patchSize has a page keep to the properties of its window, if it has any.
+func patchSize(s string) (string, error) {
+	const (
+		begin = "func (e *Chromium) ResizeWithBounds(bounds *Rect) {\n\tif e.hwnd == 0 {\n\t\treturn\n\t}\n"
+		added = `
+	bounds.Top += pageProp(e.hwnd, "AcctsPageTop")
+	if w, h := pageProp(e.hwnd, "AcctsPageWidth"), pageProp(e.hwnd, "AcctsPageHeight"); w > 0 && h > 0 {
+		bounds.Left += pageProp(e.hwnd, "AcctsPageLeft")
+		bounds.Right, bounds.Bottom = bounds.Left+w, bounds.Top+h
+	}
+`
+		helper = `
+var getPageProp = windows.NewLazySystemDLL("user32.dll").NewProc("GetPropW")
+
+func pageProp(window uintptr, name string) int32 {
+	n, _ := windows.UTF16PtrFromString(name)
+	v, _, _ := getPageProp.Call(window, uintptr(unsafe.Pointer(n)))
+	return int32(v)
+}
+`
+	)
+	if n := strings.Count(s, begin); n != 1 {
+		return "", fmt.Errorf("Wails has changed, look at ResizeWithBounds in %s again: found it %d times", sizing, n)
+	}
+	return strings.Replace(s, begin, begin+added, 1) + helper, nil
 }

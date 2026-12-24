@@ -433,6 +433,9 @@ func detachAccount(tx *sql.Tx, p DeletionImpact, actor string, now int64) error 
 		if _, err := tx.Exec(`UPDATE accounts SET exclusive_id=NULL WHERE exclusive_id=?`, p.ID); err != nil {
 			return err
 		}
+		if err := mailCameTx(tx, p.ID); err != nil {
+			return err
+		}
 		return requireOne(tx.Exec(`DELETE FROM exclusive_accounts WHERE id=?`, p.ID))
 	}
 	_, err := tx.Exec(`UPDATE devices SET excluded_account_id='' WHERE excluded_account_id=?`, p.ID)

@@ -2,22 +2,18 @@ import { api } from '../api.js';
 import { bindMethods, methodPicker } from './account-login.js';
 import { esc, setBusy } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
+import { parseLine } from './paste-line.js';
 import { createCardLogins, daysError, daysField, enteredDays, fullDays } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
+import { bindSource, createAddresses, sourceError, sourceOptions } from './mail-sources.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
-function parseLine(line) {
-  const parts = line.replace(/\r?\n$/, '').split('----');
-  if (parts.length !== 3 && parts.length !== 4 || parts.some((part) => /[\r\n]/.test(part))) return null;
-  const [email, password, totpSecret, inboxUrl = ''] = parts;
-  return { email: email.trim(), password, totpSecret, inboxUrl: inboxUrl.trim() };
-}
 
 function entryError(entry) {
   if (!entry) return '请填写一行，分隔符有歧义时请用分栏填写。';
   if (!/^[^@\s]+@[^@\s]+$/.test(entry.email) || !entry.password.trim()) return '请检查邮箱和密码。';
   if (!validTOTPSeed(entry.totpSecret)) return '请输入完整的 Base32 验证器密钥，不能使用当期验证码。';
-  if (entry.inboxUrl && !/^https:\/\/\S+$/.test(entry.inboxUrl)) return '取信链接应该是 https:// 开头的完整地址。';
+  if (entry.inboxUrl && !/^https:\/\/\S+$/.test(entry.inboxUrl)) return '第 4 段应该是 https:// 开头的完整地址。';
   return '';
 }
 
@@ -38,7 +34,9 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
   openLogin, setModalLocked, showList, redraw }) {
   const checks = new Map();
   const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked });
+  const addresses = createAddresses();
   function reset() {
+    addresses.forget();
     for (const check of checks.values()) check.abort();
     checks.clear();
   }
@@ -63,6 +61,10 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         <button type="button" class="segmented__item" aria-pressed="false" data-entry="fields">分栏填写</button>
       </div>
       <div id="exclusive-fields"></div>
+      <div class="field"><label class="field__label" for="exclusive-source">取码渠道</label>
+        <select class="select" id="exclusive-source">${sourceOptions('manual')}</select></div>
+      <div class="field" id="exclusive-source-field"><label class="field__label" for="exclusive-inbox"></label>
+        <input class="input" id="exclusive-inbox" type="password" placeholder="https://…" autocomplete="new-password" spellcheck="false" autocapitalize="off"></div>
       ${direct ? `<div class="field"><span class="field__label">登录方式</span>
         <div class="segmented" role="group" aria-label="登录方式">
           <button type="button" class="segmented__item" data-signin="user">用户上号时自动登录</button>
@@ -109,15 +111,28 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       ${input('line', '账号资料', 'password', '账号----密码----2FA密钥')}
       <div class="field__hint" id="exclusive-preview" aria-live="polite"></div></div>
       <div id="exclusive-split" class="form-stack" hidden>
-        ${input('email', '账号邮箱', 'email')}${input('password', '账号密码')}${input('seed', '2FA 验证器密钥')}${input('inbox', '取信链接（可选）', 'password', 'https://…', true)}
+        ${input('email', '账号邮箱', 'email')}${input('password', '账号密码')}${input('seed', '2FA 验证器密钥')}
       </div>`;
     const line = $('#exclusive-line', form);
     const split = $('#exclusive-split', form);
     const email = $('#exclusive-email', split);
     const password = $('#exclusive-password', split);
     const seed = $('#exclusive-seed', split);
-    const inbox = $('#exclusive-inbox', split);
+    const inbox = $('#exclusive-inbox', form), source = $('#exclusive-source', form);
+    const showSource = bindSource(source, $('#exclusive-source-field', form));
+    let chosen = false; // by a person, and not by what was pasted
+    const setSource = id => { source.value = id; showSource(); };
+    source.onchange = () => {
+      chosen = true;
+      inbox.value = addresses.chosen(source.value, inbox.value);
+    };
     const preview = $('#exclusive-preview', form);
+    addresses.open();
+    const takeAddress = () => {
+      const address = parseLine(line.value)?.inboxUrl || '';
+      inbox.value = addresses.pasted(address, inbox.value, source.value);
+      if (!chosen) setSource(address ? 'link' : 'manual');
+    };
     const updatePreview = () => { preview.textContent = line.value ? intakePreview(line.value) : format; };
     let edited, current;
     function selectMode(mode) {
@@ -126,13 +141,12 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       const single = mode === 'line';
       err.hidden = true;
       if (single && edited === 'fields') {
-        line.value = [email.value, password.value, seed.value, inbox.value.trim()].filter((part, i) => i < 3 || part).join('----');
+        line.value = [email.value, password.value, seed.value].join('----');
       } else if (!single && edited === 'line') {
         const parts = parseLine(line.value);
         email.value = parts?.email || '';
         password.value = parts?.password || '';
         seed.value = parts?.totpSecret || '';
-        inbox.value = parts?.inboxUrl || '';
         if (!parts && line.value) showError(err, '原始行已保留，无法自动分栏，请逐项核对。');
       }
       edited = null;
@@ -149,7 +163,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       (single ? line : email).focus();
     }
     form.oninput = () => { err.hidden = saved.hidden = true; };
-    line.oninput = () => { edited = 'line'; updatePreview(); };
+    line.oninput = () => { edited = 'line'; takeAddress(); updatePreview(); };
     split.oninput = () => { edited = 'fields'; };
     line.onpaste = (e) => {
       const raw = e.clipboardData?.getData('text/plain') || '';
@@ -165,12 +179,12 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       if (submit.disabled) return;
       err.hidden = true;
       const entry = line.disabled
-        ? { email: email.value.trim(), password: password.value, totpSecret: seed.value, inboxUrl: inbox.value.trim() }
+        ? { email: email.value.trim(), password: password.value, totpSecret: seed.value }
         : parseLine(line.value);
-      const validDays = enteredDays(days.value);
-      const problem = entryError(entry) || (validDays ? '' : daysError);
+      const address = source.value === 'manual' ? '' : inbox.value.trim(), validDays = enteredDays(days.value);
+      const problem = entryError(entry && { ...entry, inboxUrl: '' }) || sourceError(source.value, address) || (validDays ? '' : daysError);
       if (problem) { showError(err, problem); return; }
-      const data = { ...(line.disabled ? entry : { line: line.value }), validDays };
+      const data = { email: entry.email, password: entry.password, totpSecret: entry.totpSecret, mailSource: source.value, ...(address && { inboxUrl: address }), validDays };
       const targetEmail = entry.email;
       if (byUser) data.plan = plan.value;
       setBusy(submit, true, '正在保存…');
@@ -189,7 +203,8 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         if (!id) throw new Error('未收到独享账号编号');
         if (byUser) {
           if (form.isConnected) {
-            for (const el of [line, email, password, seed, inbox]) el.value = '';
+            for (const el of [line, email, password, seed]) el.value = '';
+            inbox.value = addresses.saved(source.value, address);
             days.value = days.defaultValue;
             unlock();
             updatePreview();

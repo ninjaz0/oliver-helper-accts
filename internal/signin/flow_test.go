@@ -149,7 +149,28 @@ func TestRefusedValues(t *testing.T) {
 	p = codePage()
 	p.Alerts = []string{"代码不正确"}
 	w.form(p, StepCode, "code") // once more with the next code
+	// That the page still says it is no answer to the new one, until it has worked
+	// on that.
+	w.want(p, StepWait, "", "")
+	p.Busy = true
+	w.want(p, StepWait, "", "")
+	p.Busy = false
 	if a := w.want(p, StepFailed, "", ""); a.Fault != FaultCode {
+		t.Fatalf("%+v", a)
+	}
+
+	// What stands there from the start is not about the password.
+	w = newWalk(t)
+	p = passwordPage()
+	p.Alerts = []string{"我们更新了使用条款"}
+	w.form(p, StepPassword, "password")
+	w.want(p, StepWait, "", "")
+	p.Busy = true
+	w.want(p, StepWait, "", "")
+	p.Busy = false
+	w.want(p, StepWait, "", "")
+	p.Alerts = append(p.Alerts, "密码不正确")
+	if a := w.want(p, StepFailed, "", ""); a.Fault != FaultPassword {
 		t.Fatalf("%+v", a)
 	}
 
@@ -245,7 +266,8 @@ func TestABusyPageIsLeftAlone(t *testing.T) {
 		}
 	}
 	w.form(emailCodePage(""), StepMail, "mail")
-	w.f.lastAt = w.now.Add(-busyLimit)
+	w.next(busy)
+	w.now = w.now.Add(busyLimit)
 	if a := w.next(busy); a.Step != StepManual {
 		t.Fatalf("waits for ever: %+v", a)
 	}
@@ -273,7 +295,7 @@ func TestAnyLanguage(t *testing.T) {
 	w.want(inbox, StepUsePassword, "click", "Mit Passwort fortfahren")
 
 	w = newWalk(t)
-	w.f.Mail = true
+	w.f.Mail, w.f.Mailbox = true, true
 	form(w, password, StepPassword, "password")
 	wrong := password
 	wrong.Alerts = []string{"Falsche E-Mail-Adresse oder falsches Passwort"}
@@ -298,13 +320,13 @@ func realPasswordPage() Page {
 
 func TestMailIsTheWayOut(t *testing.T) {
 	w := newWalk(t) // a working password comes first
-	w.f.Mail = true
+	w.f.Mail, w.f.Mailbox = true, true
 	w.form(emailPage(), StepEmail, "email")
 	w.form(realPasswordPage(), StepPassword, "password")
 	w.form(codePage(), StepCode, "code")
 
 	w = newWalk(t) // a wrong password
-	w.f.Mail = true
+	w.f.Mail, w.f.Mailbox = true, true
 	w.form(realPasswordPage(), StepPassword, "password")
 	p := realPasswordPage()
 	p.Alerts = []string{"Incorrect email address or password"}
@@ -316,17 +338,17 @@ func TestMailIsTheWayOut(t *testing.T) {
 	w.form(codePage(), StepCode, "code")
 
 	w = newWalk(t) // no way to use the password
-	w.f.Mail = true
+	w.f.Mail, w.f.Mailbox = true, true
 	w.form(emailPage(), StepEmail, "email")
 	w.form(emailCodePage(""), StepMail, "mail")
 	w.form(codePage(), StepCode, "code")
 
 	w = newWalk(t) // the password is offered, so it is used
-	w.f.Mail = true
+	w.f.Mail, w.f.Mailbox = true, true
 	w.want(emailCodePage("使用密码登录"), StepUsePassword, "click", "使用密码登录")
 
 	w = newWalk(t) // asked for after the password as well
-	w.f.Mail = true
+	w.f.Mail, w.f.Mailbox = true, true
 	w.form(realPasswordPage(), StepPassword, "password")
 	w.form(emailCodePage(""), StepMail, "mail")
 
@@ -433,4 +455,17 @@ func TestNoticesAreClickedAway(t *testing.T) {
 		}
 	}
 	t.Fatal("presses for ever")
+}
+
+// Only what was filled in from here is sent.
+func TestSomebodyElseHasFilledItIn(t *testing.T) {
+	w := newWalk(t)
+	p := passwordPage()
+	p.Fields[0].Filled = true
+	w.want(p, StepPassword, "fill", "password")
+	w.want(p, StepPassword, "click", "继续")
+	p.Born = 2 // the same page anew
+	w.f.Next(p, w.now)
+	w.now = w.now.Add(stuckAfter)
+	w.want(p, StepPassword, "fill", "password")
 }

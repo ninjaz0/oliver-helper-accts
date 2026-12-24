@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,14 +22,25 @@ type signinCore struct {
 	now   agent.CardSignin
 	calls []string
 	err   error // of the next calls
-	cards store.ExclusiveState
+	mail  bool  // codes can be had
+
+	visits bool     // on a website
+	visit  []string // what the shell said about that
+	until  time.Time
+	cards  store.ExclusiveState
+	hold   chan struct{} // no answer before this is closed
 }
 
 func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
-	var p struct{ ID, Flow, Field, Fault string }
+	var p struct{ ID, Flow, Field, Fault, Visit string }
 	_ = json.Unmarshal(raw, &p)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if hold := c.hold; hold != nil {
+		c.mu.Unlock()
+		<-hold
+		c.mu.Lock()
+	}
 	if method != "exclusive_login_status" && method != "get_snapshot" {
 		c.calls = append(c.calls, strings.TrimSpace(method+" "+p.ID+p.Field+p.Fault))
 	}
@@ -37,12 +49,29 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 	}
 	switch method {
 	case "exclusive_login_start":
-		c.now = agent.CardSignin{Flow: "f", CardID: p.ID, Phase: agent.SigninPreparing}
+		c.now = agent.CardSignin{Flow: "f", CardID: p.ID, Phase: agent.SigninPreparing, Mail: c.mail}
 	case "exclusive_login_secret":
+		if p.Field == "visit" {
+			return store.ExclusiveSecret{Value: `{"site":{"url":"https://codes.example.test/","email":"#e","submit":"#s","code":"#c"},"email":"a@example.test"}`}, nil
+		}
+		if p.Field == "mail" && c.visits {
+			c.visit = append(c.visit, p.Visit)
+			if c.until.IsZero() {
+				c.until = time.Now().Add(10 * time.Minute)
+			}
+			return store.ExclusiveSecret{ExpiresInMs: time.Until(c.until).Milliseconds(), Visit: p.Visit == "able"}, nil
+		}
+		if p.Field == "mail" {
+			return store.ExclusiveSecret{ExpiresInMs: 700}, nil // and then its time is over
+		}
 		return store.ExclusiveSecret{Value: "secret-" + p.Field, ExpiresInMs: 20000}, nil
 	case "exclusive_login_cancel":
 		c.now.Phase, c.now.Error = agent.SigninFailed, "你取消了登录"
 	case "exclusive_login_fail":
+		if p.Fault == signin.FaultMail {
+			c.now.Phase, c.now.Fault, c.now.Error = agent.SigninFailed, p.Fault, "还没收到邮箱验证码"
+			break
+		}
 		c.now.Phase, c.now.Fault, c.now.NewID, c.now.Error = agent.SigninFailed, p.Fault, "new", "换了一个新账号"
 	case "set_exclusive_current":
 		return agent.LocalSnapshot{}, nil
@@ -62,6 +91,16 @@ func (c *signinCore) phase(p string) {
 	}
 }
 
+// called2 counts, for a caller that holds the lock.
+func (c *signinCore) called2(name string, n int) bool {
+	for _, call := range c.calls {
+		if call == name {
+			n--
+		}
+	}
+	return n <= 0
+}
+
 func (c *signinCore) called(name string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -71,19 +110,28 @@ func (c *signinCore) called(name string) bool {
 type fakeSignin struct {
 	happen chan string
 	page   string // what every look at the page returns
+	origin string
 	mu     sync.Mutex
 	said   []signin.Status
 	shown  int
 	closed int
+	loads  int
+	fills  int
 }
 
-func (w *fakeSignin) Eval(context.Context, string) (string, string, error) {
+func (w *fakeSignin) Eval(_ context.Context, script string) (string, string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if strings.Contains(script, `"do":"fill"`) {
+		w.fills++
+		return `{"ok":true}`, cmp.Or(w.origin, "https://auth.openai.com"), nil
+	}
 	if w.page == "" {
 		return "", "", errors.New("loading")
 	}
-	return w.page, "https://auth.openai.com", nil
+	return w.page, cmp.Or(w.origin, "https://auth.openai.com"), nil
 }
-func (w *fakeSignin) load(string)           {}
+func (w *fakeSignin) load(string)           { w.mu.Lock(); w.loads++; w.mu.Unlock() }
 func (w *fakeSignin) say(s signin.Status)   { w.mu.Lock(); w.said = append(w.said, s); w.mu.Unlock() }
 func (w *fakeSignin) show()                 { w.mu.Lock(); w.shown++; w.mu.Unlock() }
 func (w *fakeSignin) close()                { w.mu.Lock(); w.closed++; w.mu.Unlock() }
@@ -300,6 +348,34 @@ func TestSigninRefusedAccount(t *testing.T) {
 	}
 }
 
+// goneSignin is a window in a process of its own: that says so when it ends, also
+// if this program has closed it.
+type goneSignin struct{ *fakeSignin }
+
+func (w goneSignin) close() {
+	w.fakeSignin.close()
+	select {
+	case w.happen <- signinClosed:
+	default:
+	}
+}
+
+// The window of a refused account closes before the server has another one. That
+// is not somebody who gives up.
+func TestSigninRefusedAccountWhoseWindowEnds(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","heads":["Your account has been deactivated"],"buttons":[{"tag":"button","text":"OK"}]}`
+	f.open = func(string) (signinWindow, error) { return goneSignin{f.window}, nil }
+	f.begin()
+	f.wait("window")
+	release := f.core.holdUp()
+	defer release()
+	f.wait("saving")
+	time.Sleep(300 * time.Millisecond)
+	release()
+	f.opens("new")
+}
+
 func TestSigninSurvivesAShortBreak(t *testing.T) {
 	f := newSigninFixture(t)
 	f.begin()
@@ -327,7 +403,7 @@ func TestSigninLetsRequestsFinish(t *testing.T) {
 	})}
 	ctx, cancel := context.WithCancel(t.Context())
 	left := make(chan error, 1)
-	go func() { _, _, err := c.secret(ctx, "f", "mail", false); left <- err }()
+	go func() { _, _, err := c.secret(ctx, "f", "mail", signin.MailAsk{}); left <- err }()
 	<-entered
 	cancel()
 	select {
@@ -422,5 +498,285 @@ func TestSigninComesForwardWhenSomebodyIsNeeded(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond)
 	if n := f.window.count(&f.window.shown); n != 1 {
 		t.Fatal("came forward", n, "times")
+	}
+}
+
+// The buttons on the cover of the window.
+func TestSigninCoverButtons(t *testing.T) {
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.window.happen <- signinRetry
+	for until := time.Now().Add(5 * time.Second); f.window.count(&f.window.loads) != 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("does not open the page again")
+		}
+	}
+	f.window.happen <- signinCancel
+	for until := time.Now().Add(5 * time.Second); f.running() || f.current() != (signinState{}); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("goes on, or leaves something behind", f.current())
+		}
+	}
+	if !f.core.called("exclusive_login_cancel") || f.window.count(&f.window.closed) != 1 {
+		t.Fatal(f.core.calls, f.window.closed)
+	}
+}
+
+// No code came by email in time. The window stays, and another try begins anew.
+func TestSigninOffersAnotherTry(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/email-verification","state":"complete","born":5,"text":"检查您的收件箱",
+ "fields":[{"i":0,"type":"text","name":"code","ac":"one-time-code","max":6}],"buttons":[{"i":0,"tag":"button","type":"submit","text":"继续"}]}`
+	f.core.mail = true
+	f.begin()
+	late := func(tries int) {
+		t.Helper()
+		for until := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			f.core.mu.Lock()
+			starts := 0
+			for _, c := range f.core.calls {
+				if c == "exclusive_login_start card" {
+					starts++
+				}
+			}
+			f.core.mu.Unlock()
+			if s := f.current(); s.Show == signin.ShowLate && starts == tries {
+				if s.Step != "还没收到验证码" || !s.Ask || s.Phase != "window" {
+					t.Fatalf("%+v", s)
+				}
+				return
+			}
+			if time.Now().After(until) {
+				t.Fatalf("%+v after %d tries", f.current(), starts)
+			}
+		}
+	}
+	late(1)
+	if !f.core.called("exclusive_login_fail mail") || f.window.count(&f.window.closed) != 0 {
+		t.Fatal(f.core.calls)
+	}
+	waited := false
+	f.window.mu.Lock()
+	for _, s := range f.window.said {
+		waited = waited || s.Step == signin.StepMailWait && s.Until > 0
+	}
+	f.window.mu.Unlock()
+	if !waited {
+		t.Fatal("no time shown")
+	}
+	f.window.happen <- signinRetry
+	for until := time.Now().Add(5 * time.Second); f.window.count(&f.window.loads) == 0; time.Sleep(20 * time.Millisecond) {
+		f.core.mu.Lock()
+		begun := f.core.now.Phase == agent.SigninPreparing
+		f.core.mu.Unlock()
+		if begun {
+			f.core.phase(agent.SigninOpen)
+		}
+		if time.Now().After(until) {
+			t.Fatal("does not begin again")
+		}
+	}
+	// The page of the first try still shows, so nothing happens on it until the
+	// window has another one.
+	f.window.mu.Lock()
+	n := len(f.window.said)
+	f.window.mu.Unlock()
+	time.Sleep(3 * time.Second)
+	f.window.mu.Lock()
+	for _, s := range f.window.said[n:] {
+		if s.Step == signin.StepMailWait {
+			t.Error("works on the old page")
+		}
+	}
+	f.window.mu.Unlock()
+	f.window.happen <- signinClosed
+	if s := f.wait("failed"); s.Error == "" {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// OpenAI has agreed and the core gets the login: the window is not needed.
+func TestSigninClosedAtTheEnd(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"http://localhost:1455/auth/callback","state":"complete"}`
+	f.window.origin = "http://localhost:1455"
+	f.begin()
+	for until := time.Now().Add(8 * time.Second); f.current().Step != signin.StepFinish; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("%+v", f.current())
+		}
+	}
+	f.window.happen <- signinClosed
+	time.Sleep(1200 * time.Millisecond)
+	if s := f.current(); s.Phase != "saving" {
+		t.Fatalf("gave up: %+v", s)
+	}
+	f.core.phase(agent.SigninDone)
+	f.wait("done")
+}
+
+// The core does not answer at the moment the window is closed.
+func TestSigninClosedWhileTheCoreIsAway(t *testing.T) {
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.core.mu.Lock()
+	f.core.err = errors.New("no answer")
+	f.core.mu.Unlock()
+	f.window.happen <- signinClosed
+	time.Sleep(700 * time.Millisecond)
+	f.core.mu.Lock()
+	f.core.err = nil
+	f.core.mu.Unlock()
+	if s := f.wait("failed"); !strings.Contains(s.Error, "关闭") {
+		t.Fatalf("%+v", s)
+	}
+}
+
+const mailPageJSON = `{"url":"https://auth.openai.com/email-verification","state":"complete","born":5,"text":"检查您的收件箱",
+ "fields":[{"i":0,"type":"text","name":"code","ac":"one-time-code","max":6}],"buttons":[{"i":0,"tag":"button","type":"submit","text":"继续"}]}`
+
+// visitFixture signs in to an account whose mail is on a website.
+func visitFixture(t *testing.T, page string) (*signinFixture, *fakeSignin) {
+	f := newSigninFixture(t)
+	f.window.page = mailPageJSON
+	site := &fakeSignin{happen: make(chan string, 4), origin: "https://codes.example.test", page: page}
+	f.open = func(link string) (signinWindow, error) {
+		if link == "https://codes.example.test/" {
+			return site, nil
+		}
+		return f.window, nil
+	}
+	f.core.mail, f.core.visits = true, true
+	f.begin()
+	return f, site
+}
+
+func (f *signinFixture) eventually(what string, ok func() bool) {
+	f.t.Helper()
+	for until := time.Now().Add(12 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(until) {
+			f.t.Fatal(what, f.current())
+		}
+	}
+}
+
+func TestSigninLooksForTheCodeOnTheWebsite(t *testing.T) {
+	f, site := visitFixture(t, `{"state":"complete","fields":["email"],"submit":true,"text":"您的代码为 482913"}`)
+	f.eventually("no code filled in", func() bool { return f.window.count(&f.window.fills) > 0 })
+	if site.count(&site.closed) != 1 || f.window.count(&f.window.closed) != 0 {
+		t.Fatal("the website is still open, or the sign-in is not")
+	}
+	// OpenAI did not take it: the page asks again. The website has nothing newer.
+	f.eventually("never gives up on the website", func() bool {
+		f.core.mu.Lock()
+		defer f.core.mu.Unlock()
+		return f.core.called2("exclusive_login_secret visit", 2)
+	})
+}
+
+func TestSigninWithoutTheWebsite(t *testing.T) {
+	f, site := visitFixture(t, `{"state":"complete","other":true}`)
+	f.eventually("does not tell the server", func() bool {
+		f.core.mu.Lock()
+		defer f.core.mu.Unlock()
+		return len(f.core.visit) > 0 && f.core.visit[len(f.core.visit)-1] == "failed"
+	})
+	if s := f.current(); s.Step != signin.StepMailWait || s.Phase != "window" || site.count(&site.closed) != 1 {
+		t.Fatalf("%+v", s)
+	}
+	f.core.mu.Lock()
+	again := f.core.called2("exclusive_login_secret visit", 2)
+	f.core.mu.Unlock()
+	if again {
+		t.Fatal("tries a website that does not work once more")
+	}
+}
+
+// Once the second window is gone, nobody is asked to click in it any more.
+func TestSigninForgetsTheCheckOfTheWebsite(t *testing.T) {
+	f, site := visitFixture(t, `{"state":"complete","check":{"hole":{"x":9,"y":9,"w":300,"h":65},"whole":true}}`)
+	f.eventually("no check", func() bool { return f.current().Show == signin.ShowHole })
+	site.happen <- signinClosed
+	f.eventually("the window stays", func() bool { return site.count(&site.closed) == 1 })
+	f.eventually("still wants a click", func() bool {
+		s := f.current()
+		return s.Phase == "window" && s.Step == signin.StepMailWait && !s.Ask && s.Until > 0
+	})
+}
+
+// Cancelling in the second window ends all of it.
+func TestSigninCancelledOnTheWebsite(t *testing.T) {
+	f, site := visitFixture(t, `{"state":"complete","fields":["email"]}`)
+	f.eventually("no website", func() bool { site.mu.Lock(); defer site.mu.Unlock(); return len(site.said) > 0 })
+	site.happen <- signinCancel
+	f.eventually("goes on", func() bool {
+		return !f.running() && site.count(&site.closed) == 1 && f.window.count(&f.window.closed) == 1
+	})
+}
+
+func (c *signinCore) holdUp() (release func()) {
+	hold := make(chan struct{})
+	c.mu.Lock()
+	c.hold = hold
+	c.mu.Unlock()
+	return sync.OnceFunc(func() {
+		c.mu.Lock()
+		c.hold = nil
+		c.mu.Unlock()
+		close(hold)
+	})
+}
+
+// The core can take long to answer. The window still does what it is told.
+func TestSigninWindowDoesNotWaitForTheCore(t *testing.T) {
+	quick := func(f *signinFixture) {
+		t.Helper()
+		begun := time.Now()
+		f.window.happen <- signinClosed
+		if s := f.wait("failed"); !strings.Contains(s.Error, "关闭") || time.Since(begun) > closeLimit+2*time.Second {
+			t.Fatalf("%+v after %s", s, time.Since(begun))
+		}
+	}
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	release := f.core.holdUp()
+	defer release()
+	time.Sleep(2 * signinTick) // it is asked, and does not answer
+	quick(f)
+
+	f = newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/email-verification","state":"complete","born":5,"text":"检查您的收件箱",
+ "fields":[{"i":0,"type":"text","name":"code","ac":"one-time-code","max":6}],"buttons":[{"i":0,"tag":"button","type":"submit","text":"继续"}]}`
+	f.core.mail = true
+	f.begin()
+	for until := time.Now().Add(15 * time.Second); f.current().Show != signin.ShowLate; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("%+v", f.current())
+		}
+	}
+	release = f.core.holdUp()
+	defer release()
+	f.window.happen <- signinRetry
+	for until := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+		f.window.mu.Lock()
+		last := f.window.said[len(f.window.said)-1]
+		f.window.mu.Unlock()
+		if last.Show == signin.ShowCover && f.current().Show == signin.ShowCover {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatalf("the button does nothing: %+v", last)
+		}
+	}
+	quick(f)
+	// What the core has begun by then is not left open.
+	release()
+	for until := time.Now().Add(5 * time.Second); !f.core.called("exclusive_login_cancel"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal(f.core.calls)
+		}
 	}
 }

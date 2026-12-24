@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
@@ -37,6 +38,9 @@ func signinRules(raw string) *signin.Rules {
 }
 
 func practiceMain(args []string) (code int, ran bool) {
+	if len(args) > 1 && args[1] == "--practice-check" {
+		return practiceCheckMain(args[2:]), true
+	}
 	if len(args) < 2 || args[1] != "--practice-signin" {
 		return 0, false
 	}
@@ -44,9 +48,19 @@ func practiceMain(args []string) (code int, ran bool) {
 	scene := f.String("scene", "", "deviations, see internal/signin/practice/site.html")
 	shots := f.String("shots", "", "directory for pictures of the window (macOS)")
 	keep := f.Bool("keep", false, "leave the window open until somebody closes it")
+	once := f.Bool("once", false, "sign in once instead of twice")
+	looks := f.Bool("looks", false, "only show what the cover can look like, a few seconds each")
 	_ = f.Parse(args[2:])
 	return practiceLoop(func() int {
-		if err := practiceTwice(*scene, *shots, *keep); err != nil {
+		run := func() error { return practiceRounds(*scene, *shots, *keep, map[bool]int{true: 1, false: 2}[*once]) }
+		if *looks {
+			run = practiceLooks
+		}
+		err := run()
+		if err == nil && !signinRemoved(15*time.Second) {
+			err = errors.New("窗口关闭后临时目录没有删除")
+		}
+		if err != nil {
 			fmt.Println("失败:", err)
 			return 1
 		}
@@ -55,14 +69,52 @@ func practiceMain(args []string) (code int, ran bool) {
 	}), true
 }
 
-func practiceTwice(scene, shots string, keep bool) error {
+// practiceLooks goes through what a sign-in on the practice site does not show.
+func practiceLooks() error {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: 5 * time.Second}
+	go srv.Serve(l)
+	defer srv.Close()
+	w, err := openSigninWindow("http://" + l.Addr().String() + "/")
+	if err != nil {
+		return err
+	}
+	defer w.close()
+	until := func(d time.Duration) int64 { return time.Now().Add(d).UnixMilli() }
+	for _, s := range []struct {
+		status signin.Status
+		stays  time.Duration
+	}{
+		{signin.Status{Step: signin.StepPassword}, 2 * time.Second},
+		{signin.Status{Step: signin.StepMailWait, Until: until(600 * time.Second)}, 5 * time.Second},
+		{signin.Status{Step: signin.StepMailWait, Until: until(68 * time.Second)}, 5 * time.Second},
+		{signin.Status{Step: "还没收到验证码", Ask: true, Show: signin.ShowLate}, 5 * time.Second},
+		{signin.Status{Step: "没有登录成功", Note: "打不开 OpenAI 的登录页，请检查网络或代理。", Ask: true, Show: signin.ShowError}, 6 * time.Second},
+	} {
+		w.say(s.status)
+		select {
+		case <-time.After(s.stays):
+		case event := <-w.events():
+			fmt.Println("  窗口:", event)
+			if event == signinClosed {
+				return errors.New("窗口关闭了")
+			}
+		}
+	}
+	return nil
+}
+
+func practiceRounds(scene, shots string, keep bool, rounds int) error {
 	site, err := practice.Start(scene, "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	defer site.Close()
 	practiceSite = site.URL
-	for round := 1; round <= 2; round++ {
+	for round := 1; round <= rounds; round++ {
 		fmt.Printf("第 %d 次\n", round)
 		if err = practiceOnce(site, scene, shots, round, keep); err != nil {
 			return err
@@ -102,20 +154,31 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	n := 0
-	g := &signin.Guide{Window: w, Rules: signinRules(""), Email: practice.Email, Mail: strings.Contains(scene, "mailbox"), Again: func() { w.load(link) },
-		Secret: func(_ context.Context, field string, _ bool) (string, time.Duration, error) {
-			switch field {
-			case "password":
+	var keys atomic.Bool // they reach the page although it is covered
+	g := &signin.Guide{Window: w, Rules: signinRules(""), Email: practice.Email, Mail: strings.Contains(scene, "mailbox"), Mailbox: strings.Contains(scene, "mailbox"), Again: func() { w.load(link) },
+		Secret: func(_ context.Context, field string) (string, time.Duration, error) {
+			if field == "password" {
 				return practice.Password, 0, nil
-			case "code":
-				code, left := practice.Code(time.Now())
-				return code, left, nil
+			}
+			code, left := practice.Code(time.Now())
+			return code, left, nil
+		},
+		// "await" waits for a code as if an administrator had to enter it.
+		MailCode: func(context.Context, signin.MailAsk) (string, time.Duration, error) {
+			if left := 68*time.Second - time.Since(begin); strings.Contains(scene, "await") && left > 45*time.Second {
+				return "", left, nil
 			}
 			return site.Mail(), 0, nil
 		},
 		Say: func(s signin.Status) {
 			fmt.Printf("  %5.1f 秒 %s %s\n", time.Since(begin).Seconds(), s.Step, s.Note)
 			w.say(s)
+			if s.Show == signin.ShowCover {
+				time.Sleep(200 * time.Millisecond)
+				if has, _, err := w.Eval(ctx, "String(document.hasFocus())"); err == nil && has == "true" {
+					keys.Store(true)
+				}
+			}
 			if shots != "" && round == 1 {
 				n++
 				time.Sleep(200 * time.Millisecond)
@@ -131,6 +194,11 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 		select {
 		case <-arrived:
 			fmt.Printf("  %5.1f 秒 登录完成\n", time.Since(begin).Seconds())
+			w.say(signin.Status{Step: stepSignedIn})
+			time.Sleep(500 * time.Millisecond)
+			if keys.Load() {
+				return errors.New("盖着的时候，键盘会打进网页")
+			}
 			if keep {
 				for event := range w.events() {
 					fmt.Println("  窗口:", event)

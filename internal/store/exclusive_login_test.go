@@ -1160,7 +1160,7 @@ func TestMissingMailCodeChangesNothing(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	box, err := s.ExclusiveInbox(u, d, first)
-	if err != nil || box.Order != o.ID || box.Customer != "alice" || box.Link != "" || box.Address != "one@example.test" {
+	if err != nil || box.Order != o.ID || box.Customer != "alice" || box.Kind != "manual" || box.URL != "" || box.Address != "one@example.test" {
 		t.Fatal(box.Order, box.Customer, err)
 	}
 	// The administrator decides on another account, once.
@@ -1208,5 +1208,101 @@ func TestServerLoginAfterAFailedSignIn(t *testing.T) {
 	// A further attempt that fails takes nothing away.
 	if _, err := f.refuse(u, d, id, "mail"); err != nil || f.activeGrant(d) == nil {
 		t.Fatal("lost it", err)
+	}
+}
+
+func TestMailSources(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	add := func(kind, url string) (string, error) {
+		f.n++
+		return s.CreateExclusive(ExclusiveInput{Email: fmt.Sprintf("m%d@example.test", f.n), Password: demoExclusivePassword, TOTPSecret: demoExclusiveSeed, Plan: "plus", MailSource: kind, InboxURL: url}, "platform")
+	}
+	shown := func(id string) string {
+		t.Helper()
+		snap, err := s.BuildSnapshot("platform", "", func(string) bool { return false })
+		exclusiveOK(t, err)
+		for _, a := range snap.ExclusiveAccounts {
+			if a.ID == id {
+				return a.MailSource
+			}
+		}
+		return "?"
+	}
+	const at = "https://codes.example.test/"
+	for _, c := range []struct{ kind, url, want string }{{"", "", "manual"}, {"", at, "link"}, {"link", at, "link"}, {"site", at, "site"}, {"manual", at, "manual"}} {
+		id, err := add(c.kind, c.url)
+		if err != nil || shown(id) != c.want {
+			t.Fatal(c, shown(id), err)
+		}
+	}
+	for _, c := range [][2]string{{"site", ""}, {"link", ""}, {"site", "http://codes.example.test"}, {"pigeon", at}} {
+		if _, err := add(c[0], c[1]); !errors.Is(err, ErrInvalid) {
+			t.Fatal(c, err)
+		}
+	}
+	id, err := add("site", at)
+	exclusiveOK(t, err)
+	profile := func() (kind, url string) {
+		var sealed []byte
+		var email string
+		exclusiveOK(t, s.db.QueryRow(`SELECT email,enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&email, &sealed))
+		p, err := s.vault.OpenExclusiveProfile(id, email, sealed)
+		exclusiveOK(t, err)
+		return mailSource(p)
+	}
+	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{MailSource: "site", Password: "another"}, "platform"))
+	if kind, url := profile(); kind != "site" || url != at {
+		t.Fatal("lost its address", kind, url)
+	}
+	if err = s.EditExclusive(id, ExclusiveEdit{MailSource: "link"}, "platform"); !errors.Is(err, ErrInvalid) {
+		t.Fatal("a link without one", err)
+	}
+	other := at + "inbox"
+	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{InboxURL: &other}, "platform")) // as an open page of the last version sends it
+	if kind, url := profile(); kind != "link" || url != other || shown(id) != "link" {
+		t.Fatal(kind, url)
+	}
+	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{MailSource: "manual"}, "platform"))
+	if kind, url := profile(); kind != "manual" || url != "" {
+		t.Fatal(kind, url)
+	}
+}
+
+// Somebody saw a customer who could not sign in, and asks for another account.
+// Meanwhile the customer has signed in.
+func TestReissueOfAnUnusedCard(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		w := newShop(t)
+		w.signsIn(ClientLoginOn)
+		user := w.user("alice", "")
+		laptop := w.laptop(user)
+		w.unseen("one", "plus")
+		w.fund(user, 2800, 0)
+		o := w.buy(user, w.plus(2800), "")
+		exclusiveOK(t, w.st.NoteMailWait(o.CardID, "Desk"))
+		if m, err := w.st.MailsMissed(); err != nil || len(m) != 1 || m[0].OrderID != o.ID {
+			t.Fatal(m, err)
+		}
+		if late {
+			w.signIn(user, laptop, o.CardID, "a")
+		}
+		box, err := w.st.ExclusiveInbox(user, laptop, o.CardID)
+		exclusiveOK(t, err)
+		if (box.Order == "") != late {
+			t.Fatal(late, box.Order)
+		}
+		err = w.st.ReissueUnused(o.ID, o.CardID, "", "platform")
+		if late {
+			wantCode(t, err, "signed_in")
+			if now := w.order(o.ID); now.Status != OrderActive || now.CardID != o.CardID {
+				t.Fatalf("%+v", now)
+			}
+			continue
+		}
+		exclusiveOK(t, err)
+		if w.order(o.ID).CardID == o.CardID {
+			t.Fatal("nothing happened")
+		}
 	}
 }

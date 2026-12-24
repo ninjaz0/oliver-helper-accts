@@ -12,6 +12,8 @@ import (
 	"errors"
 	"runtime"
 	"unsafe"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 )
 
 func init() { runtime.LockOSThread() } // AppKit needs the first thread
@@ -45,3 +47,6 @@ func practiceShot(w signinWindow, name string) error {
 	}
 	return nil
 }
+
+// practiceClick is left to the person in front of the window.
+func practiceClick(signinWindow, signin.Rect) bool { return true }

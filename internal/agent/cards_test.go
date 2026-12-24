@@ -318,7 +318,7 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 	}
 
 	s := g.start(id)
-	if s.Link != "https://auth.openai.com/practice" || s.Email != "one@example.test" || s.Rules != "" || !s.Mail {
+	if s.Link != "https://auth.openai.com/practice" || s.Email != "one@example.test" || s.Rules != "" || !s.Mail || s.Mailbox {
 		t.Fatalf("%+v", s)
 	}
 	secret := func(field string) string {
@@ -795,5 +795,153 @@ func TestMailCodeIsReadOnTheSide(t *testing.T) {
 	g.must(err)
 	if out.(store.ExclusiveSecret).Value != "" {
 		t.Fatal("handed out twice")
+	}
+}
+
+// A code belongs to the latest mail. What was found, or is on its way, when
+// OpenAI sends another one is over.
+func TestMailCodeOfAnOlderMail(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	inner := g.server.Config.Handler
+	hold, begun := make(chan struct{}), make(chan struct{}, 9)
+	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/exclusive/secret" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		var body struct{ Resent int }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		begun <- struct{}{}
+		switch body.Resent {
+		case 0:
+			fmt.Fprint(w, `{"value":"111111","waitMs":90000}`)
+		case 1:
+			<-hold
+			fmt.Fprint(w, `{"value":"222222","waitMs":90000}`)
+		case 2:
+			fmt.Fprint(w, `{"value":"333333","waitMs":90000}`)
+		default: // nothing came, and the time is over
+			fmt.Fprint(w, `{"value":"","waitMs":0}`)
+		}
+	})
+	g.run(t)
+	g.login()
+	s := g.start(id)
+	ask := func(resent int) store.ExclusiveSecret {
+		t.Helper()
+		out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","resent":%d}`, s.Flow, resent)))
+		g.must(err)
+		return out.(store.ExclusiveSecret)
+	}
+	ask(0)
+	<-begun
+	time.Sleep(500 * time.Millisecond) // it is found by now
+	if v := ask(1).Value; v != "" {
+		t.Fatal("found for the first mail", v)
+	}
+	<-begun
+	ask(2) // the look for the second one is still under way
+	close(hold)
+	var got store.ExclusiveSecret
+	for until := time.Now().Add(5 * time.Second); got.Value == "" && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		got = ask(2)
+	}
+	if got.Value != "333333" {
+		t.Fatal(got.Value)
+	}
+	for until := time.Now().Add(5 * time.Second); got.ExpiresInMs >= 0 && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		if got = ask(3); got.Value != "" {
+			t.Fatal(got.Value)
+		}
+	}
+	if got.ExpiresInMs != -1 {
+		t.Fatal("does not say that the time is over")
+	}
+}
+
+// The server says how long to wait for a code. One from before that question
+// refuses it, and gets the older one.
+func TestMailCodeAsksAsTheServerUnderstands(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		t.Run(fmt.Sprint(old), func(t *testing.T) {
+			g := newSigninGateway(t)
+			id := g.sell("one", 5)
+			inner := g.server.Config.Handler
+			var asked []map[string]any
+			var mu sync.Mutex
+			g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/agent/v1/exclusive/secret" {
+					inner.ServeHTTP(w, r)
+					return
+				}
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				defer mu.Unlock()
+				asked = append(asked, body)
+				if _, known := body["waits"]; old && known {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":"?"}`)
+					return
+				}
+				fmt.Fprint(w, `{"value":"","waitMs":90000}`)
+			})
+			g.run(t)
+			g.login()
+			s := g.start(id)
+			var left int64
+			for until := time.Now().Add(8 * time.Second); left == 0 && time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+				out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","resent":2,"passwordRefused":true}`, s.Flow)))
+				if err != nil {
+					t.Fatal("tells the person about it", err)
+				}
+				left = out.(store.ExclusiveSecret).ExpiresInMs
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if left != 90000 || asked[0]["waits"] != true || asked[0]["resent"] != 2.0 || asked[0]["passwordRefused"] != true {
+				t.Fatal(left, asked)
+			}
+			if old && (len(asked) < 2 || asked[1]["waits"] != nil) {
+				t.Fatal(asked)
+			}
+		})
+	}
+}
+
+// A server that does not know the website still says how long to wait.
+func TestMailCodeWithoutTheWebsite(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	inner := g.server.Config.Handler
+	var known atomic.Bool
+	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/exclusive/secret" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, asks := body["visit"]; asks && !known.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"value":"","waitMs":90000,"visit":%t}`, body["visit"] == "able" && body["waits"] == true)
+	})
+	g.run(t)
+	g.login()
+	for _, knows := range []bool{false, true} {
+		known.Store(knows)
+		s := g.start(id)
+		var got store.ExclusiveSecret
+		for until := time.Now().Add(8 * time.Second); got.ExpiresInMs == 0 && time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+			out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","visit":"able"}`, s.Flow)))
+			g.must(err)
+			got = out.(store.ExclusiveSecret)
+		}
+		if got.ExpiresInMs != 90000 || got.Visit != knows {
+			t.Fatal(knows, got.ExpiresInMs, got.Visit)
+		}
 	}
 }

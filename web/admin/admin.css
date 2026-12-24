@@ -49,6 +49,8 @@
 .todo .row-title { font-size: 1.0625rem; }
 .todo > div { min-width: 0; }
 .todo .btn { flex: none; min-width: 104px; }
+.todo__site { display: flex; gap: 8px; margin-top: 8px; }
+.todo__site .btn { min-width: 0; }
 .todo__code { display: flex; align-items: center; gap: 8px; flex: none; }
 .todo__code .input { width: 132px; }
 .todo__code .btn { min-width: 0; }

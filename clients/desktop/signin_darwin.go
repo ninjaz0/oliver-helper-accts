@@ -4,7 +4,7 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework AppKit -framework WebKit
+#cgo LDFLAGS: -framework AppKit -framework WebKit -framework QuartzCore
 #include <stdlib.h>
 #include "signin_darwin.h"
 */
@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
@@ -30,6 +31,8 @@ type macSignin struct {
 	native unsafe.Pointer // nil once it is closed
 	calls  map[uint64]chan evalAnswer
 	n      uint64
+	status coverState
+	tick   *time.Timer // while a countdown shows
 }
 
 // macSignins finds a window for a call from the native side, which may come
@@ -147,14 +150,41 @@ func (w *macSignin) load(link string) {
 }
 
 func (w *macSignin) say(s signin.Status) {
-	step, note := C.CString(s.Step), C.CString(s.Note)
-	defer C.free(unsafe.Pointer(step))
-	defer C.free(unsafe.Pointer(note))
-	ask := C.int(0)
-	if s.Ask {
-		ask = 1
+	w.with(func(native unsafe.Pointer) {
+		w.status.set(s, time.Now())
+		w.write(native)
+	})
+}
+
+// write shows the status, and goes on by itself while a countdown shows. The
+// caller holds the lock.
+func (w *macSignin) write(native unsafe.Pointer) {
+	t := w.status.says(time.Now())
+	text := func(s string) *C.char { return C.CString(s) }
+	flag := func(b bool) C.int {
+		if b {
+			return 1
+		}
+		return 0
 	}
-	w.with(func(native unsafe.Pointer) { C.acctsSigninSay(native, step, note, ask) })
+	says := C.AcctsSays{title: text(t.Title), detail: text(t.Detail), time: text(t.Time), strip: text(t.Strip), show: text(w.status.Show),
+		fill: C.double(t.Fill), counting: flag(t.Counting), urgent: flag(t.Urgent), alert: flag(t.Alert)}
+	if h := w.status.Hole; w.status.Show == signin.ShowHole {
+		l := layoutHole(h)
+		says.hole.x, says.hole.y, says.hole.w, says.hole.h = C.double(h.X), C.double(h.Y), C.double(h.W), C.double(h.H)
+		says.hole.left, says.hole.top, says.hole.width, says.hole.height = C.double(l.Left), C.double(l.Top), C.double(l.Width), C.double(l.Height)
+	}
+	C.acctsSigninSay(native, says)
+	for _, s := range []*C.char{says.title, says.detail, says.time, says.strip, says.show} {
+		C.free(unsafe.Pointer(s))
+	}
+	if w.tick != nil {
+		w.tick.Stop()
+		w.tick = nil
+	}
+	if t.Counting && t.Fill > 0 {
+		w.tick = time.AfterFunc(time.Second, func() { w.with(w.write) })
+	}
 }
 
 func (w *macSignin) show() {
@@ -166,6 +196,9 @@ func (w *macSignin) events() <-chan string { return w.happen }
 func (w *macSignin) close() {
 	w.with(func(native unsafe.Pointer) {
 		w.native = nil
+		if w.tick != nil {
+			w.tick.Stop()
+		}
 		C.acctsSigninClose(native)
 	})
 	w.forget()

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 	"golang.org/x/sys/windows"
 )
 
@@ -61,4 +62,38 @@ func onScreen(pid uint32) (problem error) {
 		return errors.New("the window is not on the screen")
 	}
 	return problem
+}
+
+// practiceClick clicks into the hole of the cover like somebody with a mouse. It
+// is for the button of this program's own practice page.
+func practiceClick(w signinWindow, hole signin.Rect) bool {
+	child, ok := w.(*signinChild)
+	if !ok {
+		return false
+	}
+	var main uintptr
+	look := windows.NewCallback(func(h windows.HWND, _ uintptr) uintptr {
+		var owner uint32
+		var r winRect
+		if _, err := windows.GetWindowThreadProcessId(h, &owner); err != nil || owner != uint32(child.cmd.Process.Pid) || !windows.IsWindowVisible(h) {
+			return 1
+		}
+		if uRect.Call(uintptr(h), uintptr(unsafe.Pointer(&r))); r.Right-r.Left >= 300 {
+			main = uintptr(h)
+		}
+		return 1
+	})
+	if windows.EnumWindows(look, nil) != nil || main == 0 {
+		return false
+	}
+	dpi, _, _ := uDPI.Call(main)
+	l := layoutHole(hole)
+	at := winPoint{int32(scaleDIP(l.Left+hole.W/2, uint32(dpi))), int32(scaleDIP(l.Top+hole.H/2, uint32(dpi)))}
+	user32.NewProc("ClientToScreen").Call(main, uintptr(unsafe.Pointer(&at)))
+	user32.NewProc("SetCursorPos").Call(uintptr(at.X), uintptr(at.Y))
+	press := user32.NewProc("mouse_event")
+	press.Call(0x2, 0, 0, 0, 0)
+	press.Call(0x4, 0, 0, 0, 0)
+	fmt.Println("  点了一下小框")
+	return true
 }

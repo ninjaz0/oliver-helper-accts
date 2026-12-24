@@ -40,6 +40,9 @@ type ExclusiveInput struct {
 	Password   string `json:"password"`
 	TOTPSecret string `json:"totpSecret"`
 	InboxURL   string `json:"inboxUrl"`
+	// MailSource is the channel that InboxURL is for, see internal/inbox. Without
+	// one a link is a link, and otherwise it is up to the administrator.
+	MailSource string `json:"mailSource"`
 	// Plan puts the card in stock at once, to be signed in to by its buyer.
 	// Without it the card waits for the administrator's authorization.
 	Plan      string `json:"plan"`
@@ -59,20 +62,20 @@ func (in *ExclusiveInput) validate() error {
 	if in.Line != "" {
 		// A single trailing line ending is common when copying a spreadsheet row.
 		in.Line = strings.TrimSuffix(strings.TrimSuffix(in.Line, "\n"), "\r")
-		pieces := strings.Split(in.Line, "----")
-		if len(pieces) != 3 && len(pieces) != 4 || strings.ContainsAny(in.Line, "\r\n") || in.Email != "" || in.Password != "" || in.TOTPSecret != "" || in.InboxURL != "" {
+		pieces, ok := splitLine(in.Line)
+		if !ok || in.Email != "" || in.Password != "" || in.TOTPSecret != "" || in.InboxURL != "" {
 			return fmt.Errorf("%w: 请只粘贴一行账号----密码----2FA密钥，后面可以再加----取信链接，包含额外分隔符时请分栏填写", ErrInvalid)
 		}
-		in.Email, in.Password, in.TOTPSecret = pieces[0], pieces[1], pieces[2]
-		if len(pieces) == 4 {
-			in.InboxURL = pieces[3]
-		}
+		in.Email, in.Password, in.TOTPSecret, in.InboxURL = pieces[0], pieces[1], pieces[2], pieces[3]
 		in.Line = ""
 	}
 	in.Email = strings.TrimSpace(in.Email)
 	addr, err := mail.ParseAddress(in.Email)
 	if err != nil || addr.Address != in.Email || len(in.Email) > 254 || strings.ContainsAny(in.Email, "\r\n") {
 		return fmt.Errorf("%w: 请输入有效的账号邮箱", ErrInvalid)
+	}
+	if err = checkInboxOwner(in.InboxURL, in.Email); err != nil {
+		return err
 	}
 	if in.Plan != "" && in.Plan != "plus" && in.Plan != "pro" {
 		return fmt.Errorf("%w: 请选择 Plus 或 Pro", ErrInvalid)
@@ -83,7 +86,7 @@ func (in *ExclusiveInput) validate() error {
 	if in.TOTPSecret, err = cleanSeed(in.TOTPSecret); err != nil {
 		return err
 	}
-	in.InboxURL, err = cleanInbox(in.InboxURL)
+	in.MailSource, in.InboxURL, err = cleanMailSource(in.MailSource, in.InboxURL)
 	return err
 }
 
@@ -102,15 +105,52 @@ func checkPassword(p string) error {
 	return nil
 }
 
-func cleanInbox(link string) (string, error) {
-	if strings.TrimSpace(link) == "" {
-		return "", nil
+func cleanMailSource(kind, address string) (string, string, error) {
+	address = strings.TrimSpace(address)
+	if kind == "" {
+		if kind = inbox.Person; address != "" {
+			kind = inbox.Link
+		}
 	}
-	clean, err := inbox.CheckURL(link)
+	c, ok := inbox.ChannelOf(kind)
+	if !ok {
+		return "", "", fmt.Errorf("%w: 请选择取码渠道", ErrInvalid)
+	}
+	if c.Check == nil {
+		return kind, "", nil
+	}
+	if address == "" {
+		return "", "", fmt.Errorf("%w: 请填写取码渠道的地址", ErrInvalid)
+	}
+	clean, err := c.Check(address)
 	if err != nil {
-		return "", fmt.Errorf("%w: %s", ErrInvalid, err)
+		return "", "", fmt.Errorf("%w: %s", ErrInvalid, err)
 	}
-	return clean, nil
+	return kind, clean, nil
+}
+
+// A link stays where every version of the server looks for it.
+func setMailSource(p *vault.ExclusiveProfile, kind, address string) {
+	p.Inbox, p.Source, p.SourceURL = "", "", ""
+	switch kind {
+	case inbox.Link:
+		p.Inbox = address
+	case inbox.Person:
+	default:
+		p.Source, p.SourceURL = kind, address
+	}
+}
+
+func mailSource(p vault.ExclusiveProfile) (kind, address string) {
+	switch {
+	case p.Inbox != "":
+		return inbox.Link, p.Inbox
+	case p.Source != "":
+		if _, known := inbox.ChannelOf(p.Source); known {
+			return p.Source, p.SourceURL
+		}
+	}
+	return inbox.Person, ""
 }
 
 func cleanSeed(secret string) (string, error) {
@@ -154,12 +194,14 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 		return "", fmt.Errorf("%w: 该邮箱已在原账号列表中，请先核对归属", ErrConflict)
 	}
 	id := NewID("exc")
-	sealed, err := s.vault.SealExclusiveProfile(id, in.Email, vault.ExclusiveProfile{Password: in.Password, TOTPSecret: in.TOTPSecret, Inbox: in.InboxURL})
+	profile := vault.ExclusiveProfile{Password: in.Password, TOTPSecret: in.TOTPSecret}
+	setMailSource(&profile, in.MailSource, in.InboxURL)
+	sealed, err := s.vault.SealExclusiveProfile(id, in.Email, profile)
 	if err != nil {
 		return "", err
 	}
 	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,has_inbox,plan_type,created_at,ends_at,service_days) VALUES(?,?,?,?,?,?,?,?)`,
-		id, in.Email, sealed, in.InboxURL != "", in.Plan, now, int64(stockEndsAt), in.ValidDays)
+		id, in.Email, sealed, profile.Inbox != "", in.Plan, now, int64(stockEndsAt), in.ValidDays)
 	if err != nil {
 		return "", exclusiveWriteErr(err)
 	}
@@ -215,6 +257,7 @@ type ExclusiveCard struct {
 	// For the administrator only.
 	LoginNote    string            `json:"loginNote,omitempty"`
 	HasInbox     bool              `json:"hasInbox,omitempty"`
+	MailSource   string            `json:"mailSource,omitempty"`  // only for an administrator
 	ServerLogin  string            `json:"serverLogin,omitempty"` // '' | active | expired | broken
 	Logins       []DeviceLoginView `json:"logins,omitempty"`
 	Generation   int64             `json:"-"`

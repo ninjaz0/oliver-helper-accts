@@ -24,6 +24,8 @@ type ExclusiveSecret struct {
 	Value string `json:"value"`
 	// How long the code stays valid, so a device needs no accurate clock.
 	ExpiresInMs int64 `json:"expiresInMs,omitempty"`
+	// Visit: the computer shall look for the code on the website of the server.
+	Visit bool `json:"visit,omitempty"`
 }
 
 func (ExclusiveSecret) String() string   { return "[REDACTED ExclusiveSecret]" }
@@ -91,12 +93,14 @@ func (s *Store) ExclusiveSecret(tenant, device, id, field string) (ExclusiveSecr
 	return out, nil
 }
 
-// MailSource is where a code sent to a card's address can come from: the link to
-// its mailbox, or somebody who is told who needs it. It must not reach a device.
+// MailSource is where a code sent to a card's address can come from: a channel,
+// see internal/inbox, and otherwise somebody who is told who needs it. It must
+// not reach a device.
 type MailSource struct {
-	Card, Address, Link string
-	Tenant, Customer    string
-	Order               string // the order that could get another card
+	Card, Address    string
+	Kind, URL        string
+	Tenant, Customer string
+	Order            string // the order that could get another card
 }
 
 func (MailSource) String() string   { return "[REDACTED MailSource]" }
@@ -116,13 +120,13 @@ func (s *Store) ExclusiveInbox(tenant, device, id string) (out MailSource, err e
 	var sealed []byte
 	out = MailSource{Card: id, Address: a.Email, Tenant: tenant}
 	err = tx.QueryRow(`SELECT enc_profile,(SELECT name FROM tenants WHERE id=?),
- COALESCE((SELECT id FROM shop_orders WHERE card_id=x.id AND status='active' AND reissue=0 AND ends_at>?),'')
+ COALESCE((SELECT id FROM shop_orders WHERE card_id=x.id AND status='active' AND reissue=0 AND ends_at>? AND `+unusedCard+`),'')
  FROM exclusive_accounts x WHERE id=?`, tenant, now, id).Scan(&sealed, &out.Customer, &out.Order)
 	if err != nil {
 		return out, err
 	}
 	profile, err := s.vault.OpenExclusiveProfile(id, a.Email, sealed)
-	out.Link = profile.Inbox
+	out.Kind, out.URL = mailSource(profile)
 	return out, err
 }
 
