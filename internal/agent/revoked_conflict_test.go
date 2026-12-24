@@ -86,3 +86,30 @@ func TestRevokedResumesWithoutAnotherAnswer(t *testing.T) {
 	}
 	wantFile(t, filepath.Join(h, "auth.json"), personalLogin)
 }
+
+func TestRevokedAfterMarkerBeforeState(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"设备未登录或已被吊销"}`))
+	}))
+	defer srv.Close()
+	c, h := newTestCore(t)
+	configureLife(t, c, srv.URL)
+	h = resolveHome(h)
+	path := filepath.Join(h, "auth.json")
+	writeTestFile(t, path, personalLogin)
+	applyTestGrant(t, c.daemon.Writer, "g", "lease")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.cleanup(c.daemon, false); err != nil || len(c.life.Conflicts) == 0 {
+		t.Fatal("expected a conflict before the verdict", err)
+	}
+	c.settleRevoked(t.Context())
+	if len(c.life.Conflicts) > 0 || c.life.Op != nil || c.life.PendingReturn != nil {
+		t.Fatal("stuck after explicit revocation", c.life.Conflicts)
+	}
+	wantFile(t, path, personalLogin)
+}

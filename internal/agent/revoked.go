@@ -87,6 +87,18 @@ func (c *Core) settleRevoked(ctx context.Context) {
 	c.life.Intent, c.life.TargetGrant = "stopped", nil
 	// Journal the verdict before detaching a marker or retiring private files.
 	// Restart can then finish even if the last state write failed.
+	// Installation writes the marker before local state. When interrupted
+	// there, the confirmed device verdict still needs a journal entry.
+	if grant == "" && c.life.PendingReturn == nil {
+		for _, h := range c.lifeHomes() {
+			m, err := ReadMarker(h)
+			if err == nil && m.ManagedBy == managedBy && m.Mode == "lease" && m.GrantID != "" && m.AccountID != "" {
+				grant = m.GrantID
+				c.queueReturn(LocalState{GrantID: grant, AccountID: m.AccountID}, "stop")
+				break
+			}
+		}
+	}
 	c.queueReturn(st, "stop")
 	if p := c.life.PendingReturn; p != nil {
 		if p.DeviceID != device || p.GrantID != grant || st.GrantID != "" && st.AccountID != p.AccountID {
