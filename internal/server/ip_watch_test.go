@@ -432,9 +432,9 @@ func TestScoreRule(t *testing.T) {
 	d := e.computer("one")
 	e.src.score = map[string]int{ipUS: 41, ipUS2: 60}
 	e.rules(store.IPPause, store.IPPause)
-	e.run(5 * time.Minute)
+	e.run(time.Minute)
 	e.want(d, "")
-	e.run(15 * time.Second) // the answer is asked for once more
+	e.run(5 * time.Second)
 	e.want(d, "score")
 	if n := len(e.src.calls); n != 2 && n != 1 {
 		t.Fatal("asked", n)
@@ -1590,7 +1590,10 @@ func TestIPCachedScoreNeedsAvailableSourceAndQuota(t *testing.T) {
 			d := e.computer("one")
 			e.src.score[ipUS] = 15
 			e.rules(store.IPObserve, store.IPPause)
-			e.run(4 * time.Minute)
+			e.run(40 * time.Second)
+			if len(e.src.calls) != 1 {
+				t.Fatal(e.src.calls)
+			}
 			disable(e)
 			e.run(2 * time.Minute)
 			e.want(d, "")

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -38,7 +39,9 @@ type ipTrial struct {
 	*exclusiveGateway
 	entry *egressEntry
 	ids   []string
-	own   string // the login of the user, as it was last written
+	score atomic.Int64  // of every address
+	mute  chan struct{} // the service that knows it answers once this is closed
+	own   string        // the login of the user, as it was last written
 }
 
 // newIPTrial builds one. It must not run in parallel, what follows may.
@@ -51,7 +54,7 @@ func newIPTrial(t *testing.T) *ipTrial {
 		}
 	}
 	var upstream atomic.Pointer[url.URL]
-	p := &ipTrial{entry: newEgressEntry(t, "127.0.0.1:0", goodExit, &upstream)}
+	p := &ipTrial{mute: make(chan struct{}), entry: newEgressEntry(t, "127.0.0.1:0", goodExit, &upstream)}
 	geo := filepath.Join(t.TempDir(), "geo.mmdb")
 	check(os.WriteFile(geo, testutil.BuildMMDB(testutil.MMDBFile{Built: time.Now().Add(-24 * time.Hour), Records: map[string]testutil.MMDBPlace{
 		"223.5.5.0/24":        {ISO: "CN", Country: testutil.NamesZH("中国", "China")},
@@ -71,7 +74,7 @@ func newIPTrial(t *testing.T) *ipTrial {
 		c.Egress = &server.EgressConfig{Store: history, Geo: places, Source: source, Entries: map[egress.Family]string{egress.V4: p.entry.URL},
 			CheckTLS: &tls.Config{RootCAs: p.entry.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}}
 		// Two samples make a series.
-		c.IP = &server.IPConfig{Timing: ipwatch.Timing{Region: time.Second, Score: time.Second, Use: time.Second, Resume: time.Second, ResumeAgain: time.Second}}
+		c.IP = &server.IPConfig{Source: p, Timing: ipwatch.Timing{Region: time.Second, Score: time.Second, Use: time.Second, Resume: time.Second, ResumeAgain: time.Second}}
 	}
 	defer func() { gatewayConfig = nil }()
 	p.exclusiveGateway, p.ids = newIdleGateway(t, "first")
@@ -98,6 +101,36 @@ func newIPTrial(t *testing.T) *ipTrial {
 	p.run(t)
 	p.ctx = t.Context()
 	return p
+}
+
+// Ready and Check stand in for the service that knows the scores.
+func (p *ipTrial) Ready() bool { return true }
+
+func (p *ipTrial) Check(ctx context.Context, a netip.Addr) (egressstore.Lookup, error) {
+	if p.score.Load() == 0 {
+		select {
+		case <-ctx.Done():
+			return egressstore.Lookup{}, ctx.Err()
+		case <-p.mute:
+		}
+	}
+	score := int(p.score.Load())
+	return egressstore.Lookup{Addr: a, Source: "test", Score: &score, DataAt: time.Now(), Raw: []byte("{}")}, nil
+}
+
+// scores has the score judged instead of the region.
+func (p *ipTrial) scores(t *testing.T, score int64) {
+	t.Helper()
+	p.score.Store(score)
+	rules, err := p.db.IPRules()
+	if err == nil {
+		rules.Region, rules.Score = store.IPOff, store.IPPause
+		_, _, err = p.db.SetIPRules(rules, nil, "platform")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.judging(t)
 }
 
 func personalLogin(user, refresh string) string {
@@ -410,6 +443,30 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.call(t, "set_exclusive_current", `{"id":"`+p.ids[0]+`"}`)
 			p.until(t, "chosen again", "hosted", 15*time.Second)
 			p.pausedByAddress(t)
+		}},
+		{"signing in with a low score", func(t *testing.T, p *ipTrial) {
+			p.app.running.Store(true)
+			p.scores(t, 41)
+			p.signIn(t, p.ids[0])
+			p.says(t, "已暂停", "停用时 IP 评分 41，低于 60。换 IP 后自动恢复。")
+			p.stays(t, "nothing is installed", "own", 5*time.Second)
+			pause := p.core.Snapshot().View.Pause
+			if p.app.quits.Load() != 0 || pause == nil || !pause.CanContinue || pause.CardID != p.ids[0] {
+				t.Fatal(p.app.quits.Load(), pause)
+			}
+			raw, _ := json.Marshal(map[string]any{"cardId": pause.CardID, "heldAt": pause.HeldAt})
+			p.call(t, "ip_continue", string(raw))
+			p.until(t, "went on", "hosted", 20*time.Second)
+		}},
+		{"signing in while nobody knows the score", func(t *testing.T, p *ipTrial) {
+			p.scores(t, 0)
+			p.signIn(t, p.ids[0])
+			p.until(t, "handed out all the same", "hosted", 12*time.Second)
+			// The answer comes in the end.
+			p.score.Store(41)
+			close(p.mute)
+			p.until(t, "paused by the rule", "own", 60*time.Second)
+			p.says(t, "已暂停", "停用时 IP 评分 41，低于 60。换 IP 后自动恢复。")
 		}},
 		// Last: it starts the background service again, with the settings of
 		// the environment that the latest trial left behind.
