@@ -164,8 +164,8 @@ test('a payment made while the wallet was left replaces the older one, before or
     window.open = () => null;
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
     const seen = [];
+    const shop = createShop({ root, toast() {}, now: () => 0 });
     for (const early of [true, false]) {
-      const shop = createShop({ root, toast() {}, now: () => 0 });
       topups = [make('old')];
       shop.show('wallet');
       await flush();
