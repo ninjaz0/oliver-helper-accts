@@ -197,6 +197,7 @@ func (c *Core) serverClock() time.Time {
 // held.
 func (c *Core) forgetCardsLocked() {
 	c.exclusive, c.quotaWanted, c.cardsAsked = nil, nil, time.Time{}
+	c.shopOpen, c.renewOrders = false, nil
 }
 
 func (v cardView) card(id string) *store.ExclusiveCard {

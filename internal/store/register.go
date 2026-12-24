@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -46,42 +47,48 @@ func (RegisterInput) GoString() string { return "[REDACTED RegisterInput]" }
 
 // Register creates a user from an invitation. The inviter is fixed for good.
 func (s *Store) Register(in RegisterInput) (id string, keyVersion int64, err error) {
+	err = s.register(in, func(_ *sql.Tx, tenant string) error { id = tenant; return nil })
+	return id, 1, err
+}
+
+// register runs also in the same transaction, once the user exists.
+func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) error) error {
 	username, err := validateUsername(in.Username)
 	if err != nil {
-		return "", 0, err
+		return err
 	}
 	if username == "" {
-		return "", 0, fmt.Errorf("%w: 请填写登录账号", ErrInvalid)
+		return fmt.Errorf("%w: 请填写登录账号", ErrInvalid)
 	}
 	if err = CheckNewPassword(username, in.Password); err != nil {
-		return "", 0, err
+		return err
 	}
 	hash, err := HashPassword(in.Password)
 	if err != nil {
-		return "", 0, err
+		return err
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", 0, err
+		return err
 	}
 	defer tx.Rollback()
 	now := s.Now().Unix()
 	// Check the invitation first. Without one nobody learns which names exist.
 	code, inviter, group, err := useInviteTx(tx, in.Invite, now)
 	if err != nil {
-		return "", 0, err
+		return err
 	}
 	var taken bool
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE username=?)`, username).Scan(&taken); err != nil {
-		return "", 0, err
+		return err
 	}
 	if taken {
-		return "", 0, coded(ErrConflict, "username_taken", "登录账号已被占用")
+		return coded(ErrConflict, "username_taken", "登录账号已被占用")
 	}
-	id = NewID("ten")
+	id := NewID("ten")
 	name := username
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE name=?)`, name).Scan(&taken); err != nil {
-		return "", 0, err
+		return err
 	}
 	if taken {
 		r := []rune(name)
@@ -89,12 +96,15 @@ func (s *Store) Register(in RegisterInput) (id string, keyVersion int64, err err
 	}
 	if _, err = tx.Exec(`INSERT INTO tenants(id,name,username,password_hash,invited_by,invite_code,price_group,created_at) VALUES(?,?,?,?,?,?,?,?)`,
 		id, name, username, hash, inviter, code, group, now); err != nil {
-		return "", 0, err
+		return err
 	}
 	if err = s.recordAuditTx(tx, id, "tenant:"+id, "注册", "tenant", id, "邀请码 "+code, now); err != nil {
-		return "", 0, err
+		return err
 	}
-	return id, 1, tx.Commit()
+	if err = also(tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // IsInviteError reports whether a registration failed on its invitation, the

@@ -12,26 +12,45 @@ export class NoticeQueue {
     this.prevKeys = new Set();
     this.shownPriority = Infinity;
     this.doneSince = new Map();
+    this.waits = new Map();
+  }
+
+  /** The page shows this one now, or none. What waits has to stay for its time. */
+  shown(id) {
+    if (id === this.onScreen) return;
+    clearTimeout(this.dwell);
+    this.onScreen = id;
+    const wait = this.waits.get(id);
+    if (wait) this.dwell = setTimeout(() => { this.waits.delete(id); wait.done(); }, wait.ms);
   }
 
   /**
    * Priority 2: dismissible operation error. opts.until(view) drops it by itself
    * once the state it describes is gone (e.g. the local conflict was resolved).
+   * opts.first: it answers what the user has just done, so it goes before others.
    */
-  error(text, { until } = {}) {
+  error(text, { until, first } = {}) {
     const id = 'err:' + ++noticeSeq;
     this.local = this.local.filter((n) => !(n.priority === 2 && n.text === text));
-    this.local.push({ id, priority: 2, tone: 'danger', icon: 'alert-circle', text, dismissible: true, until });
+    this.local[first ? 'unshift' : 'push']({ id, priority: 2, tone: 'danger', icon: 'alert-circle', text, dismissible: true, until });
+    if (first) this.page = 0;
     this.onChange();
   }
 
-  /** Priority 7: transient info / success that disappears after ttl. */
-  info(text, { tone = 'success', action, actionLabel, onAction, ttl } = {}) {
-    const id = 'info:' + ++noticeSeq;
+  /**
+   * Priority 7: transient info / success that disappears after ttl.
+   * opts.wait: the time counts from when it is on screen, see shown(). For what
+   * is said only once, and may stand behind something else at first. onShown
+   * is called when that time is over. opts.id: it is in the queue once only.
+   */
+  info(text, { tone = 'success', action, actionLabel, onAction, ttl, wait, onShown, id = 'info:' + ++noticeSeq } = {}) {
+    if (this.local.some((n) => n.id === id)) return;
     if (action) this.local = this.local.filter(n => n.localAction !== action);
     const ic = tone === 'success' ? 'check-circle' : 'info';
     this.local.push({ id, priority: 7, tone, icon: ic, text, actionLabel, onAction, localAction: action });
-    setTimeout(() => this.dismiss(id), ttl || (onAction ? 8000 : 4000));
+    const ms = ttl || (onAction ? 8000 : 4000);
+    if (wait) this.waits.set(id, { ms, done: () => { onShown?.(); this.dismiss(id); } });
+    else setTimeout(() => this.dismiss(id), ms);
     this.onChange();
   }
 
@@ -65,7 +84,7 @@ export class NoticeQueue {
    */
   items(view, coreError, opts = {}) {
     if (this.identity !== opts.identity) {
-      if (this.identity !== undefined) this.local = [];
+      if (this.identity !== undefined) { this.local = []; this.waits.clear(); this.shown(''); }
       this.identity = opts.identity;
       this.lastErrorDismissed = this.deferred = null;
       this.doneSince.clear();

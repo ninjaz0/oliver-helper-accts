@@ -125,6 +125,10 @@ type LocalSnapshot struct {
 	ServerConfirmed bool        `json:"serverConfirmed"`
 
 	*store.ExclusiveState
+	// Shop: this user can buy here. RenewOrders maps cards to the orders that
+	// can be renewed.
+	Shop             bool                       `json:"shop,omitempty"`
+	RenewOrders      map[string]string          `json:"renewOrders,omitempty"`
 	Usage            *agentusage.StatusSnapshot `json:"usage,omitempty"`
 	Budgets          []RemoteBudget             `json:"budgets,omitempty"`
 	Lifecycle        LifecycleSnapshot          `json:"lifecycle"`
@@ -661,7 +665,8 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	if remote.ExclusiveState != nil && remote.UserKind != store.UserKindExclusive {
 		remote.ExclusiveState = nil
 	}
-	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
+	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState) || c.shopOpen != remote.Shop || !maps.Equal(c.renewOrders, remote.RenewOrders)
+	c.shopOpen, c.renewOrders = remote.Shop, remote.RenewOrders
 	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
 	c.cards.nudge()
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
@@ -1074,7 +1079,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
-	exclusive := c.exclusive
+	exclusive, shopOpen, renewOrders := c.exclusive, c.shopOpen, c.renewOrders
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
@@ -1085,6 +1090,8 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	}
 	snap := LocalSnapshot{
 		ExclusiveState:   exclusive,
+		Shop:             shopOpen,
+		RenewOrders:      renewOrders,
 		Lifecycle:        lifecycle,
 		SchemaVersion:    SnapshotSchemaVersion,
 		Enrolled:         enrolled,
@@ -1183,6 +1190,19 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		return c.refreshExclusive(ctx, raw)
 
+	case "can_register", "shop_get", "shop_buy", "shop_payment", "shop_seen", "shop_payment_link":
+		// Nothing of this touches the login on this computer.
+		c.lifeMu.Lock()
+		err := c.usableLocked()
+		c.lifeMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if method == "can_register" {
+			return map[string]bool{"open": c.canRegister(ctx)}, nil
+		}
+		return c.shopDispatch(ctx, method, raw)
+
 	case "exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel":
 		c.lifeMu.Lock()
 		err := c.usableLocked()
@@ -1260,9 +1280,23 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	if gateErr != nil {
 		return nil, gateErr
 	}
-	selectedLogin := false
+	selectedLogin, signUp := false, false
 	conditionalLogout := false
 	switch method {
+	case "register", "register_at_server":
+		c.mu.Lock()
+		enrolled := c.isEnrolledLocked()
+		c.mu.Unlock()
+		if enrolled {
+			return nil, errors.New("请先退出当前账号")
+		}
+		if method == "register_at_server" {
+			if err := c.requireUnbound(); err != nil {
+				return nil, err
+			}
+			selectedLogin = true
+		}
+		method, signUp = "login", true
 	case "login_at_server":
 		if err := c.requireUnbound(); err != nil {
 			return nil, err
@@ -1316,11 +1350,15 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			Username  string `json:"username"`
 			Password  string `json:"password"`
 			Name      string `json:"name"`
+			Invite    string `json:"invite"` // to register
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, errors.New("参数格式无效")
 		}
 		username := strings.TrimSpace(p.Username)
+		if signUp && strings.TrimSpace(p.Invite) == "" {
+			return nil, errors.New("请输入邀请码")
+		}
 		if username == "" || p.Password == "" {
 			return nil, errors.New("请输入账号和密码")
 		}
@@ -1355,9 +1393,14 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		defer hc.CloseIdleConnections()
 
-		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		devID, tenantID, tenantName, token, err := loginDevice(rctx, srvURL, hc, username, p.Password, name, homes)
-		cancel()
+		var in computerLogin
+		if signUp {
+			in, err = c.signUpComputer(ctx, srvURL, hc, username, p.Password, p.Invite, name, homes)
+		} else {
+			rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			in, err = loginDevice(rctx, srvURL, hc, username, p.Password, name, homes)
+			cancel()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1372,9 +1415,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.cfg.ServerURL = srvURL
 		c.cfg.DeviceName = name
 		c.cfg.Username = strings.ToLower(username)
-		c.cfg.TenantID = tenantID
-		c.cfg.DeviceID = devID
-		c.cfg.TenantName = tenantName
+		c.cfg.TenantID = in.TenantID
+		c.cfg.DeviceID = in.DeviceID
+		c.cfg.TenantName = in.TenantName
 		c.cfg.CodexHomes = homes
 		c.cfg.UsageDedicatedHomes = dedicatedSubset(c.cfg.UsageDedicatedHomes, homes)
 		c.syncUsageOptionsLocked()
@@ -1388,7 +1431,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			c.mu.Unlock()
 			return nil, err
 		}
-		if err := atomicWriteFile(c.tokenPath, []byte(token+"\n"), 0600); err != nil {
+		if err := atomicWriteFile(c.tokenPath, []byte(in.Token+"\n"), 0600); err != nil {
 			if selectedLogin {
 				if cleanup := removeFile(c.tokenPath); cleanup != nil {
 					c.mu.Unlock()
@@ -1409,7 +1452,15 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.connectionState = "disconnected"
 		c.lastError = ""
 		c.appendLogLocked("login", "已登录")
+		gen := c.identityGen
 		c.mu.Unlock()
+		c.keepProof(in.Proof, proofLasts, gen)
+		if signUp {
+			// Only forget the number once the login is on disk.
+			if err := removeFile(c.registrationPath()); err != nil {
+				log.Printf("清理注册记录失败: %s", localError(err))
+			}
+		}
 		c.holdEgress(false)
 		c.forgetStopReceipt()
 

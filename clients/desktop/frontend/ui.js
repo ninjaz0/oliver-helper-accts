@@ -2,7 +2,7 @@
 // Every user-visible business string comes from Go (view.go / update_state); this
 // module only maps fields to components (docs/desktop-ui-design.md §0.1).
 import { Call, Clipboard, Events } from '/wails/runtime.js';
-import { carry, enter, pop, refresh, still } from './motion.js';
+import { carry, enter, pop, pressGuard, refresh, still } from './motion.js';
 
 export { carry, enter, pop, refresh, still };
 
@@ -453,6 +453,7 @@ export function renderNoticeSlot(slot, list, page, handlers) {
   }
   slot.inert = false;
   const n = list[Math.min(page, list.length - 1)];
+  handlers.shown?.(n);
   const content = JSON.stringify([page, n.id, n.text, n.tone, n.action, n.stepper]);
   const end = h('div', { class: 'notice__end' });
   if (n.defer) {
@@ -656,6 +657,7 @@ export function openModal({ role, labelledby, onCancel, onEnter }) {
   let done = false;
   const api = {
     dialog,
+    presses: pressGuard(dialog),
     // A newer modal replaces this one: treat it as cancelled.
     cancel() { if (!done) onCancel(); },
     close() {

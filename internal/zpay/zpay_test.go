@@ -109,6 +109,8 @@ func TestQueryAndRefund(t *testing.T) {
 		{`{"code":1,"status":1,"money":"10.00","out_trade_no":"86","trade_no":"Z1","pid":1001}`, 200, Payment{"86", "Z1", 1000, true}, nil},
 		{`{"code":"1","status":"0","money":"10.00","out_trade_no":"86","trade_no":null}`, 200, Payment{"86", "", 1000, false}, nil},
 		{`{"code":-1,"msg":"no"}`, 200, Payment{}, ErrUnknown},
+		{`{"code":503,"msg":"busy"}`, 200, Payment{}, ErrUnclear},
+		{`{"code":"error"}`, 200, Payment{}, ErrUnclear},
 		{`{"code":1,"status":1,"money":"10.00","out_trade_no":"87"}`, 200, Payment{}, ErrUnclear},
 		{`<html>`, 200, Payment{}, ErrUnclear},
 		{`{}`, 200, Payment{}, ErrUnclear},

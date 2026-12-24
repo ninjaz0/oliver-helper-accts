@@ -4,15 +4,19 @@ import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
   statusPill, budgetRows, accountRow, swapChip, swapDrawer, NoticeQueue, noticeSlot, renderNoticeSlot,
   UPDATING, updateVisible, progressLine, toggle, toggleBusy, segmented, confirmDialog as ask, modalOpen, exitText, copyText, moreButton,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
-  lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog,
+  lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog, viewNow,
 } from './ui.js';
 import { createAutoSwitch, createExclusiveCard } from './exclusive.js';
+import { createShop, emptyShop } from './shop.js';
 
 const TABS = [
   { id: 'accounts', icon: 'user', label: '账号' },
+  { id: 'shop', icon: 'bag', label: '商店' },
   { id: 'env', icon: 'layers', label: '环境' },
   { id: 'general', icon: 'settings', label: '通用' },
 ];
+// Not every user can buy here.
+const tabs = () => TABS.filter((t) => t.id !== 'shop' || session.view?.shop || S.tab === 'shop');
 
 const S = {
   tab: 'accounts',
@@ -26,6 +30,7 @@ const S = {
   themePending: null,
 };
 
+let settingsVisible = true;
 const session = createSession(render);
 const notices = new NoticeQueue(render);
 session.onWarning = text => notices.error(text);
@@ -33,7 +38,7 @@ session.onLogout = exit => notices.info(exitText(exit, true), { action: 'logout'
 const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
 const op = createOperation(S, session, notices, render, () => quitLocked() || !!S.bgBusy);
 
-const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin });
+const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, openShop: (order) => setTab('shop', order ? 'renew:' + order : '') });
 
 const $ = (id) => document.getElementById(id);
 const tabsEl = $('tabs');
@@ -41,8 +46,14 @@ const titleEl = $('page-title');
 const pillSlot = $('page-pill');
 const actionsEl = $('page-actions');
 const scroll = $('scroll');
-const pages = { accounts: $('page-accounts'), env: $('page-env'), general: $('page-general') };
-const slots = { accounts: noticeSlot(), env: noticeSlot(), general: noticeSlot() };
+const pages = { accounts: $('page-accounts'), shop: $('page-shop'), env: $('page-env'), general: $('page-general') };
+const slots = { shop: noticeSlot(), accounts: noticeSlot(), env: noticeSlot(), general: noticeSlot() };
+
+const shopRoot = h('div', { class: 'page' });
+const shop = createShop({ root: shopRoot, actions: actionsEl, notices, now: () => viewNow(session.view),
+  shown: () => S.tab === 'shop' && settingsVisible && !!session.view?.shop,
+  useCard: (email) => { setTab('accounts'); exclusiveCard.look(email); } });
+$('page-shop').append(slots.shop, shopRoot);
 
 // ---------- rail ----------
 
@@ -62,8 +73,8 @@ tabsEl.append(railPill, ...tabButtons);
 tabsEl.addEventListener('keydown', (e) => {
   if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
   e.preventDefault();
-  const i = TABS.findIndex((t) => t.id === S.tab);
-  const next = TABS[(i + (e.key === 'ArrowDown' ? 1 : TABS.length - 1)) % TABS.length];
+  const list = tabs(), i = list.findIndex((t) => t.id === S.tab);
+  const next = list[(i + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length];
   setTab(next.id);
   tabButtons[TABS.indexOf(next)].focus();
 });
@@ -72,17 +83,23 @@ const verBtn = h('button', { type: 'button', class: 'btn btn--ghost rail__ver' }
 verBtn.addEventListener('click', () => setTab('general', 'update'));
 document.querySelector('.rail').append(verBtn);
 
+function placeTabs() {
+  const list = tabs();
+  tabButtons.forEach((b, i) => { b.hidden = !list.includes(TABS[i]); });
+  railPill.style.setProperty('--i', String(list.findIndex((t) => t.id === S.tab)));
+}
+
 function setTab(tab, section) {
   if (!pages[tab]) tab = 'accounts';
   const changed = tab !== S.tab, order = (id) => TABS.findIndex((t) => t.id === id);
   const side = Math.sign(order(tab) - order(S.tab));
   S.tab = tab;
   const i = TABS.findIndex((t) => t.id === tab);
-  railPill.style.setProperty('--i', String(i));
   tabButtons.forEach((b, j) => {
     b.setAttribute('aria-selected', j === i ? 'true' : 'false');
     b.tabIndex = j === i ? 0 : -1;
   });
+  placeTabs();
   for (const [id, el] of Object.entries(pages)) el.hidden = id !== tab;
   closeMenu();
   if (changed && tab === 'general') refreshOutbox();
@@ -91,6 +108,7 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
+  if (tab === 'shop') shop.open(section);
   // The page comes from the side its entry in the rail is on.
   if (changed) enter(pages[tab], { y: 10 * side });
   const target = { update: updateSection, maintenance: maintSection }[section];
@@ -143,6 +161,7 @@ const noticeHandlers = {
   },
   dismiss(n) { notices.dismiss(n.id); },
   next() { notices.next(); },
+  shown(n) { notices.shown(settingsVisible && !document.hidden ? n.id : ''); },
 };
 
 // ---------- accounts page ----------
@@ -283,6 +302,8 @@ function renderAccounts(snap, v) {
       btn({ label: '登录', variant: 'primary', size: 'sm', disabled: isReadOnly(v), fkey: 'empty:login', onClick: openLogin })));
   } else if (exclusive) {
     cloudNodes.push(...exclusiveCard.render(v, S.busy));
+  } else if (!cloud.length && v.shop) {
+    cloudNodes.push(emptyShop(() => setTab('shop')));
   } else if (!cloud.length) {
     cloudNodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
   } else {
@@ -304,7 +325,8 @@ function renderHeader(snap, v) {
   titleEl.textContent = TABS.find((t) => t.id === S.tab).label;
   if (S.tab !== 'accounts') {
     fill(pillSlot);
-    fill(actionsEl);
+    if (S.tab === 'shop') shop.header();
+    else fill(actionsEl);
     return;
   }
   carry(pillSlot, () => fill(pillSlot, statusPill(v || { statusText: '连接中', pillTone: 'busy' })));
@@ -1065,15 +1087,22 @@ function render() {
     closeMenu();
   }
   if (S.identity !== identityKey(snap)) {
+    const first = !S.known; // nobody is known yet, and the shop may be reading already
+    S.known = !!snap;
     S.identity = identityKey(snap);
     S.homeDraft = null;
     closeSwap(true);
     exclusiveCard.hide();
+    if (!first) shop.reset();
+    if (!first && S.tab === 'shop' && snap?.enrolled) shop.open();
     clearOutbox();
     if (S.tab === 'general') refreshOutbox();
   }
   feedbackChanged?.();
   const v = session.view;
+  // The shop can close while its page is open, and does so at a logout.
+  if (S.tab === 'shop' && v && !v.shop && !snap.stale) { shop.reset(); setTab('accounts'); return; }
+  placeTabs();
   renderRail(v);
   renderHeader(snap, v);
   // The accounts page shows lifecycle cards, so its notice slot skips their texts;
@@ -1087,6 +1116,7 @@ function render() {
   }
   if (S.tab === 'accounts') renderAccounts(snap, v);
   else exclusiveCard.hide();
+  if (S.tab === 'shop') shop.draw();
   if (S.tab === 'env') renderEnv(snap, v);
   if (S.tab === 'general') renderGeneral(snap, v);
   swap.render();
@@ -1137,10 +1167,10 @@ installGuards({
 
 document.addEventListener('keydown', (e) => {
   if (modalOpen() || e.isComposing || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
-  const i = ['1', '2', '3'].indexOf(e.key);
-  if (i >= 0) {
+  const to = tabs()[['1', '2', '3', '4'].indexOf(e.key)];
+  if (to) {
     e.preventDefault();
-    setTab(TABS[i].id);
+    setTab(to.id);
   }
 });
 
@@ -1152,9 +1182,8 @@ onWindow('ui:navigate', (p) => {
   }
 });
 // The collector publishes independently of daemon push events.
-let settingsVisible = true;
 setInterval(() => {
-  if (settingsVisible && !document.hidden && S.tab !== 'accounts' && !S.busy && !S.bgBusy && !quitLocked()) {
+  if (settingsVisible && !document.hidden && S.tab !== 'accounts' && !modalOpen() && !S.busy && !S.bgBusy && !quitLocked()) {
     session.refresh();
     if (S.tab === 'general') {
       session.refreshDesktop();
@@ -1165,6 +1194,8 @@ setInterval(() => {
 onWindow('ui:shown', () => {
   exclusiveCard.show();
   settingsVisible = true;
+  render(); // what waits to be seen is on screen now
+  if (S.tab === 'shop') shop.refresh();
   probeComponents();
   if (S.tab === 'general') refreshOutbox();
   session.refresh();
@@ -1176,9 +1207,13 @@ onWindow('ui:reset', () => {
   exclusiveCard.hide();
   closeMenu();
 });
+// A notice that is not seen does not use up its time.
+document.addEventListener('visibilitychange', () => document.hidden ? notices.shown('') : render());
 onWindow('ui:hidden', () => {
   S.homeDraft = null;
   settingsVisible = false;
+  notices.shown('');
+  shop.reset();
   probeSeq++;
   confirmation?.cancel();
   if (!quit.busy) quit.cancel();

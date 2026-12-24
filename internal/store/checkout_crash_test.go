@@ -1,0 +1,527 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+)
+
+// Every statement, commit, message and answer of a purchase fails once, in turn.
+// Then the server and the client go on like after a restart, and the books must
+// be right: one order, one charge, nothing left open.
+
+var errInjected = errors.New("injected fault")
+
+// faults counts what happens and lets one of it fail.
+type faults struct {
+	n, at int
+	crash bool // the server is gone afterwards, or it was only this once
+	hit   bool
+	dead  bool
+	also  int // a second fault, if not 0
+}
+
+func (f *faults) trips() bool {
+	f.n++
+	if f.at == 0 || f.n != f.at {
+		return false
+	}
+	f.hit = true
+	f.at, f.also = f.also, 0
+	return true
+}
+
+// step is something the server does.
+func (f *faults) step() error {
+	if f.dead {
+		return errInjected
+	}
+	if f.trips() {
+		f.dead = f.crash
+		return errInjected
+	}
+	return nil
+}
+
+type faultConnector struct {
+	dsn    string
+	driver driver.Driver
+	faults *faults
+}
+
+func (c faultConnector) Driver() driver.Driver { return c.driver }
+func (c faultConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.driver.Open(c.dsn)
+	return &faultConn{conn, c.faults}, err
+}
+
+type faultConn struct {
+	driver.Conn
+	faults *faults
+}
+
+func (c *faultConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+	if err := c.faults.step(); err != nil {
+		return nil, err
+	}
+	return c.Conn.(driver.ExecerContext).ExecContext(ctx, q, args)
+}
+
+func (c *faultConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := c.faults.step(); err != nil {
+		return nil, err
+	}
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, q, args)
+}
+
+func (c *faultConn) BeginTx(ctx context.Context, o driver.TxOptions) (driver.Tx, error) {
+	if err := c.faults.step(); err != nil {
+		return nil, err
+	}
+	tx, err := c.Conn.(driver.ConnBeginTx).BeginTx(ctx, o)
+	return &faultTx{tx, c.faults}, err
+}
+
+type faultTx struct {
+	driver.Tx
+	faults *faults
+}
+
+func (t *faultTx) Commit() error {
+	if err := t.faults.step(); err != nil {
+		if !t.faults.dead {
+			_ = t.Tx.Rollback()
+		}
+		return err
+	}
+	if err := t.Tx.Commit(); err != nil {
+		return err
+	}
+	return t.faults.step() // saved, but nobody hears about it
+}
+
+func (t *faultTx) Rollback() error {
+	if t.faults.dead {
+		return errInjected // the file is left as after a power cut
+	}
+	return t.Tx.Rollback()
+}
+
+// crashWorld is a server on a database file, and a client that lives on.
+type crashWorld struct {
+	*shopFixture
+	path   string
+	key    *vault.Vault
+	faults *faults
+	buyer  Buyer
+	made   []Checkout // every request that was ever sent
+}
+
+func (w *crashWorld) boot() {
+	w.t.Helper()
+	w.faults.dead = false
+	hold := *w.faults
+	w.faults.at = 0 // a start is not part of this
+	st, err := Open(w.path, w.key)
+	exclusiveOK(w.t, err)
+	exclusiveOK(w.t, st.db.Close())
+	plain, err := sql.Open("sqlite", "")
+	exclusiveOK(w.t, err)
+	defer plain.Close()
+	st.db = sql.OpenDB(faultConnector{w.path + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate", plain.Driver(), w.faults})
+	st.db.SetMaxOpenConns(1)
+	st.SetClock(func() time.Time { return w.now })
+	exclusiveOK(w.t, st.Ping())
+	w.st = st
+	w.faults.n, w.faults.at = hold.n, hold.at
+}
+
+// after looks at an error: whether the answer is unknown. A dead server starts again.
+func (w *crashWorld) after(err error) (lost bool) {
+	w.t.Helper()
+	if w.faults.dead {
+		_ = w.st.db.Close()
+		w.boot()
+		return true
+	}
+	if err == nil {
+		return w.faults.trips() // the answer gets lost on the way
+	}
+	var open *OpenPaymentError
+	if DenialCode(err) != "" || errors.As(err, &open) {
+		return false
+	}
+	if !w.faults.hit {
+		w.t.Fatal("unexpected error:", err)
+	}
+	return true
+}
+
+func newIdem() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// submit is what a client does: it sends a request, and if it hears nothing it
+// asks what became of it before it sends another.
+func (w *crashWorld) submit(c Checkout) (CheckoutResult, error) {
+	w.t.Helper()
+	for range 20 {
+		c.Idem = newIdem()
+		if !w.faults.trips() { // or it dies with the request written down, but not sent
+			w.made = append(w.made, c)
+			v, err, lost := w.serve(c)
+			if !lost {
+				return v, err
+			}
+		}
+		for {
+			v, err := w.st.CloseRequest(payer(w.buyer, c), c.Idem)
+			if w.after(err) {
+				continue
+			}
+			exclusiveOK(w.t, err)
+			if v.Ended {
+				break // buy again
+			}
+			return v, nil
+		}
+	}
+	w.t.Fatal("the client never got an answer")
+	return CheckoutResult{}, nil
+}
+
+// serve is what the server does with a request. The provider knows of no payment.
+func (w *crashWorld) serve(c Checkout) (v CheckoutResult, err error, lost bool) {
+	w.t.Helper()
+	for {
+		v, err = w.st.Checkout(payer(w.buyer, c), "zpay", c)
+		if w.after(err) {
+			return v, err, true
+		}
+		var open *OpenPaymentError
+		if !errors.As(err, &open) {
+			return v, err, false
+		}
+		c.Checked = open
+	}
+}
+
+// pay lets the money of a payment arrive. The provider repeats its notice.
+func (w *crashWorld) pay(t *Topup) {
+	w.t.Helper()
+	for range 20 {
+		_, err := w.st.CreditTopup(Payment{No: t.No, Provider: "zpay", ProviderNo: "Z" + t.No, Amount: t.Amount})
+		if !w.after(err) {
+			exclusiveOK(w.t, err)
+			return
+		}
+	}
+	w.t.Fatal("never credited")
+}
+
+// background is what the server does every few seconds.
+func (w *crashWorld) background() {
+	w.t.Helper()
+	for w.after(w.st.SettlePurchases()) {
+	}
+	for w.after(w.st.DispatchShop()) {
+	}
+}
+
+// finish checks what holds after every purchase, whatever failed.
+func (w *crashWorld) finish(orders int, cash, bonus int64) {
+	w.t.Helper()
+	w.faults.at = 0
+	// Copies of all requests arrive late. None of them does anything.
+	for _, c := range w.made {
+		v, err := w.st.Checkout(payer(w.buyer, c), "zpay", c)
+		if err != nil {
+			wantCode(w.t, err, "request_ended")
+		} else if v.Order == nil && v.Topup == nil {
+			w.t.Fatal("a request without a result")
+		}
+	}
+	w.background()
+	w.orders(w.buyer.Tenant, orders)
+	w.wallet(w.buyer.Tenant, cash, bonus)
+	w.checkRenewalOrders()
+	for what, q := range map[string]string{
+		"a purchase that still waits":     `SELECT p.topup_no FROM topup_purchases p JOIN topups u ON u.no=p.topup_no WHERE p.status='waiting' AND u.status='paid'`,
+		"two open payments for one thing": `SELECT p.product_id FROM topup_purchases p JOIN topups u ON u.no=p.topup_no WHERE p.status='waiting' GROUP BY u.tenant_id,p.parent_id,CASE WHEN p.parent_id='' THEN p.product_id END HAVING count(*)>1`,
+		"a payment credited twice":        `SELECT ref FROM wallet_entries WHERE kind='topup' GROUP BY ref HAVING count(*)>1`,
+		"a trial that left something":     `SELECT idem FROM shop_orders WHERE idem LIKE 'try:%' UNION SELECT ref FROM wallet_entries WHERE ref LIKE 'try:%'`,
+		"an order nobody asked for":       `SELECT o.id FROM shop_orders o WHERE o.idem NOT LIKE 'topup:%' AND o.idem<>'before' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=o.id)`,
+		"a payment nobody asked for":      `SELECT u.no FROM topups u WHERE NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.topup_no=u.no)`,
+		"a request with two results":      `SELECT idem FROM client_requests WHERE order_id<>'' AND topup_no<>''`,
+	} {
+		ids, err := w.st.queryIDs(q)
+		exclusiveOK(w.t, err)
+		if len(ids) > 0 {
+			w.t.Fatal(what, ids)
+		}
+	}
+}
+
+type crashCase struct {
+	name string
+	// before builds the shop once, run is tried with every fault.
+	before func(*shopFixture, string) []Product
+	run    func(*crashWorld, []Product)
+}
+
+func (c Checkout) with(p Product, parent string) Checkout {
+	c.Buy = &OrderRequest{ProductID: p.ID, ParentID: parent, Price: p.Price}
+	return c
+}
+
+func crashCases() []crashCase {
+	stocked := func(cash, bonus int64) func(*shopFixture, string) []Product {
+		return func(f *shopFixture, u string) []Product {
+			f.readyCard("one", "plus")
+			f.readyCard("two", "plus")
+			if cash+bonus > 0 {
+				f.fund(u, cash, bonus)
+			}
+			return []Product{f.plus(10000)}
+		}
+	}
+	owned := func(cash int64) func(*shopFixture, string) []Product {
+		return func(f *shopFixture, u string) []Product {
+			f.readyCard("one", "plus")
+			f.readyCard("two", "plus")
+			p := f.plus(10000)
+			f.fund(u, 10000+cash, 0)
+			_, err := f.st.PlaceOrder(u, OrderRequest{ProductID: p.ID, Price: p.Price, Idem: "before"})
+			exclusiveOK(f.t, err)
+			return []Product{f.product(Product{Effect: EffectRenew, Plan: "plus", Price: 9000})}
+		}
+	}
+	replace := func(paid ...int) func(*crashWorld, []Product) {
+		return func(w *crashWorld, p []Product) {
+			a, err := w.submit(Checkout{Amount: 10000}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			w.more(1000)
+			b, err := w.submit(Checkout{Amount: 9000}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			for _, i := range paid {
+				w.pay([]*Topup{a.Topup, b.Topup}[i])
+				w.background()
+			}
+			switch {
+			case len(paid) == 2:
+				w.finish(1, 10000, 0)
+			case paid[0] == 0:
+				w.finish(0, 11000, 0)
+			default:
+				w.finish(1, 0, 0)
+			}
+		}
+	}
+	return []crashCase{
+		{"balance", stocked(12000, 500), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			if v.Order == nil || v.Order.Status != OrderActive {
+				w.t.Fatalf("%+v", v.Order)
+			}
+			w.finish(1, 2500, 0)
+		}},
+		{"queue", func(f *shopFixture, u string) []Product { f.fund(u, 10000, 0); return []Product{f.plus(10000)} }, func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			if v.Order == nil || v.Order.Status != OrderQueued {
+				w.t.Fatalf("%+v", v.Order)
+			}
+			w.finish(1, 0, 0)
+		}},
+		{"topup", stocked(100, 0), func(w *crashWorld, _ []Product) {
+			v, err := w.submit(Checkout{Amount: 5000})
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(0, 5100, 0)
+		}},
+		{"direct", stocked(2000, 500), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 7500}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(1, 0, 0)
+		}},
+		{"renew from the balance", owned(9100), func(w *crashWorld, p []Product) {
+			_, err := w.submit(Checkout{}.with(p[0], w.parent()))
+			exclusiveOK(w.t, err)
+			w.finish(2, 100, 0)
+		}},
+		{"renew with a payment", owned(0), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 9000}.with(p[0], w.parent()))
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(2, 0, 0)
+		}},
+		{"replaced, new paid", stocked(0, 0), replace(1)},
+		{"replaced, old paid", stocked(0, 0), replace(0)},
+		{"replaced, old then new paid", stocked(0, 0), replace(0, 1)},
+		{"replaced, new then old paid", stocked(0, 0), replace(1, 0)},
+		{"paid while the provider is asked", stocked(0, 0), func(w *crashWorld, p []Product) {
+			a, err := w.submit(Checkout{Amount: 10000}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			w.more(1000)
+			c := Checkout{Amount: 9000, Idem: newIdem()}.with(p[0], "")
+			var open *OpenPaymentError
+			for {
+				_, err = w.st.Checkout(payer(w.buyer, c), "zpay", c)
+				if !w.after(err) {
+					break
+				}
+			}
+			if !errors.As(err, &open) || open.No != a.Topup.No {
+				w.t.Fatal("expected the earlier payment", err)
+			}
+			w.made = append(w.made, c)
+			w.pay(a.Topup) // there is no second one then, and the client is told so
+			for {
+				v, err := w.st.CloseRequest(w.buyer, c.Idem)
+				if w.after(err) {
+					continue
+				}
+				if err != nil || !v.Ended {
+					w.t.Fatal("something came of it", v, err)
+				}
+				break
+			}
+			w.finish(1, 1000, 0)
+		}},
+		{"payment, then from the balance", stocked(9000, 0), func(w *crashWorld, p []Product) {
+			a, err := w.submit(Checkout{Amount: 1000}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			more, err := w.submit(Checkout{Amount: 1000})
+			exclusiveOK(w.t, err)
+			w.pay(more.Topup)
+			_, err = w.submit(Checkout{}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			w.pay(a.Topup) // the money stays in the balance
+			w.finish(1, 1000, 0)
+		}},
+	}
+}
+
+// more is money that has nothing to do with the purchase.
+func (w *crashWorld) more(cash int64) {
+	w.t.Helper()
+	idem := newIdem()
+	for {
+		_, err := w.st.AdjustWallet(w.buyer.Tenant, cash, 0, "test", idem, "platform")
+		if !w.after(err) {
+			exclusiveOK(w.t, err)
+			return
+		}
+	}
+}
+
+func (w *crashWorld) parent() string {
+	ids, err := w.st.queryIDs(`SELECT id FROM shop_orders WHERE idem='before'`)
+	w.t.Helper()
+	if w.after(err) {
+		return w.parent()
+	}
+	return ids[0]
+}
+
+func TestCheckoutSurvivesEveryFault(t *testing.T) {
+	for _, c := range crashCases() {
+		t.Run(c.name, func(t *testing.T) {
+			// One shop, copied for every try: making users is slow on purpose.
+			key := make([]byte, 32)
+			rand.Read(key)
+			v, err := vault.New(key)
+			exclusiveOK(t, err)
+			dir := t.TempDir()
+			base := filepath.Join(dir, "base.db")
+			st, err := Open(base, v)
+			exclusiveOK(t, err)
+			now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+			f := &shopFixture{poolFixture: &poolFixture{t: t, st: st, now: now}}
+			st.SetClock(func() time.Time { return f.now })
+			exclusiveOK(t, st.setClientShop(ClientShopOn))
+			u := f.quickUser("alice")
+			b := f.buyer(u)
+			products := c.before(f, u)
+			exclusiveOK(t, st.Close())
+			image, err := os.ReadFile(base)
+			exclusiveOK(t, err)
+
+			try := func(plan faults) (hit bool, steps int) {
+				w := &crashWorld{shopFixture: &shopFixture{poolFixture: &poolFixture{t: t, now: f.now}}, path: filepath.Join(dir, "try.db"), key: v, faults: &plan, buyer: b}
+				for _, end := range []string{"", "-wal", "-shm"} {
+					_ = os.Remove(w.path + end)
+				}
+				exclusiveOK(t, os.WriteFile(w.path, image, 0o600))
+				w.boot()
+				defer func() { _ = w.st.db.Close() }()
+				defer func() {
+					if t.Failed() {
+						t.Logf("with %+v", plan)
+					}
+				}()
+				c.run(w, products)
+				return plan.hit, plan.n
+			}
+			// The race detector makes this many times slower and finds nothing in it,
+			// as only one thing happens at a time. There, some steps have to do.
+			stride := 1
+			if raceEnabled {
+				stride = 13
+			} else if runtime.GOOS == "windows" {
+				stride = 5
+			}
+			_, steps := try(faults{})
+			for i, crash := range []bool{true, false} {
+				for at := 1 + i*stride/2; ; at += stride {
+					hit, _ := try(faults{at: at, crash: crash})
+					if !hit {
+						break
+					}
+				}
+			}
+			tried := 0
+			if os.Getenv("ACCTS_FAULT_PAIRS") != "" {
+				// Another one while it recovers, right after or a while later. This
+				// takes minutes, so it is for changes to these functions.
+				for at := 1; at <= steps; at++ {
+					for _, gap := range []int{1, 2, 3, 5, 8, 13, 21, 34, 55} {
+						try(faults{at: at, also: at + gap, crash: (at+gap)%2 == 0})
+						tried++
+					}
+				}
+			}
+			t.Logf("%d steps, one in %d failed, %d pairs", steps, stride, tried)
+		})
+	}
+}
+
+// buyer is a computer whose user has just confirmed the password.
+func (f *shopFixture) buyer(user string) Buyer {
+	f.t.Helper()
+	d, _, _, err := f.st.BindDevice(user, "Mac", "darwin", "arm64", "h", AppInfo{})
+	exclusiveOK(f.t, err)
+	b := Buyer{Tenant: user, Device: d.ID, TokenHash: d.TokenHash, ConfirmedUntil: f.unix(10 * time.Minute)}
+	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT key_version FROM tenants WHERE id=?`, user).Scan(&b.KeyVersion))
+	return b
+}
+
+func (s *Store) setClientShop(n int) error {
+	_, err := s.db.Exec(`INSERT INTO shop_settings(key,value) VALUES('client_shop',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, fmt.Sprint(n))
+	return err
+}

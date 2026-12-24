@@ -42,6 +42,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/reports", wrap(s.handleReport))
 	mux.HandleFunc("POST /agent/v1/login", current(s.handleAgentLogin))
 	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
+	s.registerClientShopRoutes(mux, current)
 	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
 	mux.HandleFunc("GET /agent/v1/update-policy", wrap(s.handleUpdatePolicy))
 	mux.HandleFunc("POST /agent/v1/update-result", wrap(s.handleUpdateResult))
@@ -105,15 +106,19 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		Arch     string        `json:"arch"`
 		Hostname string        `json:"hostname"`
 		AppInfo  store.AppInfo `json:"appInfo"`
+		// A solved puzzle, when asked for.
+		Challenge string `json:"challenge"`
+		Answer    string `json:"answer"`
 	}
 	if !decodeJSON(w, r, &body, 32768) {
 		return
 	}
 	src := s.loginSource(r)
-	if !s.admitLogin(w, body.Username, src, false, true) {
+	solved := body.Challenge != "" && s.puzzles.solved(body.Challenge, body.Answer)
+	if !s.admitLogin(w, body.Username, src, solved, true) {
 		return
 	}
-	dev, tenantName, token, err := s.store.LoginDevice(body.Username, body.Password, body.Name, body.OS, body.Arch, body.Hostname, body.AppInfo)
+	dev, tenantName, token, version, err := s.store.LoginDeviceVersion(body.Username, body.Password, body.Name, body.OS, body.Arch, body.Hostname, body.AppInfo)
 	if err != nil {
 		if errors.Is(err, store.ErrForbidden) {
 			_ = s.store.RecordAuth(body.Username, "desktop", false, src, body.Name)
@@ -132,13 +137,19 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		s.autoGrantDevice(actx, dev.ID)
 		cancel()
 	}
+	s.answerComputerLogin(w, body.Username, store.ComputerLogin{Device: dev, TenantName: tenantName, Token: token, KeyVersion: version})
+}
+
+func (s *Server) answerComputerLogin(w http.ResponseWriter, username string, v store.ComputerLogin) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deviceId":   dev.ID,
-		"tenantId":   dev.TenantID,
-		"tenantName": tenantName,
-		"username":   strings.ToLower(strings.TrimSpace(body.Username)),
-		"name":       dev.Name,
-		"token":      token,
+		"deviceId":   v.Device.ID,
+		"tenantId":   v.Device.TenantID,
+		"tenantName": v.TenantName,
+		"username":   strings.ToLower(strings.TrimSpace(username)),
+		"name":       v.Device.Name,
+		"token":      v.Token,
+		// The password was entered just now, which also counts for the shop.
+		"proof": s.proofs.issue(v.Device.ID, v.Device.TokenHash, v.KeyVersion, s.store.Now()),
 	})
 }
 
@@ -188,6 +199,12 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 	resp["clientUpdate"], _ = s.policyFor(dev.TenantID, clientBuild(r), clientPlatform(r))
 	// Clients time expiry and quota resets against the server clock.
 	resp["serverTime"] = at.UTC().Format(streamTime)
+	if offers, err := s.store.OffersShop(deviceBuyer(dev)); err != nil {
+		writeStoreErr(w, err)
+		return
+	} else if offers {
+		resp["shop"] = true
+	}
 	state, err := s.store.ExclusiveState(dev.TenantID, dev.ID)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -200,6 +217,10 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		resp["exclusiveAllExhausted"] = state.ExclusiveAllExhausted
 		resp["exclusiveAccounts"] = state.ExclusiveAccounts
 		resp["exclusiveClientLogin"] = state.ExclusiveClientLogin
+		if err := s.addRenewals(resp, dev); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 		if wanted := s.coord.WantedQuotas(state); len(wanted) > 0 {
 			resp["exclusiveQuotaWanted"] = wanted
 		}

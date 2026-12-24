@@ -101,6 +101,7 @@ type Server struct {
 	ip                  *ipServer
 	puzzles             *puzzles
 	pay                 PaymentChannel
+	proofs              proofs
 	shopWake            chan struct{}
 	releaseKeys         []update.ReleaseKey
 	signed              signedReleases

@@ -228,9 +228,61 @@ func TestBridgeRejectsUnknownMethods(t *testing.T) {
 	}
 }
 
-// internalMethod: the pages never see passwords and links of a sign-in.
+// internalMethod: the pages never see passwords and links of a sign-in, nor the
+// link of a payment.
 func internalMethod(m string) bool {
-	return m == "hello" || m == "prepare_shutdown" || m == "prepare_update" || m == "set_update_lock" || strings.HasPrefix(m, "exclusive_login_")
+	return m == "hello" || m == "prepare_shutdown" || m == "prepare_update" || m == "set_update_lock" || strings.HasPrefix(m, "exclusive_login_") || m == "shop_payment_link"
+}
+
+func TestBridgeShop(t *testing.T) {
+	b, core, host := newTestBridge(t)
+	core.results["shop_payment_link"] = map[string]string{"url": "https://accts.test/pay/861?k=secret"}
+	res, err := bcall(t, b, "shop_pay_in_browser", `{"no":"861"}`)
+	if err != nil || len(host.urls) != 1 || host.urls[0] != "https://accts.test/pay/861?k=secret" {
+		t.Fatal(err, host.urls)
+	}
+	if raw, _ := json.Marshal(res); strings.Contains(string(raw), "secret") {
+		t.Fatalf("the page got the link: %s", raw)
+	}
+	for _, link := range []any{map[string]string{"url": "file:///etc/passwd"}, map[string]string{}, "x", nil} {
+		core.results["shop_payment_link"] = link
+		if _, err := bcall(t, b, "shop_pay_in_browser", `{"no":"861"}`); err == nil {
+			t.Fatal("opened", link)
+		}
+	}
+	core.errs["shop_payment_link"] = errors.New("这笔付款已结束，请刷新后查看")
+	if _, err := bcall(t, b, "shop_pay_in_browser", `{"no":"861"}`); err == nil || err.Error() != "这笔付款已结束，请刷新后查看" {
+		t.Fatal(err)
+	}
+	if len(host.urls) != 1 {
+		t.Fatal(host.urls)
+	}
+
+	for _, section := range []string{"", "renew:ord_0a1B"} {
+		if _, err := bcall(t, b, "open_window", `{"window":"settings","tab":"shop","section":"`+section+`"}`); err != nil {
+			t.Fatal(section, err)
+		}
+	}
+	for _, p := range []string{`"tab":"env","section":"renew:ord_1"`, `"tab":"shop","section":"renew:ord_1&tab=x"`, `"tab":"shop","section":"renew:"`} {
+		if _, err := bcall(t, b, "open_window", `{"window":"settings",`+p+`}`); err == nil {
+			t.Fatal("accepted", p)
+		}
+	}
+	if got := strings.Join(host.opened, " "); got != "settings/shop settings/shop/renew:ord_0a1B" {
+		t.Fatal(got)
+	}
+
+	// Only a window that the user looks at can spend money or sign up.
+	host.untrusted = true
+	sent := len(core.methods())
+	for _, m := range []string{"shop_buy", "shop_pay_in_browser", "register", "register_at_server"} {
+		if _, err := bcall(t, b, m, `{"no":"861"}`); err == nil {
+			t.Fatal(m)
+		}
+	}
+	if len(core.methods()) != sent {
+		t.Fatal("reached the core")
+	}
 }
 
 func TestBridgeForwardsEveryCoreMethod(t *testing.T) {

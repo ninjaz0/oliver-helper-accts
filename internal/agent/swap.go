@@ -42,6 +42,8 @@ type RemoteDeviceState struct {
 	BudgetCleanup  []budgetCleanup         `json:"budgetCleanup"`
 	ServerTime     string                  `json:"serverTime"`
 	ClientUpdate   *UpdatePolicy           `json:"clientUpdate"`
+	Shop           bool                    `json:"shop"`
+	RenewOrders    map[string]string       `json:"renewOrders"`
 	RemoteDeviceProfile
 	RemoteSwapState
 }

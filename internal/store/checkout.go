@@ -1,0 +1,499 @@
+package store
+
+import (
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+//go:embed client_shop.sql
+var clientShopSchema string
+
+// Buyer is who asks. A computer is checked again inside the transaction that
+// takes the money, with everything that may have changed since the request came in.
+type Buyer struct {
+	Tenant string
+	// Of a computer: itself and the login it used. Both are empty for the website,
+	// whose session the caller has checked.
+	Device, TokenHash string
+	// The password was confirmed when the tenant had this KeyVersion, and counts
+	// until this time. Only purchases of a computer need it.
+	KeyVersion, ConfirmedUntil int64
+}
+
+func (b Buyer) web() bool { return b.Device == "" }
+
+// Checkout is one request to pay: from the balance (Amount 0), into the balance
+// (no Buy), or for a product with what the balance lacks.
+type Checkout struct {
+	Idem   string
+	Amount int64
+	Buy    *OrderRequest // its Idem is not used
+	// Checked is an unpaid payment for the same purpose, about which the caller
+	// has asked the provider just now. It ends if another one is made.
+	Checked *OpenPaymentError
+}
+
+// CheckoutResult has the order or the payment. A payment may also be an earlier
+// one: the same request again, or the same purchase that is still open.
+type CheckoutResult struct {
+	Order *Order
+	Topup *Topup
+	Ended bool // CloseRequest only: nothing came of the request, and nothing will
+}
+
+// OpenPaymentError names an unpaid payment for the same purpose. Before another
+// takes its place, the provider has to say that nobody has paid it.
+type OpenPaymentError struct {
+	No    string
+	after int64 // the last order of all when the first of them was found
+}
+
+func (e *OpenPaymentError) Error() string { return "还有一笔未付款的付款单" }
+
+// SeenShop is what the user had in front of them. Something else has happened
+// since if an order for the same product is newer, or if anything about the
+// product was edited. Older websites do not send it.
+type SeenShop struct {
+	After   string `json:"after"`   // the last order of the user, empty if there was none
+	Version int64  `json:"version"` // of the product
+}
+
+var (
+	errAlreadyBought  = conflict("already_bought", "已经买过这件商品，请看过订单再选择")
+	errProductChanged = conflict("product_changed", "商品有变动，请重新选择")
+)
+
+var errRequestEnded = conflict("request_ended", "这次请求已取消，请重新发起")
+
+func (c *Checkout) check(b Buyer) error {
+	c.Idem = strings.TrimSpace(c.Idem)
+	// The server uses numbers of its own that look different.
+	if c.Idem == "" || len(c.Idem) > 64 || !b.web() && !hexID(c.Idem) {
+		return fmt.Errorf("%w: 缺少请求编号，请刷新页面", ErrInvalid)
+	}
+	if c.Buy != nil && c.Buy.ProductID == "" {
+		return fmt.Errorf("%w: 请重新选择商品", ErrInvalid)
+	}
+	// A computer buys from the balance only. Paying for a product is for the website.
+	if c.Amount < 0 || c.Amount == 0 && c.Buy == nil || c.Amount > 0 && c.Buy != nil && !b.web() {
+		return fmt.Errorf("%w: 请检查付款金额", ErrInvalid)
+	}
+	return nil
+}
+
+// RequestNote remembers what a request has found, see Payment.For.
+type RequestNote struct{ tenant, device, idem, what string }
+
+// Note is for a request whose earlier payment turns out to be paid. That is its
+// answer then, also if it comes again: there is nothing more to pay.
+func (c Checkout) Note(b Buyer) *RequestNote {
+	return &RequestNote{b.Tenant, b.Device, strings.TrimSpace(c.Idem), c.what()}
+}
+
+func hexID(s string) bool { return len(s) == 32 && strings.Trim(s, "0123456789abcdef") == "" }
+
+func (c Checkout) what() string {
+	v := fmt.Sprintf("amount=%d", c.Amount)
+	if c.Buy != nil {
+		v += fmt.Sprintf(" product=%s parent=%s price=%d", c.Buy.ProductID, c.Buy.ParentID, c.Buy.Price)
+	}
+	return v
+}
+
+// Checkout does everything that belongs to one request in a single transaction:
+// who asks, whether it was asked before, whether the shop is still what the user
+// saw, the payment it takes the place of, a trial of the order, the order or
+// payment itself and the note that it was made. It happens
+// as a whole or not at all. Nothing in it talks to the provider.
+func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, error) {
+	if err := c.check(b); err != nil {
+		return CheckoutResult{}, err
+	}
+	s.exclusiveMu.Lock()
+	defer s.exclusiveMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+	defer s.rollbackTx(tx)
+	if err = b.identify(tx); err != nil {
+		return CheckoutResult{}, err
+	}
+	switch v, what, err := requestTx(tx, b.Tenant, c.Idem); {
+	case err != nil && !errors.Is(err, ErrNotFound):
+		return CheckoutResult{}, err
+	case err == nil && v.Ended:
+		return CheckoutResult{}, errRequestEnded
+	case err == nil && what != c.what():
+		return CheckoutResult{}, conflict("order_reused", "请求编号已用于其他金额或商品，请刷新页面")
+	case err == nil:
+		return v, nil // buys nothing, so the confirmation need not be valid any more
+	}
+	if b.web() && c.Amount == 0 {
+		// Older websites only recorded the order. A retry must not cancel a
+		// payment opened since, even if there is no request record yet.
+		o, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM shop_orders o WHERE o.tenant_id=? AND o.idem=?`, b.Tenant, c.Idem))
+		if err == nil {
+			if o.ProductID != c.Buy.ProductID || o.ParentID != c.Buy.ParentID {
+				return CheckoutResult{}, conflict("order_reused", "请求编号已用于其他订单，请刷新页面")
+			}
+			return CheckoutResult{Order: &o}, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return CheckoutResult{}, err
+		}
+	}
+	if b.web() && c.Amount > 0 {
+		// A request that an older server has answered. It kept the number only here.
+		t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.tenant_id=? AND u.idem=?`, b.Tenant, c.Idem))
+		if err == nil {
+			if t.Amount != c.Amount || (t.Purchase == nil) != (c.Buy == nil) || c.Buy != nil && (t.Purchase.ProductID != c.Buy.ProductID || t.Purchase.ParentID != c.Buy.ParentID || t.Purchase.Price != c.Buy.Price) {
+				return CheckoutResult{}, conflict("order_reused", "请求编号已用于其他金额或商品，请刷新页面")
+			}
+			return CheckoutResult{Topup: &t}, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return CheckoutResult{}, err
+		}
+	}
+	now := s.Now().Unix()
+	if err = b.mayPay(tx, c.Buy != nil, now); err != nil {
+		return CheckoutResult{}, err
+	}
+	if c.Buy != nil && c.Buy.ParentID == "" {
+		// Its money is here and the order follows within seconds. Until then the
+		// balance looks as if there were something to spend. A renewal needs no
+		// such rule, an order has only one.
+		var busy bool
+		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM topups u JOIN topup_purchases p ON p.topup_no=u.no
+ WHERE u.tenant_id=? AND u.status='paid' AND p.status='waiting' AND p.product_id=?)`, b.Tenant, c.Buy.ProductID).Scan(&busy); err != nil {
+			return CheckoutResult{}, err
+		}
+		if busy {
+			return CheckoutResult{}, conflict("purchase_waiting", "上一笔付款已到账，正在下单，请稍候")
+		}
+		if err = c.stillWanted(tx, b.Tenant); err != nil {
+			return CheckoutResult{}, err
+		}
+	}
+	var v CheckoutResult
+	delivered := false
+	switch {
+	case c.Amount == 0:
+		v, delivered, err = s.orderFromBalanceTx(tx, b, c, now)
+	default:
+		v, err = s.openPaymentTx(tx, b, provider, c, now)
+	}
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+	order, no := "", ""
+	if v.Order != nil {
+		order = v.Order.ID
+	} else {
+		no = v.Topup.No
+	}
+	if _, err = tx.Exec(`INSERT INTO client_requests(tenant_id,idem,device_id,what,order_id,topup_no,after_order,created_at) VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0) FROM shop_orders),?)`,
+		b.Tenant, c.Idem, b.Device, c.what(), order, no, now); err != nil {
+		return CheckoutResult{}, err
+	}
+	if err = s.commitOrder(tx, b.Tenant, delivered); err != nil {
+		return CheckoutResult{}, err
+	}
+	return v, nil
+}
+
+// CloseRequest settles a request whose answer was lost. Either it went through,
+// then this is the answer, or it never will: if it is still on its way, Checkout
+// refuses it from now on. This spends nothing, so it works for suspended users
+// as well, and for any computer of the user.
+func (s *Store) CloseRequest(b Buyer, idem string) (CheckoutResult, error) {
+	if idem = strings.TrimSpace(idem); !hexID(idem) {
+		return CheckoutResult{}, fmt.Errorf("%w: 请求编号无效", ErrInvalid)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+	defer tx.Rollback()
+	if err = b.identify(tx); err != nil {
+		return CheckoutResult{}, err
+	}
+	v, _, err := requestTx(tx, b.Tenant, idem)
+	if err == nil || !errors.Is(err, ErrNotFound) {
+		return v, err
+	}
+	if _, err = tx.Exec(`INSERT INTO client_requests(tenant_id,idem,device_id,created_at) VALUES(?,?,?,?)`, b.Tenant, idem, b.Device, s.Now().Unix()); err != nil {
+		return CheckoutResult{}, err
+	}
+	return CheckoutResult{Ended: true}, tx.Commit()
+}
+
+// ---------- the parts of a checkout ----------
+
+// identify makes sure that the computer still belongs to the user and that its
+// login is still the one of this request.
+func (b Buyer) identify(q queryRower) error {
+	if b.web() {
+		return nil
+	}
+	var same bool
+	if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND tenant_id=? AND status='active' AND token_hash=?)`, b.Device, b.Tenant, b.TokenHash).Scan(&same); err != nil {
+		return err
+	}
+	if !same || b.TokenHash == "" {
+		return coded(ErrForbidden, "device_ended", "这台电脑的登录已失效，请重新登录")
+	}
+	return nil
+}
+
+// mayPay holds for new requests only.
+func (b Buyer) mayPay(q queryRower, buys bool, now int64) error {
+	var status string
+	var admin, insider bool
+	var temporary, version, open int64
+	if err := q.QueryRow(`SELECT status,is_admin,insider,temp_password_until,key_version,COALESCE((SELECT value FROM shop_settings WHERE key='client_shop'),0) FROM tenants WHERE id=?`, b.Tenant).
+		Scan(&status, &admin, &insider, &temporary, &version, &open); err != nil {
+		return err
+	}
+	if status != "active" {
+		return coded(ErrForbidden, "account_suspended", "该账号已被暂停，请联系管理员")
+	}
+	if admin {
+		return coded(ErrForbidden, "admin_cannot_buy", "管理员账号不能下单，请使用普通用户")
+	}
+	if b.web() {
+		return nil
+	}
+	if temporary != 0 {
+		return coded(ErrForbidden, "password_change_required", "请先在网页登录并修改临时密码")
+	}
+	if !clientShopOpen(open, insider) {
+		return coded(ErrForbidden, "client_shop_off", "客户端商店暂未开放，请在网站购买")
+	}
+	if buys && (b.ConfirmedUntil <= now || b.KeyVersion != version) {
+		return coded(ErrForbidden, "confirm_required", "请输入登录密码")
+	}
+	return nil
+}
+
+// The values of the setting client_shop.
+const (
+	ClientShopOff      = 0
+	ClientShopInsiders = 1
+	ClientShopOn       = 2
+)
+
+func clientShopOpen(setting int64, insider bool) bool {
+	return setting == ClientShopOn || setting == ClientShopInsiders && insider
+}
+
+// requestTx finds what came of a request, as that is now.
+func requestTx(tx *sql.Tx, tenant, idem string) (v CheckoutResult, what string, err error) {
+	var order, no string
+	err = tx.QueryRow(`SELECT what,order_id,topup_no FROM client_requests WHERE tenant_id=? AND idem=?`, tenant, idem).Scan(&what, &order, &no)
+	if errors.Is(err, sql.ErrNoRows) {
+		return v, "", ErrNotFound
+	}
+	if err != nil {
+		return v, "", err
+	}
+	switch {
+	case order != "":
+		o, err := orderTx(tx, order)
+		v.Order = &o
+		return v, what, err
+	case no != "":
+		t, err := topupTx(tx, no)
+		v.Topup = &t
+		return v, what, err
+	}
+	v.Ended = true
+	return v, what, nil
+}
+
+func topupTx(tx *sql.Tx, no string) (Topup, error) {
+	return scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, no))
+}
+
+// stillWanted refuses a purchase if the user has got the product since they
+// decided to buy it, here, on another computer or on the website.
+func (c Checkout) stillWanted(tx *sql.Tx, tenant string) error {
+	after := int64(-1)
+	if c.Checked != nil {
+		after = c.Checked.after
+	}
+	if seen := c.Buy.Seen; seen != nil {
+		after = 0
+		if seen.After != "" {
+			if err := tx.QueryRow(`SELECT seq FROM shop_orders WHERE id=? AND tenant_id=?`, seen.After, tenant).Scan(&after); errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: 请刷新后重新选择商品", ErrInvalid)
+			} else if err != nil {
+				return err
+			}
+		}
+	}
+	if after < 0 {
+		return nil // an older website
+	}
+	var bought bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=? AND product_id=? AND seq>? AND status NOT IN ('cancelled','refunded'))`, tenant, c.Buy.ProductID, after).Scan(&bought); err != nil {
+		return err
+	}
+	if bought {
+		return errAlreadyBought
+	}
+	return nil
+}
+
+func (s *Store) orderFromBalanceTx(tx *sql.Tx, b Buyer, c Checkout, now int64) (v CheckoutResult, delivered bool, err error) {
+	// Somebody who pays from the balance after all does not want the product a
+	// second time when an open payment comes through. That then stays in the balance.
+	open, err := openPaymentsTx(tx, b.Tenant, *c.Buy, now)
+	if err != nil {
+		return v, false, err
+	}
+	for _, no := range open {
+		if err = endPaymentTx(tx, no, "已用余额购买"); err != nil {
+			return v, false, err
+		}
+	}
+	in := *c.Buy
+	in.Idem = c.Idem
+	o, delivered, err := s.placeOrderTx(tx, b.Tenant, in)
+	v.Order = &o
+	return v, delivered, err
+}
+
+func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, now int64) (v CheckoutResult, err error) {
+	set, err := shopSettings(tx)
+	if err != nil {
+		return v, err
+	}
+	if set.Paused {
+		return v, conflict("shop_paused", "商店维护中，请稍后再试")
+	}
+	tenant := b.Tenant
+	var buy *TopupPurchase
+	if c.Buy == nil && !b.web() {
+		// A client does not list what is unpaid. Whoever closed its window and
+		// asks for the same again goes on with that.
+		t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.tenant_id=? AND u.provider=? AND u.amount=? AND u.status='pending' AND u.created_at>?
+ AND NOT EXISTS(SELECT 1 FROM topup_purchases p WHERE p.topup_no=u.no) ORDER BY u.created_at DESC,u.no DESC LIMIT 1`, tenant, provider, c.Amount, now-topupTTL+topupReuse))
+		if err == nil || !errors.Is(err, ErrNotFound) {
+			return CheckoutResult{Topup: &t}, err
+		}
+	}
+	if c.Buy != nil {
+		buy = &TopupPurchase{ProductID: c.Buy.ProductID, ParentID: c.Buy.ParentID, Price: c.Buy.Price}
+		// The balance and the price are the same for the trial and the payment.
+		if buy.terms, err = s.tryPurchaseTx(tx, tenant, c.Amount, *c.Buy); err != nil {
+			return v, err
+		}
+		buy.Name = buy.terms.name
+		kept, err := s.oneOpenPaymentTx(tx, tenant, provider, c, buy, now)
+		if err != nil || kept != nil {
+			return CheckoutResult{Topup: kept}, err
+		}
+	}
+	t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, c.Idem, buy)
+	return CheckoutResult{Topup: &t}, err
+}
+
+// oneOpenPaymentTx sees to it that a product, or an order to renew, has one open
+// payment only: two could buy it twice. It returns the one there is if that is
+// just what was asked for.
+func (s *Store) oneOpenPaymentTx(tx *sql.Tx, tenant, provider string, c Checkout, buy *TopupPurchase, now int64) (*Topup, error) {
+	open, err := openPaymentsTx(tx, tenant, *c.Buy, now)
+	if err != nil {
+		return nil, err
+	}
+	var kept *Topup
+	checked := false // the newest is the one the provider was asked about
+	for _, no := range open {
+		reason := "已换成新的付款单"
+		if kept == nil && !checked {
+			t, err := topupTx(tx, no)
+			if err != nil {
+				return nil, err
+			}
+			// An older server could leave a payment open after the user got the
+			// product in another way. It cannot order any more.
+			done, err := purchaseDoneTx(tx, t)
+			if err != nil {
+				return nil, err
+			}
+			same, err := samePaymentTx(tx, t, provider, c.Amount, buy, now)
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case done:
+				reason = "付款期间已购买过这件商品"
+			case same:
+				kept = &t
+				continue
+			case c.Checked == nil || c.Checked.No != no:
+				e := &OpenPaymentError{No: no}
+				if c.Checked != nil {
+					e.after = c.Checked.after
+				} else if err = tx.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM shop_orders`).Scan(&e.after); err != nil {
+					return nil, err
+				}
+				return nil, e
+			default:
+				checked = true
+			}
+		}
+		// Those that an older server left open besides are not worth a question.
+		if err = endPaymentTx(tx, no, reason); err != nil {
+			return nil, err
+		}
+	}
+	return kept, nil
+}
+
+// openPaymentsTx lists unpaid payments that would still buy this once their
+// money arrives. A renewal has no time limit of its own.
+func openPaymentsTx(tx *sql.Tx, tenant string, in OrderRequest, now int64) ([]string, error) {
+	rows, err := tx.Query(`SELECT u.no FROM topups u JOIN topup_purchases p ON p.topup_no=u.no
+ WHERE u.tenant_id=? AND u.status IN ('pending','expired') AND p.status='waiting' AND p.parent_id=? AND (p.parent_id<>'' OR (p.product_id=? AND u.created_at>=?)) ORDER BY u.created_at DESC,u.no DESC`,
+		tenant, in.ParentID, in.ProductID, now-topupTTL-purchaseGrace)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var no string
+		if err = rows.Scan(&no); err != nil {
+			return nil, err
+		}
+		out = append(out, no)
+	}
+	return out, rows.Err()
+}
+
+// samePaymentTx reports whether an open payment serves the same purpose at the
+// same terms and leaves enough time to pay.
+func samePaymentTx(tx *sql.Tx, t Topup, provider string, amount int64, buy *TopupPurchase, now int64) (same bool, err error) {
+	if t.Provider != provider || t.Amount != amount || t.Status != TopupPending || t.created <= now-topupTTL+topupReuse || !t.Purchase.same(buy) {
+		return false, nil
+	}
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM topup_purchases WHERE topup_no=? AND name=? AND effect=? AND plan=? AND days=?)`, t.No, buy.Name, buy.terms.effect, buy.terms.plan, buy.terms.days).Scan(&same)
+	return same, err
+}
+
+// endPaymentTx makes an unpaid payment a mere top-up: whoever still pays it
+// finds the money in the balance. As expired it no longer counts as open, and
+// no server shows its payment page.
+func endPaymentTx(tx *sql.Tx, no, reason string) error {
+	if err := requireOne(tx.Exec(`UPDATE topups SET status='expired' WHERE no=? AND status IN ('pending','expired')`, no)); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE topup_purchases SET status='failed',reason=? WHERE topup_no=? AND status='waiting'`, reason, no)
+	return err
+}

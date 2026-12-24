@@ -681,6 +681,7 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .xc-ring svg { position: absolute; inset: 0; transform: rotate(-90deg); fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; }
 .xc-ring__track { opacity: .14; }
 .xc-ring__arc { transition: stroke-dashoffset 250ms linear; }  /* 和 250ms 一次的计时同步，走得连续 */
+@media (prefers-reduced-motion: reduce) { .xc-ring__arc { transition: none; } }
 .xc-callout { padding: 10px 12px; border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink-1);
               font: var(--fw-regular) var(--fs-label)/18px var(--font-sans); overflow-wrap: anywhere; }
 .xc-callout--warn { background: var(--warn-container); color: var(--warn-ink); }
@@ -738,3 +739,42 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .feedback > * { flex-shrink: 0; }
 .feedback .modal__btns { position: sticky; bottom: 0; padding-top: 8px; background: var(--surface-float); }
 .modal-hint { color: var(--warn-ink); }
+
+/* ---------- 商店 ---------- */
+.shop-row { min-height: 56px; }
+.shop-row .setting-row__desc { color: var(--ink-2); white-space: normal; }
+.shop-row .btn--sm { min-width: 52px; }
+.shop-price { font: var(--fw-semibold) var(--fs-title)/20px var(--font-sans); font-variant-numeric: tabular-nums; color: var(--ink-1); }
+.shop-left { font: var(--fw-regular) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--ink-2); }
+.shop-left.is-warn { color: var(--warn-ink); }
+.shop-balance { display: flex; align-items: center; gap: 6px; font: var(--fw-regular) var(--fs-body)/20px var(--font-sans); color: var(--ink-2); }
+.shop-balance strong { margin-right: 4px; font-weight: var(--fw-semibold); font-variant-numeric: tabular-nums; color: var(--ink-1); }
+.shop-what { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.shop-what strong { font: var(--fw-medium) var(--fs-body)/20px var(--font-sans); color: var(--ink-1); }
+.shop-what small { font: var(--fw-regular) var(--fs-label)/var(--lh-label) var(--font-sans); color: var(--ink-2); }
+.shop-what p { margin: 4px 0 0; max-height: 72px; overflow-y: auto; white-space: pre-line;
+               font: var(--fw-regular) var(--fs-label)/18px var(--font-sans); color: var(--ink-2); }
+.shop-sum { margin: 0; padding: 4px 12px; border-radius: var(--r-sm); background: var(--surface-2); }
+.shop-sum > div { display: flex; justify-content: space-between; align-items: center; min-height: 32px;
+                  font: var(--fw-regular) var(--fs-body)/20px var(--font-sans); color: var(--ink-2); }
+.shop-sum > div + div { border-top: 1px solid var(--hairline); }
+.shop-sum dd { margin: 0; color: var(--ink-1); font-variant-numeric: tabular-nums; }
+.shop-sum .is-total dt { color: var(--ink-1); }
+.shop-sum .is-total dd { font-weight: var(--fw-semibold); }
+.shop-error, .shop-state { font: var(--fw-regular) var(--fs-label)/18px var(--font-sans); color: var(--danger-ink); }
+.shop-state { color: var(--warn-ink); }
+.shop-error:empty, .shop-state:empty { display: none; }
+.shop-quick { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.modal.is-pay, .modal.is-done { align-items: center; text-align: center; }
+.modal.is-pay { gap: 8px; }
+.modal.is-pay .modal__btns, .modal.is-done .modal__btns { width: 100%; justify-content: center; }
+.modal.is-done .modal__btns > .btn { flex: 1; }
+.shop-amount { font: var(--fw-semibold) 26px/32px var(--font-sans); color: var(--ink-1); }
+.shop-mark { width: 44px; height: 44px; margin-top: 4px; border-radius: 50%; display: grid; place-items: center;
+             background: var(--success-container); color: var(--success-ink); }
+.shop-mark.is-wait { background: var(--accent-container); color: var(--accent-ink); }
+.shop-mark .icon { width: 22px; height: 22px; }
+.login__mode { flex: none; height: 28px; margin: 8px auto 0; font-size: var(--fs-label); }
+/* 注册多一个输入框，用图标的位置换 */
+.login.is-register .login__brand { display: none; }
+.login.is-register, [data-platform="windows"] .login.is-register { padding-block: 16px; }
