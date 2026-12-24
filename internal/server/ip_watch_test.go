@@ -1121,32 +1121,35 @@ func TestPausesAreShownWithoutRules(t *testing.T) {
 	db, err := sql.Open("sqlite", e.main+"?_pragma=busy_timeout(5000)")
 	e.must(err)
 	defer db.Close()
-	_, err = db.Exec(`UPDATE meta SET value='{' WHERE key='ip_rules'`)
-	e.must(err)
-	if _, err := e.st.IPRules(); err == nil {
-		t.Fatal("the rules are readable")
-	}
-	const text = "停用时 IP 评分 41。换 IP 后自动恢复"
-	p := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any)
-	if p["text"] != text || p["canContinue"] == true {
-		t.Fatal(p)
-	}
-	if e.user(free, "GET", "/api/state", "", 200)["ipPaused"] != nil {
-		t.Fatal("paused without a rule")
-	}
-	for _, c := range []struct {
-		d      *ipDev
-		paused bool
-	}{{d, true}, {free, false}} {
-		dev := store.Device{ID: c.d.id, TenantID: c.d.tenant}
-		resp := map[string]any{}
-		e.must(e.s.addAgentIP(resp, httptest.NewRequest("GET", "/agent/v1/state", nil), dev))
-		if v, paused := resp["ipPause"].(ipPauseView); paused != c.paused || paused && v.Text != text || resp["ip"] != nil {
-			t.Fatal(resp)
+	// A readable number in an invalid rule is not a valid threshold.
+	for _, raw := range []string{"{", `{"line":99,"region":"invalid","score":"pause"}`} {
+		_, err = db.Exec(`UPDATE meta SET value=? WHERE key='ip_rules'`, raw)
+		e.must(err)
+		if _, err := e.st.IPRules(); err == nil {
+			t.Fatal("the rules are readable")
 		}
-		w := httptest.NewRecorder()
-		if e.s.refuseIP(w, httptest.NewRequest("GET", "/", nil), dev) != c.paused || c.paused && !strings.Contains(w.Body.String(), "当前 IP 评分过低，换 IP 后再试") {
-			t.Fatal(w.Code, w.Body)
+		const text = "停用时 IP 评分 41。换 IP 后自动恢复"
+		p := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any)
+		if p["text"] != text || p["canContinue"] == true {
+			t.Fatal(p)
+		}
+		if e.user(free, "GET", "/api/state", "", 200)["ipPaused"] != nil {
+			t.Fatal("paused without a rule")
+		}
+		for _, c := range []struct {
+			d      *ipDev
+			paused bool
+		}{{d, true}, {free, false}} {
+			dev := store.Device{ID: c.d.id, TenantID: c.d.tenant}
+			resp := map[string]any{}
+			e.must(e.s.addAgentIP(resp, httptest.NewRequest("GET", "/agent/v1/state", nil), dev))
+			if v, paused := resp["ipPause"].(ipPauseView); paused != c.paused || paused && v.Text != text || resp["ip"] != nil {
+				t.Fatal(resp)
+			}
+			w := httptest.NewRecorder()
+			if e.s.refuseIP(w, httptest.NewRequest("GET", "/", nil), dev) != c.paused || c.paused && !strings.Contains(w.Body.String(), "当前 IP 评分过低，换 IP 后再试") {
+				t.Fatal(w.Code, w.Body)
+			}
 		}
 	}
 }

@@ -900,6 +900,7 @@ func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device
 	rules, err := s.store.IPRules()
 	if err != nil {
 		log.Printf("读取 IP 规则失败，只看已有的停用: %s", oauth.SanitizeError(err))
+		rules = store.IPRules{} // Decoding may have filled in a line before validation failed.
 	}
 	if err == nil && len(held) == 0 && rules.Region == store.IPPause && s.egress.collecting() && s.ipBlocked(s.store.Now())[store.IPRegion] == "" {
 		// Not paused, because nothing was in use. It must not start here.
