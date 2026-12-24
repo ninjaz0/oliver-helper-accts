@@ -27,7 +27,7 @@ export function fmtWan(n) {
 }
 
 /** A whole number that never promises more than there is. */
-const whole = n => n > 0 && n < 1 ? '&lt;1' : String(Math.floor(n));
+export const whole = n => n > 0 && n < 1 ? '&lt;1' : String(Math.floor(n));
 
 /** 还剩 3 天, or 已到期 once it has passed. */
 export function remains(iso, clock, before = '还剩 ', after = '') {
@@ -47,7 +47,7 @@ const SHOWN = 45 * 60000;
 function oldWindow(name, seconds, remaining, resetAt, readAt, clock) {
   const now = at(clock), read = Date.parse(readAt), reset = Date.parse(resetAt);
   const over = reset <= now || now - read >= seconds * 1000;
-  return { name, remaining: null, resetAt: resetAt || '', old: { remaining: over ? null : remaining, age: fmtRelative(readAt, now) } };
+  return { name, seconds, remaining: null, resetAt: resetAt || '', old: { remaining: over ? null : remaining, age: fmtRelative(readAt, now) } };
 }
 
 /** The windows of an exclusive account. remaining is null when there is no
@@ -56,9 +56,9 @@ export function cardWindows(card, clock) {
   const known = !card.quotaError && windowFreshness(card.quotaValidUntil, clock).state === 'current';
   return (card.planType === 'plus' ? [18000, 604800] : [604800]).map(seconds => {
     const name = seconds === 18000 ? '5 小时' : '本周', w = known && card.quota?.find(q => q.seconds === seconds);
-    if (w) return { name, remaining: w.remaining, resetAt: w.resetAt || '' };
+    if (w) return { name, seconds, remaining: w.remaining, resetAt: w.resetAt || '' };
     const last = card.quotaUpdatedAt && card.lastQuota?.find(q => q.seconds === seconds);
-    return last ? oldWindow(name, seconds, last.remaining, last.resetAt, card.quotaUpdatedAt, clock) : { name, remaining: null, resetAt: '' };
+    return last ? oldWindow(name, seconds, last.remaining, last.resetAt, card.quotaUpdatedAt, clock) : { name, seconds, remaining: null, resetAt: '' };
   });
 }
 
@@ -72,8 +72,8 @@ export function poolWindows(account, clock) {
     if (!Number.isFinite(used) || there === false || (!there && !used)) return [];
     const seconds = q[key + 'WindowSeconds'];
     const name = seconds === 604800 ? '本周' : seconds >= 86400 ? `${Math.round(seconds / 86400)} 天` : seconds ? `${Math.round(seconds / 3600)} 小时` : i ? '本周' : '5 小时';
-    const remaining = Math.max(0, 100 - used), resetAt = q[key + 'ResetAt'], readAt = account.quotaUpdatedAt;
-    return [fresh[key].stale || at(clock) - Date.parse(readAt) >= SHOWN ? oldWindow(name, seconds || Infinity, remaining, resetAt, readAt, clock) : { name, remaining, resetAt }];
+    const remaining = Math.min(100, Math.max(0, 100 - used)), resetAt = q[key + 'ResetAt'], readAt = account.quotaUpdatedAt;
+    return [fresh[key].stale || at(clock) - Date.parse(readAt) >= SHOWN ? oldWindow(name, seconds || Infinity, remaining, resetAt, readAt, clock) : { name, seconds, remaining, resetAt }];
   });
 }
 

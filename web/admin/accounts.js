@@ -88,12 +88,12 @@ const fact = (name, value, attrs = '') => value ? `<div class="fact"><span>${nam
 const op = (icon, attrs, text, danger = false) => `<button type="button" class="menu__item${danger ? ' menu__item--danger' : ''}" ${attrs}><svg class="icon" aria-hidden="true"><use href="#${icon}"></use></svg><span>${text}</span></button>`;
 const reading = (i, updated, now) => i.windows.length ? `<div class="detail__windows">${i.windows.map(w => `<div>${small(w)}<div class="row-note">${w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : ''}</div></div>`).join('')}</div>${updated ? `<div class="row-note">${esc(fmtDateTime(updated))} 读取${i.windows.some(w => w.old) ? `，${esc(fmtRelative(updated, now))}` : ''}</div>` : ''}` : '';
 
-function soldDetail(i, { clock, busy }) {
+function soldDetail(i, { clock, busy, chart }) {
   const a = i.raw, own = openLogins(a), lost = own.filter(l => l.state === 'broken').length, now = at(clock), over = a.status === 'expired';
   const main = i.action && (i.wrong || a.status === 'pending') ? button(i.action[0], i.action[1], 'btn--primary btn--block') : i.assign ? button(act('assign', a.id) + off(busy), '分配', 'btn--primary btn--block') : '';
   const note = a.loginNote || (i.wrong === '读不到额度' ? a.quotaError : '');
   return `${i.wrong || a.status === 'pending' ? `<div class="detail__wrong"><strong><span class="dot ${i.wrong ? 'dot--revoked' : 'dot--offline'}"></span>${esc(i.wrong || i.quiet)}</strong>${note ? `<p>${esc(note)}</p>` : ''}${main}</div>` : main ? `<div class="detail__main">${main}</div>` : ''}
-    ${i.wrong && !i.told ? '' : reading(i, a.quotaUpdatedAt, now)}${!i.wrong && a.quotaFailed ? `<p class="is-warn">${esc(a.quotaError)}</p>` : ''}${!i.wrong && a.loginNote && a.status !== 'pending' ? `<p class="row-note">${esc(a.loginNote)}</p>` : ''}
+    ${i.wrong && !i.told ? '' : chart(i) || reading(i, a.quotaUpdatedAt, now)}${!i.wrong && a.quotaFailed ? `<p class="is-warn">${esc(a.quotaError)}</p>` : ''}${!i.wrong && a.loginNote && a.status !== 'pending' ? `<p class="row-note">${esc(a.loginNote)}</p>` : ''}
     <div class="facts">${fact('状态', i.wrong ? '' : esc(exclusiveStatusLabel(a.status)) + (a.status === 'ready' && !a.verifiedAt ? '，未登录过' : ''))}
       ${fact('用户', a.tenantId ? esc(i.who) : '还没分配', a.tenantId ? `data-tenant-edit="${esc(a.tenantId)}"` : '')}
       ${fact('有效期', a.endsAt ? `${esc(fmtDay(a.endsAt, now))}，${over ? '已到期' : remains(a.endsAt, clock, '剩 ')}` : esc(i.term))}
@@ -104,12 +104,12 @@ function soldDetail(i, { clock, busy }) {
       ${op('i-log', `data-account-log="${esc(a.id)}"`, '记录')}${op('i-trash', `data-acc-del="${esc(a.id)}"`, '删除', true)}</div>`;
 }
 
-function poolDetail(i, { clock, owner }) {
+function poolDetail(i, { clock, owner, chart }) {
   const a = i.raw, now = at(clock), fresh = accountFreshness(a, clock), health = fresh.healthStatus !== a.healthStatus ? '限流时间已过，等下次检测' : a.healthStatus ? healthMeta(a.healthStatus).label : '';
   const limit = a.healthStatus === 'rate_limited' && a.rateLimitResetAt ? '，' + fmtRemaining(a.rateLimitResetAt, now) : '';
   const main = i.action ? button(i.action[0], i.action[1], 'btn--primary btn--block') : '', why = [a.healthReason && a.healthStatus !== 'healthy' ? a.healthReason : '', a.lastError].filter(Boolean).join('。');
   return `${i.wrong ? `<div class="detail__wrong"><strong><span class="dot dot--revoked"></span>${esc(i.wrong)}</strong>${why ? `<p>${esc(why)}</p>` : ''}${main}</div>` : ''}
-    ${reading(i, a.quotaUpdatedAt, now)}${!i.wrong && why ? `<p class="is-warn">${esc(why)}</p>` : ''}
+    ${chart(i) || reading(i, a.quotaUpdatedAt, now)}${!i.wrong && why ? `<p class="is-warn">${esc(why)}</p>` : ''}
     <div class="facts">${fact('备注', esc(i.note))}${fact('号池', esc(i.names.join('、') || '不在号池里'))}${fact('使用', esc(i.used || '没有人在用'))}${fact('方式', a.dispatchMode === 'lease' ? '同时只给一台电脑' : a.dispatchMode === 'share' ? '多人共用' : '还没设置')}
       ${fact('检测结果', health ? esc(health + limit) : '')}${fact('登录有效期', a.atExpiresAt ? `${esc(fmtDay(a.atExpiresAt, now))}，${esc(i.term)}` : '')}${fact('网络出口', esc(a.proxyUrl || ''))}</div>
     <div class="detail__ops">${op('i-refresh', `data-acc-usage="${esc(a.id)}"`, '刷新额度')}${op('i-check', `data-acc-probe="${esc(a.id)}"`, '完整检测')}${op('i-clock', `data-acc-refresh="${esc(a.id)}" ${i.renewable ? '' : 'disabled'}`, '续期登录')}
@@ -120,10 +120,10 @@ function poolDetail(i, { clock, owner }) {
       ${fact('检测方式', esc(probeLevelLabel(a.healthProbeLevel) || ''))}${fact('检测时间', a.healthCheckedAt ? esc(fmtDateTime(a.healthCheckedAt)) : '')}${fact('返回代码', esc(a.healthCode || ''))}${fact('工作区编号', esc(a.chatgptAccountId || ''))}</div></details>`;
 }
 
-export function accountDetail(i, { clock = Date, checks = new Map(), owner = o => o } = {}) {
+export function accountDetail(i, { clock = Date, checks = new Map(), owner = o => o, chart = () => '' } = {}) {
   if (!i) return '';
   const about = [i.plan, i.kind === 'exclusive' ? '独享' : '号池'].filter(Boolean).join('，');
   return `<header class="detail__head"><div><h2 tabindex="-1" id="detail-title">${esc(i.email)}</h2><div class="row-note">${esc(about)}</div></div>
       <button type="button" class="icon-btn detail__close" data-account-close aria-label="关闭"><svg class="icon"><use href="#i-close"></use></svg></button></header>
-    ${i.kind === 'exclusive' ? soldDetail(i, { clock, busy: checks.has(i.id) }) : poolDetail(i, { clock, owner })}`;
+    ${i.kind === 'exclusive' ? soldDetail(i, { clock, busy: checks.has(i.id), chart }) : poolDetail(i, { clock, owner, chart })}`;
 }

@@ -14,6 +14,7 @@ import { createIPAdmin } from './ip.js';
 import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin } from './exclusive.js';
 import { accountDetail, accountItems, accountList, accountStates, chooseAccounts } from './accounts.js';
+import { createQuotaChart } from './quota-chart.js';
 import { reportReads } from './report-reads.js';
 import { swapAccount } from './mail-codes.js';
 import { createOverview } from './overview.js';
@@ -1069,6 +1070,13 @@ function renderAccountManagement(snap) {
   markPendingRows();
 }
 
+const quota = createQuotaChart({
+  clock,
+  load: (id, from, opts) => api.accountQuotaHistory(id, { from: from * 1000 }, opts),
+  changed: () => { if ($('#account-detail')) renderAccountManagement(state.snap); },
+});
+quota.listen();
+
 function showDetail(item) {
   const pane = $('#account-detail'), other = pane.dataset.shown !== (item?.key || '');
   pane.dataset.shown = item?.key || '';
@@ -1076,8 +1084,9 @@ function showDetail(item) {
   // On a narrow window the pane lies over the list, and only when it was asked for.
   pane.inert = !item || !wideDetail.matches && !state.accountKey;
   const devicesById = new Map(state.snap.devices.map(d => [d.id, d]));
-  const html = item ? accountDetail(item, { clock, checks: exclusive.checks, owner: o => fmtOwner(o, devicesById).text }) : '';
+  const html = item ? accountDetail(item, { clock, checks: exclusive.checks, owner: o => fmtOwner(o, devicesById).text, chart: quota.html }) : '';
   if (other) { pane.innerHTML = html; pane.scrollTop = 0; } else morph(pane, html);
+  quota.draw();
 }
 function closeDetail() {
   const key = state.accountKey;
@@ -3038,6 +3047,12 @@ $('#workspace').addEventListener('click', async (e) => {
     return;
   }
   if (e.target.closest('[data-account-close]')) { closeDetail(); return; }
+  const chart = e.target.closest('[data-quota-range], [data-quota-retry]');
+  if (chart) {
+    if (chart.dataset.quotaRange) quota.choose(chart.dataset.quotaRange); else quota.retry();
+    renderAccountManagement(snap);
+    return;
+  }
   const log = e.target.closest('[data-account-log]');
   if (log) {
     drafts.delete('history:audit');
