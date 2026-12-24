@@ -157,6 +157,7 @@ func (s *Server) Shutdown() {
 	s.closing = true
 	s.streamMu.Unlock()
 	s.flows.CancelAll()
+	s.signins.shut()
 }
 
 // Wait drains hijacked WebSockets and background work after HTTP shutdown.
