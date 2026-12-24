@@ -145,7 +145,7 @@ export async function ordersWith(status, opts) {
  */
 export function createShop({ root, open, modal, toast, refresh, now, go }) {
   const requests = createLatestRequest();
-  let view = '', shop, orders = [], orderNext = 0, wanted, timer, watching, draws = 0, session = 0;
+  let view = '', shop, orders = [], orderNext = 0, afterTopup, timer, watching, draws = 0, session = 0;
   const seen = new Map(); // what each view showed last, until the session ends
   const $ = sel => root.querySelector(sel);
   const panel = (title, body, extra = '') => `<section class="panel" data-key="${title}"><div class="panel__head"><h2 class="panel__title">${title}</h2>${extra}</div>${body}</section>`;
@@ -186,29 +186,28 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     <div><span class="cell-sub">充值余额</span><span class="num">${yuan(w.cash)}</span></div><div><span class="cell-sub">返利余额</span><span class="num">${yuan(w.bonus)}</span></div></div>`;
 
   const views = {
-    shop: () => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
+    shop: wanted => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
       shop = data; orders = list;
       paint((shop.paused ? '<div class="banner banner--info" role="status"><div class="banner__body">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '') +
         panel('商店', shop.products.length ? `<div class="shop-grid">${shop.products.map(p => productCard(p, shop, orders)).join('')}</div>`
           : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>',
         `<span class="field__hint">账户余额 ${yuan(shop.wallet.cash + shop.wallet.bonus)} <button type="button" class="btn btn--sm" data-go="wallet">充值</button></span>`));
-      if (wanted) {
-        const { id, plan, parent } = wanted;
-        wanted = null;
-        if (id) buy(shop.products.find(p => p.id === id), parent);
-        else {
-          const renewal = shop.products.find(p => p.effect === 'exclusive_renew' && p.plan === plan);
-          if (shop.paused) return; // the page says so
-          if (renewal && renewable(orders, plan).some(o => o.id === parent)) buy(renewal, parent);
-          else go('orders');
-        }
+      // Only this read may open the requested purchase. A later refresh or
+      // another purchase on the cached page supersedes it.
+      if (!wanted || shop.paused || modal?.instanceId) return;
+      const { id, plan, parent } = wanted;
+      const product = shop.products.find(p => id ? p.id === id : p.effect === 'exclusive_renew' && p.plan === plan);
+      if (parent && (product?.effect !== 'exclusive_renew' || !renewable(orders, product.plan).some(o => o.id === parent))) {
+        go('orders');
+        return;
       }
+      buy(product, parent);
     }),
     orders: () => load('orders', task => Promise.all([api.orders({}, task), api.shop(task)]), ([list, data]) => {
       shop = data; orders = list.orders; orderNext = list.next;
       drawOrders();
     }),
-    wallet: () => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task)]), ([w, data]) => {
+    wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task)]), ([w, data]) => {
       shop = data;
       const open = w.topups.find(t => t.status === 'pending' && Date.parse(t.expiresAt) > now());
       paint(panel('账户余额', balance(w.wallet) + `<p class="field__hint shop-note">余额不能提现。</p>` +
@@ -221,6 +220,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           return `<tr data-key="${esc(t.no)}"><td class="num muted">${esc(fmtDateTime(t.createdAt))}</td><td class="num">${yuan(t.amount)}</td><td><span class="badge badge--${tone}">${label}</span>${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}</td><td class="mono">${esc(t.no)}</td></tr>`;
         }).join('')}</tbody></table></div>`) : '') +
         panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`));
+      if (wanted && !data.paused) afterTopup = wanted;
       if (wanted?.short && $('#topup-amount') && !$('#topup-amount').value) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (open) watch(open);
       else { clearTimeout(timer); watching = null; }
@@ -255,7 +255,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   };
 
   function drawOrders() {
-    paint(panel('我的订单', orders.length ? orders.map(o => orderCard(o, renewable([o]).length > 0 &&
+    paint(panel('我的订单', orders.length ? orders.map(o => orderCard(o, !shop.paused && renewable([o]).length > 0 &&
       shop.products.some(p => p.effect === 'exclusive_renew' && p.plan === o.plan))).join('') + (orderNext ? '<div class="shop-more"><button type="button" class="btn btn--sm" data-more-orders>更早的订单</button></div>' : '')
       : '<div class="empty"><div class="empty__title">还没有订单</div><div class="empty__desc"><button type="button" class="btn" data-go="shop">去商店</button></div></div>'));
   }
@@ -287,6 +287,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   // --- Buying ---
 
   function buy(p, parent = '') {
+    if (shop.paused) return;
     if (!p) { toast('商品已下架', 'error'); return; }
     const choices = p.effect === 'exclusive_renew' ? renewable(orders, p.plan) : [];
     if (p.effect === 'exclusive_renew' && !choices.length) { toast('没有可续费的订单', 'error'); return; }
@@ -312,9 +313,9 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     const chosen = () => document.querySelector('#buy-parent')?.value || '';
     const topUpFirst = () => {
       if (!shop.canTopup) { toast('余额不足，请联系管理员加款', 'error'); return; }
-      wanted = { id: p.id, parent: chosen(), short };
+      const purchase = { id: p.id, parent: chosen(), short };
       modal.close();
-      go('wallet');
+      go('wallet', purchase);
     };
     if (pay) document.querySelector('#buy-topup').onclick = topUpFirst;
     form.onsubmit = async (event) => {
@@ -361,7 +362,6 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       }
     } });
     if (result?.ok && made) {
-      wanted = null;
       if (page && !page.closed) page.location.replace(made.payUrl);
       go('wallet');
       return;
@@ -434,7 +434,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       if (owner !== session) { page?.close(); return; }
       retries.delete(form);
       if (page && !page.closed) page.location.replace(payUrl);
-      if (form.isConnected) watch(topup);
+      if (form.isConnected) {
+        if (afterTopup) afterTopup.no = topup.no;
+        watch(topup);
+      }
     } catch (err) {
       page?.close();
       if (!form.isConnected) return;
@@ -499,7 +502,8 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     }
     toast(`充值 ${yuan(t.amount)} 已到账`, 'success');
     // Back to what the money was for. Paying still needs a click.
-    if (wanted) { delete wanted.short; go('shop'); } else if (view === 'wallet') views.wallet();
+    if (afterTopup?.no === t.no) go('shop', afterTopup);
+    else if (view === 'wallet') views.wallet();
     return true;
   }
 
@@ -513,7 +517,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     const btn = event.target.closest('button');
     if (!btn) return;
     const d = btn.dataset;
-    if (d.go) { if (d.go !== 'wallet') wanted = null; go(d.go); }
+    if (d.go) go(d.go);
     else if ('reload' in d) views[view]();
     else if (d.buy) buy(shop.products.find(p => p.id === d.buy));
     else if (d.renew) buy(shop.products.find(p => p.effect === 'exclusive_renew' && p.plan === orders.find(o => o.id === d.renew)?.plan), d.renew);
@@ -557,17 +561,18 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   });
 
   return {
-    show(name) {
+    show(name, purchase) {
+      if (name !== 'wallet' || purchase) afterTopup = null;
       if (view !== name) { clearTimeout(timer); watching = null; }
       view = name;
-      views[name]();
+      views[name](purchase);
     },
-    hide() { view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); delete root.dataset.view; },
+    hide() { afterTopup = null; view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
     back() { lookUp(); },
     /** Opens the renewal of this order. Paying still needs a click. */
-    renew(order) { wanted = { plan: order.plan, parent: order.id }; go('shop'); },
-    reset() { session++; clearTimeout(again); this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; wanted = null; },
+    renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
+    reset() { session++; clearTimeout(again); this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; },
     async reminders() {
       try { return endingSoon(await ordersWith('active'), now()); } catch { return []; }
     },

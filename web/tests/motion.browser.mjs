@@ -496,3 +496,59 @@ test('status and alert messages are accessible inside the active modal without m
   });
   assert.doesNotMatch(await dialog.innerText(), /已保存|请重试/);
 });
+
+test('a renewal belongs to one shop load and cannot fall back to another account after a top-up', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 };
+    const product = { id: 'p', name: '续费', plan: 'plus', effect: 'exclusive_renew', price: 200, days: 28 };
+    const data = { products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 1000 };
+    const order = { id: 'a', plan: 'plus', effect: 'exclusive', status: 'active', endsAt: '2030-01-02' };
+    const other = { ...order, id: 'b', endsAt: '2030-01-01' };
+    const topup = { no: 'payment', amount: 200, status: 'pending', expiresAt: '2030-01-01' };
+    let read = async () => data, payments = 0;
+    api.shop = () => read();
+    api.orders = async () => ({ orders: [other, order] });
+    api.wallet = async () => ({ wallet, entries: [], topups: [] });
+    api.createTopup = async () => { payments++; return { topup }; };
+    api.checkTopup = async () => ({ ...topup, status: 'paid' });
+    window.open = () => null;
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const shop = createShop({ root, modal: controller, toast() {}, now: Date.now, go: (...args) => shop.show(...args),
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const results = [];
+    const record = () => {
+      results.push(document.querySelector('#buy-parent')?.value || '-');
+      controller.close();
+    };
+    for (const stop of ['hide', 'reset', 'orders', 'failure', 'pause', 'delist']) {
+      read = async () => {
+        if (stop === 'failure') throw Error('offline');
+        return { ...data, paused: stop === 'pause', products: stop === 'delist' ? [] : data.products };
+      };
+      shop.renew(order);
+      if (stop === 'orders') shop.show('orders');
+      if (stop === 'hide' || stop === 'reset') shop[stop]();
+      await flush();
+      read = async () => data;
+      shop.show('shop');
+      await flush();
+      record();
+    }
+    shop.renew(order);
+    await flush();
+    results.push(document.querySelector('#buy-parent').value, payments);
+    document.querySelector('#buy-topup').click();
+    await flush();
+    root.querySelector('#topup-form button').click();
+    await flush();
+    order.renewalId = 'already-renewed';
+    wallet.cash = 200;
+    shop.back();
+    await flush();
+    record();
+    shop.reset();
+    return [...results, payments];
+  });
+  assert.deepEqual(result, ['-', '-', '-', '-', '-', '-', 'a', 0, '-', 1]);
+});

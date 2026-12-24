@@ -145,7 +145,7 @@ function startPortal() {
 
 // The shop and the account pages belong to customers. An administrator who
 // looks at a customer sees only their services.
-function setPage(page) {
+function setPage(page, purchase) {
   const steps = [...document.querySelectorAll('#portal-nav [data-view]')].map(btn => btn.dataset.view);
   const side = Math.sign(steps.indexOf(page) - steps.indexOf(view));
   view = page;
@@ -159,7 +159,7 @@ function setPage(page) {
   }
   $('#portal-service').hidden = page !== 'service';
   $('#portal-shop').hidden = page === 'service';
-  if (page === 'service') shop.hide(); else shop.show(page);
+  if (page === 'service') shop.hide(); else shop.show(page, purchase);
   if (!side) return;
   window.scrollTo?.(0, 0);
   // The page comes from the side its tab is on.
