@@ -422,7 +422,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     const pay = directPay(p.price, shop);
     const waits = p.effect === 'exclusive' && !p.stock;
     const trigger = $(`[data-buy="${CSS.escape(p.id)}"]`) || undefined;
-    open(p.effect === 'exclusive_renew' ? '续费' : '确认购买', `<form class="form-stack" id="buy-form">
+    open(p.effect === 'exclusive_renew' ? '续费' : '确认购买', `<form class="form-stack" id="buy-form" data-pays>
       <div class="shop-what"><strong>${esc(p.name)}</strong>${p.days ? `<span>${p.days} 天</span>` : ''}</div>
       ${choices.length ? `<div class="field"><label class="field__label" for="buy-parent">续费的账号</label><select class="select" id="buy-parent">${choices.map(o =>
         `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select></div>` : ''}

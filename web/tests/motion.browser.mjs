@@ -32,7 +32,7 @@ beforeEach(async () => {
     const { startMotion } = await import('/motion.js');
     startMotion();
     const dialog = document.querySelector('dialog'), [title, body, foot] = dialog.children;
-    window.controller = createModalController({ dialog, title, body, foot });
+    window.controller = createModalController({ dialog, title, body, foot }, { deliberate: 0 });
     window.root = document.querySelector('main');
   });
 });
@@ -1094,6 +1094,7 @@ test('a verified renewal removes the reminder and retries only the original paym
   await page.locator('#buy-parent').waitFor();
   assert.equal(await page.locator('#buy-parent').inputValue(), 'first');
   assert.equal(writes.length, 0);
+  await page.waitForTimeout(600);
   await page.locator('[form=buy-form][type=submit]').click();
   await page.locator('#portal-modal .modal__check').click();
   await page.locator('#portal-modal').waitFor({ state: 'hidden' });
@@ -1125,6 +1126,36 @@ test('a payment is only offered from a read that succeeded, also for the first v
     return offers;
   });
   assert.deepEqual(result, ['重试', '重试', '/pay/first']);
+});
+
+test('a double tap on a purchase cannot pay in the dialog it opens, a tap of its own can', async () => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openPortal(customer());
+  const orders = [];
+  await page.route('https://motion.test/api/shop', route => route.fulfill({ json: {
+    products: [{ id: 'p', effect: 'exclusive', name: 'Plus', plan: 'plus', price: 100, days: 28, stock: 1 }], wallet: { cash: 1000, bonus: 0 },
+  } }));
+  await page.route('https://motion.test/api/shop/orders', route => route.request().method() === 'GET' ? route.fulfill({ json: { orders: [] } })
+    : (orders.push(route.request().postDataJSON()), route.fulfill({ json: { id: 'o', status: 'active' } })));
+  await page.locator('#portal-nav [data-view=shop]').click();
+  const buy = page.locator('[data-buy=p]'), pay = page.locator('[form=buy-form][type=submit]');
+  await buy.click();
+  const at = await pay.boundingBox();
+  await page.locator('#portal-modal [data-modal-cancel]').click();
+  await page.locator('#portal-modal').waitFor({ state: 'hidden' });
+  // The page can stand so that both buttons share a place.
+  const x = at.x + at.width / 2, y = at.y + at.height / 2;
+  await buy.evaluate((el, y) => { document.querySelector('#portal-shop').style.padding = '900px 0'; const r = el.getBoundingClientRect(); scrollBy({ top: r.top + r.height / 2 - y, behavior: 'instant' }); }, y);
+  assert.ok(await page.evaluate(([x, y]) => !!document.elementFromPoint(x, y).closest('[data-buy=p]'), [x, y]), 'the buttons overlap');
+  await page.mouse.click(x, y);
+  await pay.waitFor();
+  await page.mouse.click(x, y);
+  await pay.press('Enter');
+  assert.deepEqual([orders.length, await pay.isEnabled()], [0, true]);
+  await page.waitForTimeout(600);
+  await page.mouse.click(x, y);
+  await page.locator('#portal-modal').waitFor({ state: 'hidden' });
+  assert.equal(orders.length, 1);
 });
 
 test('buying from the bills leaves nothing old to pay until they are read again', async () => {
