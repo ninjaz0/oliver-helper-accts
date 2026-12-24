@@ -95,3 +95,15 @@ test('the page keeps asking who waits, and starts anew after a failure', async t
   await settle();
   assert.equal(asked.length, 3);
 });
+
+test('two computers at one account are told apart, and who got no code stays on the list', () => {
+  const wait = { flow: 'sgn_1', cardId: 'e', customer: '小林', email: 'a@example.test', device: '书房的电脑', until: now + 105000 };
+  assert.doesNotMatch(overviewHTML(snap, { codes: [wait], loaded: true }, clock), /书房的电脑/);
+  assert.match(overviewHTML(snap, { codes: [wait, { ...wait, flow: 'sgn_2', device: '<b>' }], loaded: true }, clock), /a@example.test，书房的电脑[^]*a@example.test，&lt;b&gt;/);
+  const missed = { cardId: 'e', customer: '小林', email: 'a@example.test', at: at(-2), orderId: 'ord_1' };
+  const state = { ...snap, exclusiveAccounts: [], accounts: [], summary: {}, mailMissed: [missed] };
+  assert.deepEqual(todos(state, {}, clock).map(t => t.key), ['missed:e']);
+  assert.match(overviewHTML(state, { loaded: true }, clock), /小林没等到验证码[^]*data-mail-swap="e"/);
+  assert.deepEqual(todos(state, { codes: [wait] }, clock).map(t => t.key), ['mail:sgn_1']);
+  assert.match(overviewHTML({ ...state, mailMissed: [{ ...missed, orderId: '' }] }, { loaded: true }, clock), /data-account-show="exclusive:e"/);
+});

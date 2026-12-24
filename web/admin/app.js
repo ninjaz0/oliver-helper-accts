@@ -3047,10 +3047,15 @@ $('#workspace').addEventListener('click', async (e) => {
   }
   const swapCode = e.target.closest('[data-mail-swap]');
   if (swapCode) {
-    const m = overview.codes.find(swapCode.dataset.mailSwap);
+    const key = swapCode.dataset.mailSwap, m = overview.waits(key);
     if (m) openConfirmDialog({
       title: '换一个账号 · ' + m.customer, message: '收回当前的卡，按剩余时间补发一张新卡。没有库存时排在队首。', confirmLabel: '换一个账号',
-      onConfirm: () => api.shopChange('POST', `/orders/${encodeURIComponent(m.orderId)}/reissue`, { cardId: m.cardId, note: '收不到邮箱验证码' }).then(() => '已转入补发'),
+      onConfirm: async () => {
+        await refreshState();
+        // Whoever has signed in meanwhile keeps the account.
+        if (!overview.waits(key) && !overview.waits(m.cardId)) throw new Error('这个客户已经不在等验证码，请刷新后再看');
+        return api.shopChange('POST', `/orders/${encodeURIComponent(m.orderId)}/reissue`, { cardId: m.cardId, note: '收不到邮箱验证码' }).then(() => '已转入补发');
+      },
     });
     return;
   }
