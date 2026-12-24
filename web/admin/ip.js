@@ -118,8 +118,15 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
   }
   function paint() {
     put($('#ip-notes'), notesHTML(data, failed));
-    if (!data) { if (failed) put($('#ip-list'), '<div class="empty"><button type="button" class="btn" data-ip-again>重试</button></div>'); return; }
-    if (data.problem) { for (const id of ['#ip-head', '#ip-list', '#ip-foot', '#ip-detail']) put($(id), ''); return; }
+    if (!data || data.problem) {
+      chosen = '';
+      const pane = $('#ip-detail');
+      pane.classList.remove('is-open');
+      pane.inert = true;
+      for (const id of ['#ip-head', '#ip-foot', '#ip-detail']) put($(id), '');
+      if (failed || data) put($('#ip-list'), failed ? '<div class="empty"><button type="button" class="btn" data-ip-again>重试</button></div>' : '');
+      return;
+    }
     const all = [...sorted.todo, ...sorted.fine];
     let now = all.find(c => c.id === chosen);
     if (!now) { chosen = ''; if (wide.matches) now = sorted.todo[0] || all[0]; }

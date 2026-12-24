@@ -1626,3 +1626,15 @@ test('IP detail moves focus off the covered row when the viewport narrows', asyn
   await page.setViewportSize({ width: 375, height: 640 });
   await page.waitForFunction(() => document.activeElement.id === 'detail-title');
 });
+
+test('IP service failure dismisses an empty phone drawer and exposes the error', async () => {
+  const overview = await openIP();
+  await page.setViewportSize({ width: 375, height: 650 });
+  await page.locator('[data-ip-open]').press('Enter');
+  await page.locator('#ip-detail.is-open').waitFor();
+  await page.route('**/ip/overview*', route => route.fulfill({ json: { ...overview, computers: [], problem: '暂不可用' } }));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#ip-notes').getByText('暂不可用').waitFor();
+  assert.equal(await page.locator('#ip-detail.is-open').count(), 0);
+  assert.equal(await page.locator('#ip-detail').innerHTML(), '');
+});
