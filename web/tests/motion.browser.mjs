@@ -1167,3 +1167,21 @@ test('the wallet still offers its pending payment when the catalog is offline', 
   });
   assert.deepEqual(result, [['¥1.00', 'a', false], ['¥1.00', 'a', true]]);
 });
+
+test('renewal from bills uses the balance currently displayed on the page', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const product = { id: 'r', name: '续费', effect: 'exclusive_renew', plan: 'plus', price: 200 };
+    api.shop = async () => ({ products: [product], wallet: { cash: 0, bonus: 0 }, canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [{ id: 'o', plan: 'plus', effect: 'exclusive', status: 'active' }] });
+    api.wallet = async () => ({ wallet: { cash: 200, bonus: 0 }, entries: [], topups: [] });
+    let foot;
+    const shop = createShop({ root, toast() {}, open: (_, body, actions) => { foot = actions; } });
+    shop.show('wallet');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    root.querySelector('[data-bills=orders]').click();
+    root.querySelector('[data-renew]').click();
+    return [root.querySelector('.lead__sum').textContent, foot.includes('支付宝支付')];
+  });
+  assert.deepEqual(result, ['¥2.00', false]);
+});

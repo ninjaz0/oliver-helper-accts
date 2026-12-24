@@ -283,7 +283,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       })]);
       return { w, data, history, task };
     }, ({ w, data, history, task }) => {
-      shop = data;
+      shop = { ...data, wallet: w.wallet };
       if (!seen.has('wallet')) { orders = []; orderNext = 0; }
       bills = { topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
       const applyOrders = () => {
