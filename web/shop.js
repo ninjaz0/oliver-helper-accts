@@ -236,22 +236,26 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   const paused = () => shop.paused ? '<div class="wrap"><div class="banner banner--info" role="status">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '';
 
   // The account that ends first, and one press to go on with it.
-  function renewLine() {
-    const products = shop.products.filter(p => p.effect === 'exclusive_renew');
+  function renewLine(products) {
     const list = renewable(orders).filter(o => products.some(p => p.plan === o.plan));
     if (!list.length) return '';
     const o = list[0], product = products.find(p => p.plan === o.plan), days = Math.floor((Date.parse(o.endsAt) - now()) / 86400000);
+    const other = list.find(x => x.plan !== o.plan) || list[1];
     return `<div class="renew-line" data-key="renew"><strong>${esc(o.cardEmail || o.name)}</strong><span class="${days < 3 ? 'is-warn' : 'row-note'}">${days >= 1 ? `还剩 ${days} 天` : '今天到期'}</span>
       <button type="button" class="btn ${days < 3 ? 'btn--primary' : ''}" data-renew="${esc(o.id)}" ${shop.paused ? 'disabled' : ''}>续费 ${price(product.price)}</button>
-      ${list.length > 1 ? `<button type="button" class="link-btn" data-buy="${esc((products.find(p => list.slice(1).some(x => x.plan === p.plan)) || product).id)}" ${shop.paused ? 'disabled' : ''}><span>续费其他账号</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>` : ''}</div>`;
+      ${other ? `<button type="button" class="link-btn" data-renew="${esc(other.id)}" ${shop.paused ? 'disabled' : ''}><span>续费其他账号</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>` : ''}</div>`;
   }
 
   const views = {
     shop: wanted => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
       shop = data; orders = list;
       onMoney(shop.wallet);
-      const own = shop.products.filter(p => p.effect === 'exclusive'), other = shop.products.filter(p => p.effect === 'manual');
-      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${renewLine()}${own.length || other.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
+      const own = shop.products.filter(p => p.effect === 'exclusive');
+      const renewals = shop.products.filter(p => p.effect === 'exclusive_renew' && availability(p, orders)[1]);
+      // The shortcuts cover the first product of each plan. Keep alternate offers for sale.
+      const other = shop.products.filter(p => p.effect === 'manual' ||
+        (renewals.includes(p) && p !== renewals.find(r => r.plan === p.plan)));
+      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${renewLine(renewals)}${own.length || other.length || renewals.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
         ${other.length ? `<div class="products products--small">${other.map(p => productCard(p, shop, orders)).join('')}</div>` : ''}${compare(own)}`
         : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>'}</div>`);
       // Only this read may open the requested purchase. A later refresh or

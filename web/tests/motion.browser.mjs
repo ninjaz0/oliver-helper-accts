@@ -1101,3 +1101,22 @@ test('a product sold out during a top-up cannot reopen as a queue purchase', asy
   });
   assert.deepEqual(shown, [true, []]);
 });
+
+test('other renewals can reach a second plan and alternate products for the same plan', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const products = ['plus', 'plus', 'pro'].map((plan, i) => ({
+      id: 'p' + i, name: '续费' + i, effect: 'exclusive_renew', plan, price: 100 + i,
+    }));
+    api.shop = async () => ({ products, wallet: { cash: 200, bonus: 0 } });
+    api.orders = async () => ({ orders: products.map((p, i) => ({ id: 'o' + i, name: '账号' + i, plan: p.plan,
+      effect: 'exclusive', status: 'active', endsAt: '2030-01-0' + (i + 1) })) });
+    const opened = [];
+    const shop = createShop({ root, toast() {}, open: (title, body) => opened.push(body.match(/续费\d/)[0]) });
+    shop.show('shop');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    for (const el of root.querySelectorAll('[data-buy], [data-renew]')) el.click();
+    return [opened.sort(), root.textContent.includes('暂无上架商品')];
+  });
+  assert.deepEqual(result, [['续费0', '续费1', '续费2'], false]);
+});
