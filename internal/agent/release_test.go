@@ -72,6 +72,7 @@ func disturbances() []disturb {
 // Whatever happened to the files, a person whose computer was revoked gets out
 // and in again, and still has every login they had.
 func TestRevokedWithChangedFiles(t *testing.T) {
+	besideEachOther(t)
 	for _, kind := range []string{store.GrantShare, store.GrantLease} {
 		for _, d := range disturbances() {
 			ways := []string{"login"}
@@ -80,7 +81,8 @@ func TestRevokedWithChangedFiles(t *testing.T) {
 			}
 			for _, way := range ways {
 				t.Run(kind+"/"+d.name+"/"+way, func(t *testing.T) {
-					h := hosting(t, kind)
+					t.Parallel()
+					h := hostingBeside(t, kind)
 					hosted := h.auth()
 					h.status.Store(503)
 					d.do(t, h.home, h.dir)
@@ -141,10 +143,12 @@ func (h *hostedComputer) keeps(login string) (found bool) {
 // The server still knows the computer, only the hosted login is over or the
 // person wants out. A shared account owes nothing, so that works as well.
 func TestLeavingAChangedShare(t *testing.T) {
+	besideEachOther(t)
 	for _, d := range disturbances() {
 		for _, way := range []string{"stop_hosting", "recheck", "keep_local", "logout"} {
 			t.Run(d.name+"/"+way, func(t *testing.T) {
-				h := hosting(t, store.GrantShare)
+				t.Parallel()
+				h := hostingBeside(t, store.GrantShare)
 				h.status.Store(503)
 				d.do(t, h.home, h.dir)
 				switch way {
@@ -185,47 +189,51 @@ func TestChangedLeaseStaysUntilItIsRevoked(t *testing.T) {
 }
 
 func TestReleaseEveryInterruption(t *testing.T) {
+	besideEachOther(t)
 	// These take the same steps. Together they are interrupted at each of them.
 	alike := map[string]int{"other store": 0, "broken config": 1, "no config": 2, "broken marker": 0}
 	for _, d := range disturbances() {
 		if d.name == "nothing" || d.name == "no backup" {
 			continue
 		}
-		last, step := false, 1
-		first, some := alike[d.name]
-		if some {
-			step = 3
-		}
-		for n := first; !last; n += step {
-			h := hosting(t, store.GrantShare)
-			h.status.Store(503)
-			d.do(t, h.home, h.dir)
-			_, _ = h.call("disconnect", "")
-			var writes atomic.Int32
-			agent.RefusesWrites(h.core, func(string) error {
-				if int(writes.Add(1)) > n {
-					return errors.New("ended")
+		t.Run(d.name, func(t *testing.T) {
+			t.Parallel()
+			last, step := false, 1
+			first, some := alike[d.name]
+			if some {
+				step = 3
+			}
+			for n := first; !last; n += step {
+				h := hostingBeside(t, store.GrantShare)
+				h.status.Store(503)
+				d.do(t, h.home, h.dir)
+				_, _ = h.call("disconnect", "")
+				var writes atomic.Int32
+				agent.RefusesWrites(h.core, func(string) error {
+					if int(writes.Add(1)) > n {
+						return errors.New("ended")
+					}
+					return nil
+				})
+				h.revoke()
+				_, _ = h.call("login", `{"username":"one","password":"password-fixture-1"}`)
+				last = int(writes.Load()) <= n
+				if got := h.auth(); got != d.want(h.personal) && !h.keeps(h.personal) {
+					t.Fatal(d.name, n, "the original is nowhere")
 				}
-				return nil
-			})
-			h.revoke()
-			_, _ = h.call("login", `{"username":"one","password":"password-fixture-1"}`)
-			last = int(writes.Load()) <= n
-			if got := h.auth(); got != d.want(h.personal) && !h.keeps(h.personal) {
-				t.Fatal(d.name, n, "the original is nowhere")
+				if !last {
+					h.core.ShutdownLocal(context.Background())
+					h.start()
+					h.must("login", `{"username":"one","password":"password-fixture-1"}`)
+				}
+				if got, want := h.auth(), d.want(h.personal); got != want || h.pending() {
+					t.Fatalf("%s after %d writes: has %q, want %q", d.name, n, got, want)
+				}
+				if n > 40 {
+					t.Fatal("never ends")
+				}
 			}
-			if !last {
-				h.core.ShutdownLocal(context.Background())
-				h.start()
-				h.must("login", `{"username":"one","password":"password-fixture-1"}`)
-			}
-			if got, want := h.auth(), d.want(h.personal); got != want || h.pending() {
-				t.Fatalf("%s after %d writes: has %q, want %q", d.name, n, got, want)
-			}
-			if n > 40 {
-				t.Fatal("never ends")
-			}
-		}
+		})
 	}
 }
 
