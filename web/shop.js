@@ -233,7 +233,9 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     }
   }
 
-  const paused = () => shop.paused ? '<div class="wrap"><div class="banner banner--info" role="status">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '';
+  const paused = () => shop.unavailable
+    ? `<section class="wrap empty" role="alert"><p>${esc(shop.unavailable.message)}</p><button type="button" class="btn" data-reload>重试</button></section>`
+    : shop.paused ? '<div class="wrap"><div class="banner banner--info" role="status">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '';
 
   // The account that ends first, and one press to go on with it.
   function renewLine(products) {
@@ -274,7 +276,11 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       const history = {};
       history.read = api.orders({ limit: 100 }, task).then(list => { history.list = list; },
         err => { if (err.status !== 401) history.list = null; });
-      const [w, data] = await Promise.all([api.wallet({}, task), api.shop(task)]);
+      const [w, data] = await Promise.all([api.wallet({}, task), api.shop(task).catch(err => {
+        if (err.status === 401) throw err;
+        // Keep an existing draft, but wait for current limits before accepting it.
+        return { ...seen.get('wallet')?.shop, products: [], unavailable: err };
+      })]);
       return { w, data, history, task };
     }, ({ w, data, history, task }) => {
       shop = data;
@@ -369,9 +375,9 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     const next = !rest ? '' : `<div class="shop-more"><button type="button" class="btn" ${kind === 'orders' ? 'data-more-orders' : `data-more-entries="${more}"`}>更早的记录</button></div>`;
     paint(`<div class="band" data-key="money"><div class="wrap lead lead--money"><div><div class="lead__label">余额</div><h1 class="lead__sum num">${yuan(w.cash + w.bonus)}</h1>${w.bonus ? `<div class="lead__note">其中返利 ${yuan(w.bonus)}</div>` : ''}</div>
         ${shop.canTopup ? `<form class="topup" id="topup-form" novalidate><div class="field"><label class="field__label" for="topup-amount">充值金额（元）</label>
-          <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${plainRange(shop)}" ${shop.paused ? 'disabled' : ''}></div>
-          <button type="submit" class="btn btn--primary btn--lg" ${shop.paused ? 'disabled' : ''}>支付宝充值</button><div class="form-error" id="topup-error" role="alert" hidden></div><p class="topup__note">余额不能提现</p></form>`
-          : '<p class="lead__note">在线充值还没开通，请联系管理员加款</p>'}</div>
+          <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${plainRange(shop)}" ${shop.paused || shop.unavailable ? 'disabled' : ''}></div>
+          <button type="submit" class="btn btn--primary btn--lg" ${shop.paused || shop.unavailable ? 'disabled' : ''}>支付宝充值</button><div class="form-error" id="topup-error" role="alert" hidden></div><p class="topup__note">余额不能提现</p></form>`
+          : shop.unavailable ? '' : '<p class="lead__note">在线充值还没开通，请联系管理员加款</p>'}</div>
         ${paymentSlot(bills.open)}</div>
       ${paused()}<div class="wrap home home--bills"><div class="segmented" id="bill-kinds" role="group" aria-label="记录种类" data-key="kinds">${kinds.map(([id, name]) => `<button type="button" class="segmented__item${id === kind ? ' is-active' : ''}" aria-pressed="${id === kind}" data-key="${id}" data-bills="${id}">${name}</button>`).join('')}</div>
       ${bills.partial ? '<div class="banner banner--warn" role="alert" data-key="partial"><div class="banner__body">订单暂时读不到<button type="button" class="btn btn--sm" data-reload>重试</button></div></div>' : ''}<div id="bill-list" data-key="list">${rows.length ? byMonth(rows, !rest) : kind === 'orders' && bills.loading ? '<div class="empty is-late" role="status">载入中…</div>' : `<div class="empty"><div class="empty__title">${{ orders: '还没有订单', topups: '还没有充值', rebates: '还没有返利' }[kind] || '还没有记录'}</div>${kind === 'orders' || kind === 'all' ? '<button type="button" class="btn" data-go="shop">去商店</button>' : ''}</div>`}${next}</div></div>`);

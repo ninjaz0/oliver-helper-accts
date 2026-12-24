@@ -1144,3 +1144,26 @@ test('a slow home read cannot replace the wallet balance shown in the header', a
   });
   assert.deepEqual(balances, ['¥2.00', '¥2.00']);
 });
+
+test('the wallet still offers its pending payment when the catalog is offline', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 100, bonus: 0 };
+    api.shop = async () => { throw Error('offline'); };
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => ({ wallet, entries: [], topups: [{ no: 'a', amount: 200, status: 'pending', expiresAt: '2030-01-01' }] });
+    const shop = createShop({ root, toast() {}, now: () => 0 });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    shop.show('wallet');
+    await flush();
+    const read = () => [root.querySelector('.lead__sum')?.textContent, root.querySelector('[data-check-topup]')?.dataset.checkTopup, !!root.querySelector('#topup-form')];
+    const offline = read();
+    api.shop = async () => ({ products: [], wallet, canTopup: true, topupMin: 100, topupMax: 5000 });
+    root.querySelector('[data-reload]').click();
+    await flush();
+    const restored = read();
+    shop.reset();
+    return [offline, restored];
+  });
+  assert.deepEqual(result, [['¥1.00', 'a', false], ['¥1.00', 'a', true]]);
+});
