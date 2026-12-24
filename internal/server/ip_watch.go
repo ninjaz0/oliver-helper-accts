@@ -931,7 +931,8 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		switch {
 		case stale && !c.OwnLogin && c.Score.Now == ipwatch.Hit && c.eligible() && c.Score.For >= i.cfg.Timing.Score && rules.Score == store.IPPause && c.heldFor(store.IPScore) == nil:
 			w.rank = 0 // a pause, or what counts as one, waits for it
-		case c.heldFor(store.IPScore) != nil && age > ipRecheckHeld:
+		case c.heldFor(store.IPScore) != nil && (age > ipRecheckHeld || i.lookupProblem != ""):
+			// Also tells whether a failure is over when nothing else is asked.
 			w.rank = 1
 		case c.Lookup == nil && c.Hosting:
 			w.rank = 2
@@ -1059,7 +1060,7 @@ func (s *Server) lookUpIPWithin(ctx context.Context, addr netip.Addr, limit int)
 	}
 	if first {
 		log.Printf("IP 评分查询失败: %s", oauth.SanitizeError(err))
-		s.errors.Record(ctx, "warn", "ip_lookup", i.lookupProblem, nil)
+		s.errors.Record(ctx, "error", "ip_lookup", i.lookupProblem, nil)
 	}
 	return l, err
 }

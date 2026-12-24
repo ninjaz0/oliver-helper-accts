@@ -859,6 +859,50 @@ func TestPassingAddressesAreNotLookedUp(t *testing.T) {
 	}
 }
 
+// What goes wrong with the lookups reaches administrators, on the page and in
+// the list of errors, and one failure does not outlast its cause.
+func TestFailedLookupsAreReported(t *testing.T) {
+	e := newIPEnv(t)
+	low, other := e.computer("low"), e.computer("other")
+	e.src.score = map[string]int{ipUS: 41, ipUS2: 80}
+	other.ip = ipUS2
+	e.rules(store.IPObserve, store.IPPause)
+	e.run(6 * time.Minute)
+	e.want(low, "score")
+	// Somebody passes by with a new address just when the service is down.
+	e.src.err = errors.New("down")
+	other.ip = "8.8.8.77"
+	e.run(3 * time.Minute)
+	if got := e.admin("GET", "/api/admin/ip/overview", "", 200)["lookups"]; got != "CleanIP 查询失败" {
+		t.Fatal(got)
+	}
+	e.s.errors.Record(t.Context(), "warn", "test", "a level that the list does not have", nil)
+	e.s.errors.Close() // written down now
+	list, err := e.st.ServerErrors(store.ReportFilter{Limit: 10})
+	e.must(err)
+	if len(list) != 2 || !slices.ContainsFunc(list, func(x store.ServerError) bool { return x.Component == "ip_lookup" && x.Message == "CleanIP 查询失败" && x.Level == "error" }) {
+		t.Fatalf("%+v", list)
+	}
+	// Then all addresses are known, and nothing new is asked for.
+	e.src.err = nil
+	other.ip = ipUS2
+	e.run(70 * time.Minute)
+	e.want(low, "score")
+	if n := len(e.src.calls); n > 8 {
+		t.Fatal("asked", n)
+	}
+	if got := e.admin("GET", "/api/admin/ip/overview", "", 200)["lookups"]; got != nil {
+		t.Fatal(got)
+	}
+	changes, err := e.st.IPChanges(t.Context(), low.tenant, e.now().Add(-24*time.Hour), 50)
+	e.must(err)
+	for _, c := range changes {
+		if c.Kind == "resume" {
+			t.Fatal("let go although the address is as bad as before")
+		}
+	}
+}
+
 // ---------- pages, portal and clients ----------
 
 func (e *ipEnv) call(session, method, path, body string, status int) map[string]any {

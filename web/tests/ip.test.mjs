@@ -59,6 +59,7 @@ test('why nothing is judged is said once', () => {
   assert.match(notesHTML(data([], rules(), { resting: { region: '观测入口异常', score: '观测入口异常' } })), /观测入口异常，两条规则暂时不判断/);
   const one = notesHTML(data([], rules(), { resting: { region: '地区库不可用' }, lookups: 'CleanIP 额度已用完' }));
   assert.match(one, /地区库不可用，地区规则暂时不判断.*CleanIP 额度已用完，评分规则暂时不判断/s);
+  assert.doesNotMatch(notesHTML(data([], rules(), { lookups: 'CleanIP 额度快用完' })), /不判断/);
   assert.equal(notesHTML(data([], rules('observe', 'off'), { lookups: '没有可用的 CleanIP 密钥' })), '');
 });
 

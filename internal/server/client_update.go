@@ -73,7 +73,7 @@ func clientPlatform(r *http.Request) string {
 
 func (s *Server) sawClient(r *http.Request, device string) {
 	if err := s.store.SawClient(device, clientBuild(r), clientPlatform(r)); err != nil {
-		s.errors.Record(r.Context(), "warn", "client_update", "客户端版本未写入", map[string]string{"deviceId": device})
+		s.errors.Record(r.Context(), "error", "client_update", "客户端版本未写入", map[string]string{"deviceId": device})
 	}
 }
 
