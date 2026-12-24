@@ -40,6 +40,7 @@ type exclusiveGateway struct {
 	dir            string
 	ctx            context.Context
 	hub            *hub.Hub
+	data           string        // folder of the server
 	openai         *oauth.Client // of the server
 	// hold, when set, keeps new streams waiting until it is closed.
 	hold    atomic.Pointer[chan struct{}]
@@ -185,11 +186,12 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	}
 	v, err := vault.New(make([]byte, 32))
 	check(err)
-	db, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"), v)
+	data := t.TempDir()
+	db, err := store.Open(filepath.Join(data, "gateway.db"), v)
 	check(err)
 	t.Cleanup(func() { db.Close() })
 	oa := oauth.NewClient()
-	g := &exclusiveGateway{db: db, offset: new(atomic.Int64), openai: oa}
+	g := &exclusiveGateway{db: db, data: data, offset: new(atomic.Int64), openai: oa}
 	db.SetClock(func() time.Time { return time.Now().Add(time.Duration(g.offset.Load())) })
 	t.Cleanup(oa.CloseIdleConnections)
 	h := hub.New()
@@ -220,16 +222,7 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	check(err)
 	var ids []string
 	for i, name := range cards {
-		email := name + "@example.test"
-		id, err := db.CreateExclusive(store.ExclusiveInput{Email: email, Password: "fake-password", TOTPSecret: "JBSWY3DPEHPK3PXP", ValidDays: int64(i + 1)}, "platform")
-		check(err)
-		check(db.SaveExclusiveLogin(id, 0, store.AccountUpsertInput{Email: email, PlanType: "pro", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: time.Now().Add(72 * time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: "at-" + name, RefreshToken: "secret-" + name, ChatGPTAccountID: id}, SourceKind: "login", Actor: "platform"}))
-		a, err := db.Exclusive(id)
-		check(err)
-		_, err = db.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800}, "", false)
-		check(err)
-		check(db.AssignExclusive(id, g.tenant, "platform"))
-		ids = append(ids, id)
+		ids = append(ids, g.addCard(t, name, int64(i+1)))
 	}
 	t.Setenv("OLIVER_ACCTS_SERVER_URL", ts.URL)
 	t.Setenv("OLIVER_ACCTS_CA", writeCertPEM(t, ts))
@@ -245,6 +238,27 @@ func newIdleGateway(t *testing.T, cards ...string) (*exclusiveGateway, []string)
 	g.core.Desktop = agent.NewDesktopManager(g.app)
 	g.core.HostMode = "background"
 	return g, ids
+}
+
+// addCard sells a card whose login the server keeps.
+func (g *exclusiveGateway) addCard(t *testing.T, name string, days int64) string {
+	t.Helper()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	email := name + "@example.test"
+	id, err := g.db.CreateExclusive(store.ExclusiveInput{Email: email, Password: "fake-password", TOTPSecret: "JBSWY3DPEHPK3PXP", ValidDays: days}, "platform")
+	check(err)
+	check(g.db.SaveExclusiveLogin(id, 0, store.AccountUpsertInput{Email: email, PlanType: "pro", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: time.Now().Add(72 * time.Hour).Unix(), Bundle: vault.TokenBundle{AccessToken: "at-" + name, RefreshToken: "secret-" + name, ChatGPTAccountID: id}, SourceKind: "login", Actor: "platform"}))
+	a, err := g.db.Exclusive(id)
+	check(err)
+	_, err = g.db.SaveExclusiveQuota(a, "pro", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 604800}, "", false)
+	check(err)
+	check(g.db.AssignExclusive(id, g.tenant, "platform"))
+	return id
 }
 
 func (g *exclusiveGateway) run(t *testing.T) {
