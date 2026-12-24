@@ -252,7 +252,7 @@ export const api = {
   clientUpdates: (opts) => request('GET', '/api/admin/client-updates', undefined, opts),
   pushClientUpdate: (build, to, untested = false) => request('POST', '/api/admin/client-updates/push', { build, to, untested }),
   holdClientUpdate: () => request('POST', '/api/admin/client-updates/hold', {}),
-  assignExclusive: (id, tenantId) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId }),
+  assignExclusive: (id, tenantId, validDays) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/assign`, { tenantId, validDays }),
   startDeviceLogin: (payload, opts) => request('POST', '/api/accounts/login/device/start', payload, opts),
   startPKCE: (payload, opts) => request('POST', '/api/accounts/login/pkce/start', payload, opts),
   completePKCE: (payload, opts) => request('POST', '/api/accounts/login/pkce/complete', payload, opts),
