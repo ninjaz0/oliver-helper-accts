@@ -70,6 +70,17 @@ var (
 	ErrGenerationConflict = errors.New("generation conflict")
 )
 
+// IsRefusal reports that the store has decided against a request, as opposed to
+// a failure that says nothing about it.
+func IsRefusal(err error) bool {
+	for _, no := range []error{ErrNotFound, ErrConflict, ErrForbidden, ErrInvalid, ErrGenerationConflict} {
+		if errors.Is(err, no) {
+			return true
+		}
+	}
+	return false
+}
+
 // QuotaSnapshot stores parsed /backend-api/wham/usage fields.
 type QuotaSnapshot struct {
 	SamplePlanType         string  `json:"-"` // only on a fresh successful probe

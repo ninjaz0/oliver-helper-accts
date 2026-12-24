@@ -391,6 +391,35 @@ func TestV2RechecksGrantAtActivation(t *testing.T) {
 	}
 }
 
+// The limit reaches the client, and a rented account keeps the short one.
+func TestSilenceIsPartOfTheConfirmation(t *testing.T) {
+	for _, rental := range []bool{false, true} {
+		f := newGatewayFixture(t, nil)
+		f.contactGrace = 30 * time.Minute
+		a := addShareAccount(t, f.store, "silent")
+		create, want := f.store.CreateShareGrantTerm, float64(1800)
+		if rental {
+			db := rawDB(t, f.dbPath)
+			if _, err := db.Exec("UPDATE accounts SET dispatch_mode='lease' WHERE id=?", a); err != nil {
+				t.Fatal(err)
+			}
+			create, want = f.store.CreateRentalGrantTerm, 0
+		}
+		g, _, err := create(a, f.device.ID, "", store.GrantTerm{Minutes: 60}, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := dialV2(t, f)
+		m := activation(c.request(hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID}, "verify_result"))
+		c.request(m, "activated")
+		c.read("token_push")
+		m.Type = "heartbeat"
+		if ack := c.request(m, "heartbeat_ack"); ack["graceSeconds"] != want || ack["endsAt"] == "" {
+			t.Fatal(rental, ack)
+		}
+	}
+}
+
 func TestHTTPReturnReasons(t *testing.T) {
 	for _, reason := range []string{"stop", "user_return"} {
 		t.Run(reason, func(t *testing.T) {
@@ -453,6 +482,51 @@ func TestPresenceWriteFailureStillReturnsGrants(t *testing.T) {
 	if grant, ok := state["grant"].(map[string]any); !ok || grant["id"] != g.ID {
 		t.Fatal("presence write hid the active grant")
 	}
+}
+
+// Every client takes an error frame for the end of its grant. It then closes
+// ChatGPT and puts the own login back, although the grant is as good as before.
+func TestDatabaseFailureDoesNotEndTheGrant(t *testing.T) {
+	for _, step := range []string{"verify", "activate", "heartbeat"} {
+		t.Run(step, func(t *testing.T) {
+			f := newGatewayFixture(t, nil)
+			g, _, err := f.store.CreateShareGrantTerm(addShareAccount(t, f.store, "failing"), f.device.ID, "", store.GrantTerm{Minutes: 60}, "platform")
+			if err != nil {
+				t.Fatal(err)
+			}
+			db := rawDB(t, f.dbPath)
+			c := dialV2(t, f)
+			msg := hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID}
+			if step != "verify" {
+				msg = activation(c.request(msg, "verify_result"))
+			}
+			if step == "heartbeat" {
+				c.request(msg, "activated")
+				c.read("token_push")
+				msg.Type = "heartbeat"
+			}
+			if _, err := db.Exec("CREATE TRIGGER fail_contact BEFORE UPDATE OF last_seen_at ON devices BEGIN SELECT RAISE(ABORT, 'disk failure'); END"); err != nil {
+				t.Fatal(err)
+			}
+			msg.ReqID = "failing"
+			c.send(msg)
+			var got map[string]any
+			if err := wsjson.Read(c.ctx, c.conn, &got); err == nil || c.ctx.Err() != nil {
+				t.Fatal("the client was told", got, err)
+			}
+			if _, err := db.Exec("DROP TRIGGER fail_contact"); err != nil {
+				t.Fatal(err)
+			}
+			if push := dialV2(t, f).host(g.ID, 0); push["grantId"] != g.ID {
+				t.Fatal("cannot go on", push)
+			}
+		})
+	}
+	t.Run("a refusal is still told", func(t *testing.T) {
+		f := newGatewayFixture(t, nil)
+		c := dialV2(t, f)
+		c.request(hub.AgentMessage{Type: "verify", Intent: "resume", DeviceSeq: 1 << 40}, "error")
+	})
 }
 
 // Clients since 0.7.0 let the person sign in again only after exactly this
