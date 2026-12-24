@@ -724,10 +724,12 @@ function findControl(key) {
 // so that the new button stays busy and cannot send a second request.
 const pendingRows = new Map();
 export function markPendingRows() {
-  for (const [key, pending] of pendingRows) {
-    const btn = findControl(key);
-    if (btn && !btn.disabled) {
-      pending.button = btn;
+  if (!pendingRows.size) return;
+  // A single action can appear in the list and twice in its detail pane.
+  for (const btn of $('#workspace').querySelectorAll('button')) {
+    const pending = pendingRows.get(controlKey(btn));
+    if (pending && !btn.disabled) {
+      pending.buttons.add(btn);
       setBusy(btn, true, pending.label);
     }
   }
@@ -736,9 +738,10 @@ export async function runRow(btn, label, name, operation, { refreshOnError = fal
   const key = controlKey(btn);
   if (pendingRows.has(key)) return;
   const generation = workspaceGeneration;
-  const pending = { button: btn, label };
+  const pending = { buttons: new Set([btn]), label };
   pendingRows.set(key, pending);
   setBusy(btn, true, label);
+  markPendingRows();
   let refresh = true;
   try {
     const { message, tone = 'success' } = await operation();
@@ -751,8 +754,7 @@ export async function runRow(btn, label, name, operation, { refreshOnError = fal
   } finally {
     if (generation === workspaceGeneration) {
       pendingRows.delete(key);
-      setBusy(btn, false);
-      if (pending.button !== btn) setBusy(pending.button, false);
+      for (const button of pending.buttons) setBusy(button, false);
     }
   }
   if (refresh) await refreshState(true);
