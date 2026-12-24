@@ -144,19 +144,37 @@ func (f ReportFilter) args() []any {
 	return []any{f.ID, f.Status, f.Kind, f.Tenant, f.Device, f.Before, f.BeforeID, f.Query, ids}
 }
 
-// ReportsPage counts and reads the same snapshot, even past the last page.
-func (s *Store) ReportsPage(f ReportFilter, offset int) ([]ClientReport, int, error) {
+type ReportPage struct {
+	Items []ClientReport `json:"items"`
+	Total int            `json:"total"`
+	Order []string       `json:"order,omitempty"`
+}
+
+const reportsOpenFirst = "(status IN ('resolved','ignored')), created_at DESC,id DESC"
+
+// Capture only IDs for the rest of the inbox. Reading or resolving an item
+// can change the membership and order before the next page is opened.
+func (s *Store) ReportsPage(f ReportFilter, offset int) (ReportPage, error) {
+	var page ReportPage
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, 0, err
+		return page, err
 	}
 	defer tx.Rollback()
-	var total int
-	if err := tx.QueryRow("SELECT count(*)"+reportsFrom, f.args()...).Scan(&total); err != nil {
-		return nil, 0, err
+	if f.OpenFirst && len(f.IDs) == 0 {
+		var raw string
+		err = tx.QueryRow("SELECT json_group_array(id) FROM (SELECT id"+reportsFrom+" ORDER BY "+reportsOpenFirst+")", f.args()...).Scan(&raw)
+		if err == nil {
+			err = json.Unmarshal([]byte(raw), &page.Order)
+		}
+		page.Total = len(page.Order)
+	} else {
+		err = tx.QueryRow("SELECT count(*)"+reportsFrom, f.args()...).Scan(&page.Total)
 	}
-	out, err := reportsQuery(tx, f, offset)
-	return out, total, err
+	if err == nil {
+		page.Items, err = reportsQuery(tx, f, offset)
+	}
+	return page, err
 }
 
 func reportsQuery(q BudgetQuery, f ReportFilter, offset int) ([]ClientReport, error) {
@@ -166,7 +184,7 @@ func reportsQuery(q BudgetQuery, f ReportFilter, offset int) ([]ClientReport, er
 	}
 	order := "created_at DESC,id DESC"
 	if f.OpenFirst {
-		order = "(status IN ('resolved','ignored')), " + order
+		order = reportsOpenFirst
 	}
 	rows, err := q.Query(`SELECT version,id,tenant_id,device_id,verified,kind,category,title,description,contact,app_version,os,arch,fingerprint,
  (SELECT count(*) FROM client_reports b WHERE b.fingerprint=a.fingerprint AND (?4='' OR b.tenant_id=?4)),payload_size,status,admin_note,client_ip,created_at,updated_at,`+blob+reportsFrom+
@@ -212,7 +230,11 @@ func (s *Store) UpsertServerErrors(batch []ServerError) error {
  ON CONFLICT(fingerprint) DO UPDATE SET message=excluded.message,stack=excluded.stack,context=excluded.context,
  count=count+excluded.count,last_seen=excluded.last_seen,reopened=(resolved_at>0 OR reopened),resolved_at=0`, e.Fingerprint, e.Level, e.Component, e.Message, e.Stack, e.Context, max(1, e.Count), e.FirstSeen, e.LastSeen)
 		if err == nil {
-			_, err = tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES('error-inbox:'||?,json_object('revision',hex(randomblob(8))))`, e.Fingerprint)
+			// Every occurrence starts unread, even if a previous server left a
+			// marker for a deleted group with the same fingerprint.
+			_, err = tx.Exec(`INSERT OR REPLACE INTO meta(key,value)
+ SELECT 'error-inbox:'||fingerprint,json_object('first',first_seen,'revision',hex(randomblob(8)))
+ FROM server_errors WHERE fingerprint=?`, e.Fingerprint)
 		}
 		if err != nil {
 			return err
@@ -224,7 +246,7 @@ func (s *Store) UpsertServerErrors(batch []ServerError) error {
 // The count distinguishes occurrences even within one second. A revision
 // distinguishes manual changes (including resolve -> undo -> resolve) and
 // newly created groups. Old databases have no marker until the first write.
-const errorInbox = ` FROM server_errors LEFT JOIN meta ON key='error-inbox:'||fingerprint `
+const errorInbox = ` FROM server_errors LEFT JOIN meta ON key='error-inbox:'||fingerprint AND json_extract(value,'$.first')=first_seen `
 const errorVersion = `(count||'-'||coalesce(json_extract(value,'$.revision'),first_seen))`
 const errorSeen = `(resolved_at>0 OR coalesce(json_extract(value,'$.seen'),0)=count)`
 
@@ -301,7 +323,7 @@ func (s *Store) MarkErrorsSeen(batch SeenBatch) (map[string]int64, error) {
 	}
 	for _, e := range batch.Errors {
 		_, err := tx.Exec(`INSERT INTO meta(key,value)
- SELECT 'error-inbox:'||fingerprint,json_set(coalesce(value,'{}'),'$.seen',count)`+errorInbox+`
+ SELECT 'error-inbox:'||fingerprint,json_set(coalesce(value,'{}'),'$.first',first_seen,'$.seen',count)`+errorInbox+`
  WHERE fingerprint=? AND `+errorVersion+`=? AND NOT `+errorSeen+`
  ON CONFLICT(key) DO UPDATE SET value=excluded.value`, e.Fingerprint, e.Version)
 		if err != nil {
@@ -314,6 +336,9 @@ func (s *Store) MarkErrorsSeen(batch SeenBatch) (map[string]int64, error) {
 func (s *Store) ChangeError(actor, action, id, expected string) error {
 	if action != "server_error.resolve" && action != "server_error.reopen" && action != "server_error.delete" {
 		return ErrInvalid
+	}
+	if expected == "" {
+		return conflict("report_version", "请刷新页面后再操作")
 	}
 	return s.changeError(actor, action, id, nil, nil, nil, expected)
 }
@@ -334,7 +359,7 @@ func (s *Store) changeError(actor, action, id string, status, note *string, vers
 	}
 	defer tx.Rollback()
 	now := s.Now().Unix()
-	if expected != "" {
+	if version == nil {
 		var current string
 		err := tx.QueryRow("SELECT "+errorVersion+errorInbox+"WHERE fingerprint=?", id).Scan(&current)
 		if err == sql.ErrNoRows || err == nil && current != expected {
@@ -362,16 +387,13 @@ func (s *Store) changeError(actor, action, id string, status, note *string, vers
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if version != nil || expected != "" {
-			return conflict("report_version", "问题报告已更新或删除")
-		}
-		return ErrNotFound
+		return conflict("report_version", "记录已更新或删除，请刷新页面")
 	}
 	if action == "server_error.delete" {
 		_, err = tx.Exec("DELETE FROM meta WHERE key='error-inbox:'||?", id)
 	} else if action == "server_error.resolve" || action == "server_error.reopen" {
 		// Undo restores an open, already seen error.
-		_, err = tx.Exec(`INSERT OR REPLACE INTO meta(key,value) SELECT 'error-inbox:'||fingerprint,json_object('revision',hex(randomblob(8)),'seen',count) FROM server_errors WHERE fingerprint=?`, id)
+		_, err = tx.Exec(`INSERT OR REPLACE INTO meta(key,value) SELECT 'error-inbox:'||fingerprint,json_object('first',first_seen,'revision',hex(randomblob(8)),'seen',count) FROM server_errors WHERE fingerprint=?`, id)
 	}
 	if err != nil {
 		return err
@@ -384,18 +406,26 @@ func (s *Store) changeError(actor, action, id string, status, note *string, vers
 }
 
 func (s *Store) PruneErrors() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	now := s.Now().Unix()
 	for _, q := range []string{
 		"DELETE FROM report_limits WHERE at<=?-86400",
 		"DELETE FROM client_reports WHERE created_at<?-90*86400",
 		"DELETE FROM server_errors WHERE last_seen<?-30*86400",
 	} {
-		if _, err := s.db.Exec(q, now); err != nil {
+		if _, err := tx.Exec(q, now); err != nil {
 			return err
 		}
 	}
-	_, err := s.db.Exec(`DELETE FROM client_reports WHERE id IN (SELECT id FROM client_reports ORDER BY (status IN ('resolved','ignored')),created_at DESC,rowid DESC LIMIT -1 OFFSET 5000);
+	_, err = tx.Exec(`DELETE FROM client_reports WHERE id IN (SELECT id FROM client_reports ORDER BY (status IN ('resolved','ignored')),created_at DESC,rowid DESC LIMIT -1 OFFSET 5000);
  DELETE FROM server_errors WHERE fingerprint IN (SELECT fingerprint FROM server_errors ORDER BY last_seen DESC LIMIT -1 OFFSET 2000);
  DELETE FROM meta WHERE key GLOB 'error-inbox:*' AND NOT EXISTS (SELECT 1 FROM server_errors WHERE fingerprint=substr(meta.key,length('error-inbox:')+1))`)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }

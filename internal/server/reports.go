@@ -221,7 +221,13 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request, a authCtx
 				return
 			}
 		}
-		items, total, err = s.store.ReportsPage(store.ReportFilter{IDs: ids, OpenFirst: q.Get("openFirst") == "1", Tenant: f.TenantID, Status: f.Status, Kind: q.Get("kind"), Device: q.Get("device"), Query: f.Query, Limit: f.Limit}, f.Offset)
+		page, err := s.store.ReportsPage(store.ReportFilter{IDs: ids, OpenFirst: q.Get("openFirst") == "1", Tenant: f.TenantID, Status: f.Status, Kind: q.Get("kind"), Device: q.Get("device"), Query: f.Query, Limit: f.Limit}, f.Offset)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, 200, page)
+		return
 	default:
 		writeStoreErr(w, store.ErrNotFound)
 		return
@@ -328,10 +334,6 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request, a authCtx)
 		err = s.store.ChangeReportVersioned(a.actor(), action, id, p.Status, p.AdminNote, *p.ExpectedVersion)
 	} else {
 		expected := r.URL.Query().Get("expectedVersion")
-		if action == "server_error.reopen" && expected == "" {
-			writeErr(w, 400, "缺少错误记录版本")
-			return
-		}
 		err = s.store.ChangeError(a.actor(), action, id, expected)
 	}
 	if err != nil {

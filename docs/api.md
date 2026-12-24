@@ -549,7 +549,7 @@
 | `/api/swap-requests` | 平台或租户本人。指定其他租户返回 403。支持 `status`，待处理优先，再按创建时间倒序。`status=pending` 时等待最久的在前。平台可见审核人和探测详情 |
 | `/api/token-events` | 仅平台，不含独享账号。`q` 匹配账号名称、邮箱、事件名称和脱敏后的详情，按时间倒序 |
 | `/api/audit-logs` | 仅平台。支持 `targetType`，按操作时间倒序 |
-| `/api/reports` | 仅平台。支持 `status, kind, device, tenantId` 和 `ids`（英文逗号分隔，最多 200 个编号）。按创建时间和编号倒序，`openFirst=1` 时先列未解决的记录 |
+| `/api/reports` | 仅平台。支持 `status, kind, device, tenantId` 和 `ids`（英文逗号分隔，最多 200 个编号）。按创建时间和编号倒序。`openFirst=1` 时先列未解决的记录，未指定 `ids` 且有结果时附带本次筛选的完整编号顺序 `order`。翻页时用 `ids` 获取对应记录，按原顺序显示 |
 
 ## 7. 客户门户专用聚合视图（`/`）
 
@@ -691,7 +691,7 @@ Agent 路由拒绝带非空 `Origin` 的请求。桌面端通过主站 HTTPS 登
 | POST | `/api/server-errors/{fingerprint}/reopen` | 撤回解决，恢复为已看。查询参数 `expectedVersion` 必填 |
 | DELETE | `/api/server-errors/{fingerprint}` | 删除该指纹及累计记录和已看标记 |
 
-已看状态由管理员共享。后台只在前台列表中标记实际进入可视区域的记录。客户端反馈自动从 `new` 改为 `triaged` 并递增版本号。服务端错误按指纹在 `meta` 保存已看的累计次数，自动标记不改变版本。后台解决、撤回或删除服务端错误时均在查询参数中传 `expectedVersion`，版本过期返回 409 `report_version`。为兼容旧后台，原有的解决和删除接口仍接受未传版本的请求。
+已看状态由管理员共享。后台在前台列表中完整显示标题或点击记录时标记已看。解决和撤回后记录留在原位，手动刷新、重新进入或更改筛选时重新排序。客户端反馈自动从 `new` 改为 `triaged` 并递增版本号。服务端错误按指纹在 `meta` 保存首次发生时间和已看的累计次数，首次发生时间不匹配的标记无效。自动标记不改变版本。解决、撤回和删除服务端错误必须在查询参数中传 `expectedVersion`，缺少或过期均返回 409 `report_version`，需刷新页面后再操作。
 
 ### 本地反馈接口
 

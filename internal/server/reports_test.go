@@ -65,7 +65,11 @@ func TestReportEndpoints(t *testing.T) {
 		}
 	}
 	const admin = "admin-session"
-	page := f.call(t, "/api/reports?limit=1&offset=1", nil, 200)
+	page := f.call(t, "/api/reports?limit=1&offset=1&openFirst=1", nil, 200)
+	order, ok := page["order"].([]any)
+	if !ok || len(order) != 6 || order[1] != rows[1].ID {
+		t.Fatal(page)
+	}
 	if num(page["total"]) != 6 || len(rowsOf(t, page, "items")) != 1 {
 		t.Fatal(page)
 	}
@@ -217,4 +221,39 @@ func TestErrorInboxSeen(t *testing.T) {
 	f.call(t, item+"/reopen?expectedVersion="+v, map[string]any{}, 409)
 	push()
 	check(1, 2, 1, 1)
+}
+
+func TestServerErrorWritesRequireVersion(t *testing.T) {
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/resolve"}, {"POST", "/reopen"}, {"DELETE", ""},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			f := newGatewayFixture(t, nil)
+			e := store.ServerError{Fingerprint: "fp", Level: "error", FirstSeen: 1, LastSeen: 1}
+			if err := f.store.UpsertServerErrors([]store.ServerError{e}); err != nil {
+				t.Fatal(err)
+			}
+			item := "/api/server-errors/fp"
+			version := f.call(t, item, nil, 200)["version"].(string)
+			f.call(t, item+"/resolve?expectedVersion="+version, map[string]any{}, 200)
+			if tc.path != "/reopen" {
+				if err := f.store.UpsertServerErrors([]store.ServerError{e}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := f.call(t, item, nil, 200)["version"]
+			for _, suffix := range []string{"", "?expectedVersion=" + version} {
+				req := httptest.NewRequest(tc.method, item+tc.path+suffix, nil)
+				req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "admin-session"})
+				w := httptest.NewRecorder()
+				f.Handler().ServeHTTP(w, req)
+				if w.Code != 409 || !strings.Contains(w.Body.String(), "刷新") {
+					t.Fatalf("got %d %s", w.Code, w.Body.String())
+				}
+			}
+			if got := f.call(t, item, nil, 200)["version"]; got != before {
+				t.Fatalf("version changed: %v to %v", before, got)
+			}
+		})
+	}
 }

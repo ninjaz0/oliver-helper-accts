@@ -610,6 +610,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   egress.refresh();
   ip.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
+  if (state.tab === 'errors') $('#error-list')?.resetOrder();
   overview.reload();
   if (state.tab === 'updates') clientUpdates.reload();
   const { adopted } = await refreshState(false);
@@ -3411,18 +3412,14 @@ function renderErrors() {
     if (generation === workspaceGeneration) refreshErrorSummary();
   });
   let client, filters, timer;
-  // Keep the page stable while a read or resolution changes its membership.
-  // Re-read these IDs on polls so another admin's edits and deletions still win.
-  let keep, shown, revision = 0;
-  const newPages = new Map();
-  function resetPage(paging = false) {
+  // Hold the order across pages, not the data. A poll still gets current
+  // versions, while our own reads and edits cannot move a row past the pager.
+  let order, revision = 0;
+  function resetOrder() {
+    historyRequests.abort();
     revision++;
-    if (!paging) {
-      newPages.clear();
-      shown = null;
-      if (filter.value === 'new') filters.offset = 0;
-    }
-    keep = newPages.get(filters.offset)?.ids;
+    order = null;
+    if (filter.value === 'new') filters.offset = 0;
     waitFor(slot);
   }
   function selectTab(i) {
@@ -3436,44 +3433,30 @@ function renderErrors() {
     kind.hidden = tenant.hidden = !client;
     kind.value = filters.kind || '';
     search.value = filters.q || '';
-    resetPage();
+    resetOrder();
     load();
-  }
-  async function clientPage(task) {
-    const query = pageQuery(filters);
-    const previous = newPages.get(filters.offset - pageSize);
-    // Reading removes rows from the New result. Continue from the last ID,
-    // since applying the old offset to the shrinking set would skip a page.
-    if (!keep && previous) {
-      const params = new URLSearchParams({ status: 'new', before: previous.cursor, limit: pageSize,
-        q: query.q, kind: query.kind || '', tenant: query.tenantId || '' });
-      const items = await api.errorLogs('client-reports?' + params);
-      return { items, total: items.length < pageSize ? filters.offset + items.length : shown };
-    }
-    if (keep) Object.assign(query, { ids: [...keep.keys()].join(','), status: '', offset: 0 });
-    return api.listReports({ ...query, openFirst: true }, task);
   }
   async function load() {
     if (!slot.isConnected || search.dataset.composing) return;
     const task = historyRequests.next(client ? 'reports' : 'server');
     const path = client ? 'client-reports' : 'server-errors';
     try {
-      const page = client ? await clientPage(task) :
-        await api.errorLogs(path + '?' + new URLSearchParams({ q: search.value.trim(), state: keep ? 'all' : filter.value }));
+      const ids = client && order ? order.slice(filters.offset, filters.offset + pageSize) : null;
+      const page = client ? await api.listReports(ids
+        ? { ids: ids.join(','), limit: pageSize }
+        : { ...pageQuery(filters), openFirst: true }, task) :
+        await api.errorLogs(path + '?' + new URLSearchParams({ q: search.value.trim(), state: order ? 'all' : filter.value }));
       if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
-      if (client && !keep && filters.offset && filters.offset >= page.total) {
-        filters.offset = Math.max(0, Math.ceil(page.total / pageSize) - 1) * pageSize;
-        shown = page.total;
-        keep = newPages.get(filters.offset)?.ids;
+      const total = order?.length ?? page.total;
+      if (client && filters.offset && filters.offset >= total) {
+        filters.offset = Math.max(0, Math.ceil(total / pageSize) - 1) * pageSize;
         return load();
       }
-      const rows = client ? page.items : keep ? page.filter(r => keep.has(r.fingerprint)) : page;
-      const byID = new Map(rows.map(r => [r.id || r.fingerprint, r]));
-      if (!keep) shown = page.total;
-      if (!keep && rows.length && filter.value === 'new') {
-        keep = new Set(byID.keys());
-        const last = rows.at(-1);
-        if (client) newPages.set(filters.offset, { ids: keep, cursor: `${last.createdAt},${last.id}` });
+      const items = client ? page.items : page;
+      const byID = new Map(items.map(r => [r.id || r.fingerprint, r]));
+      const rows = order ? (ids || order).map(id => byID.get(id)).filter(Boolean) : items;
+      if (!order && rows.length && (filter.value === 'new' || total > pageSize)) {
+        order = page.order || [...byID.keys()];
       }
       const people = names(state.snap);
       const columns = client ? ['类型','标题','用户 / 电脑','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
@@ -3495,19 +3478,14 @@ function renderErrors() {
           <td><div class="row-actions"><button class="btn btn--sm" data-resolve="${esc(id)}">${resolveLabel(r)}</button></div></td></tr>`;
       }).join('')}</tbody></table></div>`) : '<div class="empty"><div class="empty__title">暂无记录</div></div>';
       arrived(slot);
-      preserveView(() => morph(slot, table + (client ? pager(shown, filters.offset) : '')));
+      preserveView(() => morph(slot, table + (client ? pager(total, filters.offset) : '')));
       reads.observe(byID, task.signal);
-      slot.refresh = async (changedID) => {
-        const filtered = filter.value && filter.value !== 'all';
-        if (changedID && (filtered || shown > pageSize)) keep = new Set(byID.keys());
-        await load();
-        if (changedID && slot.isConnected) {
-          const button = slot.querySelector(`[data-resolve="${CSS.escape(changedID)}"]`);
-          button?.scrollIntoView({ block: 'nearest' });
-        }
+      slot.refresh = (retain) => {
+        if (retain && !order) order = [...byID.keys()];
+        return load();
       };
       slot.onclick = async e => {
-        if (client && movePage(e, filters, () => { resetPage(true); return load(); })) return;
+        if (client && movePage(e, filters, () => { revision++; waitFor(slot); return load(); })) return;
         const id = e.target.closest('[data-error]')?.dataset.error;
         const row = byID.get(id);
         if (!row) return;
@@ -3529,28 +3507,27 @@ function renderErrors() {
           if (slot.isConnected) toast(err.message, 'error');
         } finally {
           if (button.isConnected) button.disabled = false;
-          if (slot.isConnected && current === revision) slot.refresh(saved && id);
+          if (slot.isConnected && current === revision) slot.refresh(saved);
           if (generation === workspaceGeneration) refreshErrorSummary();
         }
       };
       slot.onkeydown = e => { if (e.key === 'Enter' && e.target.dataset.error) e.target.click(); };
     } catch (err) {
       if (historyRequests.isCurrent(task) && slot.isConnected) {
-        arrived(slot);
-        slot.replaceChildren();
+        waitFor(slot);
         toast(err.message, 'error');
         return false;
       }
     }
   }
+  slot.resetOrder = resetOrder;
   slot.poll = load;
   tabs.forEach((b,i) => { b.onclick = () => selectTab(i); });
   function changed(e) {
     if (e.isComposing) return;
     clearTimeout(timer);
-    historyRequests.abort();
     detailRequests.abort();
-    resetPage();
+    resetOrder();
     Object.assign(filters, { offset: 0, q: search.value, status: filter.value,
       kind: client ? kind.value : '', tenantId: client ? tenant.value : '' });
     timer = setTimeout(load, e.target === search ? 250 : 0);
@@ -3613,8 +3590,9 @@ async function openError(path, client, slot) {
     function showVersion(conflict) {
       const el = $('#report-version');
       el.classList.toggle('form-error', conflict);
-      el.textContent = '服务端版本 ' + base.version + (conflict
-        ? ' 已变化。本地草稿已保留，请对照后再保存。\n远端状态 ' + reportStates[base.status] + '\n远端备注 ' + (base.adminNote || '空') : '');
+      el.hidden = !conflict;
+      el.textContent = conflict
+        ? '记录已变化。本地草稿已保留，请对照后再保存。\n远端状态 ' + reportStates[base.status] + '\n远端备注 ' + (base.adminNote || '空') : '';
     }
     if (client) {
       const remember = () => {
@@ -3658,7 +3636,7 @@ async function openError(path, client, slot) {
       });
       if (result?.ok) {
         drafts.delete(draftKey);
-        if (slot.isConnected) slot.refresh(!remove && (!client || patch.status === 'resolved' || resolved(base)) && (base.id || base.fingerprint));
+        if (slot.isConnected) slot.refresh(!remove && (!client || patch.status === 'resolved' || resolved(base)));
         refreshErrorSummary();
       } else if (result?.error?.status === 409 && client) {
         const request = dialogs.nextTask();

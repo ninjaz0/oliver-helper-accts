@@ -11,7 +11,7 @@ export function reportReads(slot, modal, changed) {
     const targets = new Map();
     for (const el of slot.querySelectorAll('[data-error]')) {
       const r = rows.get(el.dataset.error);
-      if (r && unread(r)) targets.set(el, r);
+      if (r && unread(r)) targets.set(el.querySelector('.error-title'), r);
     }
     if (!targets.size) return;
     const visible = () => !signal.aborted && slot.isConnected && !slot.inert && !document.hidden && !modal.open;
@@ -20,14 +20,14 @@ export function reportReads(slot, modal, changed) {
       const batch = [];
       for (const { target, intersectionRatio } of entries) {
         const r = targets.get(target);
-        if (!r || intersectionRatio < 0.25 || !target.isConnected) continue;
+        if (!r || intersectionRatio < 1 || !target.isConnected) continue;
         observer.unobserve(target);
         targets.delete(target);
         if (!unread(r) || acknowledged(r) || pending.has(key(r))) continue;
         batch.push(r);
       }
       for (let i = 0; i < batch.length; i += 200) mark(batch.slice(i, i + 200));
-    }, { threshold: 0.25 });
+    }, { threshold: 1 });
     function watch() {
       observer.disconnect();
       if (visible()) for (const el of targets.keys()) observer.observe(el);
