@@ -59,6 +59,7 @@ func (u *updating) boot(build string) {
 	c.HostMode = u.mode
 	c.Now, c.NowMono, c.Steady = u.clock, u.clock, u.clock
 	agent.Uptime(c, u.uptime)
+	c.AskFirst = time.Second
 	ctx, stop := context.WithCancel(context.Background())
 	u.core, u.stop, u.done = c, stop, make(chan struct{})
 	go func(done chan struct{}) { defer close(done); _ = c.Run(ctx) }(u.done)
@@ -226,7 +227,6 @@ func TestUpdateGoesOnInASession(t *testing.T) {
 // login goes back, and hosting continues only after the server has agreed.
 func TestUpdateTicketRefused(t *testing.T) {
 	for name, change := range map[string]func(*updating){
-		"too late":           func(u *updating) { u.skipped.Add(int64(25 * time.Hour)) },
 		"computer restarted": func(u *updating) { u.reset.Store(true) },
 		"clock changed": func(u *updating) {
 			raw, _ := os.ReadFile(ticket(u.dir))
@@ -296,6 +296,67 @@ func TestUpdateTicketRunsOut(t *testing.T) {
 		}
 		if time.Now().After(until) {
 			t.Fatal("the login stayed after its time")
+		}
+	}
+}
+
+// An update that takes longer than the login may stay without contact does not
+// take it away before the server was asked. Neither does one that had to go ahead
+// while the server did not answer.
+func TestLateUpdateAsksFirst(t *testing.T) {
+	for _, mode := range []string{"background", "embedded"} {
+		for _, name := range []string{"slow", "forced without the server", "no server afterwards", "forced by 0.7.1"} {
+			if name == "forced by 0.7.1" && mode == "embedded" {
+				continue // It leaves no ticket, and a session does not begin by itself.
+			}
+			t.Run(mode+", "+name, func(t *testing.T) {
+				u := newUpdating(t, mode)
+				quits := u.app.quits.Load()
+				switch name {
+				case "forced without the server", "forced by 0.7.1":
+					u.cut.Store(true)
+					u.core.AskFirst = time.Minute
+					u.skipped.Add(int64(25 * time.Hour))
+					for until := time.Now().Add(8 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+						if _, err := u.prepare(false); err != nil && strings.Contains(err.Error(), agent.ErrUpdateBusy.Error()) {
+							break
+						}
+						if time.Now().After(until) {
+							t.Fatal("does not wait for the server")
+						}
+					}
+					r, err := u.prepare(true)
+					u.must(err)
+					if !r.Hosting {
+						t.Fatal("hosting would end")
+					}
+					u.end()
+					u.cut.Store(false)
+					if name == "forced by 0.7.1" {
+						u.must(os.Remove(ticket(u.dir)))
+					}
+				default:
+					u.handOver()
+					u.end()
+					u.skipped.Add(int64(25 * time.Hour))
+					u.cut.Store(name == "no server afterwards")
+				}
+				u.must(agent.ClearUpdateRecord(u.dir))
+				u.boot("701")
+				if name == "no server afterwards" {
+					for until := time.Now().Add(8 * time.Second); u.core.Snapshot().Lifecycle.DesktopPhase != "waiting_cleanup"; time.Sleep(20 * time.Millisecond) {
+						if time.Now().After(until) {
+							t.Fatal("the login stayed after its time")
+						}
+					}
+					return // ChatGPT runs and cannot ask, see TestReturnAfterTheLimitRestartsOnce.
+				}
+				u.online()
+				time.Sleep(500 * time.Millisecond)
+				if !u.installed("one") || u.app.quits.Load() != quits {
+					t.Fatal("closed ChatGPT", u.app.quits.Load()-quits)
+				}
+			})
 		}
 	}
 }
