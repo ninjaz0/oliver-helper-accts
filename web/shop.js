@@ -495,39 +495,35 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     active.timer = setTimeout(poll, 3000);
   }
 
-  // The button and both return events share one check per payment. A new
-  // visit has its own timers even if the same payment is still pending.
+  // Coming back asks about the payment on screen, at most twice and not more
+  // often than every ten seconds. The button always asks, an answer that is
+  // still on its way may be older than the payment.
   const asked = new Map();
   const offered = () => watching && $('[data-check-topup]')?.dataset.checkTopup === watching.no;
-  async function lookUp(manual = false, last = false) {
+  async function lookUp(last = false) {
     const active = watching;
-    if (!active || !manual && !offered()) return;
-    if (active.checking) {
-      if (manual) active.manual = true;
-      return active.checking;
+    if (!offered() || asked.has(active.no) && now() - asked.get(active.no) < 10000) return;
+    const t = await checkPayment(active);
+    if (t?.status === 'pending' && !last && active === watching) {
+      clearTimeout(active.again);
+      active.again = setTimeout(() => { if (active === watching) lookUp(true); }, 10500);
     }
-    const { no } = active;
-    if (!manual && asked.has(no) && now() - asked.get(no) < 10000) return;
-    clearTimeout(active.again);
-    asked.set(no, now());
-    active.manual = manual;
-    active.checking = checkPayment(active, !manual && !last);
-    try { await active.checking; } finally { active.checking = null; }
   }
 
-  async function checkPayment(active, repeat) {
+  /** What the server says about the payment, unless that is settled or no longer watched. */
+  async function checkPayment(active, manual = false) {
+    clearTimeout(active.again);
+    asked.set(active.no, now());
     let t;
     try {
       t = await api.checkTopup(active.no);
     } catch (err) {
-      if (active.manual && active === watching && err.status !== 401) toast(err.message, 'error');
+      if (manual && active === watching && err.status !== 401) toast(err.message, 'error');
       return;
     }
     if (active !== watching || t.no !== active.no || settle(t)) return;
-    if (active.manual) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
-    if (repeat && t.status === 'pending') {
-      active.again = setTimeout(() => { if (active === watching) lookUp(false, true); }, 10500);
-    }
+    if (manual) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
+    return t;
   }
 
   function settle(t) {
@@ -585,7 +581,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           if (page.entries.length === 50) d.moreEntries = page.entries.at(-1).id;
           else btn.remove();
         } else if (d.checkTopup) {
-          if (watching?.no === d.checkTopup) await lookUp(true);
+          if (watching?.no === d.checkTopup) await checkPayment(watching, true);
         } else {
           await api.endOtherSessions(false);
           if (owner !== session) return;

@@ -224,20 +224,39 @@ test('the second check cannot follow the user to a different payment', async t =
   shop.reset();
 });
 
-test('manual and automatic checks share a request and cannot settle again after a poll', async t => {
-  const { shop, check, poll, manual, paid, advance, said, went } = await walletPage(t);
-  const gate = Promise.withResolvers();
-  check.mock.mockImplementation(() => gate.promise);
+test('the button asks by itself while an automatic check is on its way, and the payment settles once', async t => {
+  const { shop, check, poll, manual, pending, paid, advance, said, went } = await walletPage(t);
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  check.mock.mockImplementationOnce(() => first.promise);
+  check.mock.mockImplementation(() => second.promise);
   poll.mock.mockImplementation(async () => paid);
   shop.back();
   const pressed = manual();
-  await advance(3000);
-  gate.resolve(paid);
+  assert.equal(check.mock.callCount(), 2);
+  first.resolve(pending);
+  await drain();
+  assert.deepEqual(said, [], 'the older answer says nothing');
+  second.resolve(paid);
   await pressed;
   await advance(15000);
-  assert.equal(check.mock.callCount(), 1);
+  assert.equal(check.mock.callCount(), 2);
   assert.equal(said.length, 1);
   assert.deepEqual(went, ['orders']);
+  shop.reset();
+});
+
+test('an automatic check that fails is not reported by the button', async t => {
+  const { shop, check, manual, paid, said, went } = await walletPage(t);
+  const first = Promise.withResolvers();
+  check.mock.mockImplementationOnce(() => first.promise);
+  shop.back();
+  check.mock.mockImplementation(async () => paid);
+  const pressed = manual();
+  first.reject(Object.assign(new Error('offline'), { status: 0 }));
+  await pressed;
+  await drain();
+  assert.deepEqual(went, ['orders']);
+  assert.doesNotMatch(said.join(), /offline/);
   shop.reset();
 });
 
