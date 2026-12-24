@@ -310,7 +310,7 @@ const overview = createOverview({ checks: exclusive.checks, workspace: () => $('
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, refreshState });
-const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, egress, onHead: pageHead, redraw: renderAll, openModal, closeModal, setModalLocked, runRow, toast });
+const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, egress, onHead: pageHead, redraw: renderAll, openModal, closeModal, dialogs, runRow, toast });
 /** A page below another one has a title of its own and a way back. */
 function pageHead(title, back, { mono = false, actions = '' } = {}) {
   const button = $('#page-back'), slot = $('#page-actions');

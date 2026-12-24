@@ -8,7 +8,7 @@ import { addressHTML, arrange, beijing, detailHTML, footHTML, headHTML, listHTML
 
 const EVERY = 5000, TIMEOUT = 8000;
 
-export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, openModal, closeModal, setModalLocked, runRow, toast }) {
+export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, openModal, closeModal, dialogs, runRow, toast }) {
   const $ = (sel) => document.querySelector(sel);
   const wide = window.matchMedia('(min-width: 1240px)');
   let view = { name: 'list' }, data, sorted, failed = '', chosen = '', timer, reading, y = 0, address, active = false;
@@ -179,13 +179,13 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
     const r = structuredClone(data.rules), users = new Map(data.computers.filter(c => c.pass).map(c => [c.tenantId, c]));
     const foot = '<button type="button" class="btn" data-modal-cancel>取消</button><button type="button" class="btn btn--primary" id="ip-save">保存</button>';
     openModal('规则', rulesHTML(r, [...users.values()]), foot);
-    const body = $('#ip-line').closest('.ip-rules').parentElement;
-    const draw = () => { r.line = $('#ip-line').value; morph(body, rulesHTML(r, [...users.values()])); };
+    const body = $('#ip-line').closest('.ip-rules');
+    const draw = () => { r.line = $('#ip-line').value; morph(body.parentElement, rulesHTML(r, [...users.values()])); };
     body.onclick = (e) => {
       const stage = e.target.closest('[data-ip-stage]'), country = e.target.closest('[data-ip-country]'), end = e.target.closest('[data-ip-unpass]');
       if (stage) { r[stage.dataset.ipStage] = stage.dataset.to; draw(); }
       if (country) { r.countries = r.countries.filter(c => c !== country.dataset.ipCountry); draw(); $('#ip-add').focus(); }
-      if (end) endPass(end, () => { users.delete(end.dataset.ipUnpass); draw(); });
+      if (end) endPass(end, () => { if (body.isConnected) { users.delete(end.dataset.ipUnpass); draw(); } });
     };
     body.onkeydown = (e) => {
       const stage = e.target.closest?.('[data-ip-stage]'), step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
@@ -207,8 +207,9 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
       if (!Number.isInteger(line) || line < 1 || line > 100) return fail('评分要填 1 到 100 的整数');
       if (r.region !== 'off' && !r.countries.length) return fail('至少要有一个地区，或者把这条规则关掉');
       const next = { region: r.region, countries: r.countries, score: r.score, line, version: r.version };
-      await working(save, async () => {
-        const { computers } = await api.ipPreview(next);
+      await working(save, async (_, { signal }) => {
+        const { computers } = await api.ipPreview(next, { signal });
+        signal.throwIfAborted();
         if (computers.length) return () => sureOf(next, computers);
         await api.ipSaveRules(next, []);
         return saved;
@@ -218,19 +219,20 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
   const fail = (text) => { const el = $('#ip-error'); if (el) { el.textContent = text; el.hidden = false; } };
   // The dialog stays until the server has answered, then goes on with a step.
   async function working(btn, run, next) {
-    setBusy(btn, true, '处理中…');
-    setModalLocked(true);
-    let then;
-    try { then = await run(); } catch (err) {
-      setModalLocked(false);
-      if (!btn.isConnected) return;
-      setBusy(btn, false);
-      if (err.code === 'ip_list_changed' && err.computers) { sureOf(next, err.computers, err.message); return; }
-      fail(err.message);
-      return;
+    if (!btn.isConnected || btn.disabled) return;
+    const result = await dialogs.runPending(run, { keepOpen: true });
+    if (!result || !btn.isConnected) return;
+    if (result.ok) result.result();
+    else if (next && result.error.code === 'ip_list_changed' && result.error.computers) {
+      sureOf(next, result.error.computers, result.error.message);
     }
-    setModalLocked(false);
-    if (btn.isConnected) { setBusy(btn, false); then(); }
+  }
+  // A second tap on Save or on the previous list must not accept a new list.
+  function confirmation() {
+    const ok = $('#ip-sure');
+    ok.disabled = true;
+    setTimeout(() => { if (ok.isConnected) ok.disabled = false; }, 500);
+    return ok;
   }
   function sureOf(next, computers, why = '') {
     const line = next.line;
@@ -238,7 +240,7 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
       openModal('打开自动停用', '<p>现在没有要停用的电脑。</p><div class="form-error" role="alert" id="ip-error" hidden></div>', '<button type="button" class="btn" data-modal-cancel>取消</button><button type="button" class="btn btn--primary" id="ip-sure">打开</button>');
     } else openModal('打开自动停用', sureHTML(computers, line), `<button type="button" class="btn" data-modal-cancel>取消</button><button type="button" class="btn btn--primary" id="ip-sure">停用这 ${computers.length} 台</button>`);
     if (why) fail(why);
-    const ok = $('#ip-sure');
+    const ok = confirmation();
     ok.onclick = () => working(ok, async () => { await api.ipSaveRules(next, computers.map(c => c.id)); return saved; }, next);
   }
   function saved() { closeModal(); toast('已保存', 'success'); again(); }
@@ -273,7 +275,7 @@ export function createIPAdmin({ workspace, snapshot, egress, onHead, redraw, ope
   function confirm(btn, list) {
     if (!list.length) return;
     openModal(list.length > 1 ? `停用 ${list.length} 台电脑` : '停用这台电脑', sureHTML(list, data.rules.line), `<button type="button" class="btn" data-modal-cancel>取消</button><button type="button" class="btn btn--primary" id="ip-sure">停用</button>`);
-    const ok = $('#ip-sure');
+    const ok = confirmation();
     ok.onclick = () => working(ok, async () => { await api.ipConfirm(list.map(c => c.id)); return () => { closeModal(); toast('已停用', 'success'); setTimeout(again, 1500); }; });
   }
   async function lookup(btn) {

@@ -1463,3 +1463,55 @@ test('keyboard focus stays on the visible account at phone width and returns on 
   await page.keyboard.press('Escape');
   assert.equal(await row.evaluate(el => el === document.activeElement), true);
 });
+
+const ipComputer = { id: 'd', tenantId: 't', tenant: '测试', name: '电脑', ip: '192.0.2.1', country: 'CN', rules: ['region'], switches: 0 };
+async function openIP() {
+  page.setDefaultTimeout(4000);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const overview = { rules: { region: 'observe', score: 'observe', line: 60, countries: ['CN'], version: 1 },
+    computers: [ipComputer], used: 0, quota: 500 };
+  await page.route('https://motion.test/admin/', route => route.fulfill({ path: new URL('../admin/index.html', import.meta.url).pathname }));
+  await page.route('https://motion.test/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    const state = { role: 'platform', summary: {}, pools: [], devices: [], tenants: [{ id: 't', name: '测试' }],
+      accounts: [], grants: [], tokenEvents: [], auditLogs: [], swapRequests: [] };
+    return route.fulfill({ json: { ...(path.endsWith('/ip/overview') ? overview : state), serverTime: new Date().toISOString() } });
+  });
+  await page.goto('https://motion.test/admin/');
+  await page.locator('#sidebar-nav [data-tab=devices]').click();
+  await page.locator('#sub-nav [data-tab=egress]').click();
+  await page.locator('[data-ip-open]').waitFor();
+  if (process.env.IP_SHOT) await page.screenshot({ path: process.env.IP_SHOT });
+  return overview;
+}
+
+test('IP rules lock the whole preview, require a fresh click after 409 and block uncertain repeats', async () => {
+  await openIP();
+  const preview = Promise.withResolvers(), writes = [];
+  await page.route('**/ip/rules/preview', route => preview.promise.then(() => route.fulfill({ json: { computers: [ipComputer] } })));
+  await page.route('**/ip/rules', route => {
+    writes.push(route.request().postDataJSON().confirm);
+    if (writes.length === 1) return route.fulfill({ status: 409, json: { code: 'ip_list_changed', error: '重新确认',
+      computers: [{ ...ipComputer, id: 'other', name: '另一台' }] } });
+    return route.abort();
+  });
+  await page.locator('[data-ip-rules]').click();
+  await page.locator('[data-ip-stage=region][data-to=pause]').click();
+  await page.locator('#ip-save').click();
+  const locked = await page.locator('#ip-line, #modal-foot [data-modal-cancel]').evaluateAll(nodes => nodes.every(n => n.disabled || n.closest('[inert]')));
+  preview.resolve();
+  assert.ok(locked);
+  const ok = page.locator('#ip-sure');
+  await ok.waitFor();
+  await ok.evaluate(el => el.click());
+  assert.deepEqual(writes, []);
+  await ok.click();
+  await page.getByText('另一台').waitFor();
+  await ok.evaluate(el => el.click());
+  assert.deepEqual(writes, [['d']]);
+  await ok.click();
+  await page.locator('#modal[data-phase=uncertain]').waitFor();
+  assert.ok(await ok.isDisabled());
+  assert.deepEqual(writes, [['d'], ['other']]);
+});
