@@ -141,6 +141,7 @@ type signinGateway struct {
 	busy   atomic.Int32           // requests that the server works on
 	begun  atomic.Int32
 	ended  atomic.Int32
+	asked  atomic.Pointer[func(*http.Request)] // hears of every request to the server
 }
 
 func newSigninGateway(t *testing.T) *signinGateway {
@@ -159,6 +160,9 @@ func newSigninGateway(t *testing.T) *signinGateway {
 		defer g.busy.Add(-1)
 		if g.cut.Load() {
 			panic(http.ErrAbortHandler)
+		}
+		if f := g.asked.Load(); f != nil {
+			(*f)(r)
 		}
 		inner.ServeHTTP(w, r)
 	})
