@@ -55,7 +55,7 @@ export function availability(p, orders = []) {
   if (p.effect === 'exclusive_renew') return renewable(orders, p.plan).length ? ['可续费', true] : ['没有可续费的订单', false];
   if (p.effect === 'manual') return ['下单后由管理员处理', true];
   if (p.stock > 0) return ['有货 · 立即交付', true];
-  return p.allowQueue ? [p.waiting ? `暂时无货 · ${p.waiting} 人排队` : '暂时无货 · 可排队', true] : ['暂时无货', false];
+  return p.allowQueue ? ['补货后交付', true] : ['暂时无货', false];
 }
 
 export function productCard(p, shop, orders) {
@@ -65,7 +65,7 @@ export function productCard(p, shop, orders) {
     <div class="cell-sub">${esc(productTerms(p))}</div>
     ${p.description ? `<p class="shop-card__text">${esc(p.description)}</p>` : ''}
     <div class="shop-card__foot"><span class="shop-price num">${yuan(p.price)}</span>
-      <button type="button" class="btn btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : p.effect === 'exclusive' && !p.stock && p.allowQueue ? '付款排队' : '购买'}</button></div>
+      <button type="button" class="btn btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button></div>
     <div class="cell-sub">${esc(stock)}${p.maxPerUser ? ` · 每人限购 ${p.maxPerUser} 件` : ''}</div></article>`;
 }
 
@@ -316,7 +316,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       <dl class="shop-sum"><div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
         <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div></dl>
       ${pay ? `<p class="field__hint">付款后自动下单。${pay > short ? `单笔最低支付 ${yuan(pay)}，多出的 ${yuan(pay - short)} 留在余额。` : ''}无法下单时，款项留在余额。</p>` : ''}
-      ${waits ? '<p class="field__hint">暂时无货，付款后排队，补货后按付款顺序自动交付。交付前可以取消，全额退回余额。</p>' : ''}
+      ${waits ? '<p class="field__hint">补货后交付</p>' : ''}
       ${p.effect === 'exclusive' ? `<p class="field__hint">交付后开始计算 ${p.days} 天。购买后在客户端点「一键上号」。</p>` : ''}</form>`,
     `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
       ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">支付宝支付 ${yuan(pay)}</button>` : ''}`

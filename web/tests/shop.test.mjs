@@ -24,14 +24,15 @@ test('money is whole cents and never passes through a float', () => {
 
 test('a product says whether it can be had now, later or not at all', () => {
   assert.deepEqual(availability(card), ['有货 · 立即交付', true]);
-  assert.deepEqual(availability({ ...card, stock: 0, waiting: 2 }), ['暂时无货 · 2 人排队', true]);
+  assert.deepEqual(availability({ ...card, stock: 0, waiting: 2 }), ['补货后交付', true]);
   assert.deepEqual(availability({ ...card, stock: 0, allowQueue: false }), ['暂时无货', false]);
   const renew = { ...card, effect: 'exclusive_renew' };
   assert.equal(availability(renew, [])[1], false);
   assert.equal(availability(renew, [order])[1], true);
   assert.equal(availability({ ...renew, plan: 'pro' }, [order])[1], false);
   assert.match(productCard(card, {}, []), /data-buy="p1" >购买/);
-  assert.match(productCard({ ...card, stock: 0 }, {}, []), /付款排队/);
+  assert.match(productCard({ ...card, stock: 0 }, {}, []), />购买<\/button>[^]*补货后交付/);
+  assert.doesNotMatch(productCard({ ...card, stock: 0, waiting: 2 }, {}, []), /排队|无货/);
   assert.match(productCard(card, { paused: true }, []), /data-buy="p1" disabled/);
   assert.match(productCard({ ...card, special: true }, {}, []), /老用户价/);
   assert.doesNotMatch(productCard({ ...card, name: '<img src=x>', description: '<b>' }, {}, []), /<img|<b>/);
