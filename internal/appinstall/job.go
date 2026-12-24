@@ -233,13 +233,11 @@ func (j *Job) Start() error {
 	if f.State == Installed {
 		return nil
 	}
+	if closed(leaving) {
+		return errLeaving
+	}
 	switch {
 	case j.system == "windows":
-		select {
-		case <-leaving:
-			return errLeaving
-		default:
-		}
 		if err := j.Open(windowsInstaller); err != nil {
 			return errors.New("无法打开浏览器")
 		}
@@ -413,6 +411,15 @@ func (j *Job) holdLocked(on bool) {
 	j.held = on
 }
 
+func closed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
+}
+
 // leaving is closed for good once this program is about to go, even if it stays
 // after all. Whoever waited until then has been given up.
 func (j *Job) leaving() <-chan struct{} {
@@ -498,15 +505,14 @@ func (j *Job) Settle(ctx context.Context) error {
 		j.Look()
 	}
 	for {
-		select {
-		case <-leaving:
-			return errLeaving // a sign-in that has been given up must not go on behind it
-		default:
-		}
 		j.mu.Lock()
 		appears := j.appears
 		j.mu.Unlock()
-		if appears.IsZero() || j.now().Sub(appears) >= j.firstRun || j.Running() {
+		settled := appears.IsZero() || j.now().Sub(appears) >= j.firstRun || j.Running()
+		if closed(leaving) { // Looking takes a moment, so ask last.
+			return errLeaving // a sign-in that has been given up must not go on behind it
+		}
+		if settled {
 			return nil
 		}
 		select {
