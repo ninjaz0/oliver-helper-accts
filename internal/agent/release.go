@@ -45,23 +45,31 @@ func (c *Core) releaseHome(h string, d *Daemon, st LocalState, probe bool) (touc
 	if err != nil {
 		return false, unknown
 	}
-	m, markerErr := ReadMarker(h)
+	// Interpret the same bytes we recheck before removing the marker.
+	m := new(ManagedMarker)
+	parsed := json.Unmarshal(rawMarker, m) == nil
 	p := c.life.PendingReturn
 	revoked := p != nil && p.ReceiptStatus == "revoked"
-	if markerErr == nil && (m.ManagedBy != managedBy || m.Version > 1 && !revoked) {
+	if parsed && (m.ManagedBy != "" && m.ManagedBy != managedBy || m.Version > 1 && !revoked) {
 		return false, unknown // of another program, or of a newer version of this one
 	}
-	if !revoked && (markerErr == nil && m.Mode == "lease" || !hasPlaceholder(auth) && c.personalStash.isManagedRefreshToken(auth, st)) {
+	marked := parsed && m.ManagedBy == managedBy && m.Version == 1
+	if !revoked && (m.Mode == "lease" || !hasPlaceholder(auth) && c.personalStash.isManagedRefreshToken(auth, st)) {
 		return false, unknown // the server still waits for this one
 	}
 	saved, err := readOptionalFile(filepath.Join(stash, "auth.json.bak"))
 	if err != nil {
 		return false, unknown
 	}
-	original := saved != nil && c.isLocalLogin(saved, st) && (markerErr != nil || m.Version != 1 || optionalSHA(saved) == m.OriginalAuthSHA)
+	// Losing the marker does not make an unrelated backup trustworthy.
+	expected := c.life.Baselines[h].AuthSHA
+	if marked {
+		expected = m.OriginalAuthSHA
+	}
+	original := saved != nil && optionalSHA(saved) == expected && c.isLocalLogin(saved, st)
 	// Without a mark only our own tokens are ours. Before hosting began a missing
 	// login is a sign-out.
-	keep := auth != nil && c.isLocalLogin(auth, st) || auth == nil && markerErr == nil && m.Phase == phasePreparing ||
+	keep := auth != nil && c.isLocalLogin(auth, st) || auth == nil && marked && m.Phase == phasePreparing ||
 		rawMarker == nil && !hasPlaceholder(auth) && !c.personalStash.isManagedRefreshToken(auth, st)
 	if probe {
 		return !keep, nil
@@ -82,13 +90,13 @@ func (c *Core) releaseHome(h string, d *Daemon, st LocalState, probe bool) (touc
 				return true, unknown
 			}
 		}
-		if markerErr == nil {
+		if marked {
 			if err := w.releaseConfig(h, stash, m); err != nil {
 				return true, unknown
 			}
 		}
 	}
-	if rawMarker != nil && markerErr != nil {
+	if rawMarker != nil && !marked {
 		if err := w.setAside(stash, "marker", rawMarker); err != nil {
 			return !keep, err
 		}
@@ -97,7 +105,7 @@ func (c *Core) releaseHome(h string, d *Daemon, st LocalState, probe bool) (touc
 		return !keep, err
 	}
 	if rawMarker != nil {
-		if err := w.change(markerPath, nil, false); err != nil {
+		if err := w.changeFrom(markerPath, rawMarker, nil, false); err != nil {
 			return !keep, unknown
 		}
 	}

@@ -3,7 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
-
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -78,4 +78,34 @@ func TestReleaseRechecksAfterQuit(t *testing.T) {
 		t.Fatal("used verdict from before quit")
 	}
 	wantFile(t, path, "{")
+}
+
+func TestReleaseBrokenMarkerChecksBackup(t *testing.T) {
+	for _, marker := range []string{"{", "{}", "null", ""} {
+		t.Run(marker, func(t *testing.T) {
+			c, h := releaseFixture(t)
+			path := filepath.Join(h, managedMarkerFile)
+			if marker == "" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeTestFile(t, path, marker)
+			}
+			wrong := `{"OPENAI_API_KEY":"unrelated"}`
+			stash := c.daemon.Writer.homeStashDir(h)
+			writeTestFile(t, filepath.Join(stash, "auth.json.bak"), wrong)
+			c.queueReturn(c.daemon.state, "stop")
+			c.life.PendingReturn.ReceiptStatus = "revoked"
+			if err := c.cleanup(c.daemon, true); err != nil || len(c.life.Conflicts) > 0 {
+				t.Fatal("stuck", err, c.life.Conflicts)
+			}
+			wantAbsent(t, filepath.Join(h, "auth.json"))
+			kept, _ := filepath.Glob(stash + "-previous-*/originals/auth.json.bak")
+			if len(kept) != 1 {
+				t.Fatal("backup not preserved")
+			}
+			wantFile(t, kept[0], wrong)
+		})
+	}
 }
