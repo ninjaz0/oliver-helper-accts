@@ -1,0 +1,859 @@
+// Optional: NODE_PATH pointing at playwright-core, node --test web/tests/motion.browser.mjs.
+// No server, cookies or external requests. Only the local frontend modules run.
+import { test, before, after, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { readFile } from 'node:fs/promises';
+
+let browser, page, errors;
+before(async () => {
+  const engine = createRequire(import.meta.url)('playwright-core')[process.env.ENGINE || 'chromium'];
+  browser = await engine.launch();
+});
+after(() => browser?.close());
+beforeEach(async () => {
+  errors = [];
+  page = await browser.newPage({ viewport: { width: 375, height: 650 } });
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== 'https://motion.test') return route.abort();
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8">
+      <link rel="stylesheet" href="/tokens.css"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/portal.css">
+      <main></main><button class="btn" id="launch">打开</button>
+      <dialog class="modal"><h2 class="modal__title"></h2><div class="modal__body"></div><div class="modal__foot"></div></dialog>` });
+    if (!/^\/(admin\/)?[a-z-]+\.(js|css)$/.test(url.pathname)) return route.abort();
+    return readFile(new URL('..' + url.pathname, import.meta.url)).then(body =>
+      route.fulfill({ body, contentType: url.pathname.endsWith('.js') ? 'text/javascript' : 'text/css' }));
+  });
+  await page.goto('https://motion.test/');
+  await page.evaluate(async () => {
+    const { createModalController } = await import('/modal.js');
+    const { startMotion } = await import('/motion.js');
+    startMotion();
+    const dialog = document.querySelector('dialog'), [title, body, foot] = dialog.children;
+    window.controller = createModalController({ dialog, title, body, foot });
+    window.root = document.querySelector('main');
+  });
+});
+afterEach(async () => { await page?.close(); assert.deepEqual(errors, []); });
+
+test('closing drops form values and actions, reopening keeps its own focus and fields', async () => {
+  await page.evaluate(() => {
+    document.querySelector('#launch').focus();
+    controller.open({ title: '测试', bodyHTML: '<form id="demo"><input class="input" type="password"><button data-action="demo">操作</button></form>' });
+    document.querySelector('input').value = 'sample';
+  });
+  if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
+  assert.deepEqual(await page.evaluate(() => {
+    controller.close();
+    const result = [document.forms.length, !!document.querySelector('[data-action]'),
+      document.querySelector('input')?.value || '', document.activeElement.id];
+    controller.open({ title: '新窗口', bodyHTML: '<input id="next" autofocus>' });
+    return result;
+  }), [0, false, '', 'launch']);
+  await page.waitForTimeout(400);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'next');
+});
+
+test('a cancelled verification cannot own a new submit button or finish a later verification', async () => {
+  assert.deepEqual(await page.evaluate(async () => {
+    const { createVerifier } = await import('/session.js');
+    const { api } = await import('/api.js');
+    let finish;
+    api.verifySession = () => new Promise(resolve => { finish = resolve; });
+    const verify = createVerifier(() => true);
+    const first = verify();
+    document.querySelector('#verify-value').value = 'sample';
+    document.querySelector('dialog[open] [type=submit]').click();
+    document.querySelector('[data-cancel]').click();
+    await first;
+    const second = verify(), form = document.querySelector('dialog[open] form');
+    const state = [document.querySelectorAll('#verify-value').length, document.querySelector('dialog[open] [type=submit]').form === form];
+    finish();
+    await Promise.resolve();
+    return [...state, verify() === second];
+  }), [1, true, true]);
+});
+
+test('an earlier session cannot append orders after reset while the new first page is pending', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    let more;
+    api.shop = async () => ({ products: [] });
+    api.orders = async () => ({ orders: [{ id: 'old', name: '旧', status: 'queued' }], next: 10 });
+    const shop = createShop({ root, toast() {} });
+    shop.show('orders');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
+    api.orders = ({ before }) => new Promise(resolve => { if (before) more = resolve; });
+    root.querySelector('[data-more-orders]').click();
+    shop.reset();
+    shop.show('orders');
+    more({ orders: [{ id: 'previous', name: '旧订单', status: 'queued' }], next: 0 });
+    await flush();
+    return root.textContent;
+  });
+  assert.doesNotMatch(result, /旧订单/);
+});
+
+test('a remembered page can be looked at but not used until it has been read again', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    api.shop = async () => ({ products: [], wallet: { cash: 0, bonus: 0 } });
+    api.orders = async ({ status }) => ({ orders: status ? [] : [{ id: 'queued', name: '测试单', status: 'queued' }] });
+    let opened = '';
+    const shop = createShop({ root, toast() {}, open: (_, body) => { opened = body; } });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const press = async () => { root.querySelector('[data-cancel-order]').click(); await flush(); const was = opened; opened = ''; return /测试单/.test(was); };
+    shop.show('orders');
+    await flush();
+    shop.show('shop');
+    await flush();
+    const read = api.orders;
+    let answer;
+    api.orders = () => new Promise(resolve => { answer = async () => resolve(await read({})); });
+    shop.show('orders');
+    await flush();
+    const before = [root.inert, root.classList.contains('is-stale'), await press()];
+    await answer();
+    await flush();
+    return [...before, root.inert, root.classList.contains('is-stale'), await press()];
+  });
+  assert.deepEqual(result, [true, true, false, false, false, true]);
+});
+
+test('a top-up that failed is sent as the same request until the wallet is read again, and a pause takes effect even while creating a payment', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 10, bonus: 0 };
+    let paused = false, fail;
+    const ids = [];
+    api.shop = async () => ({ wallet, canTopup: true, topupMin: 100, topupMax: 50000, paused });
+    api.wallet = async () => ({ wallet, topups: [], entries: [] });
+    api.createTopup = ({ idem }) => new Promise((resolve, reject) => { ids.push(idem); fail = () => reject(Error('offline')); });
+    window.open = () => null;
+    const shop = createShop({ root, toast() {} });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    shop.show('wallet');
+    await flush();
+    const button = root.querySelector('[type=submit]');
+    root.querySelector('input').value = '10';
+    button.click();
+    fail();
+    await flush();
+    button.click();
+    fail();
+    await flush();
+    shop.show('wallet');
+    await flush();
+    button.click();
+    paused = true;
+    shop.show('wallet');
+    await flush();
+    fail();
+    await flush();
+    return [ids.length, ids[0] === ids[1], ids[1] === ids[2], root.querySelector('[type=submit]').disabled];
+  });
+  assert.deepEqual(result, [3, true, false, true]);
+});
+
+test('a payment made while the wallet was left replaces the older one, before or after the reply', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 };
+    const make = no => ({ no, amount: 100, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01' });
+    let topups, created;
+    api.shop = async () => ({ products: [], wallet, canTopup: true, topupMin: 100, topupMax: 50000 });
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => ({ wallet, topups: [...topups], entries: [] });
+    api.createTopup = () => new Promise(resolve => { created = resolve; });
+    window.open = () => null;
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const seen = [];
+    const shop = createShop({ root, toast() {}, now: () => 0 });
+    for (const early of [true, false]) {
+      topups = [make('old')];
+      shop.show('wallet');
+      await flush();
+      root.querySelector('#topup-amount').value = '1';
+      root.querySelector('#topup-form [type=submit]').click();
+      shop.show('orders');
+      await flush();
+      if (early) { shop.show('wallet'); await flush(); }
+      const topup = make('new');
+      topups.unshift(topup);
+      created({ topup, payUrl: '/pay/new' });
+      await flush();
+      if (!early) { shop.show('wallet'); await flush(); }
+      await flush();
+      seen.push(root.querySelector('#topup-status a').getAttribute('href'), root.querySelector('[data-check-topup]').dataset.checkTopup);
+      shop.reset();
+    }
+    return seen;
+  });
+  assert.deepEqual(result, ['/pay/new', 'new', '/pay/new', 'new']);
+});
+
+test('the server alone decides which payment is offered, also after a lost reply', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 };
+    const make = (no, more) => ({ no, amount: 500, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01', ...more });
+    const product = (id, name) => ({ id, name, plan: 'plus', effect: 'exclusive', price: 500, days: 28, stock: 1 });
+    let clock = 0, topups = [], create;
+    const checked = [];
+    api.shop = async () => ({ products: [product('a', 'A'), product('b', 'B')], wallet: { ...wallet }, canTopup: true, topupMin: 100, topupMax: 50000 });
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => ({ wallet: { ...wallet }, topups: [...topups], entries: [] });
+    api.createTopup = body => create(body);
+    api.checkTopup = async no => { checked.push(no); return make(no); };
+    window.open = () => null;
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    const shop = createShop({ root, modal: controller, toast() {}, now: () => clock, refresh() {}, go: (...args) => shop.show(...args),
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const offers = () => root.querySelector('#topup-status a')?.getAttribute('href') ?? 'none';
+    const press = selector => { document.querySelector(selector).click(); return flush(); };
+    const visit = async name => { shop.show(name); await flush(); };
+    const make1 = async (no, more) => { const topup = make(no, more); topups.unshift(topup); return { topup, payUrl: '/pay/' + no }; };
+    const lost = status => async () => { if (!status) topups.unshift(make('new')); throw Object.assign(Error('no answer'), { status: status || 0 }); };
+    const buyA = async () => { shop.reset(); controller.forceClose(); topups = []; clock += 20000; create = () => make1('a', { purchase: { status: 'waiting', name: 'A' } });
+      await visit('shop'); await press('[data-buy="a"]'); await press('[form="buy-form"]'); };
+    const results = [];
+    for (const [how, status] of [['refresh', 0], ['return', 0], ['refused', 409]]) {
+      await buyA(); results.push(offers());
+      await visit('shop'); await press('[data-buy="b"]'); await press('#buy-topup');
+      create = lost(status); await press('#topup-form [type=submit]');
+      if (how === 'return') await visit('orders');
+      await visit('wallet'); results.push(offers());
+      clock += 20000; await press('[data-check-topup]'); results.push(checked.at(-1));
+    }
+    // The same for a direct purchase whose window is closed without an answer.
+    await buyA(); await visit('shop'); await press('[data-buy="b"]'); create = lost(0); await press('[form="buy-form"]');
+    controller.forceClose(); await visit('wallet'); results.push(offers());
+    shop.reset(); controller.forceClose();
+    return results;
+  });
+  assert.deepEqual(result, ['/pay/a', '/pay/new', 'new', '/pay/a', '/pay/new', 'new', '/pay/a', '/pay/a', 'a', '/pay/new']);
+});
+
+test('payments follow the page as last read: remembered, refreshed, unreadable, settled or expired', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 }, keys = [], checks = [], said = [];
+    const make = (no, more) => ({ no, amount: 300, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01', ...more });
+    const product = { id: 'p', name: 'Plus', plan: 'plus', effect: 'exclusive', price: 500, days: 28, stock: 1 };
+    let topups = [], gate, down = false, create, clock = 1e6;
+    const read = async answer => { const data = structuredClone(answer()); if (gate) await gate; if (down) throw Error('offline'); return data; };
+    const find = async no => structuredClone(topups.find(t => t.no === no));
+    api.shop = () => read(() => ({ products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 50000 }));
+    api.orders = async () => ({ orders: [] });
+    api.wallet = () => read(() => ({ wallet, topups, entries: [] }));
+    api.createTopup = ({ idem }) => { keys.push(idem); return create(); };
+    api.topup = find;
+    api.checkTopup = no => { checks.push(no); return find(no); };
+    window.open = () => null;
+    const later = window.setTimeout, polls = [];
+    window.setTimeout = (fn, ms, ...rest) => ms === 3000 ? polls.push(fn) : later(fn, ms, ...rest);
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => later(resolve, 0)); };
+    const shop = createShop({ root, modal: controller, toast: text => said.push(text), now: () => clock, refresh() {}, go: (...args) => shop.show(...args),
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const link = () => root.querySelector('#topup-status a')?.getAttribute('href') ?? 'none';
+    const press = async selector => { root.querySelector(selector)?.click(); await flush(); };
+    const visit = async name => { shop.show(name); await flush(); };
+    const slowly = async run => { let open; gate = new Promise(resolve => { open = resolve; }); await run(); gate = null; open(); await flush(); };
+    const topUp = async () => { root.querySelector('#topup-amount').value = '3'; await press('#topup-form [type=submit]'); };
+    const answer = no => async () => { if (!topups.some(t => t.no === no)) topups = [make(no), ...topups]; return { topup: make(no), payUrl: '/pay/' + no }; };
+    const results = [];
+    try {
+      // Remembered: no link, nothing is sent and no purchase opens.
+      topups = [make('old')]; await visit('wallet'); results.push(link()); await visit('shop');
+      create = answer('early');
+      await slowly(async () => { await visit('wallet'); results.push(link(), !!root.querySelector('.shop-balance')); await topUp(); });
+      await slowly(async () => { await visit('shop'); await press('[data-buy]'); });
+      results.push(keys.length, !!controller.instanceId);
+      // Refreshed: the reply to an earlier request does not replace what was read since.
+      await visit('wallet'); let reply; create = () => new Promise(resolve => { reply = no => resolve({ topup: make(no), payUrl: '' }); });
+      await topUp(); topups = [make('newer'), make('slow'), ...topups]; await visit('wallet'); results.push(link());
+      reply('slow'); await flush(); results.push(link());
+      // Settled: the same amount is a new request.
+      topups = []; await visit('wallet'); create = async () => { topups = [make('lost')]; throw Error('timeout'); };
+      await topUp(); await visit('wallet'); results.push(link());
+      topups[0].status = 'paid'; await press('[data-check-topup]'); create = answer('again'); await topUp();
+      results.push(link(), keys.at(-1) !== keys.at(-2));
+      // Unreadable: nothing is checked while nothing is offered. Expired after trying again: the link goes.
+      down = true; await visit('wallet'); clock += 60000; checks.length = 0; shop.back(); await flush(); results.push(link(), checks.length);
+      down = false; await press('[data-reload]'); results.push(link(), checks.join());
+      topups[0].status = 'expired'; await polls.at(-1)(); results.push(link(), root.querySelector('#topup-status').textContent.slice(0, 7));
+      // The button asks even right after an automatic check.
+      topups = [make('last')]; await visit('orders'); await visit('wallet'); checks.length = 0; shop.back(); await flush();
+      topups[0].status = 'paid'; said.length = 0; await press('[data-check-topup]'); results.push(checks.length, said.join());
+    } finally { window.setTimeout = later; shop.reset(); }
+    return results;
+  });
+  assert.deepEqual(result, ['/pay/old', 'none', true, 0, false, '/pay/newer', '/pay/newer', '/pay/lost', '/pay/again', true,
+    'none', 0, '/pay/again', 'again', 'none', '这笔充值已超时', 2, '充值 ¥3.00 已到账']);
+});
+
+test('a refresh cannot retarget a focused action or drop the action next to a busy button', async () => {
+  assert.deepEqual(await page.evaluate(async () => {
+    const { morph } = await import('/motion.js'), { setBusy } = await import('/format.js');
+    const button = action => '<button data-' + action + '="id">' + action + '</button>';
+    morph(root, ['refresh', 'usage', 'probe'].map(button).join(''));
+    const busy = root.querySelector('[data-usage]');
+    root.querySelector('[data-probe]').focus();
+    setBusy(busy, true, '处理中');
+    morph(root, ['reauth', 'refresh', 'usage', 'probe'].map(button).join(''));
+    return [!!root.querySelector('[data-refresh]'), root.querySelectorAll('[data-usage]').length,
+      document.activeElement.dataset.probe];
+  }), [true, 1, 'id']);
+});
+
+test('reloading releases and budgets keeps each action attached to its original row', async () => {
+  assert.deepEqual(await page.evaluate(async () => {
+    const { morph } = await import('/motion.js');
+    const { clientUpdatesHTML } = await import('/admin/client-updates.js');
+    const { renderBudget } = await import('/budgets.js');
+    const releases = builds => clientUpdatesHTML({ insiders: 1, policy: { all: 0, test: 0 }, devices: [], counts: {},
+      releases: builds.map(build => ({ build, platforms: ['darwin-arm64'] })) });
+    const budgets = ids => ids.map(id => renderBudget({ id, mode: 'tokens', remaining: 1 }, { edit: true })).join('');
+    return [ [releases, '[data-build]'], [budgets, '[data-budget-edit]'] ].map(([draw, selector]) => {
+      morph(root, draw([1]));
+      const first = root.querySelector(selector);
+      first.focus();
+      morph(root, draw([2, 1]));
+      return document.activeElement === root.querySelectorAll(selector)[1] && first === document.activeElement;
+    });
+  }), [true, true]);
+});
+
+test('adding a selected option applies the new device choice without resetting other drafts', async () => {
+  const result = await page.evaluate(async () => {
+    const { morph } = await import('/motion.js');
+    const html = more => '<input><select><option value="a">A</option>' + more + '</select>';
+    morph(root, html('<option selected value="previous">Previous</option>'));
+    root.querySelector('input').value = 'draft';
+    morph(root, html('<option value="previous">Previous</option><option selected value="b">B</option>'));
+    return [root.querySelector('select').value, root.querySelector('input').value];
+  });
+  assert.deepEqual(result, ['b', 'draft']);
+});
+
+test('an interrupted resize cannot disable scrolling in the next dialog', async () => {
+  await page.evaluate(() => controller.open({ title: '短', bodyHTML: '<p>短</p>' }));
+  await page.waitForFunction(() => !!document.querySelector('dialog[open]')?.offsetHeight);
+  await page.waitForTimeout(100);
+  await page.evaluate(() => controller.open({ title: '长', bodyHTML: '<p>长</p>'.repeat(60) }));
+  await page.waitForSelector('dialog[data-fluid]', { timeout: 2000 });
+  await page.evaluate(() => controller.close());
+  await page.waitForTimeout(350);
+  await page.evaluate(() => controller.open({ title: '再开', bodyHTML: '<p>长</p>'.repeat(60) }));
+  assert.equal(await page.locator('.modal__body').evaluate(el => getComputedStyle(el).overflowY), 'auto');
+});
+
+test('copy feedback expiring after a redraw leaves the button labelled', async () => {
+  const label = await page.evaluate(async () => {
+    const { morph } = await import('/motion.js'), { copyFrom } = await import('/format.js');
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => {} } });
+    const html = '<button class="btn" data-copy="example">复制</button>';
+    morph(root, html);
+    let expire;
+    window.setTimeout = fn => { expire = fn; };
+    await copyFrom(root.firstChild, 'example');
+    morph(root, html);
+    expire();
+    return root.textContent;
+  });
+  assert.equal(label, '复制');
+});
+
+test('failed shop filters cannot mix the old rows with a different query', async () => {
+  const state = await page.evaluate(async () => {
+    const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    let fail;
+    api.shopAdmin = async path => {
+      if (path.includes('status=queued') || path.includes('attention=1')) return new Promise((_, reject) => { fail = reject; });
+      if (path.startsWith('/orders')) return { orders: [{ id: 'original', name: '订单', status: 'active', cash: 100, bonus: 0 }], next: 7 };
+      if (path.startsWith('/topups')) return { topups: [{ no: 'original', amount: 100, status: 'paid' }] };
+      return { products: [] };
+    };
+    const admin = createShopAdmin({ workspace: () => root, toast() {}, snapshot: () => ({}) });
+    admin.open('orders');
+    admin.show();
+    await flush();
+    const result = [];
+    for (const tab of ['orders', 'topups']) {
+      if (tab === 'topups') { admin.open(tab); await flush(); }
+      const filter = root.querySelector('#order-filter, #topup-attention');
+      if (tab === 'orders') filter.value = 'queued'; else filter.checked = true;
+      filter.dispatchEvent(new Event('change'));
+      result.push(!!root.querySelector('tbody').closest('[inert]'));
+      fail(Error('offline'));
+      await flush();
+      result.push(tab === 'orders' ? filter.value : filter.checked);
+    }
+    return result;
+  });
+  assert.deepEqual(state, [true, '', true, false]);
+});
+
+test('an immediate reversal or reduced motion supersedes earlier progress frames', async () => {
+  await page.evaluate(async () => {
+    const { slide } = await import('/motion.js');
+    root.innerHTML = '<progress max="100" value="10"></progress><progress max="100" value="30"></progress>';
+    const [a, b] = root.children;
+    slide(a, 10, 80);
+    slide(a, 10, 10);
+    slide(b, 30, 90);
+  });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.evaluate(async () => {
+    const { slide } = await import('/motion.js');
+    slide(root.lastChild, root.lastChild.value, 5);
+  });
+  await page.waitForTimeout(400);
+  assert.deepEqual(await page.evaluate(() => [...root.children].map(el => el.value)), [10, 5]);
+});
+
+test('a browser without pseudo-element animations keeps the real navigation button still', async () => {
+  const animated = await page.evaluate(async () => {
+    delete KeyframeEffect.prototype.pseudoElement;
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (frames, options) {
+      const { pseudoElement, ...supported } = options;
+      return animate.call(this, frames, supported);
+    };
+    root.innerHTML = '<div class="segmented"><button class="segmented__item is-active">一</button><button class="segmented__item">二</button></div>';
+    await Promise.resolve();
+    const [a, b] = root.querySelectorAll('button');
+    a.classList.remove('is-active');
+    b.classList.add('is-active');
+    await Promise.resolve();
+    return b.getAnimations().some(animation => animation.effect.getKeyframes().some(frame => frame.width));
+  });
+  assert.equal(animated, false);
+});
+
+test('inserting a long list does not force layout for every row', async () => {
+  const reads = await page.evaluate(async () => {
+    const { morph } = await import('/motion.js');
+    const height = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight').get;
+    let reads = 0;
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { get() { reads++; return height.call(this); } });
+    root.innerHTML = '<table><tbody><tr data-key="0"><td>0</td></tr></tbody></table>';
+    morph(root, '<table><tbody>' + Array.from({ length: 300 }, (_, i) => '<tr data-key="' + i + '"><td>' + i + '</td></tr>').join('') + '</tbody></table>');
+    return reads;
+  });
+  assert.ok(reads < 10, String(reads));
+});
+
+test('the portal respects reduced motion when navigating to a narrow wallet', async () => {
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' });
+  await page.setViewportSize({ width: 320, height: 650 });
+  await page.route('https://motion.test/portal', async route => route.fulfill({
+    contentType: 'text/html', body: await readFile(new URL('../index.html', import.meta.url)),
+  }));
+  const wallet = { cash: 10000, bonus: 0 };
+  await page.route('https://motion.test/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    const json = path === '/api/state' ? { role: 'tenant', tenantId: 'example', serverTime: new Date().toISOString(),
+      tenants: [{ id: 'example', name: '用户', userKind: 'exclusive' }], devices: [], grants: [], accounts: [], exclusiveAccounts: [] }
+      : { orders: [], topups: [], entries: [], wallet, products: [], summary: {}, daily: [], breakdown: [], canTopup: true, topupMin: 100, topupMax: 200000 };
+    return route.fulfill({ json });
+  });
+  await page.goto('https://motion.test/portal');
+  await page.waitForSelector('#portal-nav', { timeout: 2500 });
+  await page.evaluate(() => {
+    const nav = document.querySelector('#portal-nav');
+    nav.scrollTo = ({ behavior }) => { window.behavior = behavior; };
+  });
+  await page.locator('button[data-view="wallet"]').click({ timeout: 2500 });
+  await page.waitForSelector('#topup-form', { timeout: 2500 });
+  assert.equal(await page.evaluate(() => window.behavior), 'auto');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
+test('a client release response after a session reset cannot unlock or repaint the next session', async () => {
+  const state = await page.evaluate(async () => {
+    const { createClientUpdates } = await import('/admin/client-updates.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const data = build => ({ insiders: 1, policy: { all: 0, test: 0 }, devices: [], counts: {}, releases: [{ build, platforms: ['darwin-arm64'] }] });
+    let finish, locked;
+    api.clientUpdates = async () => data(2);
+    api.pushClientUpdate = () => new Promise(resolve => { finish = resolve; });
+    const updates = createClientUpdates({ workspace: root, setModalLocked: value => { locked = value; }, toast() {},
+      openModal: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }), closeModal: controller.close });
+    updates.show();
+    await flush();
+    root.querySelector('[data-build]').click();
+    document.querySelector('#client-update-ok').click();
+    updates.close();
+    controller.forceClose();
+    root.replaceChildren();
+    api.clientUpdates = async () => data(3);
+    updates.show();
+    await flush();
+    controller.open({ title: '新的操作' });
+    locked = true;
+    finish(data(2));
+    await flush();
+    return [locked, root.querySelector('[data-build]').dataset.build];
+  });
+  assert.deepEqual(state, [true, '3']);
+});
+
+test('a same-title step keeps footer focus but lets a new field take over from the heading', async () => {
+  assert.deepEqual(await page.evaluate(() => {
+    const step = { title: '同一流程', bodyHTML: '<input id="field" autofocus>', footHTML: '<button id="next">继续</button>' };
+    controller.open({ title: step.title });
+    controller.open(step);
+    const field = document.activeElement.id;
+    document.querySelector('#next').focus();
+    controller.open(step);
+    return [field, document.activeElement.id];
+  }), ['field', 'next']);
+});
+
+test('the exit picture has no private text, field values, links or form associations', async () => {
+  assert.deepEqual(await page.evaluate(() => {
+    controller.open({ title: '测试', bodyHTML: `<form id="example">
+      <div data-sensitive id="temp-password">sample</div>
+      <textarea data-sensitive id="imp-payload">sample</textarea>
+      <input data-sensitive value="sample"><input type="password" value="sample">
+      <a href="/sample">打开</a><input id="label" value="普通备注"></form>`,
+      footHTML: '<button data-action="save" form="example">保存</button>' });
+    document.querySelector('#imp-payload').value = 'sample draft';
+    controller.close();
+    const copy = document.querySelector('.is-leaving');
+    return [copy.inert, copy.getAttribute('aria-hidden'), copy.outerHTML.includes('sample'),
+      !!copy.querySelector('form, [id], [form], [data-action], a[href]'),
+      [...copy.querySelectorAll('textarea,input')].map(el => el.value)];
+  }), [true, 'true', false, false, ['', '', '', '普通备注']]);
+});
+
+test('a cancelled exit, reopening and session resets retire both layers together', async () => {
+  const counts = await page.evaluate(() => {
+    window.layers = () => [...document.querySelectorAll('.modal-shade, .is-leaving')];
+    const result = [];
+    for (let i = 0; i < 4; i++) {
+      controller.open({ title: '测试' });
+      result.push(layers().length);
+      controller.close();
+      result.push(layers().length);
+    }
+    controller.forceClose();
+    result.push(layers().length);
+    controller.open({ title: '测试' });
+    controller.close();
+    for (const el of layers()) for (const run of el.getAnimations()) run.cancel();
+    return result;
+  });
+  await page.waitForTimeout(400);
+  assert.deepEqual([counts, await page.evaluate(() => layers().length)], [[0, 2, 0, 2, 0, 2, 0, 2, 0], 0]);
+});
+
+test('a stalled exit is discarded even without a finish event', async () => {
+  await page.evaluate(() => {
+    controller.open({ title: '测试' });
+    controller.close();
+    for (const el of document.querySelectorAll('.modal-shade, .is-leaving')) {
+      for (const run of el.getAnimations()) run.pause();
+    }
+  });
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('.modal-shade, .is-leaving').count(), 0);
+});
+
+async function setupToasts() {
+  await page.evaluate(async () => {
+    const { createToaster } = await import('/format.js');
+    window.region = document.createElement('div');
+    region.className = 'toast-region';
+    region.setAttribute('aria-live', 'polite');
+    document.body.append(region);
+    window.toast = createToaster(region);
+  });
+}
+
+test('a new toast measures the full stack, resets the lift and lets clicks through', async () => {
+  await setupToasts();
+  const result = await page.evaluate(() => {
+    root.innerHTML = '<button style="position:fixed;inset:auto 0 0;height:80px">继续</button>' +
+      '<button style="position:fixed;inset:0 0 auto;height:80px">返回</button>';
+    toast('已保存');
+    const raised = region.getBoundingClientRect().bottom <= innerHeight - 80;
+    root.replaceChildren();
+    toast('已刷新');
+    const box = region.getBoundingClientRect();
+    return [raised, region.style.getPropertyValue('--lift'), region.dataset.place,
+      document.elementFromPoint(box.x + 10, box.y + 10).closest('.toast-region') === null];
+  });
+  assert.deepEqual(result, [true, '0px', 'bottom', true]);
+});
+
+test('a repeated toast avoids the front dialog instead of the one below it', async () => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await setupToasts();
+  assert.equal(await page.evaluate(async () => {
+    const { createVerifier } = await import('/session.js');
+    controller.open({ title: '设置' });
+    toast('请重试');
+    createVerifier(() => true)();
+    const front = document.activeElement.closest('dialog');
+    front.style.cssText = 'margin:auto auto 0;max-height:none';
+    const foot = front.querySelector('.modal__foot');
+    foot.innerHTML = '<button class="btn" style="width:100%">继续</button>';
+    toast('请重试');
+    const box = region.getBoundingClientRect();
+    return box.height > 0 && box.bottom < foot.querySelector('button').getBoundingClientRect().top;
+  }), true);
+});
+
+test('status and alert messages are accessible inside the active modal without moving focus', async () => {
+  await setupToasts();
+  await page.evaluate(() => {
+    controller.open({ title: '设置', bodyHTML: '<input autofocus id="draft">' });
+    toast('已保存', 'success');
+    toast('请重试', 'error');
+  });
+  const dialog = page.locator('dialog[open]');
+  assert.equal(await dialog.getByRole('status').filter({ hasText: '已保存' }).count(), 1);
+  assert.equal(await dialog.getByRole('alert').filter({ hasText: '请重试' }).count(), 1);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'draft');
+  if (browser.browserType().name() === 'chromium') {
+    const session = await page.context().newCDPSession(page);
+    const { nodes } = await session.send('Accessibility.getFullAXTree');
+    const spoken = nodes.filter(n => !n.ignored && n.role.value === 'StaticText').map(n => n.name.value);
+    assert.deepEqual(spoken.filter(text => ['已保存', '请重试'].includes(text)), ['已保存', '请重试']);
+  }
+  await page.evaluate(async () => {
+    const { createVerifier } = await import('/session.js');
+    createVerifier(() => true)();
+    toast('请重试', 'error');
+  });
+  assert.equal(await dialog.last().getByRole('alert').filter({ hasText: '请重试' }).count(), 1);
+  await page.evaluate(() => {
+    document.querySelector('[data-cancel]').click();
+    controller.close();
+    controller.open({ title: '新窗口' });
+  });
+  assert.doesNotMatch(await dialog.innerText(), /已保存|请重试/);
+});
+
+test('a renewal opens once, survives a failed read and cannot fall back to another account after a top-up', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 };
+    const product = { id: 'p', name: '续费', plan: 'plus', effect: 'exclusive_renew', price: 200, days: 28 };
+    const data = { products: [product], wallet, canTopup: true, topupMin: 100, topupMax: 1000 };
+    const order = { id: 'a', plan: 'plus', effect: 'exclusive', status: 'active', endsAt: '2030-01-02' };
+    const other = { ...order, id: 'b', endsAt: '2030-01-01' };
+    const topup = { no: 'payment', amount: 200, status: 'pending', expiresAt: '2030-01-01' };
+    let read = async () => data, payments = 0;
+    api.shop = () => read();
+    api.orders = async () => ({ orders: [other, order] });
+    api.wallet = async () => ({ wallet, entries: [], topups: [] });
+    api.createTopup = async () => { payments++; return { topup }; };
+    api.checkTopup = async () => ({ ...topup, status: 'paid' });
+    window.open = () => null;
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const shop = createShop({ root, modal: controller, toast() {}, now: Date.now, go: (...args) => shop.show(...args),
+      open: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const results = [];
+    const record = () => {
+      results.push(document.querySelector('#buy-parent')?.value || '-');
+      controller.close();
+    };
+    for (const stop of ['hide', 'reset', 'orders', 'failure', 'pause', 'delist']) {
+      read = async () => {
+        if (stop === 'failure') throw Error('offline');
+        return { ...data, paused: stop === 'pause', products: stop === 'delist' ? [] : data.products };
+      };
+      shop.renew(order);
+      if (stop === 'orders') shop.show('orders');
+      if (stop === 'hide' || stop === 'reset') shop[stop]();
+      await flush();
+      read = async () => data;
+      shop.show('shop');
+      await flush();
+      record();
+    }
+    shop.renew(order);
+    await flush();
+    results.push(document.querySelector('#buy-parent').value, payments);
+    document.querySelector('#buy-topup').click();
+    await flush();
+    root.querySelector('#topup-form button').click();
+    await flush();
+    order.renewalId = 'already-renewed';
+    wallet.cash = 200;
+    shop.back();
+    await flush();
+    record();
+    shop.reset();
+    return [...results, payments];
+  });
+  assert.deepEqual(result, ['-', '-', '-', 'a', '-', '-', 'a', 0, '-', 1]);
+});
+
+// Run the real portal on the same offline routes as the component tests.
+async function openPortal(state, hash = '', orders = []) {
+  page.setDefaultTimeout(4000);
+  const requests = [];
+  await page.route('https://motion.test/index.html', route => route.fulfill({ path: new URL('../index.html', import.meta.url).pathname }));
+  await page.route('https://motion.test/api/**', route => {
+    const req = route.request(), path = new URL(req.url()).pathname;
+    requests.push([req.url(), req.postData()]);
+    if (path === '/api/state') {
+      if (!state) return route.fulfill({ status: 401, json: {} });
+      return route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } });
+    }
+    const data = { '/api/usage/devices': { devices: [] }, '/api/usage/report': { by: 'device', summary: {}, breakdown: [], daily: [] },
+      '/api/shop/orders': { orders }, '/api/auth/logout': {} };
+    return route.fulfill({ json: data[path] || {} });
+  });
+  await page.goto('https://motion.test/index.html' + hash);
+  await page.locator(state ? '#portal-app' : '#portal-login').waitFor();
+  return requests;
+}
+
+const customer = () => ({ role: 'tenant', tenantId: 't', tenants: [{ id: 't', name: '测试', userKind: 'exclusive' }],
+  devices: [], grants: [], accounts: [] });
+
+test('an invitation opened while signed in is discarded even on the same page', async () => {
+  const requests = await openPortal(customer(), '#invite=FIRST');
+  await page.evaluate(() => { location.hash = 'invite=SECOND'; });
+  await page.waitForFunction(() => !location.hash);
+  await page.locator('#btn-portal-logout').click();
+  await page.locator('#portal-login').waitFor();
+  assert.equal(await page.locator('#reg-invite').inputValue(), '');
+  assert.equal(await page.locator('#portal-login-form').isVisible(), true);
+  assert.doesNotMatch(JSON.stringify(requests), /FIRST|SECOND/);
+});
+
+test('an invitation is consumed once and registration skips the filled field on return', async () => {
+  const requests = await openPortal(null, '#invite=DEMO-123');
+  assert.equal(new URL(page.url()).hash, '');
+  assert.equal(await page.locator('#reg-invite').inputValue(), 'DEMO-123');
+  const focused = () => page.evaluate(() => document.activeElement.id);
+  assert.equal(await focused(), 'reg-user');
+  await page.locator('[data-auth-mode=login]').click();
+  assert.equal(await focused(), 'portal-user');
+  await page.locator('[data-auth-mode=register]').click();
+  assert.equal(await focused(), 'reg-user');
+  assert.doesNotMatch(JSON.stringify(requests), /DEMO-123/);
+});
+
+function exclusiveCustomer() {
+  return { ...customer(), devices: [{ id: 'd', tenantId: 't', name: '电脑', status: 'active', exclusiveCurrentId: 'a' }],
+    exclusiveAccounts: ['a', 'b', 'c'].map(id => ({ id, tenantId: 't', email: id + '@example.test', status: 'assigned',
+      planType: 'plus', endsAt: new Date(Date.now() + 86400000).toISOString() })) };
+}
+
+test('the newest snapshot wins when a visibility refresh joins an exclusive read-back', async () => {
+  const state = exclusiveCustomer();
+  await openPortal(state);
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+  let reads = 0;
+  await page.route('https://motion.test/api/state', async route => {
+    reads++;
+    if (reads === 1) { reading.resolve(); await resume.promise; }
+    await route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } });
+  });
+  const toggle = page.locator('[data-exclusive-auto-switch]');
+  await toggle.click();
+  await reading.promise;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  resume.resolve();
+  await page.waitForSelector('#portal-content[aria-busy=false]');
+  assert.equal(reads, 2);
+  assert.equal(await toggle.isChecked(), false);
+});
+
+test('consecutive accepted changes survive a failed read-back and cancelling another switch', async () => {
+  await openPortal(exclusiveCustomer());
+  await page.route('https://motion.test/api/state', route => route.fulfill({ status: 503, json: {} }));
+  const choice = page.locator('[data-exclusive-device=d]'), toggle = page.locator('[data-exclusive-auto-switch]');
+  await choice.selectOption('b');
+  await page.locator('#switch-ok').click();
+  await page.waitForSelector('#portal-content[aria-busy=false]');
+  assert.equal(await choice.inputValue(), 'b');
+  await choice.selectOption('c');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#portal-modal:not([open])', { state: 'attached' });
+  const cancelled = await choice.inputValue();
+  await toggle.click();
+  await page.waitForSelector('#portal-content[aria-busy=false]');
+  assert.deepEqual([cancelled, await choice.inputValue(), await toggle.isChecked()], ['b', 'b', true]);
+});
+
+test('a device that disappeared while asking cannot be switched', async () => {
+  const state = exclusiveCustomer();
+  state.devices[0].exclusiveCurrentId = '';
+  const requests = await openPortal(state);
+  const choice = page.locator('[data-exclusive-device=d]');
+  await choice.selectOption('b');
+  state.devices = [];
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await choice.waitFor({ state: 'detached' });
+  await page.locator('#switch-ok').click();
+  await page.waitForSelector('#portal-content[aria-busy=false]');
+  assert.equal(requests.some(([url]) => url.endsWith('/exclusive/current')), false);
+});
+
+test('the console remembers the successful method but drops all login fields on sign-out', async () => {
+  page.setDefaultTimeout(4000);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.route('https://motion.test/admin/', route => route.fulfill({ path: new URL('../admin/index.html', import.meta.url).pathname }));
+  let signedIn = false;
+  await page.route('https://motion.test/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/login') signedIn = true;
+    if (path === '/api/auth/logout') signedIn = false;
+    if (path === '/api/state' && !signedIn) return route.fulfill({ status: 401, json: {} });
+    return route.fulfill({ json: { role: 'platform', serverTime: new Date().toISOString(), summary: {},
+      pools: [], devices: [], tenants: [], accounts: [], grants: [], tokenEvents: [], auditLogs: [], swapRequests: [] } });
+  });
+  await page.goto('https://motion.test/admin/');
+  await page.locator('[data-login-mode=account]').click();
+  await page.locator('#login-user').fill('example-user');
+  await page.locator('#login-pass').fill('example-password');
+  await page.locator('#login-submit').click();
+  await page.locator('#btn-logout').click();
+  await page.locator('#view-login').waitFor();
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#login-form input')].map(el => el.value)), ['', '', '', '']);
+  assert.deepEqual(await page.evaluate(() => ({ ...localStorage })), { 'accts-login-mode': 'account' });
+  await page.reload();
+  await page.locator('#login-user').waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'login-user');
+});
+
+test('a verified renewal removes the reminder and retries only the original payment', async () => {
+  const target = { id: 'first', status: 'active', effect: 'exclusive', name: '测试账号', plan: 'plus',
+    endsAt: new Date(Date.now() + 86400000).toISOString() };
+  const later = { ...target, id: 'later', endsAt: new Date(Date.now() + 7 * 86400000).toISOString() };
+  await openPortal(customer(), '', [later, target]);
+  const writes = [];
+  await page.route('https://motion.test/api/shop', route => route.fulfill({ json: {
+    products: [{ id: 'renew', effect: 'exclusive_renew', name: '续费', price: 100, plan: 'plus', days: 28 }],
+    wallet: { cash: 200, bonus: 0 } } }));
+  await page.route('https://motion.test/api/shop/orders', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { orders: [target, later] } });
+    writes.push(route.request().postDataJSON());
+    target.renewalId = 'done';
+    if (writes.length === 1) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: { id: 'done', status: 'queued' } });
+  });
+  await page.locator('#shop-notice button').click();
+  await page.locator('#buy-parent').waitFor();
+  assert.equal(await page.locator('#buy-parent').inputValue(), 'first');
+  assert.equal(writes.length, 0);
+  await page.locator('[form=buy-form][type=submit]').click();
+  await page.locator('#portal-modal .modal__check').click();
+  await page.locator('#portal-modal').waitFor({ state: 'hidden' });
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].parentId, 'first');
+  assert.deepEqual(writes[0], writes[1]);
+  await page.locator('#shop-notice').waitFor({ state: 'hidden', timeout: 1500 });
+});

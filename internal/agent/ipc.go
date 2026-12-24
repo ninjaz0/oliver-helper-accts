@@ -984,9 +984,13 @@ func ProbeDesktopComponents() ([]ComponentView, string) {
 
 // Snapshot builds a sanitized, zero-token snapshot for local UI rendering.
 func (c *Core) Snapshot() LocalSnapshot {
+	return c.snapshotWithInventory(IsDesktopAppRunning)
+}
+
+func (c *Core) snapshotWithInventory(running func() bool) LocalSnapshot {
 	return c.snapshot(func(homes []string) store.AppInfo {
 		info := DetectAppInfo(homes)
-		info.DesktopAppRunning = IsDesktopAppRunning()
+		info.DesktopAppRunning = running()
 		return info
 	})
 }
@@ -1164,7 +1168,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	case "hello":
 		return c.hello(raw)
 	case "get_snapshot":
-		return c.Snapshot(), nil
+		return c.snapshotWithInventory(desktopRunningForWindow), nil
 	case "exclusive_secret", "refresh_exclusive":
 		// These change nothing on this computer, so they neither queue behind
 		// an account switch nor wait for a conflict to be resolved.

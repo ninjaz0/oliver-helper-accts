@@ -1,7 +1,8 @@
 // Sign-in steps shared by the portal and the console: extra puzzle, two-step
 // setup, replacing a temporary password, and proving the person again.
 import { api } from './api.js';
-import { copyText, esc, setBusy } from './format.js';
+import { copyFrom, esc, setBusy } from './format.js';
+import { clearExit, fadeAway, fluid, refresh } from './motion.js';
 import { qrSVG } from './qr.js';
 
 const K = [];
@@ -111,7 +112,7 @@ export async function showSteps(root, restricted, { done, leave }) {
       await again();
     });
   } else {
-    root.innerHTML = '<p role="status">正在准备两步验证…</p>';
+    root.innerHTML = '<p role="status" class="is-late">正在准备两步验证…</p>';
     let setup;
     try {
       setup = await api.startTOTP();
@@ -129,9 +130,7 @@ export async function showSteps(root, restricted, { done, leave }) {
         <span class="field__hint">请另外妥善保存。手机丢失后，需要其他管理员或管理密钥重置。</span></div>
       ${field('step-code', '验证器显示的 6 位数字', codeAttrs)}
       ${failure}<button type="submit" class="btn btn--primary btn--lg btn--block">确认绑定</button>${foot}</form>`;
-    root.querySelector('#step-copy').onclick = async (event) => {
-      event.target.textContent = await copyText(setup.secret) ? '已复制' : '请手动复制';
-    };
+    root.querySelector('#step-copy').onclick = (event) => copyFrom(event.currentTarget, setup.secret);
     const form = root.querySelector('form');
     submitter(form, async () => {
       await api.confirmTOTP(form.querySelector('#step-code').value.trim());
@@ -139,6 +138,7 @@ export async function showSteps(root, restricted, { done, leave }) {
     });
   }
   root.querySelector('[data-leave]').onclick = leave;
+  refresh(root);
   root.querySelector('input')?.focus();
 }
 
@@ -158,10 +158,23 @@ export function createVerifier(byKey) {
         <p class="field__hint">涉及资金、价格或密码的操作需要重新验证，10 分钟内有效。</p>
         ${key ? field('verify-value', '管理密钥', 'type="password" autocomplete="off"') : field('verify-value', '两步验证码', codeAttrs)}
         ${failure}</form></div>
+      <div class="toast-live" aria-live="polite"></div>
       <div class="modal__foot"><button type="button" class="btn" data-cancel>取消</button>
         <button type="submit" form="verify-form" class="btn btn--primary">验证并继续</button></div>`;
-    const finish = (ok) => { open = undefined; if (dialog.open) dialog.close(); dialog.remove(); resolve(ok); };
+    let finished = false;
+    const finish = (ok) => {
+      if (finished) return;
+      finished = true;
+      open = undefined;
+      input.value = '';
+      dialog.querySelector('.toast-live').replaceChildren();
+      fadeAway(dialog);
+      dialog.close();
+      dialog.remove();
+      resolve(ok);
+    };
     document.body.append(dialog);
+    fluid(dialog);
     const form = dialog.querySelector('form'), error = form.querySelector('[data-error]');
     const button = dialog.querySelector('[type="submit"]'), input = dialog.querySelector('#verify-value');
     form.onsubmit = async (event) => {
@@ -173,6 +186,7 @@ export function createVerifier(byKey) {
         await api.verifySession(key ? { key: input.value.trim() } : { code: input.value.trim() });
         finish(true);
       } catch (err) {
+        if (finished) return;
         if (err.status === 401) { finish(false); return; }
         setBusy(button, false);
         error.textContent = err.message;
@@ -182,6 +196,7 @@ export function createVerifier(byKey) {
     };
     dialog.querySelector('[data-cancel]').onclick = () => finish(false);
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); finish(false); });
+    clearExit();
     dialog.showModal();
     input.focus();
   });

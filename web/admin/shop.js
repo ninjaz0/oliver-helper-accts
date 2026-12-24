@@ -1,7 +1,8 @@
 // Shop administration: products, orders, money, invitations and price groups.
 // Nothing here is part of /api/state. Every view loads when it is opened.
 import { api, createLatestRequest } from '../api.js';
-import { copyText, endOfLocalDayISO, esc, fmtDate, fmtDateTime, setBusy } from '../format.js';
+import { enter, morph } from '../motion.js';
+import { copyFrom, endOfLocalDayISO, esc, fmtDate, fmtDateTime, setBusy } from '../format.js';
 import { effects, entriesTable, forCard, newIdem, orderStatus, parseYuan, productTerms, purchaseNote, topupNames, yuan } from '../shop.js';
 
 const plain = cents => (cents / 100).toFixed(2);
@@ -65,7 +66,7 @@ const button = (attrs, text, cls = '') => `<button type="button" class="btn btn-
 
 export function createShopAdmin({ workspace, snapshot, openModal, closeModal, dialogs, toast }) {
   const requests = createLatestRequest();
-  let view = 'overview', data, orderFilter = '', pages = {}, userSearch = '', attention = false, unseen = 0;
+  let view = 'overview', data, orderFilter = '', userSearch = '', attention = false, unseen = 0;
   const $ = (sel, root = workspace()) => root?.querySelector(sel);
   const d = sel => document.querySelector(sel);
   const nameOf = id => snapshot()?.tenants?.find(t => t.id === id)?.name || id || '—';
@@ -87,16 +88,47 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       btn.setAttribute('aria-pressed', String(btn.dataset.shopView === view));
       if (btn.dataset.shopView === 'alerts') btn.textContent = '告警' + (unseen ? ` (${unseen})` : '');
     }
-    if (body.dataset.view !== view) { body.dataset.view = view; body.innerHTML = '<div class="panel empty" role="status">载入中…</div>'; }
+    // The old view stays, dimmed and out of reach, until the next one is here.
+    if (!body.dataset.view) body.innerHTML = '<div class="panel empty is-late" role="status">载入中…</div>';
+    const from = views.findIndex(([id]) => id === body.dataset.view), to = views.findIndex(([id]) => id === view);
+    const other = from !== to;
+    body.inert = other && from >= 0;
+    body.classList.toggle('is-stale', body.inert);
+    // The rows and their pagination cursor belong to the last applied filter.
+    const select = $('#order-filter', body), check = $('#topup-attention', body);
+    const applied = select && [...select.options].find(o => o.defaultSelected)?.value;
+    const filtering = !other && ((select && applied !== orderFilter) || (check && check.defaultChecked !== attention));
+    const pauseRows = paused => {
+      for (const el of body.querySelectorAll('.table-wrap, .shop-more')) {
+        el.inert = paused;
+        el.classList.toggle('is-stale', paused);
+      }
+    };
+    pauseRows(!!filtering);
+    const show = (html) => {
+      body.inert = false;
+      body.classList.remove('is-stale');
+      body.dataset.view = view;
+      if (!other) { morph(body, html); return; }
+      body.innerHTML = html;
+      enter(body, { x: from < 0 ? 0 : 16 * Math.sign(to - from) });
+    };
     try {
       const result = await readers[view](task);
       if (!requests.isCurrent(task) || !body.isConnected) return;
       data = result;
-      body.innerHTML = drawers[view](result);
+      show(drawers[view](result));
       after[view]?.(result);
     } catch (err) {
       if (!requests.isCurrent(task) || !body.isConnected || err.status === 401) return;
-      body.innerHTML = `<div class="panel empty" role="alert"><p>${esc(err.message)}</p>${button('data-shop-reload', '重试')}</div>`;
+      if (!other) {
+        if (select) select.value = orderFilter = applied;
+        if (check) check.checked = attention = check.defaultChecked;
+        pauseRows(false);
+        toast(err.message, 'error');
+        return;
+      }
+      show(`<div class="panel empty" role="alert"><p>${esc(err.message)}</p>${button('data-shop-reload', '重试')}</div>`);
     }
   }
 
@@ -113,11 +145,11 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   };
 
   const panel = (title, body, extra = '') => `<section class="panel"><div class="panel__head"><h2 class="panel__title">${title}</h2><div class="toolbar">${extra}</div></div>${body}</section>`;
-  const orderRow = o => `<tr><td class="mono shop-fixed" title="${esc(o.id)}">…${esc(o.id.slice(-8))}<div class="cell-sub">${esc(fmtDateTime(o.paidAt))}</div></td><td class="shop-fixed shop-user" title="${esc(o.tenantName)}">${esc(o.tenantName)}${o.groupName ? `<div class="cell-sub">${esc(o.groupName)}</div>` : ''}</td>
+  const orderRow = o => `<tr data-key="${esc(o.id)}"><td class="mono shop-fixed" title="${esc(o.id)}">…${esc(o.id.slice(-8))}<div class="cell-sub">${esc(fmtDateTime(o.paidAt))}</div></td><td class="shop-fixed shop-user" title="${esc(o.tenantName)}">${esc(o.tenantName)}${o.groupName ? `<div class="cell-sub">${esc(o.groupName)}</div>` : ''}</td>
     <td class="shop-product">${esc(o.name)}<div class="cell-sub">${esc(productTerms(o))}</div></td><td class="num">${yuan(o.cash + o.bonus)}${o.refundedCash + o.refundedBonus ? `<div class="cell-sub">已退 ${yuan(o.refundedCash + o.refundedBonus)}</div>` : ''}</td>
     <td>${badge(orderStatus(o))}<div class="cell-sub">${o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : o.renewsAt ? esc(fmtDateTime(o.renewsAt)) + ' 换新账号' : ''}</div>${o.autoReissues ? `<div class="cell-sub">自动补发 ${o.autoReissues} 次</div>` : ''}${o.help ? `<div class="cell-error">申请售后：${esc(o.help)}</div>` : ''}</td><td>${esc(o.cardEmail || '—')}</td>
     <td><div class="row-actions">${button(`data-order="${esc(o.id)}"`, '处理')}</div></td></tr>`;
-  const topupRow = t => `<tr><td class="mono">${esc(t.no)}<div class="cell-sub">${esc(fmtDateTime(t.createdAt))}</div></td><td>${esc(t.tenantName)}</td><td class="num">${yuan(t.amount)}</td>
+  const topupRow = t => `<tr data-key="${esc(t.no)}"><td class="mono">${esc(t.no)}<div class="cell-sub">${esc(fmtDateTime(t.createdAt))}</div></td><td>${esc(t.tenantName)}</td><td class="num">${yuan(t.amount)}</td>
     <td>${badge(topupNames[t.status] || ['待核对', 'neutral'])}${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}${t.problem ? `<div class="cell-error">${esc(t.problem)}</div>` : ''}</td><td class="mono">${esc(t.providerNo || '—')}</td>
     <td><div class="row-actions">${t.status === 'paid' ? button(`data-refund-topup="${esc(t.no)}"`, '原路退款') : ''}${t.status === 'refunding' ? button(`data-refund-result="${esc(t.no)}"`, '确认退款结果', 'btn--primary') : ''}</div></td></tr>`;
 
@@ -138,7 +170,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
           ${canTopup ? '' : '<p class="field__hint">支付通道未配置，用户不能自助充值。可在「用户余额」中手动加款。</p>'}
           <div class="form-error" role="alert" data-error hidden></div><div><button type="submit" class="btn btn--primary">保存设置</button></div></form>`);
     },
-    products: ({ products }) => panel(`商品 · ${products.length}`, table(['商品', '价格', '库存 / 排队', '限购', '状态', '操作'], products.map(p => `<tr>
+    products: ({ products }) => panel(`商品 · ${products.length}`, table(['商品', '价格', '库存 / 排队', '限购', '状态', '操作'], products.map(p => `<tr data-key="${esc(p.id)}">
         <td><div class="cell-main">${esc(p.name)}</div><div class="cell-sub">${esc(productTerms(p))}</div></td><td class="num">${yuan(p.price)}<div class="cell-sub">返利 ${p.rebateBp < 0 ? '默认' : percent(p.rebateBp)}</div></td>
         <td class="num">${p.effect === 'exclusive' ? `${p.stock} / ${p.waiting}` : '—'}</td><td>${p.maxPerUser || '不限'}</td><td>${badge(p.listed ? ['已上架', 'success'] : ['未上架', 'neutral'])}</td>
         <td><div class="row-actions">${button(`data-product="${esc(p.id)}"`, '编辑')}</div></td></tr>`), '还没有商品'), button('data-product=""', '新建商品', 'btn--primary')),
@@ -147,25 +179,25 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     topups: ({ topups }) => panel('充值单', table(['充值单', '用户', '金额', '状态', '支付单号', '操作'], topups.map(topupRow)) + more(topups.length === 50 && 50),
       `<label class="checkbox-row"><input type="checkbox" id="topup-attention" ${attention ? 'checked' : ''}><span>只看待核对</span></label>`),
     entries: ({ entries }) => panel('全部流水', `<div id="entry-list">${entriesTable(entries, nameOf)}</div>${more(entries.length === 50 && entries.at(-1).id)}`),
-    invites: ({ invites, groups }) => panel(`邀请码 · ${invites.length}`, table(['邀请码', '归属', '已用 / 上限', '有效期', '价格组', '状态', '操作'], invites.map(v => `<tr>
+    invites: ({ invites, groups }) => panel(`邀请码 · ${invites.length}`, table(['邀请码', '归属', '已用 / 上限', '有效期', '价格组', '状态', '操作'], invites.map(v => `<tr data-key="${esc(v.code)}">
         <td class="mono">${esc(v.code)} ${button(`data-copy="${esc(v.code)}"`, '复制')}</td><td>${esc(v.owner || '官方')}<div class="cell-sub">${esc(v.note || '')}</div></td><td class="num">${v.used} / ${v.maxUses || '不限'}</td>
         <td>${v.expiresAt ? esc(fmtDateTime(v.expiresAt)) : '长期'}</td><td>${esc(groups.find(g => g.id === v.priceGroup)?.name || '—')}</td>
         <td>${badge({ active: ['启用', 'success'], disabled: ['停用', 'neutral'], replaced: ['已更换', 'neutral'] }[v.status] || ['未知', 'neutral'])}</td>
         <td><div class="row-actions">${v.status === 'replaced' ? '' : button(`data-invite="${esc(v.code)}"`, '编辑')}</div></td></tr>`), '还没有邀请码。没有可用的邀请码时，新用户无法注册'), button('data-invite=""', '新建邀请码', 'btn--primary')),
-    groups: ({ groups, products }) => panel(`价格组 · ${groups.length}`, table(['价格组', '成员', '固定价格', '操作'], groups.map(g => `<tr><td class="cell-main">${esc(g.name)}</td><td class="num">${g.members}</td>
+    groups: ({ groups, products }) => panel(`价格组 · ${groups.length}`, table(['价格组', '成员', '固定价格', '操作'], groups.map(g => `<tr data-key="${esc(g.id)}"><td class="cell-main">${esc(g.name)}</td><td class="num">${g.members}</td>
         <td>${Object.entries(g.prices).map(([id, price]) => `<div>${esc(products.find(p => p.id === id)?.name || id)} <span class="num">${yuan(price)}</span></div>`).join('') || '—'}
           ${g.missing?.length ? `<div class="cell-error">续费仍按普通价：${esc(g.missing.join('、'))}</div>` : ''}</td>
         <td><div class="row-actions">${button(`data-group="${esc(g.id)}"`, '编辑')}${button(`data-members="${esc(g.id)}"`, '成员')}${button(`data-delete-group="${esc(g.id)}"`, '删除', 'btn--ghost-danger')}</div></td></tr>`),
       '还没有价格组'), button('data-group=""', '新建价格组', 'btn--primary')),
     users({ users, groups }) {
       const q = userSearch.toLowerCase(), list = users.filter(u => !q || `${u.name} ${u.id} ${u.inviteCode || ''}`.toLowerCase().includes(q));
-      return panel(`用户余额 · ${list.length}`, table(['用户', '充值余额', '返利余额', '价格组', '邀请来源', '操作'], list.map(u => `<tr><td><div class="cell-main">${esc(u.name)}</div><div class="cell-sub">${esc(fmtDate(u.createdAt))} 开通</div></td>
+      return panel(`用户余额 · ${list.length}`, table(['用户', '充值余额', '返利余额', '价格组', '邀请来源', '操作'], list.map(u => `<tr data-key="${esc(u.id)}"><td><div class="cell-main">${esc(u.name)}</div><div class="cell-sub">${esc(fmtDate(u.createdAt))} 开通</div></td>
         <td class="num">${yuan(u.cash)}</td><td class="num">${yuan(u.bonus)}</td><td>${esc(groups.find(g => g.id === u.group)?.name || '普通价')}</td>
         <td>${u.inviteCode ? `<span class="mono">${esc(u.inviteCode)}</span><div class="cell-sub">${esc(u.invitedBy ? nameOf(u.invitedBy) : '官方')}</div>` : '—'}</td>
         <td><div class="row-actions">${button(`data-adjust="${esc(u.id)}"`, '调整余额')}${button(`data-ledger="${esc(u.id)}"`, '流水')}</div></td></tr>`), '没有匹配的用户'),
       `<input class="input input--search" id="shop-user-search" type="search" placeholder="搜索用户或邀请码" value="${esc(userSearch)}">`);
     },
-    alerts: ({ alerts }) => panel('安全与资金告警', table(['最近一次', '类型', '对象', '说明', '次数', '状态'], alerts.map(a => `<tr><td class="num muted">${esc(fmtDateTime(a.lastAt))}</td><td class="cell-main">${esc(alertNames[a.kind] || a.kind)}</td>
+    alerts: ({ alerts }) => panel('安全与资金告警', table(['最近一次', '类型', '对象', '说明', '次数', '状态'], alerts.map(a => `<tr data-key="${esc(a.id)}"><td class="num muted">${esc(fmtDateTime(a.lastAt))}</td><td class="cell-main">${esc(alertNames[a.kind] || a.kind)}</td>
         <td class="mono">${esc(nameOf(a.subject))}</td><td>${esc(a.detail)}</td><td class="num">${a.count}</td><td>${badge(a.seen ? ['已读', 'neutral'] : ['未读', 'warn'])}</td></tr>`), '暂无告警'),
       alerts.some(a => !a.seen) ? button('data-alerts-seen', '全部标为已读') : ''),
   };
@@ -188,6 +220,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         try {
           await api.shopChange('PUT', '/settings', body);
           toast('设置已保存', 'success');
+          setBusy(btn, false);
           if (form.isConnected) load();
         } catch (err) {
           if (!form.isConnected) return;
@@ -203,11 +236,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       const search = $('#shop-user-search');
       search.oninput = () => {
         userSearch = search.value;
-        $('#shop-body').innerHTML = drawers.users(result);
-        after.users(result);
-        const next = $('#shop-user-search');
-        next.focus();
-        next.setSelectionRange(next.value.length, next.value.length);
+        morph($('#shop-body'), drawers.users(result));
       };
     },
     alerts({ alerts }) { unseen = alerts.filter(a => !a.seen).length; publish(); },
@@ -277,7 +306,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   }
 
   async function openOrder(o) {
-    openModal('订单 · ' + o.name, '<p role="status" id="order-loading">正在读取订单…</p>');
+    openModal('订单 · ' + o.name, '<p role="status" id="order-loading" class="is-late">正在读取订单…</p>');
     const loading = d('#order-loading');
     let detail;
     try { detail = await api.shopAdmin('/orders/' + encodeURIComponent(o.id)); } catch (err) {
@@ -320,7 +349,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   }
 
   async function ledger(u) {
-    openModal('余额流水 · ' + u.name, '<div id="ledger" role="status">载入中…</div>', '<button type="button" class="btn" data-modal-cancel>关闭</button>');
+    openModal('余额流水 · ' + u.name, '<div id="ledger" role="status"><span class="is-late">载入中…</span></div>', '<button type="button" class="btn" data-modal-cancel>关闭</button>');
     const slot = d('#ledger');
     try {
       const { entries } = await api.shopAdmin(`/wallets/${encodeURIComponent(u.id)}?limit=100`);
@@ -403,7 +432,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     else if ('invite' in set) editInvite(find('invites', 'code', set.invite));
     else if ('group' in set) editGroup(find('groups', 'id', set.group));
     else if (set.members) editMembers(find('groups', 'id', set.members));
-    else if (set.copy) toast(await copyText(set.copy) ? '已复制' : '请手动复制');
+    else if (set.copy) copyFrom(btn, set.copy);
     else if (set.deleteGroup) {
       const g = find('groups', 'id', set.deleteGroup);
       edit('删除价格组', `<p>删除「${esc(g.name)}」。${g.members} 名成员之后按普通价购买，已有订单不变。</p>`, { confirm: '删除', danger: true, message: '价格组已删除', send: () => api.shopChange('DELETE', '/groups/' + encodeURIComponent(g.id)) });
@@ -435,11 +464,16 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   async function loadMore(btn, from) {
     const at = view, body = $('#shop-body');
     const path = { orders: `/orders?limit=50&status=${orderFilter}&before=${from}`, topups: `/topups?limit=50&offset=${from}${attention ? '&attention=1' : ''}`, entries: `/entries?limit=50&before=${from}` }[at];
-    const page = await api.shopAdmin(path);
+    const before = data, page = await api.shopAdmin(path);
     if (view !== at || !btn.isConnected) return;
+    if (data !== before) { load(); return; } // the list was read again meanwhile
     data[at] = data[at].concat(page[at]);
     const next = at === 'orders' ? page.next : page[at].length < 50 ? 0 : at === 'topups' ? Number(from) + 50 : page[at].at(-1).id;
-    if (at === 'entries') body.querySelector('#entry-list').insertAdjacentHTML('beforeend', entriesTable(page.entries, nameOf));
+    if (at === 'entries') {
+      const older = document.createElement('div');
+      older.innerHTML = entriesTable(page.entries, nameOf);
+      body.querySelector('#entry-list tbody')?.append(...older.querySelectorAll('tbody tr'));
+    }
     else body.querySelector('tbody').insertAdjacentHTML('beforeend', page[at].map(at === 'orders' ? orderRow : topupRow).join(''));
     if (next) btn.dataset.more = next; else btn.remove();
   }

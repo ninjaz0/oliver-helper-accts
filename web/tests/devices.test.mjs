@@ -14,9 +14,9 @@ test('duplicate devices extend colliding IDs, dangerous actions always identify 
 
 test('recent contact, hosting, local cleanup, exclusive ACK and revocation remain distinct', () => {
   const status = d => describeDeviceStatus(d).label;
-  assert.match(status({ online: true, localState: 'cleanup' }), /45 秒.*未托管.*待清理/);
+  assert.match(status({ online: true, localState: 'cleanup' }), /在线 · 未托管.*待清理/);
   assert.match(status({ exclusiveDeliveryState: 'selected' }), /离线.*已选定，待同步/);
-  assert.match(status({ hosting: true, exclusiveDeliveryState: 'pending_sync' }), /托管已连接.*待客户端确认/);
+  assert.match(status({ hosting: true, exclusiveDeliveryState: 'pending_sync' }), /在线 · 托管中.*待客户端确认/);
   assert.match(status({ hosting: true, exclusiveDeliveryState: 'confirmed' }), /托管已确认/);
   assert.match(status({ exclusiveDeliveryState: 'confirmed' }), /上次托管已确认/);
   assert.equal(status({ status: 'revoked', hosting: true, exclusiveDeliveryState: 'confirmed' }), '已吊销');

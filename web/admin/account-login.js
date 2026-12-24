@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { copyText, esc, fmtDateTime, safeOAuthURL } from '../format.js';
+import { copyFrom, esc, fmtDateTime, safeOAuthURL } from '../format.js';
 import { importOutcome, importSummary, keepEntries, newBatchId } from './flows.js';
 
 const names = { pkce: '授权链接', device: '设备码', import: '导入 JSON' };
@@ -53,11 +53,11 @@ function poolFields(account) {
     <div class="field"><label class="field__label" for="ob-label">备注</label>
       <input id="ob-label" class="input" ${account ? '' : 'maxlength="64"'} value="${esc(account?.label || '')}" placeholder="留空使用邮箱"></div>
     <div class="field"><label class="field__label" for="ob-proxy">出口代理（可选）</label>
-      <input id="ob-proxy" class="input mono" autocomplete="off" spellcheck="false" value="${esc(account?.proxyUrl || '')}" placeholder="http://… 或 socks5://…"></div>
+      <input id="ob-proxy" data-sensitive class="input mono" autocomplete="off" spellcheck="false" value="${esc(account?.proxyUrl || '')}" placeholder="http://… 或 socks5://…"></div>
     <div id="login-import" class="form-stack" hidden>
       <div class="field"><div class="toolbar"><label class="field__label" for="imp-payload">凭据 JSON</label>
         <label class="btn btn--sm">选择文件<input type="file" id="imp-file" accept=".json,application/json" hidden></label></div>
-        <textarea id="imp-payload" class="textarea" autocomplete="off" spellcheck="false" placeholder="粘贴凭据 JSON 对象或数组"></textarea></div>
+        <textarea id="imp-payload" data-sensitive class="textarea" autocomplete="off" spellcheck="false" placeholder="粘贴凭据 JSON 对象或数组"></textarea></div>
       <label class="checkbox-row"><input type="checkbox" id="imp-force" checked>导入后立即刷新（使旧端失效）</label>
       <span class="field__hint">仅含 access token 的凭据没有可轮换的 refresh token，会跳过刷新，其他端不受影响。</span>
     </div>`;
@@ -80,17 +80,17 @@ export function challengeHTML(flow) {
   if (!url || (device && !flow.userCode) || (!device && flow.method !== 'pkce')) return '';
   return `${device ? `<div class="highlight-code highlight-code--wrap">
     <div><div class="field__hint">一次性设备码 · 与两步验证码不同</div>
-      <div class="highlight-code__val highlight-code__val--code">${esc(flow.userCode)}</div></div>
+      <div class="highlight-code__val highlight-code__val--code" data-sensitive>${esc(flow.userCode)}</div></div>
     ${button('login-copy', '复制设备码')}</div>` : ''}
     <div class="toolbar__group">
       <a class="btn btn--primary" id="login-open" target="_blank" rel="noopener noreferrer" href="${esc(url)}">${device ? '打开设备验证页' : '打开授权页'}</a>
       ${device ? '' : button('login-copy', '复制链接')}
     </div>
-    <input type="text" class="input mono" aria-label="手动复制授权内容" id="login-manual" readonly hidden>
+    <input type="text" class="input mono" aria-label="手动复制授权内容" id="login-manual" data-sensitive readonly hidden>
     ${device ? '<div class="field__hint">请本人输入上方设备码并确认登录，完成后这里会自动更新。</div>' :
       `<form class="field" id="account-login-submit" autocomplete="off">
         <label class="field__label" for="login-callback">登录后，粘贴最后跳转的完整地址</label>
-        <input class="input mono" id="login-callback" autocomplete="off" autocapitalize="off" spellcheck="false"
+        <input class="input mono" id="login-callback" data-sensitive autocomplete="off" autocapitalize="off" spellcheck="false"
           placeholder="http://localhost:1455/auth/callback?…" required aria-describedby="login-callback-hint">
         <div class="field__hint" id="login-callback-hint">本机页面可能无法打开。请从地址栏复制含 code 和 state 的完整地址，只在此处提交，切勿发给他人。</div>
         <div><button type="submit" class="btn btn--primary">提交完整地址</button></div>
@@ -406,9 +406,8 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       $('#login-copy').onclick = async (event) => {
         const btn = event.currentTarget;
         const value = method === 'device' ? flow.userCode : $('#login-open').href;
-        const ok = await copyText(value);
-        if (!active() || !btn.isConnected) return;
-        if (ok) { btn.textContent = '已复制'; return; }
+        const ok = await copyFrom(btn, value);
+        if (!active() || !btn.isConnected || ok) return;
         const manual = $('#login-manual');
         manual.hidden = false;
         manual.value = value;

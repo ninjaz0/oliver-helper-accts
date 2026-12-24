@@ -9,7 +9,9 @@
   <link rel="stylesheet" href="../styles.css">
   <script type="module" src="app.js"></script>
   <style>
-    #nav-shade { position: fixed; inset: 0; background: #10182870; z-index: 45; }
+    #nav-shade { position: fixed; inset: 0; background: #10182870; z-index: 45; animation: fade-in var(--dur-3) var(--ease-standard);
+      transition: opacity var(--dur-3) var(--ease-standard), display var(--dur-3) allow-discrete; }
+    #nav-shade[hidden] { opacity: 0; }
     #sidebar.is-open { z-index: 46; }
     #sync-banner { margin: 12px 16px; }
     .impact, .review-copy { white-space: pre-line; overflow-wrap: anywhere; }
@@ -51,6 +53,8 @@
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-6.5 10-6.5S22 12 22 12s-4 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.9 6A9.6 9.6 0 0 1 12 5.75c6 0 9.25 6.25 9.25 6.25a16 16 0 0 1-2.3 3.1"/><path d="M6.6 7.6A15.6 15.6 0 0 0 2.75 12S6 18.25 12 18.25a9.4 9.4 0 0 0 5.4-1.65"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/><path d="m3.5 3.5 17 17"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.2 2.6 17.6a2 2 0 0 0 1.7 2.9h15.4a2 2 0 0 0 1.7-2.9L13.7 4.2a2 2 0 0 0-3.4 0Z"/><path d="M12 9.5v4M12 17h.01"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V5.5A1.5 1.5 0 0 0 13.5 4h-8A1.5 1.5 0 0 0 4 5.5v8A1.5 1.5 0 0 0 5.5 15H9"/></symbol>
     <symbol id="i-usage" viewBox="0 0 24 24"><path d="M3 20h18"/><rect x="5" y="11" width="3.5" height="6" rx="1"/><rect x="10.25" y="7" width="3.5" height="10" rx="1"/><rect x="15.5" y="4" width="3.5" height="13" rx="1"/></symbol>
@@ -65,7 +69,7 @@
 
   <!-- Boot state -->
   <main id="view-boot" class="center-stage">
-    <section class="auth-card">
+    <section class="auth-card is-late">
       <div class="auth-brand">
         <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
         <div>
@@ -100,7 +104,7 @@
           <label class="field__label" for="login-key">管理密钥</label>
           <div class="input-group">
             <input id="login-key" class="input mono" type="password" autocomplete="off" spellcheck="false" placeholder="输入管理密钥">
-            <button type="button" class="input-group__btn" id="btn-toggle-key" aria-label="显示或隐藏密钥">
+            <button type="button" class="input-group__btn" id="btn-toggle-key" aria-label="显示密码" aria-pressed="false">
               <svg class="icon"><use href="#i-eye"></use></svg>
             </button>
           </div>
@@ -113,7 +117,7 @@
           <label class="field__label" for="login-pass">密码</label>
           <div class="input-group">
             <input id="login-pass" class="input" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入密码">
-            <button type="button" class="input-group__btn" id="btn-toggle-pass" aria-label="显示或隐藏密码">
+            <button type="button" class="input-group__btn" id="btn-toggle-pass" aria-label="显示密码" aria-pressed="false">
               <svg class="icon"><use href="#i-eye"></use></svg>
             </button>
           </div>
@@ -232,7 +236,7 @@
         <div class="topbar__actions">
           <button type="button" class="btn btn--sm" id="btn-refresh">
             <svg class="icon"><use href="#i-refresh"></use></svg>
-            <span>刷新列表</span>
+            <span>刷新</span>
           </button>
           <button type="button" class="btn btn--primary btn--sm" id="btn-primary-cta">
             <svg class="icon"><use href="#i-plus"></use></svg>

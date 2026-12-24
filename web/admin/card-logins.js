@@ -1,7 +1,7 @@
 // Exclusive cards that are signed in to on their owner's computer: who takes
 // part, what the administrator entered, and the logins of the computers.
 import { api } from '../api.js';
-import { esc, fmtDateTime, setBusy } from '../format.js';
+import { esc, fmtDateTime, setBusy, sure } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
 import { validTOTPSeed } from './flows.js';
 
@@ -106,11 +106,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       const btn = e.target.closest('[data-login-act]');
       if (!btn || btn.disabled) return;
       const revoke = btn.dataset.loginAct === 'revoke';
-      if (revoke && btn.dataset.sure !== '1') {
-        btn.dataset.sure = '1';
-        btn.textContent = '确认撤销，这台电脑会退出';
-        return;
-      }
+      if (revoke && !sure(btn, '确认撤销，这台电脑会退出')) return;
       err.hidden = true;
       setBusy(btn, true, revoke ? '撤销中…' : '续签中…');
       try {

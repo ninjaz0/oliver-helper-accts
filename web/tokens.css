@@ -36,13 +36,13 @@
   --h-row: 44px;   /* 账号行、设置行 */
   --h-row-2: 52px; /* 两行文字的设置行（凭据目录、组件） */
 
-  /* 动效 */
-  --ease-standard: cubic-bezier(.2, 0, 0, 1);
-  --ease-decel:    cubic-bezier(.05, .7, .1, 1);
-  --ease-exit:     cubic-bezier(.3, 0, 1, 1);
-  --dur-1: 120ms;  /* 悬停、颜色变化 */
-  --dur-2: 180ms;  /* 选中态、导航胶囊和开关的滑动、对话框进场 */
-  --dur-3: 220ms;  /* 抽屉和提示区的展开、收起 */
+  /* 动效。三端共用，只能用这几个值，用法见 docs/motion.md */
+  --ease-standard: cubic-bezier(.2, 0, 0, 1);   /* 从一处到另一处：滑动、变大小、变颜色 */
+  --ease-decel:    cubic-bezier(.05, .7, .1, 1); /* 出现 */
+  --ease-exit:     cubic-bezier(.3, 0, 1, 1);   /* 离开 */
+  --dur-1: 120ms;  /* 悬停、按下、颜色变化、离开 */
+  --dur-2: 180ms;  /* 选中态和开关的滑动、出现、数字变化 */
+  --dur-3: 220ms;  /* 展开、收起、变大小、移动位置 */
 
   --scrim: rgba(0, 0, 0, .30);
 }
@@ -239,8 +239,6 @@
   --text-base: 0.875rem;
   --text-sm: 0.8125rem;
   --text-xs: 0.75rem;
-
-  --ease: cubic-bezier(0.2, 0, 0, 1);
 }
 
 /* web 页面没有 data-window，补完深色样式之前固定为浅色（§2.1）：

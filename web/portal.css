@@ -1,6 +1,7 @@
 @import url("styles.css");
 
 .portal-shell {
+  overflow-x: clip; /* pages come in from the side */
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
@@ -186,7 +187,7 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
+  transition: border-color var(--dur-1) var(--ease-standard), box-shadow var(--dur-1) var(--ease-standard);
 }
 .acc-tile:hover {
   border-color: var(--border-strong);
@@ -381,13 +382,16 @@
   text-align: left;
   cursor: pointer;
   box-shadow: var(--shadow-xs);
-  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), box-shadow 140ms var(--ease);
+  transition: background-color var(--dur-1) var(--ease-standard), border-color var(--dur-1) var(--ease-standard), box-shadow var(--dur-1) var(--ease-standard), transform var(--dur-1) var(--ease-standard);
 }
 .auth-download:hover {
   background: var(--surface);
   border-color: var(--border-strong);
   box-shadow: var(--shadow-sm);
 }
+.auth-download:active { transform: scale(.99); }
+.auth-download__chevron { transition: transform var(--dur-2) var(--ease-standard); }
+.auth-download:hover .auth-download__chevron { transform: translateX(2px); }
 .auth-download:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
@@ -646,7 +650,6 @@ dialog.modal.modal--compact {
   justify-content: space-between;
   column-gap: 16px;
 }
-#sync-at { font-size: var(--text-xs); color: var(--ink-muted); }
 .portal-bar > div { flex: 1 0 100%; }
 .portal-bar > div:not(:empty) { margin-top: 10px; }
 .portal-bar > div {
@@ -654,7 +657,7 @@ dialog.modal.modal--compact {
   color: var(--ink-secondary);
   line-height: 1.6;
 }
-#sync-warning:not([hidden]), #session-notice:not(:empty), #ps-existing:not(:empty),
+#sync-warning:not([hidden]), #session-notice:not(:empty), :is(#ps-existing, .was-ps-existing):not(:empty),
 .pending-swap td {
   background: #fffbeb;
   color: #854d0e;
@@ -662,21 +665,8 @@ dialog.modal.modal--compact {
 }
 #session-notice { text-align: center; }
 #preview-target { color: #1e40af; }
-#btn-portal-toggle-key[aria-pressed="true"] {
-  color: var(--brand-hover);
-  background: var(--brand-soft);
-  text-decoration: line-through;
-}
-#btn-portal-toggle-key[aria-pressed="true"]::after {
-  content: "";
-  position: absolute;
-  width: 20px;
-  height: 2px;
-  background: currentColor;
-  transform: rotate(-45deg);
-}
-#pg-form .select, #pg-form .input { min-width: 0; width: 100%; }
-#pg-form .grant-term { min-inline-size: 0; flex-wrap: wrap; }
+:is(#pg-form, .was-pg-form) .select, :is(#pg-form, .was-pg-form) .input { min-width: 0; width: 100%; }
+:is(#pg-form, .was-pg-form) .grant-term { min-inline-size: 0; flex-wrap: wrap; }
 .dl-hero__meta, .dl-label, .quota-card__hint, .quota-card__label, .auth-download__sub {
   color: var(--ink-secondary);
 }
@@ -708,7 +698,6 @@ dialog.modal.modal--compact {
   .portal-header { position: static; }
   .portal-brand__tenant { flex-direction: column; align-items: flex-start; }
   .portal-context .select { flex: 1 1 180px; }
-  #sync-at { margin-top: 8px; }
   .portal-main .panel__head .btn { height: auto; min-height: 30px; padding-block: 5px; white-space: normal; overflow-wrap: anywhere; }
 }
 @media (min-width: 851px) {
@@ -720,5 +709,8 @@ dialog.modal.modal--compact {
   .quota-card + .quota-card { border-top: 1px solid var(--hairline); }
   .usage-portal__body { padding-inline: 12px; }
 }
-.toast-region { max-width: calc(100vw - 40px); }
 .toast { overflow-wrap: anywhere; }
+
+/* What a tab showed last fades only if the answer takes a moment. */
+#portal-shop { transition: opacity var(--dur-2) var(--ease-standard); }
+#portal-shop.is-stale { transition-delay: 300ms; }

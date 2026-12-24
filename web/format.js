@@ -1,4 +1,5 @@
 import { quotaFreshness } from './freshness.js';
+import { enter, flip, pop, refresh, restoreButton, still, timing } from './motion.js';
 
 // Shared formatting, DOM helpers, clipboard, and toast utilities.
 
@@ -87,6 +88,16 @@ export function fmtDate(iso) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
+
+// Local time of day, the same everywhere (24 hours, no seconds).
+export function fmtTime(at) {
+  const d = new Date(at);
+  const pad = (n) => String(n).padStart(2, '0');
+  return Number.isNaN(d.getTime()) ? '—' : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** A computer's system as people call it. */
+export const fmtSystem = (d) => ({ darwin: 'macOS', windows: 'Windows', linux: 'Linux' })[d.os] || d.os || '系统未知';
 
 // Human file size, e.g. 12.4 MB / 380 KB.
 export function fmtBytes(n) {
@@ -374,37 +385,178 @@ export async function copyText(text) {
   return ok;
 }
 
+// A copy button says so itself, for a moment, whatever it looked like before.
+const copyTimers = new WeakMap();
+export async function copyFrom(btn, text) {
+  const ok = await copyText(text);
+  if (!btn.isConnected) return ok;
+  const label = btn.querySelector?.('span') || btn;
+  btn.dataset.copyText ??= label.textContent;
+  label.textContent = ok ? '已复制' : '请手动复制';
+  btn.classList.toggle('is-done', ok);
+  refresh(label);
+  clearTimeout(copyTimers.get(btn));
+  copyTimers.set(btn, setTimeout(() => {
+    if (btn.dataset.copyText === undefined) return; // a redraw already restored the label
+    label.textContent = btn.dataset.copyText;
+    delete btn.dataset.copyText;
+    btn.classList.remove('is-done');
+    if (btn.isConnected) refresh(label);
+  }, 1500));
+  return ok;
+}
+
+// A message must not lie on something one may want to press. Of the places it can
+// take, the first with nothing to press under it wins, else the least busy one.
+const places = ['bottom', 'right', 'left', 'top'];
+function settle(container, layer) {
+  const targets = [...layer.querySelectorAll('button, a[href], input, select, textarea, summary, [tabindex="0"]')]
+    .filter((el) => !el.matches('.table-wrap, .table-scroll') && !el.closest('[inert]'))
+    .map((el) => el.getBoundingClientRect()).filter((r) => r.width && r.bottom > 0 && r.top < innerHeight);
+  let best, least = Infinity;
+  const spots = [0, 56, 112, 168].flatMap((lift) => places.map((place) => [place, lift]));
+  const put = ([place, lift]) => { container.dataset.place = place; container.style.setProperty('--lift', lift + 'px'); };
+  // Only the four base positions need layout. A lift just moves that box.
+  const boxes = new Map();
+  for (const spot of spots) {
+    const [place, lift] = spot;
+    if (!lift) {
+      put(spot);
+      boxes.set(place, container.getBoundingClientRect());
+    }
+    const box = boxes.get(place), dy = place === 'top' ? lift : -lift;
+    if (lift && (box.top + dy < 0 || box.bottom + dy > innerHeight)) continue;
+    const n = targets.filter((r) => r.left < box.right + 8 && r.right > box.left - 8 && r.top < box.bottom + dy + 8 && r.bottom > box.top + dy - 8).length;
+    if (n < least) { best = spot; least = n; }
+    if (!n) break;
+  }
+  put(best);
+}
+
 export function createToaster(container) {
+  function present(el) {
+    const dialog = document.activeElement?.closest?.('dialog[open]') ?? [...document.querySelectorAll('dialog[open]')].at(-1);
+    // A verifier can open over the first dialog while a message is still up.
+    if (dialog && container.showPopover) {
+      container.popover = 'manual';
+      if (container.matches(':popover-open')) container.hidePopover();
+      container.showPopover();
+    }
+    if (container.getBoundingClientRect) settle(container, dialog || document);
+    // showModal makes the page inaccessible even when its popover is visible.
+    // Keep these announcements separate from the dialog's own pending state.
+    const live = dialog?.querySelector('.toast-live');
+    el.notice?.remove();
+    if (live) {
+      el.notice = document.createElement('span');
+      el.notice.setAttribute('role', el.getAttribute('role'));
+      el.notice.textContent = el.textContent;
+      live.append(el.notice);
+    }
+  }
+  function leave(el) {
+    if (el.dataset.leaving) return;
+    el.dataset.leaving = 'true';
+    el.notice?.remove();
+    const gone = () => flip(container, () => el.remove(), '.toast');
+    if (still()) { gone(); return; }
+    el.animate([{ opacity: 0, transform: 'translateY(4px)' }], { ...timing(1, 'exit'), fill: 'forwards' }).onfinish = gone;
+  }
   return function showToast(message, kind = 'info') {
     if (!container) return;
+    // The same message again: the one on screen stays longer.
+    const same = [...container.children || []].find(el => el.textContent === message && !el.dataset.leaving);
+    if (same) { same.hold?.(); present(same); pop(same); return; }
     const el = document.createElement('div');
-    el.className = `toast toast--${kind}`;
+    el.className = `toast toast--${kind || 'info'}`;
     el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     el.textContent = message;
-    container.appendChild(el);
-    requestAnimationFrame(() => el.classList.add('is-visible'));
-    window.setTimeout(() => {
-      el.classList.remove('is-visible');
-      window.setTimeout(() => el.remove(), 220);
-    }, 3400);
+    flip(container, () => container.appendChild(el), '.toast');
+    present(el);
+    enter(el, { y: container.dataset?.place === 'top' ? -12 : 12 });
+    // What went wrong takes longer to read.
+    let timer;
+    el.hold = () => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => leave(el), kind === 'error' ? 6000 : 3400);
+    };
+    el.hold();
   };
 }
 
+/** Shows or hides what is in a password field. */
+export function reveal(btn, input, show) {
+  if ((input.type === 'text') === show) return;
+  input.type = show ? 'text' : 'password';
+  btn.setAttribute('aria-pressed', String(show));
+  btn.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
+  const icon = btn.querySelector?.('use');
+  if (!icon) return;
+  icon.setAttribute('href', show ? '#i-eye-off' : '#i-eye');
+  pop(icon.parentElement);
+}
+
+/** The icon of a button turns into a tick for a moment. */
+export function ticked(btn) {
+  const use = btn.querySelector?.('use');
+  if (!use || btn.dataset.done) return;
+  const icon = use.getAttribute('href');
+  const show = (href) => { use.setAttribute('href', href); pop(use.parentElement); };
+  btn.dataset.done = 'true';
+  show('#i-check');
+  setTimeout(() => { delete btn.dataset.done; show(icon); }, 1200);
+}
+
+/** The first press of a button that destroys something only asks. It forgets the
+ * question when nobody answers. Returns whether this press is the answer. */
+export function sure(btn, question) {
+  if (btn.dataset.sure) return true;
+  const text = btn.textContent;
+  const forget = () => {
+    clearTimeout(timer);
+    btn.removeEventListener('blur', forget);
+    delete btn.dataset.sure;
+    if (btn.isConnected && !btn.dataset.busy) { btn.textContent = text; refresh(btn); }
+  };
+  const timer = setTimeout(forget, 4000);
+  btn.addEventListener('blur', forget);
+  btn.dataset.sure = 'true';
+  btn.textContent = question;
+  return false;
+}
+
+const resting = new WeakMap(); // what a busy button says otherwise
+/** A button at work keeps its width, so nothing around it moves. */
 export function setBusy(btn, busy, label) {
   if (!btn) return;
-  if (busy) {
-    btn.disabled = true;
-    if (label) {
-      if (!btn.dataset.origText) btn.dataset.origText = btn.textContent;
-      btn.textContent = label;
-    }
-  } else {
-    btn.disabled = false;
-    if (btn.dataset.origText) {
-      btn.textContent = btn.dataset.origText;
-      delete btn.dataset.origText;
-    }
+  btn.disabled = busy;
+  if (!globalThis.HTMLElement) { // no page to draw on
+    if (busy && label) { btn.dataset.origText ||= btn.textContent; btn.textContent = label; }
+    if (!busy && btn.dataset.origText) { btn.textContent = btn.dataset.origText; delete btn.dataset.origText; }
+    return;
   }
+  if (busy) {
+    btn.dataset.busy = 'true';
+    btn.setAttribute('aria-busy', 'true');
+    if (!label) return;
+    if (!resting.has(btn)) {
+      resting.set(btn, [...btn.childNodes]);
+      if (btn.offsetWidth) btn.style.minWidth = btn.offsetWidth + 'px';
+    }
+    const spinner = document.createElement('span');
+    spinner.className = 'spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    btn.replaceChildren(spinner, label);
+    return;
+  }
+  delete btn.dataset.busy;
+  btn.removeAttribute('aria-busy');
+  if (resting.has(btn)) {
+    btn.replaceChildren(...resting.get(btn));
+    btn.style.minWidth = '';
+    resting.delete(btn);
+  }
+  restoreButton(btn);
 }
 
 // ===== Observed token usage =====

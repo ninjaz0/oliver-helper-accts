@@ -1,4 +1,5 @@
 import { api } from '../api.js';
+import { morph } from '../motion.js';
 import { esc, fmtExactInt, setBusy } from '../format.js';
 import { apiEquivalent, budgetTime, currentBudget, plans, periods, renderBudget, ruleLabel } from '../budgets.js';
 
@@ -131,7 +132,7 @@ const page = `<section class="panel" id="budget-list">
   </div>
   <div id="budget-disabled" class="budget-notice" hidden>用量采集已暂停，执行前请先恢复采集。</div>
   <div id="budget-startup"></div>
-  <div id="budget-rows"><div class="usage-loading">读取额度中…</div></div>
+  <div id="budget-rows"><div class="usage-loading is-late">读取额度中…</div></div>
 </section>
 <section class="panel">
   <div class="panel__head">
@@ -183,7 +184,7 @@ export function createBudgetAdmin(ui) {
     $('#budget-disabled').hidden = result.enabled !== false;
     $('#budget-disabled').textContent = result.available === false
       ? '用量库打开失败，暂时无法核对或执行额度。请查看服务端日志。' : '用量采集已停用，执行前请先恢复采集。';
-    $('#budget-rows').innerHTML = rows.length
+    morph($('#budget-rows'), rows.length
       ? rows.map(b => {
         if (b.resetAt && b.resetAt * 1000 <= now && b.state !== 'off') {
           return `<div class="budget-notice">${esc(tenants.get(b.tenantId))} · ${esc(b.name)} 本期已结束，请刷新核对新周期。</div>`;
@@ -194,11 +195,9 @@ export function createBudgetAdmin(ui) {
       }).join('')
       : `<div class="empty"><h3 class="empty__title">还没有个人额度规则</h3>
         <p class="empty__desc">可为一个用户设置整个号池或单个共享账号的上限。</p>
-        <button type="button" class="btn btn--sm" data-budget-new>设置额度</button></div>`;
+        <button type="button" class="btn btn--sm" data-budget-new>设置额度</button></div>`);
     const baseline = $('#budget-baseline');
-    const expanded = $('details', baseline)?.open;
-    baseline.innerHTML = sourceSummary(result.planSources) + calibrationSummary(result.calibration, true);
-    if (expanded && $('details', baseline)) $('details', baseline).open = true;
+    morph(baseline, sourceSummary(result.planSources) + calibrationSummary(result.calibration, true));
   }
 
   async function render(snapshot) {
@@ -277,7 +276,7 @@ export function createBudgetAdmin(ui) {
   async function edit(snapshot, initial = {}) {
     if (snapshot.role !== 'platform') return;
     const tenantId = initial.tenantId || $('#budget-filter')?.value || '';
-    openModal('个人额度', '<div class="usage-loading" id="budget-loading">读取当前规则…</div>');
+    openModal('个人额度', '<div class="usage-loading is-late" id="budget-loading">读取当前规则…</div>');
     const slot = $('#budget-loading');
     try {
       // Also used from a tenant, pool or account row, without opening the tab.

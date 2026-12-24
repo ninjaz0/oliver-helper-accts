@@ -17,6 +17,8 @@
     <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
     <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-6.5 10-6.5S22 12 22 12s-4 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M9.9 6A9.6 9.6 0 0 1 12 5.75c6 0 9.25 6.25 9.25 6.25a16 16 0 0 1-2.3 3.1"/><path d="M6.6 7.6A15.6 15.6 0 0 0 2.75 12S6 18.25 12 18.25a9.4 9.4 0 0 0 5.4-1.65"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/><path d="m3.5 3.5 17 17"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14"/></symbol>
     <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="1.8"/><path d="M2.5 19h19"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
@@ -29,7 +31,7 @@
 
   <!-- Boot -->
   <main id="portal-boot" class="center-stage">
-    <section class="auth-card">
+    <section class="auth-card is-late">
       <div class="auth-brand">
         <span class="brand-mark brand-mark--lg" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>
         <div>
@@ -72,7 +74,12 @@
           </div>
           <div class="field">
             <label class="field__label" for="reg-pass">密码</label>
-            <input id="reg-pass" class="input" type="password" autocomplete="new-password" placeholder="至少 10 位">
+            <div class="input-group">
+              <input id="reg-pass" class="input" type="password" autocomplete="new-password" placeholder="至少 10 位">
+              <button type="button" class="input-group__btn" id="btn-reg-toggle" aria-label="显示密码" aria-pressed="false">
+                <svg class="icon"><use href="#i-eye"></use></svg>
+              </button>
+            </div>
           </div>
           <div class="field">
             <label class="field__label" for="reg-again">再次输入密码</label>
@@ -159,10 +166,7 @@
           <button type="button" class="segmented__item" data-view="invite">邀请好友</button>
           <button type="button" class="segmented__item" data-view="security">账号安全</button>
         </nav>
-        <span id="sync-at"></span>
         <div id="sync-warning" role="alert" hidden></div>
-        <div id="check-result" role="status"></div>
-        <div id="snapshot-result" role="status"></div>
       </div>
       <div id="shop-notice" class="banner banner--warn" role="status" hidden></div>
       <div id="portal-shop" class="portal-content" hidden></div>

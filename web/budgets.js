@@ -132,7 +132,7 @@ export function renderBudget(b, { name, tenant, edit = false, preview = false, c
   const reason = b.unknownReason || b.reviewReason;
   const next = b.nextCheckAt && clock && windowFreshness(b.nextCheckAt, clock).stale
     ? '等待更新，请刷新' : checkTime(b.nextCheckAt);
-  return `<article class="budget-row num">
+  return `<article class="budget-row num" data-key="${esc(b.id)}">
     <div>
       <h3 class="budget-name">${tenant ? `${esc(tenant)} · ` : ''}${label} · ${esc(name || b.name || label)}</h3>
       ${ended ? '' : `<div class="cell-sub">${esc(ruleLabel(b))}${b.source === 'codexradar' ? ' · API 等价估算' : b.source === 'local' ? ' · 平台估算' : ''}</div>`}

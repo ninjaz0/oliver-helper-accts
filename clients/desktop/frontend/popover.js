@@ -1,6 +1,7 @@
 // popover.js — tray popover (docs/desktop-ui-design.md §6.1).
 import {
-  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, reconcile, setDrawer, preserveFocus, spinner,
+  carry, pressing,
+  h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, createSwitchCheck, reconcile, setDrawer, preserveFocus, spinner,
   statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
@@ -92,6 +93,10 @@ const loading = h('div', { class: 'pop-loading', 'aria-label': '正在加载' },
 
 function render() {
   const snap = session.snap;
+  if (pressing(render)) {
+    exclusive.checkAccess(snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
+    return;
+  }
   const v = session.view;
   const lc = lifecycleOf(v);
   const ro = isReadOnly(v);
@@ -131,7 +136,7 @@ function render() {
     ? { text: accountSummary(snap) + '。将停止本机托管并尝试恢复原登录。' + leaveNote(v), confirmLabel: '确认停止' }
     : { text: accountSummary(snap) + '。将上传最新凭据并恢复原登录。', confirmLabel: '确认归还' });
   switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
-    '。' + (leaveNote(v) || '确认切换？'), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
+    '。' + switchNote(v, snap), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
   if (S.drawer) slot.inert = true;
 }
@@ -157,13 +162,13 @@ function renderHead(v) {
   const title = v ? v.headerTitle : 'Oliver ACCTS';
   const sub = v ? v.headerSubtitle : '';
   const pillView = v || { statusText: '连接中', pillTone: 'busy' };
-  fill(head,
+  carry(head, () => fill(head,
     brand(24),
     h('div', { class: 'pop-head__text' },
       h('div', { class: 'pop-head__title', title }, title),
       sub ? h('div', { class: 'pop-head__sub', title: sub }, sub) : null),
     statusPill(pillView),
-  );
+  ));
 }
 
 function rowsFor(items, v, listEl) {
@@ -394,16 +399,23 @@ async function doReturn() {
   else render();
 }
 
-function onRowClick(item) {
-  const v = session.view;
-  if (!v || S.busy || item.isActive || accountsLocked(v)) return;
-  openDrawer({ type: 'switch', item });
+const runSwitch = (item, expectedVersion) => op('switch:' + item.id, () =>
+  call('switch_account_if_match', { expectedVersion, source: item.source, id: item.targetId }));
+
+const checkSwitch = createSwitchCheck(session, notices);
+async function onRowClick(item) {
+  if (!session.view || S.busy || S.drawer || quitLocked()) return;
+  const snap = await checkSwitch(item);
+  if (!snap || snap !== session.snap || S.busy || S.drawer || quitLocked() || !session.visible) return;
+  if (item.source === 'cloud' && updateHeld()) return;
+  if (switchNote(snap.view, snap)) openDrawer({ type: 'switch', item });
+  else await runSwitch(item, snap.version);
 }
 
 async function doSwitch(item) {
   if (overlay.inert || S.busy || S.binding !== confirmationKey(session.snap, item)) return;
   switchDrawer.busy = true;
-  await op('switch:' + item.id, () => call('switch_account_if_match', { expectedVersion: S.expectedVersion, source: item.source, id: item.targetId }));
+  await runSwitch(item, S.expectedVersion);
   switchDrawer.busy = false;
   if (S.drawer) closeDrawers();
   else render();

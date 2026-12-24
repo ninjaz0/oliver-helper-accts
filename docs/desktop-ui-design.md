@@ -135,13 +135,13 @@ clients/desktop/frontend/
   --h-row: 44px;   /* 账号行、设置行 */
   --h-row-2: 52px; /* 两行文字的设置行（凭据目录、组件） */
 
-  /* 动效 */
-  --ease-standard: cubic-bezier(.2, 0, 0, 1);
-  --ease-decel:    cubic-bezier(.05, .7, .1, 1);
-  --ease-exit:     cubic-bezier(.3, 0, 1, 1);
-  --dur-1: 120ms;  /* 悬停、颜色变化 */
-  --dur-2: 180ms;  /* 选中态、导航胶囊和开关的滑动、对话框进场 */
-  --dur-3: 220ms;  /* 抽屉和提示区的展开、收起 */
+  /* 动效。三端共用，只能用这几个值，用法见 docs/motion.md */
+  --ease-standard: cubic-bezier(.2, 0, 0, 1);   /* 从一处到另一处：滑动、变大小、变颜色 */
+  --ease-decel:    cubic-bezier(.05, .7, .1, 1); /* 出现 */
+  --ease-exit:     cubic-bezier(.3, 0, 1, 1);   /* 离开 */
+  --dur-1: 120ms;  /* 悬停、按下、颜色变化、离开 */
+  --dur-2: 180ms;  /* 选中态和开关的滑动、出现、数字变化 */
+  --dur-3: 220ms;  /* 展开、收起、变大小、移动位置 */
 
   --scrim: rgba(0, 0, 0, .30);
 }
@@ -546,7 +546,7 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 | 键盘焦点 | — | — | — | — | `:focus-visible` 时显示 2px `--accent-ink` 描边，`outline-offset:-2px` |
 
 **交互**
-- **弹窗里**：点击整行即切换。如果切换前需要归还当前账号，先在该行下方展开「归还并切换」抽屉（§5.5）。
+- **弹窗里**：点击整行即切换。切换前需要归还当前账号、会空出租用的账号，或会重启 ChatGPT 时才先确认。切换前重新读一次状态，因为 ChatGPT 可能刚打开。设置窗的规则相同。
 - **设置窗里**：行本身不响应点击，避免误触。行尾多一个操作位，位于 meta 和勾位之间：
   - 非选中行：悬停或 `:focus-within` 时淡入「切换」次要按钮（`btn--secondary btn--sm`，`opacity 0→1`，`var(--dur-1)`）。用 `visibility` 预留宽度，所以不会挤动其他内容。
   - 本机行：始终显示 ⋯ 菜单按钮（§5.12），菜单里有「移除」。

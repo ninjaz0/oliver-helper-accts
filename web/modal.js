@@ -1,6 +1,8 @@
 // Pass a native dialog, title, body, foot, close and optionally live, confirm,
 // cancel. HTML is caller-rendered. Async reads should use task.signal and
 // commit through update(task, fn) (including catch/finally and copy feedback).
+import { clearExit, fadeAway, refresh } from './motion.js';
+
 let titleSequence = 0;
 const controls = 'button, input, select, textarea, fieldset';
 const focusable = 'button, input, select, textarea, a[href], summary, [tabindex]';
@@ -13,6 +15,10 @@ export function createModalController(els, opts = {}) {
   live.setAttribute('role', 'status');
   live.setAttribute('aria-live', 'polite');
   live.tabIndex = -1;
+  const notices = doc.createElement('div');
+  notices.classList.add('toast-live');
+  notices.setAttribute('aria-live', 'polite');
+  dialog.insertBefore(notices, foot);
   const check = doc.createElement('button');
   check.type = 'button';
   check.className = 'btn modal__check';
@@ -73,13 +79,18 @@ export function createModalController(els, opts = {}) {
     live.textContent = message;
     if (message) (check.hidden ? live : check).focus();
   }
-  function finish(restore) {
+  function finish(restore, keepOpen = false) {
+    if (!restore) clearExit();
     if (!current) return;
     const previous = current;
     phase('ready', '');
     current = null;
     previous.taskController?.abort();
-    if (dialog.open) dialog.close();
+    notices.replaceChildren();
+    if (dialog.open && !keepOpen) {
+      if (restore) fadeAway(dialog);
+      dialog.close();
+    }
     title.textContent = '';
     body.replaceChildren();
     foot.replaceChildren();
@@ -98,7 +109,10 @@ export function createModalController(els, opts = {}) {
   function open({ title: heading, bodyHTML = '', footHTML = '', trigger, initialFocus, onClose }) {
     if (locked()) return null;
     trigger ??= current?.trigger ?? doc.activeElement;
-    finish(false);
+    // The next step of an open dialog takes its place without closing it.
+    const again = !!current && dialog.open, same = again && title.textContent === heading;
+    const held = same && (body.contains?.(doc.activeElement) || foot.contains?.(doc.activeElement)) && doc.activeElement.id;
+    finish(false, again);
     current = { instance: ++instanceId, trigger, onClose, phase: 'ready', disabled: [], inert: [] };
     const task = nextTask();
     title.textContent = heading;
@@ -107,8 +121,10 @@ export function createModalController(els, opts = {}) {
     foot.innerHTML = footHTML;
     foot.hidden = !footHTML;
     phase('ready', '');
-    dialog.showModal();
-    const focus = typeof initialFocus === 'function' ? initialFocus() : initialFocus;
+    if (!dialog.open) dialog.showModal();
+    else if (!same) for (const el of [title, body, foot]) refresh(el);
+    const focus = (held && dialog.querySelector('#' + CSS.escape(held))) ||
+      (typeof initialFocus === 'function' ? initialFocus() : initialFocus);
     (focus ?? dialog.querySelector('[autofocus]') ?? title).focus();
     return task;
   }

@@ -86,12 +86,13 @@ async function page(name, respond = () => undefined) {
   });
   const emit = (event, data) => (events[event] || []).forEach(fn => fn({ data }));
   const ui = moduleURL(source('ui.js').replace("import { Call, Clipboard, Events } from '/wails/runtime.js';",
-    'const {Call, Clipboard, Events} = window;').replace("'./notices.js'", JSON.stringify(moduleURL(source('notices.js')))) + '\n//' + ++instance);
+    'const {Call, Clipboard, Events} = window;')
+    .replace("'./motion.js'", JSON.stringify(new URL('../../../web/motion.js', import.meta.url).href)).replace("'./notices.js'", JSON.stringify(moduleURL(source('notices.js')))) + '\n//' + ++instance);
   const shared = await import(ui);
   let app;
   if (name) {
     const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
-    const exports = { login: 'doLogin, session', settings: 'session, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
+    const exports = { login: 'doLogin, session', settings: 'session, switchTo, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
     app = await import(moduleURL(replaceUI(source(name + '.js'))
       .replace("'./exclusive.js'", JSON.stringify(moduleURL(replaceUI(source('exclusive.js')))))
@@ -270,18 +271,20 @@ test('directory confirmation captures homesVersion and reloads on conflict', asy
 
 test('popover withdraws a changed lease and closing the drawer does not release the operation', async () => {
   const item = { id: 'row', source: 'cloud', targetId: 'other', title: '目标账户' };
-  const lease = revision => snap(revision, { version: 'v' + revision, enrolled: true,
+  let rev = 0, generation = 1;
+  const lease = revision => snap(++rev, { version: 'v' + revision, enrolled: true,
     grant: { grantId: 'g', generation: revision }, view: { hasActiveLease: true, switcherItems: [item] } });
   const task = Promise.withResolvers();
   const { app, calls, emit } = await page('popover', m => {
-    if (m === 'get_snapshot') return lease(1);
+    if (m === 'get_snapshot') return lease(generation);
     if (m === 'switch_account_if_match') return task.promise;
   });
-  app.onRowClick(item);
+  await app.onRowClick(item);
   assert.equal(document.activeElement.textContent, '取消');
+  generation = 2;
   emit('core:push', { event: 'snapshot', data: lease(2) });
   assert.equal(app.overlay.hidden, true);
-  app.onRowClick(item);
+  await app.onRowClick(item);
   const done = app.doSwitch(item);
   app.closeDrawers();
   app.onRowClick(item);
@@ -292,6 +295,106 @@ test('popover withdraws a changed lease and closing the drawer does not release 
   task.resolve(lease(3));
   await done;
   assert.equal(app.S.busy, null);
+});
+
+test('switching asks only when it costs something, also when ChatGPT was started meanwhile', async () => {
+  const item = { id: 'row', source: 'local', targetId: 'other', title: '目标账户' };
+  let extra = {}, revision = 1;
+  const state = () => snap(++revision, { enrolled: true, view: { lifecycle: {}, switcherItems: [item], ...extra } });
+  const { app, calls } = await page('popover', m => m === 'get_snapshot' || m === 'switch_account_if_match' ? state() : undefined);
+  const switched = () => calls.filter(([m]) => m === 'switch_account_if_match');
+  await app.onRowClick(item);
+  assert.deepEqual(switched(), [['switch_account_if_match', { expectedVersion: 'v1', source: 'local', id: 'other' }]]);
+  assert.equal(app.S.drawer, null);
+  // Started since the last push: the row looked free, the fresh reading does not.
+  extra = { restoreRestartsDesktop: true };
+  await app.onRowClick(item);
+  assert.equal(switched().length, 1);
+  assert.equal(app.S.drawer.type, 'switch');
+  assert.match(app.overlay.textContent, /会重启 ChatGPT，运行中的任务会中断/);
+  app.closeDrawers();
+  for (const cost of [{ restartsDesktop: true }, { hasActiveRental: true }]) {
+    extra = cost;
+    await app.session.refresh();
+    await app.onRowClick(item);
+    assert.equal(app.S.drawer?.type, 'switch', JSON.stringify(cost));
+    app.closeDrawers();
+  }
+  assert.equal(switched().length, 1);
+});
+
+test('two settings clicks cannot switch from a discarded read', async () => {
+  const items = ['a', 'b'].map(id => ({ id, title: id, targetId: id, source: 'personal' }));
+  const state = n => snap(n, { view: { lifecycle: {}, switcherItems: items } });
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const replies = [state(1), first.promise, second.promise];
+  const { app, calls } = await page('settings', m => m === 'get_snapshot' ? replies.shift() : undefined);
+  const a = app.switchTo(items[0]), b = app.switchTo(items[1]);
+  first.resolve(state(2));
+  await flush();
+  second.resolve(state(3));
+  await Promise.all([a, b]);
+  assert.deepEqual(calls.filter(([m]) => m === 'switch_account_if_match').map(([,params]) => params.id), ['a']);
+  assert.equal(calls.filter(([m]) => m === 'get_snapshot').length, 2);
+});
+
+test('a personal switch asks before restarting a running desktop even without a cloud login', async () => {
+  const item = { id: 'b', title: 'B', source: 'personal', targetId: 'b' };
+  let revision = 0;
+  const { app, calls } = await page('popover', m => m === 'get_snapshot' ? snap(++revision, {
+    enrolled: false, desktopRunning: true, view: { lifecycle: {}, switcherItems: [item] },
+  }) : undefined);
+  await app.onRowClick(item);
+  assert.equal(calls.some(([m]) => m === 'switch_account_if_match'), false);
+  assert.match(app.overlay.textContent, /重启 ChatGPT/);
+});
+
+test('an idle Mac with only a matching cached snapshot can still switch after a warning', async () => {
+  const item = { id: 'b', title: 'B', source: 'cloud', targetId: 'b' };
+  let revision = 0;
+  const { app, calls } = await page('popover', m => m === 'get_snapshot' ? snap(++revision, {
+    enrolled: true, cached: true, view: { lifecycle: {}, switcherItems: [item] },
+  }) : undefined);
+  await app.onRowClick(item);
+  assert.equal(calls.some(([m]) => m === 'switch_account_if_match'), false);
+  assert.match(app.overlay.textContent, /重启 ChatGPT/);
+  await app.doSwitch(item);
+  assert.equal(calls.filter(([m]) => m === 'switch_account_if_match').length, 1);
+});
+
+test('a rental switch reads again and retires the question if the restart warning changes', async () => {
+  const item = { id: 'a', title: 'A', source: 'personal', targetId: 'a' };
+  const state = n => snap(n, { view: { lifecycle: {}, switcherItems: [item], hasActiveRental: true, restoreRestartsDesktop: n === 2 } });
+  let rev = 0;
+  const { app, emit } = await page('popover', m => m === 'get_snapshot' ? state(++rev) : undefined);
+  await app.onRowClick(item);
+  assert.match(app.overlay.textContent, /空出来.*重启 ChatGPT/);
+  emit('core:push', { event: 'snapshot', data: state(3) });
+  assert.equal(app.S.drawer, null);
+});
+
+test('failed, changed and hidden switch reads never become a new confirmation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const item = { id: 'a', title: 'A', source: 'personal', targetId: 'a' };
+  const state = n => snap(n, { view: { lifecycle: {}, switcherItems: [item] } });
+  let read = () => state(1);
+  const { app, calls, emit } = await page('popover', m => m === 'get_snapshot' ? read() : undefined);
+  read = () => { throw Error('offline'); };
+  await app.onRowClick(item);
+  assert.equal(app.S.drawer, null);
+  read = () => ({ ...state(2), grant: { grantId: 'other', generation: 2 } });
+  await app.onRowClick(item);
+  assert.equal(app.S.drawer, null);
+  const late = Promise.withResolvers();
+  read = () => late.promise;
+  const pending = app.onRowClick(item);
+  emit('ui:hidden', { window: 'popover' });
+  read = () => state(4);
+  emit('ui:shown', { window: 'popover' });
+  late.resolve(state(3));
+  await pending;
+  assert.equal(app.S.drawer, null);
+  assert.equal(calls.filter(([m]) => m === 'switch_account_if_match').length, 0);
 });
 
 test('pending stop requires a separate explicit choice and keeps the confirmed version', async () => {
@@ -641,4 +744,19 @@ test('the settings mark a test release and offer what helps', async () => {
   const undone = show({ phase: 'undone', available: true, canSelfUpdate: false, title: 'v0.7.3 打不开，已换回 v0.7.2', downloadUrl: 'https://example.test/x' });
   assert.match(undone.text, /已换回/);
   assert.ok(!undone.retry && !undone.download);
+});
+
+test('a lost pointer release cannot strand a queued redraw', async () => {
+  const { shared } = await page();
+  let draws = 0;
+  const draw = () => draws++;
+  const press = { target: { closest: () => ({}) }, button: 0, pointerId: 1 };
+  for (const [name, event] of [['pointermove', { buttons: 0 }], ['pointerdown', {}], ['visibilitychange', {}]]) {
+    document.emit('pointerdown', press);
+    assert.ok(shared.pressing(draw));
+    document.emit(name, event);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(shared.pressing(draw), false, name);
+  }
+  assert.equal(draws, 3);
 });
