@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -145,5 +146,34 @@ func TestSigninAnswerIsToTheTextOnScreen(t *testing.T) {
 	e.user(d, "POST", "/api/ip/continue", string(raw), 409)
 	if yes, err := e.st.IPWaived(d.tenant, d.id, d.card); err != nil || yes {
 		t.Fatal("agreed to something that was not on screen", err)
+	}
+}
+
+// The latest round may be older than the refusal and still have the address
+// from before. The user was sent to the portal, so the question has to be there.
+func TestSigninQuestionOutlivesAnOlderRound(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.waiting("one")
+	e.src.score = map[string]int{ipUS: 41, ipUS2: 90}
+	e.rules(store.IPOff, store.IPPause)
+	e.sample(d)
+	if got, _ := e.asksToSignIn(d, d.card); got == "" { // now the score is known
+		t.Fatal("not refused")
+	}
+	d.ip = ipUS2
+	e.sample(d)
+	e.must(e.s.watchIP(t.Context()))
+	for len(e.s.ip.wake) > 0 {
+		<-e.s.ip.wake
+	}
+	d.ip = ipUS
+	e.sample(d)
+	if got, _ := e.asksToSignIn(d, d.card); !strings.Contains(got, "网页首页") {
+		t.Fatal(got)
+	}
+	all, _ := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)
+	if all[d.id] == nil {
+		t.Fatal("told to answer a question that is not there")
 	}
 }

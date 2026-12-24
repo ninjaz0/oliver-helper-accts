@@ -23,8 +23,9 @@ import (
 type ipSigninAsk struct {
 	tenant, card string
 	addr         netip.Addr
-	score, line  int // as the user reads them
-	at           int64
+	score, line  int   // as the user reads them
+	at           int64 // what the answer names
+	latest       int64 // the last time it was asked
 }
 
 // ipSigninAskLife is how long the portal offers that.
@@ -130,7 +131,7 @@ func (s *Server) judgeSignin(ctx context.Context, d store.Device, card string) (
 	case !i.canScore(now, len(charged)):
 		return nil, 0, false, nil
 	case c.confirmedScore(now):
-		ask := ipSigninAsk{tenant: d.TenantID, card: card, addr: c.Addr, score: *c.Lookup.Score, line: rules.Line, at: now.Unix()}
+		ask := ipSigninAsk{tenant: d.TenantID, card: card, addr: c.Addr, score: *c.Lookup.Score, line: rules.Line, at: now.Unix(), latest: now.Unix()}
 		if was, ok := i.asked[d.ID]; ok && was.card == ask.card && was.addr == ask.addr && was.score == ask.score && was.line == ask.line && now.Unix()-was.at < int64(ipSigninAskLife/time.Second)/2 {
 			ask.at = was.at // the question may be on screen
 		}
@@ -153,9 +154,9 @@ func (i *ipServer) signinAsk(device string, rules store.IPRules, now time.Time) 
 	if !ok {
 		return a, false
 	}
-	c := i.now[device]
+	c := i.now[device] // it may be from before the question
 	age := now.Unix() - a.at
-	if age < 0 || age > int64(ipSigninAskLife/time.Second) || rules.Score != store.IPPause || a.line != rules.Line || c != nil && c.Addr.IsValid() && c.Addr != a.addr {
+	if age < 0 || age > int64(ipSigninAskLife/time.Second) || rules.Score != store.IPPause || a.line != rules.Line || c != nil && c.Seen.Unix() >= a.latest && c.Addr != a.addr {
 		delete(i.asked, device)
 		return a, false
 	}
