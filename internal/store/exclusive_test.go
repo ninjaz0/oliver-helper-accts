@@ -59,15 +59,15 @@ func TestExclusiveIntakeValidationAndIsolation(t *testing.T) {
 		t.Fatal("input leaked via formatting")
 	}
 	parsed := in
-	if err := parsed.validate(s.Now().Unix()); err != nil || parsed.Password != demoExclusivePassword || parsed.TOTPSecret != demoExclusiveSeed {
+	if err := parsed.validate(); err != nil || parsed.Password != demoExclusivePassword || parsed.TOTPSecret != demoExclusiveSeed {
 		t.Fatal("lossy parsing", err)
 	}
 	pasted := in
 	pasted.Line += "\r\n"
-	if err := pasted.validate(s.Now().Unix()); err != nil || pasted.Password != demoExclusivePassword {
+	if err := pasted.validate(); err != nil || pasted.Password != demoExclusivePassword {
 		t.Fatal("spreadsheet row with a trailing line ending rejected", err)
 	}
-	for _, days := range []int64{-2, 1 << 62} {
+	for _, days := range []int64{-2, DefaultServiceDays + 1, 1 << 62} {
 		invalid := in
 		invalid.ValidDays = days
 		if _, err := s.CreateExclusive(invalid, "platform"); !errors.Is(err, ErrInvalid) {

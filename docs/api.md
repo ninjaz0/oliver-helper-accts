@@ -298,13 +298,17 @@
 
 409 的 `code`：`wrong_account`（登录的不是这张卡）、`login_reused`（这份登录已在别处使用）、`login_ended`、`login_outdated`（服务器有更新的，先取回）、`card_fault`、`client_login_off`（不需要在电脑上登录）、`flow_missing`、`no_inbox`。
 
-流式消息里，`token_push` 带 `login: "device"` 时没有令牌，`generation` 是登录的版本。有效授权的确认带 `graceSeconds`，是断网后还能继续使用的秒数。
+流式消息里，`token_push` 带 `login: "device"` 时没有令牌，`generation` 是登录的版本。有效授权的确认带 `graceSeconds`，是断网后还能继续使用的秒数，没有或为 0 时是 120 秒。
+
+流上的 `error` 表示服务器拒绝了请求，客户端会结束托管。服务器自己出错时不发 `error`，只断开连接，由客户端重试。
 
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
 
 独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。独享设备的 `exclusiveLastSwitchReason` 和 `exclusiveLastSwitchAt` 给出最近一次换卡的原因和时间，从未更换时省略。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
-独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
+独享录入 `POST /api/admin/exclusive` 的 `validDays` 是分配后的有效天数，1 到 28 的整数，省略或 `null` 时为 28，超出范围返回 400。分配前可用 `PATCH /api/admin/exclusive/{id}/profile` 的 `validDays` 修改，分配后返回 409 `days_fixed`。到期时间从分配时算起。天数少于 28 的账号只能手动分配，商店接口的 `stock` 不计入，自动交付、补发和续费换新也不使用。
+
+独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`，可加 `validDays`（管理员确认时看到的天数），和现在不同时返回 409 `days_changed`。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
 
 以下三种方式新增账号时，`label` 去除首尾空白后最多 64 个字符。旧备注超长但未修改时，仍可编辑其他字段。
 

@@ -58,6 +58,9 @@ type Config struct {
 	Payments PaymentChannel
 	// ReleaseKeys replaces the keys built into this program (tests).
 	ReleaseKeys []update.ReleaseKey
+	// ContactGrace is how long a computer may go on hosting without hearing from
+	// the server, 0 for the two minutes that clients take by themselves.
+	ContactGrace time.Duration
 }
 
 func (c Config) releaseKeys() []update.ReleaseKey {
@@ -105,6 +108,7 @@ type Server struct {
 	shopWake            chan struct{}
 	releaseKeys         []update.ReleaseKey
 	signed              signedReleases
+	contactGrace        time.Duration
 }
 
 func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub.Hub, cfg Config) *Server {
@@ -143,6 +147,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		pay:            cfg.Payments,
 		shopWake:       make(chan struct{}, 1),
 		releaseKeys:    cfg.releaseKeys(),
+		contactGrace:   cfg.ContactGrace,
 		radarClient:    &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
