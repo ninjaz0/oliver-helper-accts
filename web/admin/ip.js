@@ -14,7 +14,13 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
   let view = { name: 'list' }, data, sorted, failed = '', chosen = '', timer, reading, y = 0, address, active = false;
 
   const alive = () => !!$('#ip-list');
-  wide.addEventListener?.('change', () => { if (alive()) paint(); });
+  wide.addEventListener?.('change', () => {
+    if (!alive()) return;
+    paint();
+    if (!wide.matches && chosen && document.activeElement?.dataset.ipOpen === chosen) {
+      $('#detail-title')?.focus({ preventScroll: true });
+    }
+  });
   document.addEventListener('visibilitychange', () => { beat(); if (timer) read(true); });
 
   function beat() {

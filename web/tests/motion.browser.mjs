@@ -1619,3 +1619,10 @@ test('IP detail keeps the keyboard on the phone screen until Escape', async () =
   await page.keyboard.press('Escape');
   assert.equal(await row.evaluate(el => el === document.activeElement), true);
 });
+
+test('IP detail moves focus off the covered row when the viewport narrows', async () => {
+  await openIP();
+  await page.locator('[data-ip-open]').press('Enter');
+  await page.setViewportSize({ width: 375, height: 640 });
+  await page.waitForFunction(() => document.activeElement.id === 'detail-title');
+});
