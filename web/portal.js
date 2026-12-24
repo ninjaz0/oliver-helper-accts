@@ -350,7 +350,7 @@ async function boot() {
   }
   showView('boot');
   $('#boot-title').textContent = state.authenticated ? '已登录，数据未载入' : '连接失败';
-  $('#portal-boot-err-msg').textContent = result.error?.message || '无法核对服务端时间，请重试';
+  $('#portal-boot-err-msg').textContent = result.error?.message || '数据没有载入，请重试';
   $('#portal-boot-err').hidden = false;
   $('#btn-portal-retry').focus();
 }

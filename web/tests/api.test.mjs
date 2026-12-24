@@ -20,6 +20,20 @@ test('non-2xx preserves only whitelisted metadata and HTTP status', async t => {
   });
 });
 
+test('no answer from the server points at the network, not at the service', async t => {
+  const message = '连不上服务器，请检查网络或代理后重试';
+  const answers = [
+    [async () => { throw new TypeError('Failed to fetch'); }, 0],
+    [async () => new Response('<title>登录网络</title>', { headers: { 'Content-Type': 'text/html' } }), 200],
+    [async () => new Response('{', { headers: { 'Content-Type': 'application/json' } }), 200],
+  ];
+  for (const [answer, status] of answers) {
+    const fetch = t.mock.method(globalThis, 'fetch', answer);
+    await assert.rejects(api.state(), { message, status });
+    fetch.mock.restore();
+  }
+});
+
 test('wave 2 routes preserve scope, encode IDs and keep transport options out of payloads', async t => {
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (path, init) => {

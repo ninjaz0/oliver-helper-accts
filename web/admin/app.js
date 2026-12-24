@@ -452,7 +452,7 @@ async function boot() {
       finishSteps(err.code === 'totp_setup_required' ? 'totp' : 'password');
       return;
     }
-    $('#boot-error-msg').textContent = err.message || '无法连接到控制面服务';
+    $('#boot-error-msg').textContent = err.message || '连不上服务器，请检查网络或代理后重试';
     $('#boot-error').hidden = false;
   }
 }
