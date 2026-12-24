@@ -1005,7 +1005,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 				timely := now.wall.Sub(sent.wall) < d.heartbeatTimeout() && now.mono.Sub(sent.mono) < d.heartbeatTimeout()
 				ended := cur && err == nil && next.ended(now)
 				switch {
-				case ended:
+				case ended && c.asking == nil:
 					// The answer took longer than the time it had left. It cannot
 					// confirm anything, but its deadline replaces the older one.
 					c.confirm = next
@@ -1013,9 +1013,9 @@ func (s *v2Stream) active(ctx context.Context) error {
 					c.confirm = next
 					s.extendUsage()
 				case err == nil && c.life.Epoch == s.epoch:
-					// Also when the last confirmation has lapsed meanwhile and
-					// a cleanup already waits with it.
-					if a := cmp.Or(c.confirm, c.desk.waitConfirm); a != nil && a.grantID == next.grantID && !a.sent.mono.After(next.sent.mono) {
+					// The deadline loop may have moved the last confirmation
+					// into a new check or a deferred cleanup in the meantime.
+					if a := cmp.Or(c.lastConfirmed(), c.desk.waitConfirm); a != nil && a.grantID == next.grantID && !a.sent.mono.After(next.sent.mono) {
 						a.supersede(next)
 					}
 				}

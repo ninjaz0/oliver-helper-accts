@@ -8,6 +8,10 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 )
 
 // A long retry delay must not consume the entire verification window.
@@ -39,4 +43,47 @@ func TestExpiryInterruptsRetryDelay(t *testing.T) {
 			t.Fatalf("no fresh check at expiry: attempts %d -> %d, asking=%t", before, after, c.asking != nil)
 		}
 	})
+}
+
+// A heartbeat may already be in the reader when the deadline loop starts
+// checking again. A shorter usage deadline must follow the installed login.
+func TestLateHeartbeatDuringCheck(t *testing.T) {
+	c, _ := managedShare(t, "")
+	base := time.Now().UTC().Truncate(time.Second)
+	var elapsed atomic.Int64
+	c.Steady = func() time.Time { return base.Add(time.Duration(elapsed.Load())) }
+	c.NowMono = c.Steady
+	v := hub.ServerMessage{Type: "activated", Decision: "active", ReqID: "r", ConnID: 7, DeviceID: "dev", TenantID: "ten", GrantID: "g", AccountID: "account", Mode: "share", Generation: 42, DeviceSeq: 1,
+		ServerTime: base.Format(time.RFC3339), EndsAt: base.Add(time.Hour).Format(time.RFC3339)}
+	var err error
+	c.confirm, err = confirmed(v, c.clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.daemon.HeartbeatSec = time.Second
+	err = streamCase(t, c, v, func(ctx context.Context, conn *websocket.Conn) {
+		var m hub.AgentMessage
+		if wsjson.Read(ctx, conn, &m) != nil {
+			return
+		}
+		c.lifeMu.Lock()
+		elapsed.Store(int64(121 * time.Second))
+		if !c.askFirstLocked(c.daemon, c.confirm) {
+			t.Error("no check")
+		}
+		c.lifeMu.Unlock()
+		ack := v
+		ack.Type, ack.ReqID, ack.EndsAt = "heartbeat_ack", m.ReqID, base.Add(123*time.Second).Format(time.RFC3339)
+		ack.VerifyBy = &ack.EndsAt
+		_ = wsjson.Write(ctx, conn, ack)
+	})
+	if !errors.Is(err, errConfirmExpired) {
+		t.Fatal(err)
+	}
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	elapsed.Store(int64(123 * time.Second))
+	if !c.askedEnoughLocked(c.clock()) || !c.deadlineLocked(c.confirm, c.clock()).interrupt {
+		t.Fatal("lost the earlier verification deadline")
+	}
 }
