@@ -86,6 +86,9 @@ var (
 	gGround        = gdi32.NewProc("SetBkColor")
 	gMode          = gdi32.NewProc("SetBkMode")
 	gBits          = gdi32.NewProc("SetDIBitsToDevice")
+	gRegion        = gdi32.NewProc("CreateRectRgn")
+	gCombine       = gdi32.NewProc("CombineRgn")
+	uSetRegion     = user32.NewProc("SetWindowRgn")
 	coverOfProcess *signinCover // the process has one window
 )
 
@@ -190,14 +193,24 @@ func (c *signinCover) set(h uintptr, text string) {
 
 // show changes what the cover says, and the size of the window where necessary.
 func (c *signinCover) show(s signin.Status) {
-	turned := !c.shown || c.status.Show != s.Show
+	turned := !c.shown || c.status.Show != s.Show || c.status.Hole.W != s.Hole.W || c.status.Hole.H != s.Hole.H
 	c.shown = true
 	c.status.set(s, time.Now())
 	c.write()
 	if turned {
 		c.resize()
+	} else if s.Show == signin.ShowHole {
+		c.follow()
 	}
 	c.layout()
+}
+
+// follow moves the page, so that the same part of it stays in the hole.
+func (c *signinCover) follow() {
+	c.props()
+	// Wails places the page when the size of its window changes.
+	w, h := c.client()
+	uSend.Call(c.main, 0x5 /* WM_SIZE */, 0, uintptr(uint32(w)&0xFFFF|uint32(h)<<16))
 }
 
 // write puts the texts into their places, and says whether anything changed.
@@ -246,6 +259,10 @@ func (c *signinCover) resize() {
 	cw, ch := c.client()
 	frameW, frameH := int(outer.Right-outer.Left)-cw, int(outer.Bottom-outer.Top)-ch
 	w, h := c.px(coverWidth), c.px(coverHeight)
+	if c.status.Show == signin.ShowHole {
+		l := layoutHole(c.status.Hole)
+		w, h = c.px(l.Width), c.px(l.Height)
+	}
 	if !c.covered() {
 		w = c.px(c.pageWidth)
 		h = c.px(c.pageHight) + c.barHeight(w)
@@ -268,13 +285,18 @@ func (c *signinCover) props() {
 		n, _ := windows.UTF16PtrFromString(name)
 		uSetProp.Call(c.main, uintptr(unsafe.Pointer(n)), uintptr(v))
 	}
-	top, w, h := 0, 0, 0
+	left, top, w, h := 0, 0, 0, 0
 	if c.covered() {
 		w, h = c.px(c.pageWidth), c.px(c.pageHight)
+		if c.status.Show == signin.ShowHole {
+			l := layoutHole(c.status.Hole)
+			left, top = c.px(l.Left)-c.px(c.status.Hole.X), c.px(l.Top)-c.px(c.status.Hole.Y)
+		}
 	} else {
 		cw, _ := c.client()
 		top = c.barHeight(max(cw, c.px(c.pageWidth)))
 	}
+	set("AcctsPageLeft", left)
 	set("AcctsPageTop", top)
 	set("AcctsPageWidth", w)
 	set("AcctsPageHeight", h)
@@ -292,8 +314,12 @@ func (c *signinCover) layout() {
 		h = c.barHeight(w)
 	}
 	uPlace.Call(c.plate, 0 /* to the top */, 0, 0, uintptr(w), uintptr(h), swpNoAct)
+	c.cut(w, h)
 	uShow.Call(c.plate, 5)
 	left := c.px(22 + c.signSize() + 12)
+	if c.status.Show == signin.ShowHole {
+		left = c.px(22)
+	}
 	wide := w - left - c.px(22)
 	c.place(c.title, left, c.px(24), wide, c.px(22), covered)
 	c.place(c.detail, left, c.px(50), wide, max(h-c.px(50)-c.px(58), 0), covered)
@@ -310,13 +336,29 @@ func (c *signinCover) layout() {
 			across += text + c.px(6)
 			continue
 		}
-		visible := map[string]bool{signin.ShowCover: b.event == signinCancel, signin.ShowError: b.event != signinCancel, signin.ShowLate: b.event != signinBrowser}[c.status.Show]
+		visible := map[string]bool{signin.ShowCover: b.event == signinCancel, signin.ShowError: b.event != signinCancel, signin.ShowLate: b.event != signinBrowser, signin.ShowHole: b.event == signinCancel}[c.status.Show]
 		c.place(handle, right-text, h-c.px(18)-c.px(34), text, c.px(34), visible)
 		if visible {
 			right -= text + c.px(8)
 		}
 	}
 	uInvalidate.Call(c.plate, 0, 0)
+}
+
+// cut takes the hole out of the cover. What is not there gets no clicks either:
+// they go to the page below.
+func (c *signinCover) cut(w, h int) {
+	if c.status.Show != signin.ShowHole {
+		uSetRegion.Call(c.plate, 0, 1)
+		return
+	}
+	l := layoutHole(c.status.Hole)
+	x, y := c.px(l.Left), c.px(l.Top)
+	all, _, _ := gRegion.Call(0, 0, uintptr(w), uintptr(h))
+	hole, _, _ := gRegion.Call(uintptr(x), uintptr(y), uintptr(x+c.px(c.status.Hole.W)), uintptr(y+c.px(c.status.Hole.H)))
+	gCombine.Call(all, all, hole, 4 /* without */)
+	gDelete.Call(hole)
+	uSetRegion.Call(c.plate, all, 1) // which owns it from here on
 }
 
 func (c *signinCover) width(label string, small bool) int {
@@ -344,7 +386,7 @@ func (c *signinCover) signSize() int {
 
 // sign draws the ring, or the mark that something went wrong.
 func (c *signinCover) sign(dc uintptr) {
-	if !c.covered() {
+	if !c.covered() || c.status.Show == signin.ShowHole {
 		return
 	}
 	size, line := c.signSize(), float64(c.px(24))/10

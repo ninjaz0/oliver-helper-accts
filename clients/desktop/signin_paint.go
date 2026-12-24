@@ -143,6 +143,8 @@ func (c *coverState) says(now time.Time) coverSays {
 		out.Bar = c.Step
 	}
 	switch {
+	case c.Show == signin.ShowHole:
+		out.Title, out.Detail = c.Note, ""
 	case c.Show == signin.ShowError || c.Show == signin.ShowLate:
 		out.Title = c.Step
 	case c.Until > 0:
@@ -165,7 +167,18 @@ func (c *coverState) says(now time.Time) coverSays {
 }
 
 func (c *coverState) covered() bool {
-	return c.Show == signin.ShowCover || c.Show == signin.ShowError || c.Show == signin.ShowLate
+	return c.Show != signin.ShowCheck && c.Show != signin.ShowPage
+}
+
+// holeLayout is where things are while a part of the page shows through the cover.
+type holeLayout struct {
+	Width, Height int // of the window
+	Left, Top     int // of the hole in it
+}
+
+func layoutHole(h signin.Rect) holeLayout {
+	w := max(coverWidth, h.W+2*22)
+	return holeLayout{Width: w, Height: 60 + h.H + 18 + 34 + 18, Left: (w - h.W) / 2, Top: 60}
 }
 
 // Sizes of the window in points of 1/96 inch.

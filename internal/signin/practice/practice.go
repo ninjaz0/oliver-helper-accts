@@ -24,6 +24,16 @@ import (
 //go:embed site.html
 var html []byte
 
+//go:embed check.html
+var checkPage string
+
+// CheckPage is a website behind a check for people. With a key, that is one of
+// Cloudflare's own for tests. Without one it is a button that looks like nothing.
+func CheckPage(key string) string { return strings.ReplaceAll(checkPage, "__KEY__", key) }
+
+// ClickKey is Cloudflare's key for tests that always wants a click.
+const ClickKey = "3x00000000000000000000FF"
+
 // The practice account. Every other address at example.test has one as well,
 // with the same password.
 const (

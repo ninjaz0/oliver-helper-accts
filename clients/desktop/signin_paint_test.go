@@ -96,3 +96,20 @@ func TestCoverSays(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+func TestHoleLayout(t *testing.T) {
+	small := layoutHole(signin.Rect{X: 100, Y: 340, W: 300, H: 65})
+	if small != (holeLayout{Width: coverWidth, Height: 195, Left: 40, Top: 60}) {
+		t.Fatalf("%+v", small)
+	}
+	// A puzzle needs more room, and the window grows with it.
+	large := layoutHole(signin.Rect{W: 400, H: 580})
+	if large.Width != 444 || large.Left != 22 || large.Height != 710 {
+		t.Fatalf("%+v", large)
+	}
+	c := coverState{}
+	c.set(signin.Status{Step: "完成邮箱验证", Note: "点一下，完成邮箱验证", Show: signin.ShowHole, Hole: signin.Rect{W: 300, H: 65}}, time.Now())
+	if s := c.says(time.Now()); s.Title != "点一下，完成邮箱验证" || s.Detail != "" || !c.covered() {
+		t.Fatalf("%+v", s)
+	}
+}

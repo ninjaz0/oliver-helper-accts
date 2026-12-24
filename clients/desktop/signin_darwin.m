@@ -78,13 +78,54 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 }
 @end
 
+// The first click counts, even if another app was in front.
+@interface AcctsPage : WKWebView
+@end
+
+@implementation AcctsPage
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+	return YES;
+}
+@end
+
+// The cover paints everything but the hole, and leaves clicks in there to the
+// page below.
+@interface AcctsCover : NSView
+@property(strong) NSColor *color;
+@property(nonatomic) NSRect hole;
+@end
+
+@implementation AcctsCover
+- (BOOL)isFlipped {
+	return YES;
+}
+- (void)setHole:(NSRect)hole {
+	_hole = hole;
+	self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+	NSBezierPath *path = [NSBezierPath bezierPathWithRect:self.bounds];
+	if (!NSIsEmptyRect(self.hole)) {
+		[path appendBezierPathWithRect:self.hole];
+		path.windingRule = NSWindingRuleEvenOdd;
+	}
+	[self.color setFill];
+	[path fill];
+}
+- (NSView *)hitTest:(NSPoint)point {
+	NSPoint at = [self convertPoint:point fromView:self.superview];
+	return !NSIsEmptyRect(self.hole) && NSPointInRect(at, self.hole) ? nil : [super hitTest:point];
+}
+@end
+
 // The page keeps its size while the window is small. It lies under the cover in
 // the same window, so for the page nothing changes: WebKit goes by the window.
 @interface AcctsStage : NSView
 @property(strong) NSView *page;
 @property(strong) NSView *bar;
-@property(strong) NSView *cover;
+@property(strong) AcctsCover *cover;
 @property NSSize pageSize;
+@property NSPoint pageOrigin; // while it is covered
 @property BOOL covered;
 @end
 
@@ -98,7 +139,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	self.cover.hidden = !self.covered;
 	self.bar.hidden = self.covered;
 	if (self.covered) {
-		self.page.frame = NSMakeRect(0, 0, self.pageSize.width, self.pageSize.height);
+		self.page.frame = NSMakeRect(self.pageOrigin.x, self.pageOrigin.y, self.pageSize.width, self.pageSize.height);
 		self.cover.frame = self.bounds;
 		return;
 	}
@@ -160,6 +201,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 @property(strong) NSTextField *detail;
 @property(strong) NSStackView *actions;
 @property(strong) NSString *showing;
+@property NSSize holeSize;
 @end
 
 @implementation AcctsSignin
@@ -218,7 +260,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 }
 
 // makeCover builds what lies over the page: the step, or why it does not go on.
-- (NSBox *)makeCover {
+- (AcctsCover *)makeCover {
 	_busy = [NSProgressIndicator new];
 	_busy.style = NSProgressIndicatorStyleSpinning;
 	_busy.controlSize = NSControlSizeSmall;
@@ -257,8 +299,14 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 		[_actions.bottomAnchor constraintEqualToAnchor:all.bottomAnchor],
 		[_actions.topAnchor constraintGreaterThanOrEqualToAnchor:head.bottomAnchor constant:8],
 	]];
-	NSBox *cover = [self plate:tint(0xFFFFFF, 0x191C24)];
-	[self fill:cover with:all insets:NSEdgeInsetsMake(24, 22, 18, 22)];
+	AcctsCover *cover = [AcctsCover new];
+	cover.color = tint(0xFFFFFF, 0x191C24);
+	all.translatesAutoresizingMaskIntoConstraints = NO;
+	[cover addSubview:all];
+	[NSLayoutConstraint activateConstraints:@[
+		[all.topAnchor constraintEqualToAnchor:cover.topAnchor constant:24], [all.bottomAnchor constraintEqualToAnchor:cover.bottomAnchor constant:-18],
+		[all.leadingAnchor constraintEqualToAnchor:cover.leadingAnchor constant:22], [all.trailingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:-22],
+	]];
 	return cover;
 }
 
@@ -272,7 +320,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
 	cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
 	cfg.applicationNameForUserAgent = agent;
-	_web = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:cfg];
+	_web = [[AcctsPage alloc] initWithFrame:NSZeroRect configuration:cfg];
 	_web.navigationDelegate = self;
 	_web.UIDelegate = self;
 
@@ -313,7 +361,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	_window.contentView = _stage;
 	_window.delegate = self;
 	[_window center];
-	[self show:@"" title:@"正在登录" detail:@"正在打开登录页" bar:@"" share:-1 urgent:NO];
+	[self show:@"" title:@"正在登录" detail:@"正在打开登录页" bar:@"" share:-1 urgent:NO hole:(AcctsHole){0}];
 	[_web loadRequest:[NSURLRequest requestWithURL:link]];
 	return self;
 }
@@ -328,10 +376,11 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 
 // show changes between the cover and the page. The page itself notices nothing but
 // the few points that the bar takes from its height.
-- (void)show:(NSString *)what title:(NSString *)title detail:(NSString *)detail bar:(NSString *)bar share:(double)share urgent:(BOOL)urgent {
+- (void)show:(NSString *)what title:(NSString *)title detail:(NSString *)detail bar:(NSString *)bar share:(double)share urgent:(BOOL)urgent hole:(AcctsHole)hole {
+	BOOL open = [what isEqualToString:@"hole"];
 	BOOL late = [what isEqualToString:@"late"];
 	BOOL failed = late || [what isEqualToString:@"failed"];
-	BOOL covered = failed || what.length == 0;
+	BOOL covered = failed || open || what.length == 0;
 	BOOL counting = !failed && share >= 0;
 	self.step.stringValue = bar;
 	self.tools.hidden = ![what isEqualToString:@"page"];
@@ -340,20 +389,25 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	self.detail.hidden = detail.length == 0;
 	self.detail.textColor = urgent ? tint(0x92400E, 0xFBBF24) : tint(0x4B5565, 0xA9B2C2);
 	self.alert.hidden = !failed;
-	self.busy.hidden = failed || counting;
+	self.busy.hidden = failed || counting || open;
 	self.ring.hidden = !counting;
 	self.ring.share = share;
 	self.ring.urgent = urgent;
 	self.ring.needsDisplay = YES;
-	if (failed || counting) {
+	if (failed || counting || open) {
 		[self.busy stopAnimation:nil];
 	} else {
 		[self.busy startAnimation:nil];
 	}
-	if ([what isEqualToString:self.showing]) {
+	self.stage.cover.hole = open ? NSMakeRect(hole.left, hole.top, hole.w, hole.h) : NSZeroRect;
+	self.stage.pageOrigin = open ? NSMakePoint(hole.left - hole.x, hole.top - hole.y) : NSZeroPoint;
+	self.stage.needsLayout = YES;
+	NSSize part = open ? NSMakeSize(hole.w, hole.h) : NSZeroSize;
+	if ([what isEqualToString:self.showing] && NSEqualSizes(part, self.holeSize)) {
 		return;
 	}
 	self.showing = what;
+	self.holeSize = part;
 	NSArray *buttons = late ? @[ [self button:@"取消" event:@"cancel" small:NO primary:NO], [self button:@"重试" event:@"retry" small:NO primary:YES] ]
 	                   : failed ? @[ [self button:@"改用浏览器" event:@"browser" small:NO primary:NO], [self button:@"重试" event:@"retry" small:NO primary:YES] ]
 	                          : @[ [self button:@"取消" event:@"cancel" small:NO primary:NO] ];
@@ -366,7 +420,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	self.stage.covered = covered;
 	NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
 	self.window.styleMask = covered ? style : style | NSWindowStyleMaskResizable;
-	NSSize size = covered ? NSMakeSize(380, 168) : NSMakeSize(self.stage.pageSize.width, self.stage.pageSize.height + [self.stage barHeight:self.stage.pageSize.width]);
+	NSSize size = open ? NSMakeSize(hole.width, hole.height) : covered ? NSMakeSize(380, 168) : NSMakeSize(self.stage.pageSize.width, self.stage.pageSize.height + [self.stage barHeight:self.stage.pageSize.width]);
 	self.window.contentMinSize = covered ? size : NSMakeSize(420, 420);
 	// Around the middle of the top edge, and not off the screen.
 	NSRect old = self.window.frame, room = (self.window.screen ?: NSScreen.mainScreen).visibleFrame;
@@ -492,12 +546,12 @@ void acctsSigninLoad(void *window, const char *link) {
 	});
 }
 
-void acctsSigninSay(void *window, const char *title, const char *detail, const char *bar, const char *show, double share, int urgent) {
+void acctsSigninSay(void *window, const char *title, const char *detail, const char *bar, const char *show, double share, int urgent, AcctsHole hole) {
 	AcctsSignin *s = (__bridge AcctsSignin *)window;
 	NSString *first = @(title), *second = @(detail), *third = @(bar), *what = @(show);
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (s.window != nil) {
-			[s show:what title:first detail:second bar:third share:share urgent:urgent != 0];
+			[s show:what title:first detail:second bar:third share:share urgent:urgent != 0 hole:hole];
 		}
 	});
 }

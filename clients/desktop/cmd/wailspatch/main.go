@@ -126,10 +126,11 @@ func patchSize(s string) (string, error) {
 	const (
 		begin = "func (e *Chromium) ResizeWithBounds(bounds *Rect) {\n\tif e.hwnd == 0 {\n\t\treturn\n\t}\n"
 		added = `
+	bounds.Top += pageProp(e.hwnd, "AcctsPageTop")
 	if w, h := pageProp(e.hwnd, "AcctsPageWidth"), pageProp(e.hwnd, "AcctsPageHeight"); w > 0 && h > 0 {
+		bounds.Left += pageProp(e.hwnd, "AcctsPageLeft")
 		bounds.Right, bounds.Bottom = bounds.Left+w, bounds.Top+h
 	}
-	bounds.Top += pageProp(e.hwnd, "AcctsPageTop")
 `
 		helper = `
 var getPageProp = windows.NewLazySystemDLL("user32.dll").NewProc("GetPropW")

@@ -169,7 +169,13 @@ func (w *macSignin) write(native unsafe.Pointer) {
 	if t.Urgent {
 		urgent = 1
 	}
-	C.acctsSigninSay(native, title, detail, bar, show, C.double(t.Share), urgent)
+	var hole C.AcctsHole
+	if h := w.status.Hole; w.status.Show == signin.ShowHole {
+		l := layoutHole(h)
+		hole = C.AcctsHole{x: C.double(h.X), y: C.double(h.Y), w: C.double(h.W), h: C.double(h.H), left: C.double(l.Left), top: C.double(l.Top),
+			width: C.double(l.Width), height: C.double(l.Height)}
+	}
+	C.acctsSigninSay(native, title, detail, bar, show, C.double(t.Share), urgent, hole)
 	if w.tick != nil {
 		w.tick.Stop()
 		w.tick = nil

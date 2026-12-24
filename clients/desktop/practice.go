@@ -37,6 +37,9 @@ func signinRules(raw string) *signin.Rules {
 }
 
 func practiceMain(args []string) (code int, ran bool) {
+	if len(args) > 1 && args[1] == "--practice-check" {
+		return practiceCheckMain(args[2:]), true
+	}
 	if len(args) < 2 || args[1] != "--practice-signin" {
 		return 0, false
 	}

@@ -35,6 +35,16 @@ type Status struct {
 	// Show is what the window shows, see below. Usually its own cover hides the
 	// page, which has nothing for the person.
 	Show string `json:"show,omitempty"`
+	// Hole is the part of the page that shows through the cover, for ShowHole.
+	Hole Rect `json:"hole,omitzero"`
+}
+
+// Rect is a part of a page, in its own points from the top left of what shows.
+type Rect struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	W int `json:"w"`
+	H int `json:"h"`
 }
 
 const (
@@ -42,6 +52,7 @@ const (
 	ShowCheck = "check"  // the page, for a security check that wants a click
 	ShowPage  = "page"   // the page and what it takes to fill it in by hand
 	ShowError = "failed" // why it does not go on, over the page
+	ShowHole  = "hole"   // the cover with only a check for people showing through
 	ShowLate  = "late"   // the wait is over, and only another try helps
 )
 
