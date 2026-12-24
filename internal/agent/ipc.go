@@ -160,6 +160,8 @@ type LocalSnapshot struct {
 	// Address is nil while nothing recent is known.
 	Address *AddressQuality `json:"address,omitempty"`
 	Pause   *AddressPause   `json:"pause,omitempty"`
+	// AddressUntil is a local deadline in Unix milliseconds, also for cached windows.
+	AddressUntil int64 `json:"addressUntil,omitempty"`
 	// PauseOver: the login may come back and has not yet.
 	PauseOver bool `json:"pauseOver,omitempty"`
 	// UpdateLocked: the shell has ended hosting until the update.
@@ -1100,6 +1102,10 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		c.pauseOver = false
 	}
 	pauseOver := c.pauseOver && c.addressFreshLocked()
+	var addressUntil int64
+	if address != nil || pause != nil || pauseOver {
+		addressUntil = c.addressRead.wall.Add(addressAge).UnixMilli()
+	}
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
@@ -1138,6 +1144,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		Address:          address,
 		Pause:            pause,
 		PauseOver:        pauseOver,
+		AddressUntil:     addressUntil,
 		UpdateLocked:     updateLocked,
 	}
 	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)

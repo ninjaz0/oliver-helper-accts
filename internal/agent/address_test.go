@@ -148,8 +148,11 @@ func TestAddressExpiryAcrossSleep(t *testing.T) {
 	c.connectionState = "online"
 	q, p := &AddressQuality{Place: "here"}, &AddressPause{Rule: "region"}
 	c.hearAddressLocked(q, p, c.clock())
+	if s := c.snapshot(nil); s.AddressUntil != wall.Add(addressAge).UnixMilli() {
+		t.Fatal("window did not receive the original deadline")
+	}
 	wall = wall.Add(addressAge + time.Second)
-	if s := c.snapshot(nil); s.Address != nil || s.Pause != nil {
+	if s := c.snapshot(nil); s.Address != nil || s.Pause != nil || s.AddressUntil != 0 {
 		t.Error("retained a reading across sleep")
 	}
 	c.hearAddressLocked(q, nil, c.clock())
