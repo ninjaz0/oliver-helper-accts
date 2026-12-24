@@ -1023,3 +1023,37 @@ test('paying on a cached wallet keeps the intended product before the fresh read
   });
   assert.deepEqual(result, [['shop', 'p', 'o']]);
 });
+
+test('an expired payment cannot reappear from a cached bill or a manual check', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const payment = { no: 'expired', amount: 100, status: 'pending', expiresAt: '2030-01-01' };
+    let clock = 0;
+    api.shop = async () => ({ products: [] });
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => ({ wallet: { cash: 0, bonus: 0 }, entries: [], topups: [payment] });
+    api.checkTopup = async () => ({ ...payment, status: 'expired' });
+    const shop = createShop({ root, toast() {}, now: () => clock });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const offered = () => !!root.querySelector('#topup-status a');
+    shop.show('wallet', { payment });
+    await flush();
+    root.querySelector('[data-check-topup]').click();
+    await flush();
+    const seen = [offered()];
+    shop.reset();
+    shop.show('wallet', { payment });
+    await flush();
+    shop.hide();
+    clock = Date.parse(payment.expiresAt);
+    api.wallet = async () => { throw Error('offline'); };
+    shop.show('wallet');
+    await flush();
+    seen.push(offered());
+    root.querySelector('[data-bills=topups]')?.click();
+    seen.push(offered());
+    shop.reset();
+    return seen;
+  });
+  assert.deepEqual(result, [false, false, false]);
+});

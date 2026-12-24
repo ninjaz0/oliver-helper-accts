@@ -221,10 +221,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         root.dataset.view = name;
       } else delete root.dataset.view;
       root.innerHTML = cached?.html || offer() + '<section class="wrap empty is-late" role="status">载入中…</section>';
-      if (name === 'wallet') {
-        const no = $('[data-check-topup]')?.dataset.checkTopup;
-        if (no && !watching) watching = { no };
-      }
+      if (name === 'wallet' && cached && !watching && bills.open) watch(bills.open);
     }
     try {
       const data = await read(task);
@@ -591,7 +588,17 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     returning = false;
   }
 
+  function expire(t) {
+    stopWatching();
+    if (newest?.t.no === t.no) newest = null;
+    if (bills) bills.open = null;
+    seen.delete('wallet');
+    const slot = $('#topup-status');
+    if (slot) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
+  }
+
   function watch(t) {
+    if (t.status === 'pending' && Date.parse(t.expiresAt) <= now()) { expire(t); return; }
     if (watching && watching.no !== t.no) stopWatching();
     const active = watching ??= { no: t.no };
     if (newest?.t.no === t.no) newest.t = t;
@@ -604,14 +611,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       let latest;
       try { latest = await api.topup(t.no); } catch (err) { if (err.status === 401) return; }
       if (watching !== active || (latest && settle(latest))) return;
-      if (latest?.status === 'expired') {
-        stopWatching();
-        if (newest?.t.no === t.no) newest = null;
-        if (bills) bills.open = null;
-        seen.delete('wallet');
-        if ($('#topup-status')) $('#topup-status').innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
-        return;
-      }
+      if (latest?.status === 'expired') { expire(latest); return; }
       if (latest?.status === 'paid') watch(latest); // the order is still being placed
       active.timer = setTimeout(poll, document.hidden ? 15000 : 3000);
     };
@@ -649,6 +649,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       return;
     }
     if (active !== watching || t.no !== active.no || settle(t)) return;
+    if (t.status === 'expired') { expire(t); return; }
     if (t.status === 'paid') watch(t);
     if (active.manual) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
     if (repeat && t.status === 'pending') {
@@ -737,7 +738,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       if (purchase?.payment) prefer(purchase.payment, turns);
       const enters = view !== name || purchase?.payment;
       if (enters) stopWatching();
-      const mine = enters && name === 'wallet' && newest && Date.parse(newest.t.expiresAt) > now() ? newest.t : null;
+      const mine = enters && name === 'wallet' && newest && (newest.t.status === 'paid' || Date.parse(newest.t.expiresAt) > now()) ? newest.t : null;
       if (mine) watching = { no: mine.no };
       view = name;
       views[name](purchase);
