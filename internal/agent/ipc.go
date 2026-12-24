@@ -1164,6 +1164,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	case "hello":
 		return c.hello(raw)
 	case "get_snapshot":
+		confirmDesktopStopped()
 		return c.Snapshot(), nil
 	case "exclusive_secret", "refresh_exclusive":
 		// These change nothing on this computer, so they neither queue behind
