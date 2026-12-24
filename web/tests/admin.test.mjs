@@ -198,12 +198,12 @@ test('grant deadlines skip permanent and past grants, and sticky cells identify 
 
 test('pool occupancy counts accounts separately from grants and missing data', () => {
   const accounts = new Map([['a', { activeGrants: 3 }], ['b', { activeGrants: 0 }]]);
-  assert.equal(poolOccupancy(['a', 'b', 'c'], accounts), '已占用 1 个 · 未占用 1 个 · 共 3 份授权 · 待核对 1 个');
+  assert.equal(poolOccupancy(['a', 'b', 'c'], accounts), '1 个在用，1 个空着，共 3 份授权，1 个待核对');
 });
 
 test('pool problems are counted by reason', () => {
   const alerts = new Map([['pool:a', '封禁'], ['pool:b', '封禁'], ['pool:c', '需重登'], ['exclusive:d', 'x']]);
-  assert.match(poolProblems(['a', 'b', 'c', 'd'], alerts), /异常 3 个 · 封禁 2，需重登 1/);
+  assert.match(poolProblems(['a', 'b', 'c', 'd'], alerts), /3 个有问题：封禁 2，需重登 1/);
   assert.equal(poolProblems(['d'], alerts), '');
 });
 

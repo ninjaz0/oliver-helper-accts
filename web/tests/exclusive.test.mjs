@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { editPayload, loginList, loginModeNote, openLogins } from '../admin/card-logins.js';
-import { createExclusiveAdmin, eligibleUsers, intakePreview, renderExclusiveAdmin } from '../admin/exclusive.js';
+import { accountDetail, accountItems, accountList, chooseAccounts } from '../admin/accounts.js';
+import { createExclusiveAdmin, eligibleUsers, intakePreview } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
 import { cardsInService, exclusiveForUser, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
 
 import { cardWindows, exclusiveHome, trouble } from '../home.js';
 
 const exclusivePortal = (cards, clock, tenant = {}, busy = false, devices = [], market = null) => exclusiveHome({ cards, clock, tenant, busy, devices, market });
+// The console shows an account twice: its row, and the pane with everything.
+const renderExclusiveAdmin = (snap) => accountItems(snap, { clock: now }).map(i => accountList([i]) + accountDetail(i, { clock: now })).join('');
 const email = 'example@example.test';
 const now = Date.parse('2026-05-23T18:00:00Z');
 const later = new Date(now + 3600000).toISOString();
@@ -58,13 +61,13 @@ test('admin only sees allowed operations and untrusted labels are escaped', () =
   assert.match(render(), /data-exclusive="assign"/);
   for (const status of ['pending', 'renewing', 'needs_relogin', 'assigned', 'expired']) {
     assert.doesNotMatch(render({ status, canAssign: false }), /data-exclusive="assign"/);
-    assert.match(render({ status, canAssign: false }), /data-acc-del="e">删除/);
+    assert.match(render({ status, canAssign: false }), /data-acc-del="e"[^]*?删除/);
   }
   assert.match(render({ status: 'pending' }), /继续授权/);
-  assert.match(render({ status: 'expired', canDiscard: true }), /data-acc-del="e">删除/);
+  assert.match(render({ status: 'expired', canDiscard: true }), /data-acc-del="e"[^]*?删除/);
   assert.doesNotMatch(render({ status: 'expired' }), /data-exclusive=/);
   assert.match(render({ status: 'needs_relogin' }), /重新授权/);
-  assert.match(render({ endsAt: '' }), /未开始计时.*交付后 28 天/s);
+  assert.match(render({ endsAt: '' }), /交付后 28 天/);
   assert.doesNotMatch(render({ email: '<img src=x>', quotaError: '<script>test</script>' }), /<(?:script|img)/);
 });
 
@@ -117,7 +120,7 @@ function assignmentDialog(t, first, refreshed) {
     ui.title = '';
     fn?.();
   };
-  const view = createExclusiveAdmin({
+  createExclusiveAdmin({
     workspace, snapshot: () => snap, clock: { now: () => now }, closeModal,
     openModal(title, _html, _foot, { onClose } = {}) {
       closeModal();
@@ -127,10 +130,9 @@ function assignmentDialog(t, first, refreshed) {
     },
     setModalLocked(flag) { ui.locked = flag; },
     toast(message) { ui.toasts.push(message); },
-    redraw: () => view.render(snap),
+    redraw() {},
     async refreshState() { snap = refreshed(snap); return { adopted: true }; },
   });
-  ui.html = () => { view.render(snap); return workspace.innerHTML; };
   ui.open = () => click({ target: { closest: () => ({ dataset: { exclusive: 'assign', id: card.id } }) } });
   ui.submit = () => ui.controls['#exclusive-assign'].onsubmit({ preventDefault() {} });
   ui.users = () => ui.controls['#exclusive-owner'].children.map(o => o.value);
@@ -244,7 +246,7 @@ test('each computer has its own card, and only usable cards can be selected', ()
   assert.match(exclusiveSelect({ ...devices[1], exclusiveCurrentId: 'blocked' }, cards, now), /value="blocked" selected>[^<]*不可用/);
   assert.match(exclusiveSelect(devices[1], cards, now, true), /<select[^>]*disabled/);
   assert.match(exclusiveSelect(devices[1], [], now), /暂无可用账号/);
-  assert.match(renderExclusiveAdmin({ tenants: [tenant], exclusiveAccounts: cards, devices }), /1 台电脑使用/);
+  assert.match(renderExclusiveAdmin({ tenants: [tenant], exclusiveAccounts: cards, devices }), /正在使用<\/span><span>1 台电脑/);
 });
 
 test('a choice being saved is shown over an older snapshot', () => {
@@ -337,19 +339,17 @@ test('a card that its owner signs in to shows its computers, and what went wrong
   const row = (overrides = {}, snap = {}) => renderExclusiveAdmin({ tenants: [user], clientLogin: 'on', exclusiveAccounts: [{ ...card, ...overrides }], ...snap });
   const sold = { status: 'assigned', canAssign: false, tenantId: 'u' };
   const html = row({ ...sold, logins: [login, { ...login, id: 'l2', state: 'broken' }, { ...login, id: 'l3', state: 'ended' }] });
-  assert.match(html, /1 台电脑上有登录/);
-  assert.match(html, /1 台电脑需重新登录/);
-  assert.match(html, /data-exclusive="check"[^>]*>刷新额度.*data-exclusive="manage"/s);
-  assert.match(html, /data-exclusive="settings">登录方式 · 用户电脑/);
+  assert.match(html, /data-exclusive="manage"[^>]*>2 台，1 台要重新登录/);
+  assert.match(html, /data-exclusive="manage"[^]*?资料与登录[^]*data-exclusive="check"[^]*?刷新额度/);
   assert.doesNotMatch(row(sold), /刷新额度/, 'nothing can be read before somebody signs in');
   assert.match(row({ ...sold, serverLogin: 'active' }), /刷新额度/);
-  assert.match(row(), /未登录过.*data-exclusive="assign"/s);
+  assert.match(row(), /data-exclusive="assign"[^]*未登录过/);
   assert.doesNotMatch(row({ verifiedAt: earlier }), /未登录过/);
-  assert.doesNotMatch(row({}, { clientLogin: undefined }), /data-exclusive="settings"/);
   const broken = row({ ...sold, status: 'fault', loginNote: 'OpenAI 不接受密码<br>' });
-  assert.match(broken, /badge--danger">登录异常/);
+  assert.match(broken, /is-wrong">登录异常/);
+  assert.match(broken, /要处理 1/);
   assert.match(broken, /OpenAI 不接受密码&lt;br&gt;/);
-  assert.match(broken, /btn--primary" data-exclusive="manage"[^>]*>修改资料/);
+  assert.match(broken, /btn--primary btn--block" data-exclusive="manage"[^>]*>修改资料/);
   assert.match(row({ ...sold, endsAt: '' }), /已暂停计时/);
 
   const list = loginList({ logins: [login, { ...login, id: 'l2', atExpiresAt: earlier }, { ...login, id: 'l3', state: 'broken' },
@@ -419,4 +419,31 @@ test('the sign-in switch says when nobody could take part', () => {
   assert.match(loginModeNote({ insiders: 0 }, 'test'), /先在用户管理里勾选/);
   assert.match(loginModeNote({ insiders: 2 }, 'test'), /重新授权/);
   assert.match(loginModeNote({ insiders: 0 }, 'on'), /重新授权/);
+});
+
+test('one list holds sold and pooled accounts, trouble first, and can be narrowed', () => {
+  const old = new Date(now - 7200000).toISOString();
+  const pool = { id: 'p1', email: 'pool@example.test', label: '号池 <A>', planType: 'pro', mode: 'shared', dispatchMode: 'share', refreshOwner: 'server', hasRefreshToken: true, activeUsers: 2, activeGrants: 3, poolIds: ['x'], generation: 4, atExpiresAt: new Date(now + 9 * 86400000).toISOString(),
+    quota: { hasPrimaryWindow: true, primaryWindowSeconds: 18000, primaryUsedPercent: 75, primaryResetAt: later, hasSecondaryWindow: true, secondaryWindowSeconds: 604800, secondaryUsedPercent: 60, secondaryResetAt: later } };
+  const snap = { tenants: [user], devices: [], pools: [{ id: 'x', name: '主力池' }], accounts: [pool, { ...pool, id: 'p2', email: 'b@example.test', mode: 'needs_relogin' }, { ...pool, id: 'p3', email: 'c@example.test', atExpiresAt: later }],
+    exclusiveAccounts: [{ ...card, status: 'assigned', canAssign: false, tenantId: 'u' }, { ...card, id: 'unread', status: 'assigned', canAssign: false, tenantId: 'u', serverLogin: 'active', quotaError: '网络错误', quotaUpdatedAt: old }] };
+  const items = accountItems(snap, { clock: now }), by = Object.fromEntries(items.map(i => [i.id, i]));
+  assert.deepEqual([by.p1.wrong, by.p2.wrong, by.p3.wrong, by.e.wrong, by.unread.wrong], ['', '登录失效', '登录快过期', '', '读不到额度']);
+  assert.deepEqual(by.p1.windows.map(w => w.remaining), [25, 40], 'what is left, as for sold accounts');
+  assert.equal(by.p1.who, '主力池，2 人 3 台在用');
+  const all = (text, words) => words.filter(Boolean).join(' ').includes(text);
+  const ids = opts => chooseAccounts(items, opts, all).map(i => i.id);
+  assert.deepEqual(ids({ filter: 'alert' }), ['unread', 'p2', 'p3']);
+  assert.deepEqual(ids({ scope: 'pool' }), ['p1', 'p2', 'p3']);
+  assert.deepEqual(ids({ scope: 'exclusive', filter: 'assigned' }), ['e', 'unread']);
+  assert.deepEqual(ids({ search: '主力池', sort: 'expiry' }), ['p3', 'p1', 'p2']);
+  const html = accountList(items, by.p1.key);
+  assert.ok(html.indexOf('要处理 3') < html.indexOf('正常 2'));
+  assert.equal(html.match(/is-chosen/g).length, 1);
+  assert.doesNotMatch(html, /<A>|data-acc-del|代际|L2/, 'nothing dangerous and no jargon in a row');
+  const pane = accountDetail(by.p1, { clock: now });
+  for (const name of ['acc-usage', 'acc-probe', 'acc-refresh', 'acc-edit', 'budget-account', 'acc-del']) assert.match(pane, new RegExp(`data-${name}="p1"`), name);
+  assert.doesNotMatch(pane, /data-acc-lost/);
+  assert.match(accountDetail({ ...by.p1, raw: { ...pool, mode: 'leased' } }, { clock: now }), /data-acc-lost="p1"/);
+  assert.match(accountDetail(by.p2, { clock: now }), /btn--primary[^>]*data-acc-reauth="p2"/);
 });

@@ -17,7 +17,7 @@ import {
   esc, fmtDateTime, grantStatusMeta,
   createToaster, reveal, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate, fmtTime, ticked,
   USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio,
-  renderUsageTrendChart, fmtPlan, toEpochMs,
+  renderUsageTrendChart, toEpochMs,
 } from './format.js';
 import { enter, morph, refresh, startMotion, still } from './motion.js';
 

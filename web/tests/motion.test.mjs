@@ -8,7 +8,7 @@ const read = file => readFile(new URL(file, import.meta.url), 'utf8');
 // docs/motion.md: durations and curves come from tokens.css. What goes on for as
 // long as something is awaited has a rhythm of its own.
 test('no page invents a duration or a curve', async () => {
-  for (const file of ['../theme.css', '../styles.css', '../portal.css', '../pay.css', '../admin/index.html', '../../clients/desktop/frontend/app.css']) {
+  for (const file of ['../theme.css', '../styles.css', '../portal.css', '../pay.css', '../admin/index.html', '../admin/admin.css', '../../clients/desktop/frontend/app.css']) {
     const css = (await read(file)).replace(/\/\*[^]*?\*\//g, '');
     for (const [rule] of css.matchAll(/\b(?:transition|animation)(?:-duration|-timing-function)?\s*:[^;}]+/g)) {
       if (/\binfinite\b|\bnone\b/.test(rule)) continue;

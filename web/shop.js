@@ -1,7 +1,7 @@
 // The customer's shop: products, orders, balance, invitations and security.
 // Amounts are whole cents everywhere, prices always come from the server.
 import { api, createLatestRequest } from './api.js';
-import { copyFrom, esc, fmtDateTime, setBusy } from './format.js';
+import { copyFrom, esc, fmtDateTime, labelled, setBusy } from './format.js';
 import { menu, menuItem } from './menu.js';
 import { morph } from './motion.js';
 import { passwordProblem } from './session.js';
@@ -156,12 +156,12 @@ export function purchaseNote(t) {
 }
 
 export function entriesTable(entries, who) {
-  if (!entries.length) return '<div class="empty"><div class="empty__title">暂无流水</div></div>';
+  if (!entries.length) return '<div class="empty"><div class="empty__title">还没有流水</div></div>';
   const signed = n => n ? (n > 0 ? '+' : '') + yuan(n) : '—';
-  return `<div class="table-wrap"><table><thead><tr><th>时间</th>${who ? '<th>用户</th>' : ''}<th>类型</th><th>充值余额</th><th>返利余额</th><th>说明</th></tr></thead><tbody>
+  return labelled(`<div class="table-wrap"><table class="list-table"><thead><tr><th>时间</th>${who ? '<th>用户</th>' : ''}<th>类型</th><th>充值余额</th><th>返利余额</th><th>说明</th></tr></thead><tbody>
     ${entries.map(e => `<tr data-key="${esc(e.id)}"><td class="num muted">${esc(fmtDateTime(e.at))}</td>${who ? `<td>${esc(who(e.tenantId))}</td>` : ''}<td>${esc(entryNames[e.kind] || e.kind)}</td>
       <td class="num">${signed(e.cash)}<div class="cell-sub">余 ${yuan(e.cashAfter)}</div></td><td class="num">${signed(e.bonus)}<div class="cell-sub">余 ${yuan(e.bonusAfter)}</div></td>
-      <td>${esc(e.note || '')}<div class="cell-sub mono">${esc(e.ref)}</div></td></tr>`).join('')}</tbody></table></div>`;
+      <td>${esc(e.note || '')}${who && e.ref ? `<details class="raw"><summary>单号</summary><code>${esc(e.ref)}</code></details>` : ''}</td></tr>`).join('')}</tbody></table></div>`);
 }
 
 /** A short name for a browser, enough to recognize one's own. */

@@ -388,13 +388,12 @@ export function deviceOptions(current, selected) {
 }
 
 const screen = `<div class="exit-head">
-    <button type="button" class="btn btn--sm" data-goto-tab="devices">返回设备</button>
     <label>用户 <select class="select select--sm" id="exit-user"></select></label>
     <span class="usage-updated num" id="exit-stamp"></span>
   </div>
   <div id="exit-notes"></div>
   <section class="panel">
-    <div class="panel__head"><h2 class="panel__title">当前地址</h2><span class="field__hint">ACCTS 入口观测</span></div>
+    <div class="panel__head"><h2 class="panel__title">当前地址</h2></div>
     <div id="exit-current"></div>
   </section>
   <section class="panel">
@@ -406,7 +405,7 @@ const screen = `<div class="exit-head">
         <select class="select select--sm" id="exit-days" aria-label="时间范围">${option(1, '近 24 小时')}${option(7, '近 7 天')}${option(30, '近 30 天')}${option(180, '近 180 天')}</select>
       </div>
     </div>
-    <div class="exit-strip"><span>按开始时间倒序 · 北京时间</span><span class="num" id="exit-total" role="status"></span></div>
+    <div class="exit-strip"><span></span><span class="num" id="exit-total" role="status"></span></div>
     <div id="exit-rows"></div>
     <div class="exit-pager" id="exit-pager"></div>
   </section>
@@ -558,7 +557,7 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
         : `<span class="muted">${model.failed ? '服务暂不可用' : '读取中…'}</span>`);
     }
     put($('#exit-notes'), exitNotes(model));
-    put($('#exit-foot'), model.current && model.target.devices.length ? `出口 IP 是 ACCTS 入口看到的公网地址，软件登录后即观测，与托管是否在线无关。地区为估算值。${credit(model.current.geo)}` : '');
+    put($('#exit-foot'), model.current && model.target.devices.length ? credit(model.current.geo) : '');
   }
 
   function paintUser() {
@@ -578,7 +577,7 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
     $('#exit-family').value = String(h.family);
     $('#exit-days').value = String(h.days);
     paintRows(h, empty);
-    put($('#exit-foot'), `地址由 ACCTS 入口观测。设备按域名或应用分流时，其他程序的出口可能不同。地区由 IP 估算，使用代理时通常是节点所在地，不代表用户的位置。记录保留 180 天。${credit(current?.geo)}`);
+    put($('#exit-foot'), credit(current?.geo));
   }
 
   function paintRows(h, empty) {

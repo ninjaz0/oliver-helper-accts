@@ -54,7 +54,7 @@ export function migrationWarnings(tenant, grants, now = Date.now()) {
   for (const grant of grants) {
     if (grant.tenantId !== tenant.id) continue;
     const label = { active: '主用', standby: '待命', returning: '归还中' }[grant.status];
-    if (label) reasons.push(label + '授权 ' + grant.id);
+    if (label) reasons.push(`${label}授权 ${[grant.accountEmail || grant.accountLabel, grant.deviceName].filter(Boolean).join('，') || grant.id}`);
   }
   return reasons;
 }

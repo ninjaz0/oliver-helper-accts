@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { endingWeek, overviewHTML, todos } from '../admin/overview.js';
+import { gather, plainDetail, targetName, withRaw } from '../admin/words.js';
+
+const now = new Date(2026, 11, 23, 12).getTime(), clock = { now: () => now };
+const at = h => new Date(now + h * 3600000).toISOString();
+const card = { id: 'e', email: 'a@example.test', planType: 'plus', status: 'needs_relogin', tenantId: 't', serviceDays: 28, quota: [], createdAt: at(-99) };
+const snap = { tenants: [{ id: 't', name: '阿青' }, { id: 'u', name: '<小林>' }], devices: [], pools: [], accounts: [{ id: 'p', email: 'p@example.test', mode: 'needs_relogin', quota: null }], exclusiveAccounts: [card], summary: { pendingSwapRequests: 3, onlineDevices: 2 } };
+
+test('what stops a customer comes first, and nothing that waits is left out', () => {
+  const list = todos(snap, { shop: { overview: { help: 2, manual: 1 } }, help: [{ id: 'o', tenantName: '老周', help: '掉线' }], topups: [{ no: 'T', tenantName: '小张', amount: 20000, problem: '金额不一致' }],
+    swaps: [{ id: 's', tenantName: '陈', reason: '用完了' }], alerts: 2, errors: 1 }, clock);
+  assert.deepEqual(list.map(t => t.key), ['exclusive:e', 'help:o', 'help', 'topup:T', 'manual', 'swap:s', 'swaps', 'pool:p', 'alerts', 'errors']);
+  assert.equal(list[0].title, '阿青的账号登录失效');
+  assert.match(list[2].title, /还有 1 个售后申请/);
+  assert.match(list[6].title, /还有 2 个换号申请/);
+  assert.deepEqual(todos({ ...snap, accounts: [], exclusiveAccounts: [], summary: {} }, {}, clock), []);
+});
+
+test('the page says how many accounts are short, and never draws markup from a name', () => {
+  const sold = { ...card, status: 'assigned', tenantId: 'u', endsAt: at(50) };
+  const page = overviewHTML({ ...snap, exclusiveAccounts: [sold, { ...sold, id: 'f' }] }, { loaded: true, shop: { overview: { todayTopups: 46000, todayOrders: 0, renewals: { plus: 3 }, waiting: { pro: 1 }, stock: { plus: 2 } } } }, clock);
+  assert.match(page, /Plus[^]*缺 1 个[^]*3 天内换新 3 个，有 2 个[^]*Pro[^]*缺 1 个[^]*排队 1 个，有 0 个/);
+  assert.match(page, /¥460</);
+  assert.match(page, /&lt;小林&gt; 2</);
+  assert.doesNotMatch(page, /<小林>/);
+});
+
+test('the week starts today and leaves out what is over', () => {
+  const week = endingWeek({ ...snap, exclusiveAccounts: [{ ...card, endsAt: at(-1) }, { ...card, endsAt: at(1) }, { ...card, endsAt: at(24 * 8) }] }, now);
+  assert.deepEqual(week.map(d => d.who.length), [1, 0, 0, 0, 0, 0, 0]);
+});
+
+test('the log speaks plainly and keeps what is stored', () => {
+  const known = { ...snap, devices: [{ id: 'dev_b821290dd0ec', name: '林的 Mac' }], exclusiveAccounts: [{ id: 'exc_e4b3b4e8fe3e', email: 'a@example.test' }] };
+  assert.equal(plainDetail('{Paused:false RebateBP:1000 RebateDays:7 TopupMin:100 TopupMax:200000 AutoReissue:true AutoReissueDaily:5}'), '暂停商店 否，返利比例 10%，返利到账天数 7，最低充值 ¥1.00，最高充值 ¥2000.00，自动补发 是，每天最多补发 5');
+  assert.equal(plainDetail('device=dev_b821290dd0ec card=exc_e4b3b4e8fe3e', known), '电脑 林的 Mac 独享账号 a@example.test');
+  assert.doesNotMatch(plainDetail('健康状态 probe_error (network_error)'), /probe_error|network_error/);
+  assert.equal(plainDetail('{自由文字}'), '{自由文字}');
+  assert.equal(targetName({ targetType: 'device', targetId: 'dev_b821290dd0ec' }, known), '林的 Mac');
+  assert.equal(targetName({ targetType: 'order', targetId: 'ord_1' }, known), '订单');
+  assert.match(withRaw('<b>', 'raw<i>'), /<summary>&lt;b&gt;<\/summary><code>raw&lt;i&gt;/);
+  const e = { kind: 'error', detail: 'x', at: at(0) };
+  assert.deepEqual(gather([{ ...e, accountLabel: 'A' }, { ...e, accountLabel: 'B' }, { ...e, accountLabel: 'C', at: at(-1) }]).map(g => g.who), [['A', 'B'], ['C']]);
+});
