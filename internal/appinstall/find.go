@@ -65,6 +65,11 @@ func findBundle(places, system []string, usable func(string) bool) Found {
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
+// ours is a copy that is not in its place yet, see placer.
+func ours(p string) bool { return strings.Contains(p, "/"+stagePrefix) }
+
+const stagePrefix = ".accts-chatgpt-"
+
 // inTrash also covers the trash of other disks.
 func inTrash(p string) bool {
 	return strings.Contains(p, "/.Trash/") || strings.Contains(p, "/.Trashes/")

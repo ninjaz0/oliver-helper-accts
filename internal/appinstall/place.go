@@ -41,7 +41,7 @@ func newPlacer(dir string) *placer {
 }
 
 func (m *placer) stage(dir string) string {
-	return filepath.Join(dir, fmt.Sprintf(".accts-chatgpt-%d", m.uid))
+	return filepath.Join(dir, fmt.Sprintf(stagePrefix+"%d", m.uid))
 }
 
 func (m *placer) discard(dir string) {

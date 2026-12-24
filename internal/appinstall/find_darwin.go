@@ -11,7 +11,7 @@ import (
 func find() Found {
 	home, _ := os.UserHomeDir()
 	return findBundle(macPlaces(home), systemBundles(), func(app string) bool {
-		return !inTrash(app) && !readOnly(app)
+		return !inTrash(app) && !ours(app) && !readOnly(app)
 	})
 }
 

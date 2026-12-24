@@ -374,3 +374,18 @@ func TestMeter(t *testing.T) {
 		}
 	}
 }
+
+// A window looks while the installation still clears up behind itself.
+func TestLookBeforeTheEnd(t *testing.T) {
+	d := newDesk(t, "darwin", newOrigin(t, 50_000))
+	d.Look()
+	d.placing = func(context.Context) (Found, error) {
+		d.with(func() { d.app = there })
+		d.Look()
+		return there, nil
+	}
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	d.phase(t, Done)
+}

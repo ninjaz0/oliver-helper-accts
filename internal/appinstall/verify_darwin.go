@@ -48,7 +48,7 @@ func verify(ctx context.Context, app string) error {
 	case 0:
 		return errBroken
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute) // it reads every file
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=4", app).CombinedOutput()
 	if ctx.Err() != nil {

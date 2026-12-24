@@ -165,14 +165,16 @@ func (j *Job) Look() {
 	if f.State == Unknown {
 		return
 	}
-	j.seen(f)
+	j.seen(f, false)
 }
 
-func (j *Job) seen(f Found) {
+// seen takes in what this computer has. mine says that this Job has just put it
+// there, whoever has noticed first.
+func (j *Job) seen(f Found, mine bool) {
 	wanted := f.State == Missing && !j.another()
 	running := f.State == Installed && j.Running()
 	j.mu.Lock()
-	arrived := f.State == Installed && j.looked && j.found.State == Missing
+	arrived := mine || f.State == Installed && j.looked && j.found.State == Missing
 	j.found, j.looked = f, true
 	busy := j.cancel != nil
 	if arrived {
@@ -203,7 +205,7 @@ func (j *Job) Start() error {
 		return errors.New("暂时无法确认这台电脑有没有 ChatGPT，请稍后再试")
 	}
 	j.turn.Lock()
-	j.seen(f)
+	j.seen(f, false)
 	j.turn.Unlock()
 	if f.State == Installed {
 		return nil
@@ -243,7 +245,7 @@ func (j *Job) Start() error {
 		j.mu.Unlock()
 		if err == nil {
 			j.turn.Lock()
-			j.seen(found)
+			j.seen(found, true)
 			j.turn.Unlock()
 			return
 		}
