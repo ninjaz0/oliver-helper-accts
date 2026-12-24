@@ -8,6 +8,7 @@ import {
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
 } from './ui.js';
 import { createExclusiveCard } from './exclusive.js';
+import { createInstaller } from './install.js';
 import { emptyShop } from './shop.js';
 
 const MAX_HEIGHT = 640;
@@ -29,8 +30,9 @@ const op = createOperation(S, session, notices, render, key => {
   return key !== (S.drawer === 'stop' ? S.stop?.key : S.drawer);
 });
 
+const installer = createInstaller({ session, redraw: render, onError: (text) => notices.error(text) });
 const updateHeld = () => !!session.update?.locked;
-const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: updateHeld, openShop: (order) => openShop(order) });
+const exclusive = createExclusiveCard({ op, confirmExit: run => openStop('exclusive-logout', run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, held: updateHeld, install: installer.render, openShop: (order) => openShop(order) });
 
 const pop = document.querySelector('.popover');
 const head = document.getElementById('head');
@@ -235,17 +237,20 @@ function renderCard(snap, v) {
 
 function renderActions(snap, v) {
   const acts = (v && v.primaryActions) || [];
+  // The card of an exclusive user has its own place for this.
+  const cloud = snap?.enrolled && v?.userKind !== 'exclusive' ? (v?.switcherItems || []).filter((i) => i.source === 'cloud') : [];
+  const chatgpt = cloud.length ? installer.render(cloud.some((i) => i.isActive)) : { leads: false, nodes: [] };
   const nodes = acts.map((a) => btn({
     label: a.label,
     icon: actionIcon(a),
-    variant: a.prominent ? 'primary' : 'secondary',
+    variant: a.prominent && !chatgpt.leads ? 'primary' : 'secondary',
     disabled: quitLocked() || a.disabled || !snap || isReadOnly(v) || (!!S.busy && S.busy !== a.id),
     busy: S.busy === a.id || (a.id === 'voluntary_return' && S.busy === 'return'),
     busyLabel: actionBusyLabel(a),
     fkey: 'act:' + a.id,
     onClick: () => runAction(a),
   }));
-  preserveFocus(actions, () => fill(actions, ...nodes));
+  preserveFocus(actions, () => fill(actions, ...chatgpt.nodes, ...nodes));
   if (S.drawer === 'return' && !acts.some((a) => a.id === 'voluntary_return' && !a.disabled)) closeDrawers(true);
 }
 

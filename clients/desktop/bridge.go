@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/appinstall"
 	"github.com/ninjaz0/oliver-helper-accts/internal/report"
 )
 
@@ -69,6 +70,8 @@ type desktopState struct {
 	// Signin is the sign-in to an exclusive card that is under way, or how the
 	// last one ended.
 	Signin signinState `json:"signin"`
+	// Install is how installing ChatGPT is getting on, see install.go.
+	Install appinstall.State `json:"install"`
 }
 
 // Window names shared with the frontend's data-window attribute.
@@ -106,6 +109,7 @@ var shellMethods = map[string]bool{
 	"start_card_signin":         true,
 	"show_card_signin":          true,
 	"stop_card_signin":          true,
+	"install_chatgpt":           true,
 	"pick_codex_home":           true,
 	"export_diagnostics_file":   true,
 	"reveal_export":             true,
@@ -146,6 +150,7 @@ type Bridge struct {
 	runtime runtimeInfo
 	clip    *secretClipboard
 	signin  *signinController
+	install chatgptJob // nil on Linux
 
 	revision     atomic.Uint64
 	sessionTheme string
@@ -158,7 +163,7 @@ type Bridge struct {
 
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
 	b := &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
-	b.signin = &signinController{core: core, open: openSigninWindow, browse: host.openURL,
+	b.signin = &signinController{core: settledCore{core, b}, open: openSigninWindow, browse: host.openURL,
 		copy: func(text string, ttl time.Duration) error { return b.clip.copy(text, ttl) }}
 	return b
 }
@@ -200,7 +205,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 		"retry_crash_report", "delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
 		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive",
-		"start_card_signin", "show_card_signin", "stop_card_signin",
+		"start_card_signin", "show_card_signin", "stop_card_signin", "install_chatgpt",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
 		"retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
@@ -212,7 +217,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
 		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
-		"ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
+		"install_chatgpt", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
 	default:
@@ -250,6 +255,9 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 		if err := b.updates.allowHosting(); err != nil {
 			return nil, err
 		}
+	}
+	if err := b.settle(ctx, method, params); err != nil {
+		return nil, err
 	}
 	res, err := b.core.Call(ctx, method, params)
 	if err != nil {
@@ -329,6 +337,8 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 	case "stop_card_signin":
 		b.signin.stop()
 		return b.signin.current(), nil
+	case "install_chatgpt":
+		return b.installCall(params)
 	case "probe_components":
 		rows, at := agent.ProbeDesktopComponents()
 		return map[string]any{"components": rows, "inventoryAt": at}, nil

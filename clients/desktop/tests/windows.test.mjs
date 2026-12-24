@@ -97,7 +97,7 @@ async function page(name, respond = () => undefined) {
     const cards = JSON.stringify(moduleURL(replaceUI(source('exclusive.js'))));
     const shop = moduleURL(replaceUI(source('shop.js')).replace("'./exclusive.js'", cards)
       .replace("'./qr.js'", JSON.stringify(new URL('../../../web/qr.js', import.meta.url).href)));
-    app = await import(moduleURL(replaceUI(source(name + '.js'))
+    app = await import(moduleURL(replaceUI(source(name + '.js')).replace("'./install.js'", JSON.stringify(moduleURL(replaceUI(source('install.js')))))
       .replace("'./exclusive.js'", cards).replace("'./shop.js'", JSON.stringify(shop))
       .replace('setInterval(() => {', 'void (() => {') + '\nexport { ' + exports + ' };'));
   }
@@ -781,4 +781,94 @@ test('a lost pointer release cannot strand a queued redraw', async () => {
     assert.equal(shared.pressing(draw), false, name);
   }
   assert.equal(draws, 3);
+});
+
+const missing = { wanted: true, percent: 0 };
+const running = { wanted: true, phase: 'downloading', title: '正在下载 ChatGPT', text: '230 / 604 MB · 约 6 分钟', percent: 38 };
+const card = { id: 'a', email: 'a@example.test', status: 'assigned', planType: 'plus', quota: [], endsAt: new Date(Date.now() + 864e6).toISOString() };
+const exclusiveUser = (extra) => snap(2, { enrolled: true, view: { lifecycle: {}, userKind: 'exclusive', switcherItems: [], primaryActions: [], exclusiveAccounts: [card], ...extra } });
+const variant = (n) => ['primary', 'secondary', 'ghost'].find(v => n?.names.has('btn--' + v));
+// This DOM only marks what was removed.
+const shown = p => p.ids.card.children.filter(n => !n.removed);
+const text = p => shown(p).map(n => n.textContent).join('');
+
+test('ChatGPT is offered first while it is missing, signing in stays possible', async () => {
+  const p = await page('popover');
+  const key = k => shown(p).flatMap(n => n.all()).find(n => n.dataset.fkey === k);
+  const say = data => p.emit('core:push', { event: 'install_state', data });
+  p.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
+  assert.equal(key('install:start'), undefined, 'nobody knows yet');
+  say(missing);
+  assert.equal(key('install:start').textContent, '安装 ChatGPT');
+  assert.deepEqual([variant(key('install:start')), variant(key('xc:login'))], ['primary', 'secondary']);
+  assert.ok(!key('xc:login').disabled);
+  assert.ok(!p.calls.some(([m]) => m === 'install_chatgpt'), 'nothing begins by itself');
+  key('install:start').emit('click');
+  await flush();
+  assert.deepEqual(p.calls.filter(([m]) => m === 'install_chatgpt').map(([, a]) => a), [{ action: 'start' }]);
+
+  say(running);
+  assert.match(text(p), /正在下载 ChatGPT38%230 \/ 604 MB/);
+  key('install:cancel').emit('click');
+  await flush();
+  assert.deepEqual(p.calls.at(-1), ['install_chatgpt', { action: 'cancel' }]);
+
+  say({ wanted: true, phase: 'failed', title: '下载断了', text: '已下载 230 MB，会接着下。', retry: '继续下载', other: '用浏览器下载', percent: 0 });
+  assert.equal(key('install:start').textContent, '继续下载');
+  key('install:elsewhere').emit('click');
+  await flush();
+  assert.deepEqual(p.calls.at(-1), ['install_chatgpt', { action: 'elsewhere' }]);
+
+  say({ phase: 'done', title: 'ChatGPT 已装好', percent: 0 });
+  assert.match(text(p), /ChatGPT 已装好/);
+  assert.equal(variant(key('xc:login')), 'primary');
+  say({ percent: 0 });
+  assert.doesNotMatch(text(p), /ChatGPT/);
+});
+
+test('a computer that is signed in gets ChatGPT as well', async () => {
+  const p = await page('popover');
+  const key = k => shown(p).flatMap(n => n.all()).find(n => n.dataset.fkey === k);
+  p.emit('core:push', { event: 'snapshot', data: exclusiveUser({ installedEmail: card.email }) });
+  p.emit('core:push', { event: 'install_state', data: missing });
+  assert.equal(variant(key('install:start')), 'primary');
+  assert.equal(key('xc:login').textContent, '退出本机登录');
+  p.emit('core:push', { event: 'install_state', data: { phase: 'done', title: 'ChatGPT 已装好', percent: 0 } });
+  assert.equal(key('install:open').textContent, '打开 ChatGPT');
+});
+
+test('a failed click says why and can be repeated', async () => {
+  const p = await page('popover', m => { if (m === 'install_chatgpt') throw new Error('无法打开浏览器'); });
+  p.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
+  p.emit('core:push', { event: 'install_state', data: missing });
+  const start = () => shown(p).flatMap(n => n.all()).find(n => n.dataset.fkey === 'install:start');
+  start().emit('click');
+  await flush();
+  assert.match(p.body.textContent, /无法打开浏览器/);
+  assert.ok(!start().disabled);
+});
+
+test('the environment page installs ChatGPT and looks again afterwards', async () => {
+  const rows = state => ({ components: [{ id: 'desktop_app', title: 'ChatGPT 桌面端', state, stateText: state === 'ok' ? '已安装' : '未检测到' },
+    { id: 'codex_cli', title: 'Codex CLI', state: 'missing', stateText: '未检测到' }], inventoryAt: new Date().toISOString() });
+  let state = 'missing', probes = 0;
+  const p = await page('settings', m => m === 'probe_components' ? (probes++, rows(state)) : undefined);
+  const { app } = p;
+  p.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
+  p.emit('core:push', { event: 'install_state', data: { ...missing, wanted: false } });
+  app.setTab('env');
+  p.emit('ui:shown', { window: 'settings' });
+  await flush();
+  const buttons = () => app.componentsCard.all().filter(n => n.dataset.fkey?.startsWith('install:'));
+  assert.deepEqual(buttons().map(b => b.textContent), ['安装'], 'only for ChatGPT, also if another Codex is there');
+  p.emit('core:push', { event: 'install_state', data: running });
+  assert.match(app.componentsCard.textContent, /下载中 38%/);
+  assert.equal(buttons().length, 0);
+  state = 'ok';
+  const before = probes;
+  p.emit('core:push', { event: 'install_state', data: { phase: 'done', title: 'ChatGPT 已装好', percent: 0 } });
+  await flush();
+  assert.equal(probes, before + 1);
+  assert.match(app.componentsCard.textContent, /已安装/);
+  assert.equal(buttons().length, 0);
 });

@@ -1,0 +1,486 @@
+package appinstall
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+)
+
+// How far an installation has got.
+const (
+	Downloading = "downloading"
+	Installing  = "installing"
+	Waiting     = "waiting" // for an installer that is not ours
+	Failed      = "failed"
+	Done        = "done" // installed just now and not opened yet
+)
+
+// State is what the pages show.
+type State struct {
+	// Wanted is set if this computer has neither ChatGPT nor another Codex.
+	Wanted  bool   `json:"wanted"`
+	Phase   string `json:"phase,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Percent int    `json:"percent"`
+	// Retry and Other name the buttons after a failure, Other also while waiting.
+	Retry string `json:"retry,omitempty"`
+	Other string `json:"other,omitempty"`
+}
+
+const (
+	otherBrowser = "用浏览器下载"
+	otherStore   = "打开微软商店"
+
+	unpacked    = 2 << 30 // ChatGPT without its image, and some air
+	keepImage   = 7 * 24 * time.Hour
+	waitingEnds = time.Hour
+	// ChatGPT opens by itself after Microsoft's installer. That takes a moment.
+	firstStart = 20 * time.Second
+)
+
+var errRunning = errors.New("正在安装 ChatGPT")
+
+// Job installs ChatGPT once somebody has asked for it. Nothing here starts by
+// itself, and nothing goes on by itself after the program was closed.
+type Job struct {
+	// Open shows an address in the browser.
+	Open    func(address string) error
+	Running func() bool // whether ChatGPT is open
+	Changed func(State)
+	Log     func(string)
+
+	system   string // GOOS
+	image    *download
+	place    func(ctx context.Context, image string) (Found, error)
+	sweep    func()
+	find     func() Found
+	another  func() bool // Codex without ChatGPT, see otherCodex
+	silicon  func() bool
+	launch   func(path string) error
+	now      func() time.Time
+	firstRun time.Duration
+
+	turn sync.Mutex // one look at this computer at a time
+	tell sync.Mutex
+
+	mu      sync.Mutex
+	st      State
+	found   Found
+	looked  bool
+	appears time.Time // when ChatGPT turned up, zero if it was there before
+	since   time.Time // Waiting since
+	cancel  context.CancelFunc
+	ended   chan struct{}
+	placing bool
+}
+
+// NewJob keeps unfinished downloads in dir, which belongs to it alone.
+func NewJob(dir string) *Job {
+	p := newPlacer(dir)
+	j := &Job{system: runtime.GOOS, place: p.install, sweep: p.sweep, find: Find, another: otherCodex, silicon: appleSilicon,
+		launch: launchApp, now: time.Now, firstRun: firstStart}
+	j.image = &download{url: macImage, dir: dir, client: downloadClient(), least: leastImage, most: mostImage,
+		stall: downloadStall, pause: time.Second, room: func(remaining int64) error { return enoughSpace(dir, remaining+unpacked) }}
+	return j
+}
+
+func (j *Job) State() State {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.st
+}
+
+// set tells the pages about each change, in order.
+func (j *Job) set(change func(*State)) {
+	j.tell.Lock()
+	defer j.tell.Unlock()
+	j.mu.Lock()
+	before := j.st
+	change(&j.st)
+	now := j.st
+	j.mu.Unlock()
+	if now != before && j.Changed != nil {
+		j.Changed(now)
+	}
+}
+
+func (j *Job) busy() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.cancel != nil
+}
+
+func (j *Job) log(format string, args ...any) {
+	if j.Log != nil {
+		j.Log(fmt.Sprintf(format, args...))
+	}
+}
+
+// Prepare clears up after a program that ended in the middle and offers to go on
+// with its download. It runs once, before anything else.
+func (j *Job) Prepare() {
+	if j.system != "darwin" {
+		return
+	}
+	j.sweep()
+	n, at := j.image.have()
+	st, err := os.Stat(j.image.image())
+	if at == 0 || err != nil || j.now().Sub(st.ModTime()) > keepImage || j.find().State == Installed {
+		if err := j.image.remove(); err != nil {
+			j.log("cannot remove the old image: %v", err)
+		}
+		return
+	}
+	j.set(func(s *State) { s.interrupted(at, n.Size) })
+}
+
+func (s *State) interrupted(at, size int64) {
+	s.failed("下载断了", "", "继续下载", otherBrowser)
+	if at > 0 {
+		s.Text = "已下载 " + megabytes(at) + " MB，会接着下。"
+	}
+}
+
+func (s *State) failed(title, text, retry, other string) {
+	*s = State{Wanted: s.Wanted, Phase: Failed, Title: title, Text: text, Retry: retry, Other: other}
+}
+
+func (s *State) clear() { *s = State{Wanted: s.Wanted} }
+
+// Look finds out what this computer has. The shell calls it every few seconds
+// while a window is open or something is under way.
+func (j *Job) Look() {
+	j.turn.Lock()
+	defer j.turn.Unlock()
+	if j.system != "darwin" && j.system != "windows" {
+		return
+	}
+	f := j.find()
+	if f.State == Unknown {
+		return
+	}
+	j.seen(f)
+}
+
+func (j *Job) seen(f Found) {
+	wanted := f.State == Missing && !j.another()
+	running := f.State == Installed && j.Running()
+	j.mu.Lock()
+	arrived := f.State == Installed && j.looked && j.found.State == Missing
+	j.found, j.looked = f, true
+	busy := j.cancel != nil
+	if arrived {
+		j.appears = j.now()
+	}
+	late := j.st.Phase == Waiting && j.now().Sub(j.since) > waitingEnds
+	j.mu.Unlock()
+	j.set(func(s *State) {
+		s.Wanted = wanted
+		switch {
+		case busy: // its own steps say how it goes
+		case f.State == Missing:
+			if s.Phase == Done || late {
+				s.clear()
+			}
+		case arrived && !running:
+			*s = State{Phase: Done, Title: "ChatGPT 已装好"}
+		case running || s.Phase != Done:
+			s.clear()
+		}
+	})
+}
+
+// Start does what the button 安装 ChatGPT says.
+func (j *Job) Start() error {
+	f := j.find()
+	if f.State == Unknown {
+		return errors.New("暂时无法确认这台电脑有没有 ChatGPT，请稍后再试")
+	}
+	j.turn.Lock()
+	j.seen(f)
+	j.turn.Unlock()
+	if f.State == Installed {
+		return nil
+	}
+	switch {
+	case j.system == "windows":
+		if err := j.Open(windowsInstaller); err != nil {
+			return errors.New("无法打开浏览器")
+		}
+		j.mu.Lock()
+		j.since = j.now()
+		j.mu.Unlock()
+		j.set(func(s *State) {
+			*s = State{Wanted: s.Wanted, Phase: Waiting, Title: "正在安装 ChatGPT", Text: "请打开浏览器下载的 ChatGPT Installer", Other: otherStore}
+		})
+		return nil
+	case !j.silicon():
+		return j.browse(downloadPage)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	j.mu.Lock()
+	if j.cancel != nil {
+		j.mu.Unlock()
+		cancel()
+		return errRunning
+	}
+	ended := make(chan struct{})
+	j.cancel, j.ended = cancel, ended
+	j.mu.Unlock()
+	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Downloading, Title: "正在下载 ChatGPT"} })
+	go func() {
+		defer close(ended)
+		defer cancel()
+		found, err := j.install(ctx)
+		j.mu.Lock()
+		j.cancel, j.placing = nil, false
+		j.mu.Unlock()
+		if err == nil {
+			j.turn.Lock()
+			j.seen(found)
+			j.turn.Unlock()
+			return
+		}
+		j.log("not installed: %v", err)
+		j.set(func(s *State) { j.explain(s, err) })
+	}()
+	return nil
+}
+
+func (j *Job) install(ctx context.Context) (Found, error) {
+	var speed meter
+	var told time.Time
+	image, err := j.image.run(ctx, func(done, total int64) {
+		now := j.now()
+		left := speed.left(now, done, total)
+		if now.Sub(told) < 500*time.Millisecond && done < total {
+			return
+		}
+		told = now
+		text := megabytes(done) + " / " + megabytes(total) + " MB"
+		if left > 0 {
+			text += " · " + aboutTime(left)
+		}
+		j.set(func(s *State) { s.Percent, s.Text = int(done*100/total), text })
+	})
+	if err != nil {
+		return Found{}, err
+	}
+	j.mu.Lock()
+	j.placing = true
+	j.mu.Unlock()
+	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Installing, Title: "正在安装 ChatGPT"} })
+	found, err := j.place(ctx, image)
+	if err == nil || errors.Is(err, errBroken) {
+		if err := j.image.remove(); err != nil {
+			j.log("cannot remove the image: %v", err)
+		}
+	}
+	return found, err
+}
+
+// explain says what went wrong and what can be done now.
+func (j *Job) explain(s *State, err error) {
+	var space errSpace
+	switch {
+	case errors.Is(err, context.Canceled):
+		s.clear()
+	case errors.Is(err, errOffline):
+		n, at := j.image.have()
+		s.interrupted(at, n.Size)
+	case errors.As(err, &space):
+		s.failed("磁盘空间不够", fmt.Sprintf("还差 %.1f GB，清理后再试。", max(0.1, float64(space.missing)/1e9)), "重试", "")
+	case errors.Is(err, errBroken):
+		s.failed("安装包有问题，已删除", "", "重新下载", otherBrowser)
+	case errors.Is(err, errPolicy):
+		s.failed("这台 Mac 只允许安装 App Store 里的应用", "可以在系统设置的「隐私与安全性」里更改。", "重试", "")
+	case errors.Is(err, errRefused):
+		s.failed("暂时下载不了 ChatGPT", "", "重试", otherBrowser)
+	default:
+		s.failed("ChatGPT 没有装好", "", "重试", otherBrowser)
+	}
+}
+
+// Cancel ends a download and deletes it. It also stops waiting for Microsoft's
+// installer, which goes on by itself, and puts a failure away.
+func (j *Job) Cancel() error {
+	j.stop(10 * time.Second)
+	if j.busy() {
+		return errRunning
+	}
+	j.set(func(s *State) {
+		if s.Phase != Done {
+			s.clear()
+		}
+	})
+	if j.system != "darwin" {
+		return nil
+	}
+	return j.image.remove()
+}
+
+func (j *Job) stop(patience time.Duration) {
+	j.mu.Lock()
+	cancel, ended := j.cancel, j.ended
+	j.mu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(patience):
+	}
+}
+
+// Close ends whatever runs. A download stays for the next time.
+func (j *Job) Close() { j.stop(5 * time.Second) }
+
+// MakeWay reports whether an update may replace this program. Only the copy is
+// worth waiting for, a download goes on later. With force it ends the copy.
+func (j *Job) MakeWay(force bool) bool {
+	j.mu.Lock()
+	placing := j.placing
+	j.mu.Unlock()
+	if placing && force {
+		j.Close()
+		return !j.busy()
+	}
+	return !placing
+}
+
+// Elsewhere opens the way that the second button offers.
+func (j *Job) Elsewhere() error {
+	if j.system == "windows" {
+		return j.browse(windowsStore)
+	}
+	if err := j.Cancel(); err != nil {
+		return err
+	}
+	if !j.silicon() {
+		return j.browse(downloadPage)
+	}
+	return j.browse(macImage)
+}
+
+func (j *Job) browse(address string) error {
+	if err := j.Open(address); err != nil {
+		return errors.New("无法打开浏览器")
+	}
+	return nil
+}
+
+// OpenApp opens the ChatGPT that has just been installed.
+func (j *Job) OpenApp() error {
+	f := j.find()
+	if f.State != Installed {
+		return errors.New("没有找到 ChatGPT")
+	}
+	if err := j.launch(f.Path); err != nil {
+		j.log("cannot open: %v", err)
+		return errors.New("没有打开 ChatGPT，请从应用程序里打开")
+	}
+	j.set(func(s *State) {
+		if s.Phase == Done {
+			s.clear()
+		}
+	})
+	return nil
+}
+
+// Settle waits while a ChatGPT that Microsoft has just installed is about to open
+// by itself. A login must not change under it. Once it is open, the core knows how
+// long to leave it alone.
+func (j *Job) Settle(ctx context.Context) error {
+	if j.system != "windows" {
+		return nil
+	}
+	if j.State().Phase == Waiting {
+		j.Look()
+	}
+	for {
+		j.mu.Lock()
+		appears := j.appears
+		j.mu.Unlock()
+		if appears.IsZero() || j.now().Sub(appears) >= j.firstRun || j.Running() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(min(j.firstRun, 250*time.Millisecond)):
+		}
+	}
+}
+
+// Busy says that Look is worth calling without a window.
+func (j *Job) Busy() bool { return j.State().Phase == Waiting }
+
+// otherCodex finds the command line and the editors that use the same login.
+// Whoever has one of them may not need ChatGPT.
+func otherCodex() bool {
+	home, _ := os.UserHomeDir()
+	local, roaming := os.Getenv("LOCALAPPDATA"), os.Getenv("APPDATA")
+	if home == "" {
+		return false
+	}
+	places := []string{
+		filepath.Join(home, ".vscode", "extensions", "openai.chatgpt-*"),
+		filepath.Join(home, ".vscode-insiders", "extensions", "openai.chatgpt-*"),
+		filepath.Join(home, ".cursor", "extensions", "openai.chatgpt-*"),
+		filepath.Join(home, ".windsurf", "extensions", "openai.chatgpt-*"),
+	}
+	if runtime.GOOS == "windows" {
+		places = append(places, filepath.Join(local, "Programs", "OpenAI", "Codex", "bin", "codex.exe"), filepath.Join(roaming, "npm", "codex.cmd"))
+	} else {
+		places = append(places, "/opt/homebrew/bin/codex", "/usr/local/bin/codex", filepath.Join(home, ".local", "bin", "codex"),
+			filepath.Join(home, ".bun", "bin", "codex"), filepath.Join(home, ".npm-global", "bin", "codex"),
+			filepath.Join(home, ".nvm", "versions", "node", "*", "bin", "codex"))
+	}
+	for _, p := range places {
+		if found, _ := filepath.Glob(p); len(found) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func megabytes(n int64) string { return fmt.Sprint(n / 1e6) }
+
+func aboutTime(d time.Duration) string {
+	if d < 90*time.Minute {
+		return fmt.Sprintf("约 %d 分钟", max(1, int(d.Round(time.Minute)/time.Minute)))
+	}
+	return fmt.Sprintf("约 %d 小时", int(d.Round(time.Hour)/time.Hour))
+}
+
+// meter tells how long a download still takes, from the last ten seconds or so.
+type meter struct {
+	at   time.Time
+	done int64
+	rate float64 // bytes per second
+}
+
+func (m *meter) left(now time.Time, done, total int64) time.Duration {
+	if m.at.IsZero() || done < m.done {
+		*m = meter{at: now, done: done}
+		return 0
+	}
+	if gone := now.Sub(m.at).Seconds(); gone >= 2 {
+		rate := float64(done-m.done) / gone
+		if m.rate > 0 {
+			rate = m.rate*0.7 + rate*0.3
+		}
+		*m = meter{now, done, rate}
+	}
+	if m.rate <= 0 {
+		return 0
+	}
+	return time.Duration(float64(total-done) / m.rate * float64(time.Second))
+}

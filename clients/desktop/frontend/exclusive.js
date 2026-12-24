@@ -114,7 +114,7 @@ const watching = () => !document.hidden && document.hasFocus();
  * Secrets live only in this closure, for the card on screen, while the window
  * has focus.
  */
-export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null, held = () => false, openShop }) {
+export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit, signin = () => null, held = () => false, openShop, install = () => ({ leads: false, nodes: [] }) }) {
   let view = null, busy = null, shown = false;
   let viewed = '', picked = false;    // the card on screen, and whether the user chose it
   let sought = '';                    // the email of one that may still be on its way
@@ -498,7 +498,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         (view.restartsDesktop || view.restoreRestartsDesktop ? '完成后会重启 ChatGPT' : '');
     }
     if (running()) {
-      return h('div', { class: 'xc-login' },
+      return h('div', { class: 'xc-login' }, ...install(active).nodes,
         btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || signin().phase === 'installing',
           onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
     }
@@ -513,9 +513,10 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     } else if (empty) status = '额度已用完，重置后可用于本机';
     const key = active || pending ? 'exclusive-logout' : first ? 'exclusive-signin' : 'exclusive-login';
     const working = busy === 'exclusive-login' || busy === 'exclusive-logout';
-    return h('div', { class: 'xc-login' },
+    const chatgpt = install(active);
+    return h('div', { class: 'xc-login' }, ...chatgpt.nodes,
       btn({
-        label, block: true, variant: active || pending ? 'secondary' : 'primary', fkey: 'xc:login',
+        label, block: true, variant: active || pending || chatgpt.leads ? 'secondary' : 'primary', fkey: 'xc:login',
         busy: working, busyLabel: busy === 'exclusive-logout' ? '退出中…' : installed ? '切换中…' : '上号中…',
         disabled: !!busy || accountsLocked(view) || empty || (pending && !!installed) ||
           // Signing out and cancelling stay possible without a network.
