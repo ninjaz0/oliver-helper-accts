@@ -968,3 +968,38 @@ func TestSigninInTheBrowserWhilePaused(t *testing.T) {
 	}
 	f.eventually("goes on for ever", func() bool { s := f.current(); return s.Phase == "failed" && s.Error == pausedText })
 }
+
+// Why a sign-in failed names an account. Whoever signs in to ACCTS next, on the
+// same computer, must not read that.
+func TestSigninBelongsToOneUser(t *testing.T) {
+	for _, method := range []string{"logout", "logout_if_match", "reset_identity", "login", "login_at_server", "register", "register_at_server"} {
+		b, core, _ := newTestBridge(t)
+		var told []signinState
+		b.signin.changed = func(s signinState) { told = append(told, s) }
+		b.signin.set(func(s *signinState) {
+			*s = signinState{ID: "card", Phase: "failed", Error: "用 a@example.test 登录"}
+		})
+		if _, err := bcall(t, b, "get_snapshot", ""); err != nil || b.signin.current().Phase != "failed" {
+			t.Fatal(err, b.signin.current())
+		}
+		left := signinState{}
+		core.hook = func(string) { left = b.signin.current() }
+		if _, err := bcall(t, b, method, `{"expectedVersion":"v"}`); err != nil {
+			t.Fatal(method, err)
+		}
+		if b.signin.current() != (signinState{}) || len(told) != 2 || told[1] != (signinState{}) {
+			t.Fatal(method, b.signin.current(), told)
+		}
+		// The new user is shown before the call returns.
+		if strings.HasPrefix(method, "login") && left != (signinState{}) {
+			t.Fatal(method, "shown to the next user", left)
+		}
+	}
+	// One that did not sign out goes on.
+	b, core, _ := newTestBridge(t)
+	core.errs["logout_if_match"] = errors.New("请先归还")
+	b.signin.set(func(s *signinState) { *s = signinState{ID: "card", Phase: "window"} })
+	if _, err := bcall(t, b, "logout_if_match", `{"expectedVersion":"v"}`); err == nil || b.signin.current().Phase != "window" {
+		t.Fatal(err, b.signin.current())
+	}
+}

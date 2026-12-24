@@ -261,7 +261,16 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 	if err := b.settle(ctx, method, params); err != nil {
 		return nil, err
 	}
+	// A sign-in to a card, and how the last one ended, belongs to one user. It
+	// names an account, so the next one must not see it.
+	switch method {
+	case "login", "login_at_server", "register", "register_at_server":
+		b.signin.stop()
+	}
 	res, err := b.core.Call(ctx, method, params)
+	if err == nil && (method == "logout" || method == "logout_if_match" || method == "reset_identity") {
+		b.signin.stop()
+	}
 	if err != nil {
 		switch method {
 		case "login", "login_at_server", "register", "register_at_server":
