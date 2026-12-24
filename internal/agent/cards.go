@@ -273,6 +273,10 @@ func (k *cardKeeper) pass(ctx context.Context) {
 				}
 				return nil
 			})
+		case l.Owed == owedRenewal && !v.asked.Before(l.AgreedAt) && (card == nil || card.Login != store.LoginDevice):
+			// The server has ended the login that this is a newer version of. It
+			// does not know the new tokens, so nobody else would revoke them.
+			_ = k.change(l, func(l cardLogin) error { k.discard(ctx, l); return nil })
 		case l.Owed != "":
 			_ = k.change(l, func(l cardLogin) error { _, err := k.settle(ctx, l); return err })
 		case v.asked.Before(l.AgreedAt):
@@ -365,7 +369,7 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 		k.discard(ctx, l)
 	case errors.As(err, &no) && no.code == "login_outdated":
 		err = k.fetch(ctx, l.CardID, 0)
-	case errors.As(err, &no) && no.final():
+	case errors.As(err, &no) && no.final() && (l.Owed != owedRenewal || no.endsLogin()):
 		k.discard(ctx, l)
 	default:
 		return out, err // again with the server's next word

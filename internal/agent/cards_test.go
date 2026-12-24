@@ -134,15 +134,16 @@ func (f *fakeOpenAI) use(email string, percent int) {
 // signinGateway is a computer that signs in to its cards itself.
 type signinGateway struct {
 	*exclusiveGateway
-	t      *testing.T
-	openai *fakeOpenAI
-	person chan vault.TokenBundle // what somebody did on OpenAI's page
-	skew   atomic.Int64           // of the computer's clock
-	cut    atomic.Bool            // no way to the server
-	busy   atomic.Int32           // requests that the server works on
-	begun  atomic.Int32
-	ended  atomic.Int32
-	asked  atomic.Pointer[func(*http.Request)] // hears of every request to the server
+	t       *testing.T
+	openai  *fakeOpenAI
+	person  chan vault.TokenBundle // what somebody did on OpenAI's page
+	skew    atomic.Int64           // of the computer's clock
+	cut     atomic.Bool            // no way to the server
+	busy    atomic.Int32           // requests that the server works on
+	begun   atomic.Int32
+	ended   atomic.Int32
+	asked   atomic.Pointer[func(*http.Request)]                           // hears of every request to the server
+	instead atomic.Pointer[func(http.ResponseWriter, *http.Request) bool] // may answer in its place
 }
 
 func newSigninGateway(t *testing.T) *signinGateway {
@@ -164,6 +165,9 @@ func newSigninGateway(t *testing.T) *signinGateway {
 		}
 		if f := g.asked.Load(); f != nil {
 			(*f)(r)
+		}
+		if f := g.instead.Load(); f != nil && (*f)(w, r) {
+			return
 		}
 		inner.ServeHTTP(w, r)
 	})

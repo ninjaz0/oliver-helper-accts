@@ -89,6 +89,13 @@ func (r *refusal) final() bool {
 	return r.status >= 400 && r.status < 500 && r.status != http.StatusTooManyRequests && r.status != http.StatusRequestTimeout
 }
 
+// endsLogin reports that the server says in so many words that it does not want
+// a renewed login. This computer has the only copy of that, and any other
+// refusal may be about the moment, or from something on the way to the server.
+func (r *refusal) endsLogin() bool {
+	return r.code == "login_ended" || r.code == "login_reused" || r.code == "wrong_account"
+}
+
 // exclusiveRequest sends one request about the user's cards and decodes a
 // successful reply into out. Errors are ready to show.
 func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, out any) error {

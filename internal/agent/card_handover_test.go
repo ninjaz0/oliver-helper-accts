@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -206,6 +207,66 @@ func TestRenewalReportSleeps(t *testing.T) {
 	if own, err := g.db.OwnLogins(g.id); err != nil || len(own) != 1 || own[0].Version != 3 || g.openai.open() != 1 {
 		t.Fatal("not one good login", own, err, g.openai.open())
 	}
+}
+
+// Whatever refuses the report of a renewed login, this computer has the only
+// copy. It goes only if the server says that the login is over.
+func TestRenewedLoginOutlivesRefusals(t *testing.T) {
+	refuse := func(g *restingGateway, times int32, status int, kind, body string) *atomic.Int32 {
+		seen := new(atomic.Int32)
+		f := func(w http.ResponseWriter, r *http.Request) bool {
+			if !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") || seen.Add(1) > times {
+				return false
+			}
+			w.Header().Set("Content-Type", kind)
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return true
+		}
+		g.instead.Store(&f)
+		return seen
+	}
+	for name, tc := range map[string]struct {
+		status     int
+		kind, body string
+	}{
+		"tokens that have ended":   {400, "application/json", `{"error":"登录信息不完整或已过期，请重新登录"}`},
+		"a gateway":                {403, "text/html", "<html>blocked</html>"},
+		"a wrong way":              {404, "text/html", "<html>not found</html>"},
+		"a refusal without a code": {409, "application/json", `{"error":"状态冲突"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRestingGateway(t)
+			seen := refuse(g, 2, tc.status, tc.kind, tc.body)
+			answer := g.halfway()
+			answer()
+			g.slow("the server does not get it", func(agent.LocalSnapshot) bool {
+				g.core.TriggerGrantsRefresh()
+				if v, _ := g.file(g.id); seen.Load() > 0 && v != 2 {
+					t.Fatal("threw the login away", v)
+				}
+				return g.version2()
+			})
+			if seen.Load() < 3 || g.issued() != 2 || g.openai.open() != 1 {
+				t.Fatal("not one good login", seen.Load(), g.issued(), g.openai.open())
+			}
+		})
+	}
+	t.Run("the login is over", func(t *testing.T) {
+		g := newRestingGateway(t)
+		seen := refuse(g, 1<<30, 503, "text/html", "later")
+		answer := g.halfway()
+		answer()
+		g.slow("not reported", func(agent.LocalSnapshot) bool { g.core.TriggerGrantsRefresh(); return seen.Load() > 0 })
+		own, err := g.db.OwnLogins(g.id)
+		g.must(err)
+		g.must(g.db.EndDeviceLogin(g.id, own[0].ID, "platform"))
+		g.slow("keeps a login that is over", func(agent.LocalSnapshot) bool {
+			g.core.TriggerGrantsRefresh()
+			v, _ := g.file(g.id)
+			return v == 0 && g.openai.open() == 0
+		})
+	})
 }
 
 // The login changes on the server while the computer rests.
