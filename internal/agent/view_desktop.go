@@ -422,6 +422,9 @@ func components(s LocalSnapshot) []ComponentView {
 			}
 		}
 	}
+	if s.DesktopUnknown && desk.State == "missing" {
+		rows[1].State, rows[1].StateText = "warn", "探测失败"
+	}
 	if cli.Version == "" {
 		switch s.CLIProbeStatus {
 		case "timeout":

@@ -1,0 +1,50 @@
+name: Install ChatGPT for real
+
+# Downloads more than a gigabyte, so it only runs for the code that it tests.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - internal/appinstall/**
+      - .github/workflows/install.yml
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: clients/desktop/go.mod
+      - run: go test -count=1 -v -timeout 40m -run TestInstallForReal ./internal/appinstall
+        env:
+          ACCTS_DISPOSABLE_MAC: 'yes'
+
+  # The client only has to recognise what Microsoft's installer leaves. The Store
+  # is not there on these machines, so OpenAI's package for administrators is used.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: clients/desktop/go.mod
+      - run: go test -count=1 -v ./internal/appinstall
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $package = Join-Path $env:RUNNER_TEMP 'ChatGPT.msix'
+          curl.exe -fsSL --retry 3 -o $package https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-AuthenticodeSignature $package | Format-List Status, SignerCertificate
+          Add-AppxPackage -Path $package
+          Get-AppxPackage -Name 'OpenAI.*' | Format-List Name, Version, PackageFamilyName, Status, InstallLocation
+      - run: go test -count=1 -v -run 'TestFindHere|TestFindInstalled' ./internal/appinstall
+        env:
+          ACCTS_EXPECT_CHATGPT: '26.'
