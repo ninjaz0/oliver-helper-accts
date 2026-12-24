@@ -556,6 +556,12 @@ func TestServerFailureDuringAChangeOfCards(t *testing.T) {
 func TestRestartDuringCheck(t *testing.T) {
 	for _, how := range []string{"update", "update right after a start", "orderly end", "orderly end right after a start"} {
 		t.Run(how, func(t *testing.T) {
+			// Set only while no core runs: a running one reads it.
+			old := agent.Build
+			t.Cleanup(func() { agent.Build = old })
+			if strings.HasPrefix(how, "update") {
+				agent.Build = "720"
+			}
 			d := newDesk(t, kindServer, false)
 			d.answer(noServer)
 			checks := func() {
@@ -571,10 +577,7 @@ func TestRestartDuringCheck(t *testing.T) {
 				d.sleep(time.Hour)
 			}
 			checks()
-			old := agent.Build
-			t.Cleanup(func() { agent.Build = old })
 			if strings.HasPrefix(how, "update") {
-				agent.Build = "720"
 				app := filepath.Join(d.dir, "Test.app")
 				raw, _ := json.Marshal(map[string]any{"force": true, "record": agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 730),
 					Kept: agent.StagePath(app, 730), FromBuild: 720, Build: 730, FromVersion: "0.7.2", Version: "0.7.3", Nonce: "nonce", Phase: agent.UpdatePrepared}})
