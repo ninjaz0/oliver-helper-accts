@@ -303,6 +303,38 @@ test('retrying a lost top-up never opens a payment that has already expired or s
   assert.deepEqual(result, [[true, false, true, false, true, false], []]);
 });
 
+test('a paid retry still returns to the intended purchase across a wallet refresh, never across visits', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const sent = [], keys = [], visits = [];
+    const shop = createShop({ root, toast() {}, now: () => 0, go: (name, p) => sent.push([name, p.id, p.parent]) });
+    const paid = { no: 'a', status: 'paid', amount: 200, expiresAt: '2030-01-01' };
+    window.open = () => null;
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [] });
+    for (const revisit of [false, true]) {
+      let reply, received = false;
+      api.wallet = async () => ({ wallet: { cash: received ? 200 : 0, bonus: 0 }, entries: [], topups: received ? [paid] : [] });
+      api.createTopup = async ({ idem }) => {
+        keys.push(idem);
+        if (keys.length % 2) throw Error('offline');
+        return new Promise(resolve => { reply = resolve; });
+      };
+      shop.reset(); shop.show('wallet', { short: 200, id: 'p', parent: 'o' }); await flush();
+      root.querySelector('#topup-form button').click(); await flush();
+      root.querySelector('#topup-form button').click();
+      received = true;
+      if (revisit) shop.hide();
+      shop.show('wallet'); await flush();
+      reply({ topup: paid, payUrl: '/pay/a' }); await flush();
+      visits.push(sent.length);
+    }
+    return [keys[0] === keys[1], visits, sent];
+  });
+  assert.deepEqual(result, [true, [1, 1], [['shop', 'p', 'o']]]);
+});
+
 test('a delayed creation reply cannot open a payment the wallet has already retired or replaced', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');

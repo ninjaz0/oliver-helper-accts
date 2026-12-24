@@ -593,7 +593,15 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         if (pending) watch(topup);
         else if (topup.status === 'expired' || topup.status === 'pending') expire(topup.no);
         else if (!settle(topup)) views.wallet();
-      } else if (view === 'wallet') views.wallet(); // wallet read again in the meantime
+      } else if (view === 'wallet') {
+        // A refresh keeps this form and its purchase. A new visit does not.
+        if (form.isConnected && wanted) {
+          const known = bills.topups.find(t => t.no === topup.no);
+          const latest = ['paid', 'refunding', 'refunded'].includes(known?.status) ? known : topup;
+          if (settle(latest)) return;
+        }
+        views.wallet();
+      }
     } catch (err) {
       page?.close();
       if (!form.isConnected) return;
