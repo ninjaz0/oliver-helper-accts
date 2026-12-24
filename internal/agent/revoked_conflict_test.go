@@ -113,3 +113,41 @@ func TestRevokedAfterMarkerBeforeState(t *testing.T) {
 	}
 	wantFile(t, path, personalLogin)
 }
+
+func TestRevokedDuplicateMarkersKeepBothOriginals(t *testing.T) {
+	c, primary := newTestCore(t)
+	primary = resolveHome(primary)
+	other := resolveHome(t.TempDir())
+	unmarked := resolveHome(t.TempDir())
+	c.cfg.CodexHomes = []string{primary, other, unmarked}
+	c.daemon.Writer.Homes = c.cfg.CodexHomes
+	seedLease(t, c, primary)
+	c.daemon.state = LocalState{Mode: "lease", GrantID: "g", AccountID: "a", Generation: 7, LastRTHash: hashToken("tracked-rt")}
+	for _, name := range []string{"auth.json", "config.toml", managedMarkerFile} {
+		writeTestFile(t, filepath.Join(other, name), readTestFile(t, filepath.Join(primary, name)))
+	}
+	const own = `{"OPENAI_API_KEY":"secondary"}`
+	writeTestFile(t, filepath.Join(unmarked, "auth.json"), own)
+	if _, err := c.daemon.Writer.stashOriginals(other, []byte(own), nil); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := ReadMarker(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker.OriginalAuthSHA = optionalSHA([]byte(own))
+	if err := marker.write(other, phaseManaged); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.cleanup(c.daemon, true); err != nil || len(c.life.Conflicts) == 0 {
+		t.Fatal("released duplicate before revocation", err)
+	}
+	c.queueReturn(c.daemon.state, "stop")
+	c.life.PendingReturn.ReceiptStatus = "revoked"
+	if err := c.cleanup(c.daemon, true); err != nil || len(c.life.Conflicts) != 0 || c.life.Op != nil {
+		t.Fatal("cannot settle duplicate", err, c.life.Conflicts)
+	}
+	wantFile(t, filepath.Join(primary, "auth.json"), personalLogin)
+	wantFile(t, filepath.Join(other, "auth.json"), own)
+	wantFile(t, filepath.Join(unmarked, "auth.json"), own)
+}

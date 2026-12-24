@@ -634,6 +634,11 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 		return unknown
 	}
 
+	// Only the primary home can hold a lease. After a confirmed revocation,
+	// let releaseHome preserve a stray copy without parking it as the original.
+	if p := c.life.PendingReturn; p != nil && p.ReceiptStatus == "revoked" && m.Mode == "lease" && h != d.Writer.PrimaryHome() {
+		return unknown
+	}
 	if progress.Phase == "clean" || progress.GrantID != "" && progress.GrantID != m.GrantID {
 		return unknown
 	}
