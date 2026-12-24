@@ -915,6 +915,25 @@ func TestSigninAgreedLateWhilePaused(t *testing.T) {
 	})
 }
 
+// Each pause counts from its own beginning. Several short ones do not add up.
+func TestSigninOverSeveralPauses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.refuse = errNoSigninWindow
+		f.begin()
+		f.wait("browser")
+		for range 4 {
+			f.core.pause(pausedText)
+			time.Sleep(7 * time.Second)
+			f.core.pause("")
+			time.Sleep(2 * time.Second)
+		}
+		if s := f.current(); s.Phase != "browser" || f.core.called("exclusive_login_cancel") {
+			t.Fatalf("gave up: %+v", s)
+		}
+	})
+}
+
 // Without the window, the card says why. Nothing waits for a window that is gone.
 func TestSigninClosedWhilePaused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
