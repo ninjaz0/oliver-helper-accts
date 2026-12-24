@@ -82,7 +82,7 @@ export function tabs(devices, all, chosen) {
 /** title: whose numbers these are. side: the card on the right. */
 export function hero({ above = '', title, plan = '', note = '', windows = [], actions = '', side = '', now }) {
   return `<section class="band" data-key="hero"><div class="wrap hero${side ? '' : ' hero--alone'}"><div class="hero__main">${above}
-      <div class="hero__title"><h1>${esc(title)}</h1>${plan ? `<span class="hero__plan">${esc(plan)}</span>` : ''}</div>
+      <div class="hero__title"><h1${title.length > 34 ? ' class="is-long"' : ''}>${esc(title)}</h1>${plan ? `<span class="hero__plan">${esc(plan)}</span>` : ''}</div>
       ${note ? `<div class="hero__note">${note}</div>` : ''}
       ${windows.length ? `<div class="figures">${windows.map((w, i) => figure(w, now, i)).join('')}</div>` : ''}
       ${actions ? `<div class="hero__actions">${actions}</div>` : ''}</div>${side}</div></section>`;
