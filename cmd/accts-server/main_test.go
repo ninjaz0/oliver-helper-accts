@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,8 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/server"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
+	"github.com/ninjaz0/oliver-helper-accts/internal/usagestore"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
 func TestAdminKeyPermissions(t *testing.T) {
@@ -307,14 +310,14 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	keyCheck := func(inst string, ver int) ([]byte, error) { return []byte("check-" + inst), nil }
 	dir := t.TempDir()
 	// Healthy database opens.
-	us, _ := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", true)
+	us, _ := openUsageStore(dir, "inst-1", keyCheck, usagestore.Config{PlatformTimezone: "Asia/Shanghai"}, true)
 	if us == nil {
 		t.Fatal("healthy usage.db did not open")
 	}
 	us.Close()
 
 	// Invalid timezone: degraded, no panic, no error.
-	if us, failed := openUsageStore(dir, "inst-1", keyCheck, "Not/AZone", true); us != nil || !failed {
+	if us, failed := openUsageStore(dir, "inst-1", keyCheck, usagestore.Config{PlatformTimezone: "Not/AZone"}, true); us != nil || !failed {
 		us.Close()
 		t.Fatal("invalid timezone must degrade")
 	}
@@ -324,11 +327,11 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bad, "usage.db"), []byte(strings.Repeat("garbage!", 1024)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if us, failed := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil || !failed {
+	if us, failed := openUsageStore(bad, "inst-1", keyCheck, usagestore.Config{PlatformTimezone: "Asia/Shanghai"}, true); us != nil || !failed {
 		us.Close()
 		t.Fatal("corrupt usage.db must degrade")
 	}
-	if us, failed := openUsageStore(bad, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil || !failed {
+	if us, failed := openUsageStore(bad, "inst-1", keyCheck, usagestore.Config{PlatformTimezone: "Asia/Shanghai"}, false); us != nil || !failed {
 		us.Close()
 		t.Fatal("corrupt usage.db must degrade when disabled too")
 	}
@@ -338,14 +341,14 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if us, failed := openUsageStore(file, "inst-1", keyCheck, "Asia/Shanghai", true); us != nil || !failed {
+	if us, failed := openUsageStore(file, "inst-1", keyCheck, usagestore.Config{PlatformTimezone: "Asia/Shanghai"}, true); us != nil || !failed {
 		us.Close()
 		t.Fatal("unwritable usage.db path must degrade")
 	}
 
 	// Disabled and never created: skipped without creating the file.
 	empty := t.TempDir()
-	if us, failed := openUsageStore(empty, "inst-1", keyCheck, "Asia/Shanghai", false); us != nil || failed {
+	if us, failed := openUsageStore(empty, "inst-1", keyCheck, usagestore.Config{PlatformTimezone: "Asia/Shanghai"}, false); us != nil || failed {
 		us.Close()
 		t.Fatal("disabled usage must not create usage.db")
 	}
@@ -353,9 +356,87 @@ func TestOpenUsageStoreDegrades(t *testing.T) {
 		t.Fatalf("usage.db created while disabled: %v", err)
 	}
 	// Disabled but existing history: still opened for viewing.
-	if us, failed := openUsageStore(dir, "inst-1", keyCheck, "Asia/Shanghai", false); us == nil || failed {
+	if us, failed := openUsageStore(dir, "inst-1", keyCheck, usagestore.Config{PlatformTimezone: "Asia/Shanghai"}, false); us == nil || failed {
 		t.Fatal("existing usage.db must open while disabled")
 	} else {
 		us.Close()
 	}
+}
+
+// With both databases as the server opens them, the history follows a card from
+// stock to its owner, an erasure of the owner's use, and the card's deletion.
+func TestQuotaHistoryFollowsACard(t *testing.T) {
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	v, err := vault.New(make([]byte, 32))
+	ok(err)
+	st, err := store.Open(filepath.Join(dir, "accts.db"), v)
+	ok(err)
+	defer st.Close()
+	now := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	st.SetClock(func() time.Time { return now })
+	us, _ := openUsageStore(dir, st.InstallationID(), v.UsageDedupKeyCheck, usagestore.Config{MissingAccounts: st.MissingAccounts, MissingTenants: st.MissingTenants}, true)
+	defer us.Close()
+	st.SetOnQuotaRead(func(r store.QuotaReading) { ok(us.RecordQuotaReading(cardReading(r))) })
+
+	const mail = "card@example.test"
+	id, err := st.CreateExclusive(store.ExclusiveInput{Email: mail, Password: "pw", TOTPSecret: "JBSWY3DPEHPK3PXP"}, "platform")
+	ok(err)
+	ok(st.SaveExclusiveLogin(id, 0, store.AccountUpsertInput{Email: mail, ChatGPTAccountID: "ws", ChatGPTUserID: "u", PlanType: "plus", ATExpiresAt: now.Add(200 * time.Hour).Unix(), SourceKind: "login",
+		Bundle: vault.TokenBundle{AccessToken: "at", RefreshToken: "rt", ChatGPTAccountID: "ws"}}))
+	reset := now.Add(4 * time.Hour)
+	read := func(used float64) {
+		t.Helper()
+		now = now.Add(10 * time.Minute)
+		card, err := st.Exclusive(id)
+		ok(err)
+		_, err = st.SaveExclusiveQuota(card, "plus", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: used, PrimaryResetAt: reset.UTC().Format(time.RFC3339),
+			HasSecondaryWindow: true, SecondaryWindowSeconds: 604800, SecondaryUsedPercent: 5}, "", false)
+		ok(err)
+	}
+	left := func(want ...float64) {
+		t.Helper()
+		list, err := us.QuotaHistory(id, 0, 1<<40)
+		ok(err)
+		var got []float64
+		for _, w := range list {
+			if w.Seconds == 18000 {
+				for _, r := range w.Rows {
+					if got = append(got, r[2]); int64(r[3]) != reset.Unix() {
+						t.Fatal("reset", r)
+					}
+				}
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	read(0)
+	owner, err := st.CreateTenant(store.TenantInput{Name: "owner", Username: "owner", Password: "demo-password-1", UserKind: store.UserKindExclusive, MaxDevices: 1, MaxSharedGrants: 1}, "platform")
+	ok(err)
+	ok(st.AssignExclusive(id, owner, "platform"))
+	read(10)
+	read(10)
+	read(25)
+	us.RunMaintenance()
+	left(100, 90, 75)
+	if card, err := st.Exclusive(id); err != nil || card.Quota[0].Remaining != 75 {
+		t.Fatal(card.Quota, err)
+	}
+	_, err = us.RequestTenantErasure(owner)
+	ok(err)
+	us.RunMaintenance()
+	left(100) // from before it was the owner's
+	p, err := st.PreviewAccountDeletion(id)
+	ok(err)
+	_, err = st.ConfirmAccountDeletion(id, "platform", store.DeletionInput{ImpactVersion: p.ImpactVersion, Reason: "test"})
+	ok(err)
+	us.RunMaintenance()
+	left()
 }

@@ -140,6 +140,7 @@ func (s *Store) HasTenantData(tenantID string) (bool, error) {
 		EXISTS(SELECT 1 FROM budget_rollup WHERE tenant_id = ?1) OR
 		EXISTS(SELECT 1 FROM budget_coverage WHERE tenant_id = ?1) OR
 		EXISTS(SELECT 1 FROM usage_device_status WHERE tenant_id = ?1) OR
+		EXISTS(SELECT 1 FROM quota_history WHERE tenant_id = ?1) OR
 		EXISTS(SELECT 1 FROM tenant_erasure_tombstones WHERE tenant_id = ?1)`, tenantID).Scan(&found)
 	if err != nil {
 		return false, err
@@ -291,6 +292,9 @@ func (s *Store) eraseTenantBatch(tenantID string, beforeMs int64, limit int) (in
 			[]any{tenantID, beforeSec, limit}},
 		{"DELETE FROM grant_activity_log WHERE id IN (SELECT id FROM grant_activity_log WHERE tenant_id = ? AND at_ms <= ? LIMIT ?)",
 			[]any{tenantID, beforeMs, limit}},
+		{`DELETE FROM quota_history WHERE (account_id, window_seconds, from_at) IN
+			(SELECT account_id, window_seconds, from_at FROM quota_history WHERE tenant_id = ? AND from_at <= ? LIMIT ?)`,
+			[]any{tenantID, beforeSec, limit}},
 	}
 	// Archived local days, per stored timezone: a day is erased only when it
 	// ended at or before the erasure instant, i.e. its local date is strictly

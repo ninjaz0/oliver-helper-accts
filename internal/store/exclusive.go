@@ -711,7 +711,11 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	} else {
 		err = tx.Commit()
 	}
-	return sample != "" && err == nil, err
+	if sample == "" || err != nil {
+		return false, err
+	}
+	s.tellQuota(a.ID, before.TenantID, readAt, windows)
+	return true, nil
 }
 
 // AssignExclusive gives a card in stock to a user and starts its service.

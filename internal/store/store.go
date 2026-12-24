@@ -209,6 +209,7 @@ type Store struct {
 	sanitizeText, redactProxy func(string) string
 	installationID            string
 	activity                  grantActivity
+	quotaRead                 atomic.Pointer[func(QuotaReading)]
 	// Installed at coordinator startup. Serialize mutations through delivery
 	// so concurrent switches cannot publish their replacements out of order.
 	OnExclusiveDelivery func(ExclusiveDelivery)
@@ -402,6 +403,37 @@ func ensureInstallationID(tx *sql.Tx) (string, error) {
 
 // InstallationID returns the permanent random identity of this accts.db.
 func (s *Store) InstallationID() string { return s.installationID }
+
+// QuotaReading is a complete reading of a card that has just been stored.
+type QuotaReading struct {
+	CardID, TenantID string // no tenant while the card is in stock
+	At               int64  // unix seconds, when the check began
+	Windows          []ExclusiveWindow
+}
+
+// SetOnQuotaRead installs (or, with nil, removes) a hook for such readings. As
+// with SetOnGrantActivity it must not block, and a panic changes nothing.
+func (s *Store) SetOnQuotaRead(fn func(QuotaReading)) {
+	if fn == nil {
+		s.quotaRead.Store(nil)
+		return
+	}
+	s.quotaRead.Store(&fn)
+}
+
+// tellQuota must only be called after the reading has been committed.
+func (s *Store) tellQuota(card, tenant string, readMs int64, windows []ExclusiveWindow) {
+	hook := s.quotaRead.Load()
+	if hook == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("quota reading hook panic: %v", r)
+		}
+	}()
+	(*hook)(QuotaReading{CardID: card, TenantID: tenant, At: readMs / 1000, Windows: windows})
+}
 
 // Grant activity actions reported to OnGrantActivity hooks.
 const (

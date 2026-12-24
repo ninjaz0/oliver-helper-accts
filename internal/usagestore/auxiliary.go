@@ -214,6 +214,13 @@ func (s *Store) takeBatch(quotas []QuotaSample, acts []GrantActivityRecord) ([]Q
 	return quotas, acts
 }
 
+// keepReading is best-effort, too: a reading that is not recorded is a hole in
+// a chart, nothing else.
+func (s *Store) keepReading(r QuotaReading) {
+	defer func() { _ = recover() }()
+	_ = s.RecordQuotaReading(r)
+}
+
 func (s *Store) auxLoop(ctx context.Context) {
 	defer s.wg.Done()
 	for {
@@ -228,6 +235,9 @@ func (s *Store) auxLoop(ctx context.Context) {
 			quotas = append(quotas, q)
 		case a := <-s.activityCh:
 			acts = append(acts, a)
+		case r := <-s.readingCh:
+			s.keepReading(r)
+			continue
 		}
 		quotas, acts = s.takeBatch(quotas, acts)
 		_ = s.writeAux(quotas, acts, false) // best-effort: auxiliary data never blocks callers
@@ -239,8 +249,11 @@ func (s *Store) drainAux(deadline time.Time) {
 	for time.Now().Before(deadline) {
 		quotas, acts := s.takeBatch(nil, nil)
 		if len(quotas) == 0 && len(acts) == 0 {
-			return
+			break
 		}
 		_ = s.writeAux(quotas, acts, false)
+	}
+	for len(s.readingCh) > 0 && time.Now().Before(deadline) {
+		s.keepReading(<-s.readingCh)
 	}
 }

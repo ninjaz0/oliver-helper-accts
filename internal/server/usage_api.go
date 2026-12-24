@@ -564,11 +564,17 @@ func (s *Server) handleAdminAccountQuotaHistory(w http.ResponseWriter, r *http.R
 		writeUsageErr(w, err)
 		return
 	}
-	points := []quotaHistoryPoint{}
+	points, windows := []quotaHistoryPoint{}, []usagestore.QuotaSeries{}
+	chartFailed := false
 	if s.usageStore != nil {
+		toSec := (toMs-1)/1000 + 1 // ceil without overflowing a positive timestamp
+		if windows, err = s.usageStore.QuotaHistory(id, fromMs/1000, toSec); err != nil {
+			// The existing hourly report does not depend on the chart.
+			windows, chartFailed = []usagestore.QuotaSeries{}, true
+		}
 		// Include the hour bucket that contains `from`.
 		fromSec := (fromMs / 1000) / 3600 * 3600
-		raw, err := s.usageStore.AccountQuotaHistory(id, fromSec, (toMs+999)/1000)
+		raw, err := s.usageStore.AccountQuotaHistory(id, fromSec, toSec)
 		if err != nil {
 			writeUsageErr(w, err)
 			return
@@ -586,7 +592,7 @@ func (s *Server) handleAdminAccountQuotaHistory(w http.ResponseWriter, r *http.R
 			})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"accountId": id, "points": points})
+	writeJSON(w, http.StatusOK, map[string]any{"accountId": id, "available": s.usageStore != nil, "windows": windows, "chartFailed": chartFailed, "points": points})
 }
 
 // validUsageTenantID accepts the tenant id shape used by accts.db

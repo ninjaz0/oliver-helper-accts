@@ -570,7 +570,7 @@
 - 返回 `{enabled, available, from, to, timezone, by, summary, daily, breakdown}`。汇总含 `fromMs, toMs, timezone, formal, estimated, activeDevices, conflictEvents, payloadConflicts, deviceStates`。每日项含 `bucket`（当地日期）、`formal, estimated`。分组项含 `key, label, subLabel, deleted, conflict, formal, estimated`。客户视图的 `payloadConflicts` 为 0，已不可见账号显示租户专属别名。
 - `GET /api/usage/report` 与 `GET /api/usage/summary` 的 `available:false` 表示用量库打开失败，`enabled:false` 且 `available:true` 表示管理员停用了采集。
 - `GET /api/usage/summary`、`GET /api/usage/series`、`GET /api/usage/breakdown` 可分别取汇总、`{timezone, granularity, points}` 和 `{by, rows}`。序列支持 `hour` 或 `day`。`GET /api/usage/devices` 区分最近同步 `lastSyncAt` 与状态上报 `statusReportedAt`。
-- 平台管理员可用 `GET /api/admin/accounts/{id}/quota-history` 按 `from, to` 查询额度历史，默认最近 7 天，返回 `{accountId, points}`。`POST /api/admin/tenants/{id}/usage/erase` 冻结相关规则并异步擦除，返回 `{ok, tenantId, status, erasedBefore}`。`pending` 期间重复提交沿用原截止点。
+- 平台管理员可用 `GET /api/admin/accounts/{id}/quota-history` 按 `from, to` 查询额度历史，默认最近 7 天，返回 `{accountId, available, windows, points, chartFailed}`。`chartFailed:true` 表示图表读取失败，`windows` 为空，原有每小时统计 `points` 仍然可用。`windows` 给后台的图表用，每项是 `{seconds, rows}`，`rows` 的每行是 `[开始, 结束, 还剩百分比, 重置时间]`，时间为 Unix 秒，重置时间未知时为 0。读数不变时只延长同一行，超过 45 分钟没有读数就另起一行。独享和号池账号都有，保留 35 天。图表按查询跨度分段，1 天以内按 1 分钟，7 天以内按 5 分钟，更长按 15 分钟。每段超过 4 行时，只返回首尾及最高、最低读数，原始记录不变。`points` 是只有号池账号才有的每小时已用百分比。`POST /api/admin/tenants/{id}/usage/erase` 冻结相关规则并异步擦除，返回 `{ok, tenantId, status, erasedBefore}`。`pending` 期间重复提交沿用原截止点。
 
 ---
 
