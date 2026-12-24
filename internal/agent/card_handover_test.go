@@ -1,8 +1,11 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -19,9 +22,8 @@ import (
 // holdRenewal has the next renewal wait after OpenAI has replaced the refresh
 // token, and before the computer hears of the new one.
 func (g *restingGateway) holdRenewal() (used <-chan struct{}, answer func()) {
-	inner := g.openai.Config.Handler
 	begun, gate := make(chan struct{}, 9), make(chan struct{})
-	g.openai.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hold := func(w http.ResponseWriter, r *http.Request, inner http.Handler) {
 		if r.URL.Path != "/oauth/token" {
 			inner.ServeHTTP(w, r)
 			return
@@ -32,7 +34,8 @@ func (g *restingGateway) holdRenewal() (used <-chan struct{}, answer func()) {
 		<-gate
 		w.WriteHeader(rec.Code)
 		_, _ = w.Write(rec.Body.Bytes())
-	})
+	}
+	g.openai.between.Store(&hold)
 	return begun, func() { close(gate) }
 }
 
@@ -359,6 +362,131 @@ func TestRenewalWhileTheCardIsHeldBack(t *testing.T) {
 	if g.issued() != 2 || g.openai.open() != 1 {
 		t.Fatal("revoked the renewed login", g.issued(), g.openai.open())
 	}
+}
+
+// A renewed login that the server does not take is kept, but not for longer than
+// there is a reason to: whatever ends it takes it away.
+func TestKeptRenewalGoesWithItsLogin(t *testing.T) {
+	heldBack := func(g *restingGateway) string {
+		own, err := g.db.OwnLogins(g.id)
+		g.must(err)
+		stands, err := g.db.ConfirmFault(own[0], "plan")
+		g.must(err)
+		if !stands {
+			g.t.Fatal("not held back")
+		}
+		return own[0].ID
+	}
+	refusal := func(code string) func(*restingGateway) string {
+		return func(*restingGateway) string { return `{"error":"x","code":"` + code + `"}` }
+	}
+	ends := func(do func(*restingGateway)) func(*restingGateway) string {
+		return func(g *restingGateway) string { do(g); return "" }
+	}
+	for name, end := range map[string]func(*restingGateway) string{
+		"the service ends": ends(func(g *restingGateway) { g.later(29 * 24 * time.Hour) }),
+		"another user has the card": ends(func(g *restingGateway) {
+			path := filepath.Join(g.data, "gateway.db")
+			other := addUser(g.t, path, "other", "password-managed-2", store.UserKindExclusive)
+			db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+			g.must(err)
+			defer db.Close()
+			_, err = db.Exec(`UPDATE exclusive_accounts SET tenant_id=? WHERE id=?`, other, g.id)
+			g.must(err)
+		}),
+		"the account is deleted": ends(func(g *restingGateway) {
+			p, err := g.db.PreviewAccountDeletion(g.id)
+			g.must(err)
+			_, err = g.db.ConfirmAccountDeletion(g.id, "platform", store.DeletionInput{ImpactVersion: p.ImpactVersion, Reason: "gone", RevokeUpstream: new(bool), OrderAction: "none"})
+			g.must(err)
+		}),
+		"the computer is revoked": ends(func(g *restingGateway) { g.revokeDevice(true) }),
+		"the user is suspended": ends(func(g *restingGateway) {
+			_, err := g.db.UpdateTenantWithSync(g.tenant, store.TenantInput{UserKind: store.UserKindExclusive, Name: "demo", Status: "suspended", MaxDevices: 5}, "platform")
+			g.must(err)
+		}),
+		"held back, and the service ends": ends(func(g *restingGateway) { heldBack(g); g.later(29 * 24 * time.Hour) }),
+		"held back, and revoked":          ends(func(g *restingGateway) { g.must(g.db.EndDeviceLogin(g.id, heldBack(g), "platform")) }),
+		"ended":                           refusal("login_ended"),
+		"used elsewhere":                  refusal("login_reused"),
+		"not this account":                refusal("wrong_account"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRestingGateway(t)
+			says := new(atomic.Pointer[string])
+			vague := `{"error":"x"}`
+			says.Store(&vague)
+			f := func(w http.ResponseWriter, r *http.Request) bool {
+				body := *says.Load()
+				if body == "" || !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+					return false
+				}
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(body))
+				return true
+			}
+			g.instead.Store(&f)
+			answer := g.halfway()
+			answer()
+			g.until("not kept", func() bool { v, _ := g.file(g.id); return v == 2 })
+			body := end(g)
+			_, err := g.db.EndDeviceLogins()
+			g.must(err)
+			says.Store(&body)
+			g.slow("keeps a login that is over", func(agent.LocalSnapshot) bool {
+				g.core.TriggerGrantsRefresh()
+				v, _ := g.file(g.id)
+				// Where only the answer says so, the server still has its copy, and
+				// the computer fetches that right away.
+				return v == 0 || body != "" && v == 1
+			})
+		})
+	}
+}
+
+// One card that has to wait holds up neither the others nor, after a restart,
+// itself for good. A restart is no way around the wait either.
+func TestRefusedReportHoldsUpNoOtherCard(t *testing.T) {
+	g := newRestingGateway(t)
+	second := g.sell("two", 28)
+	g.core.TriggerGrantsRefresh()
+	g.until("no second card", func() bool { return len(g.core.Snapshot().ExclusiveAccounts) == 2 })
+	g.signIn(second, "two")
+	var refused atomic.Int32
+	var works atomic.Bool
+	f := func(w http.ResponseWriter, r *http.Request) bool {
+		if works.Load() || !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+			return false
+		}
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if !strings.Contains(string(raw), g.id) {
+			return false
+		}
+		refused.Add(1)
+		w.WriteHeader(http.StatusConflict)
+		return true
+	}
+	g.instead.Store(&f)
+	answer := g.halfway()
+	answer()
+	g.until("the other card waits as well", func() bool {
+		own, err := g.db.OwnLogins(second)
+		return refused.Load() > 0 && err == nil && len(own) == 1 && own[0].Version == 2
+	})
+	g.must(g.core.ShutdownLocal(context.Background()))
+	before := refused.Load()
+	g.restart()
+	for range 40 {
+		g.core.TriggerGrantsRefresh()
+		time.Sleep(50 * time.Millisecond)
+	}
+	// At the start, and then after 1 and 2 seconds.
+	if n := refused.Load() - before; n < 1 || n > 3 {
+		t.Fatalf("reported %d times after a restart", n)
+	}
+	works.Store(true)
+	g.slow("the server does not get it", func(agent.LocalSnapshot) bool { g.core.TriggerGrantsRefresh(); return g.version2() })
 }
 
 // The login changes on the server while the computer rests.

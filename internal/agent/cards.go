@@ -36,6 +36,7 @@ const (
 	cardWordAge    = time.Minute        // how long the server's last word counts
 	cardTellAgain  = time.Second        // after the server refused a report, twice as long each time
 	cardTellRetry  = 5 * time.Minute    // but no longer than this
+	cardTellSoon   = 30 * time.Second   // nor than this if the server only has trouble
 
 	cardQuotaUsual = 10 * time.Minute // the current card
 	cardQuotaIdle  = 30 * time.Minute // the others
@@ -385,12 +386,12 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 		k.discard(ctx, l)
 	default:
 		if no != nil {
-			k.tellLater(l.CardID)
+			k.tellLater(l.CardID, err)
 		}
 		return out, err // again with the server's next word
 	}
 	if now, ok := k.files.get(l.CardID); ok && now.Owed != "" {
-		k.tellLater(l.CardID) // its newer version did not arrive, or the disk is full
+		k.tellLater(l.CardID, err) // its newer version did not arrive, or the disk is full
 		return out, err
 	}
 	k.mu.Lock()
@@ -470,10 +471,14 @@ func (k *cardKeeper) refused(card string) bool {
 	return left > 0 && left <= r.wait // not after the clock was set back
 }
 
-func (k *cardKeeper) tellLater(card string) {
+func (k *cardKeeper) tellLater(card string, err error) {
+	limit := cardTellRetry
+	if no := (*refusal)(nil); errors.As(err, &no) && no.status >= 500 {
+		limit = cardTellSoon
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	wait := min(max(2*k.refuse[card].wait, cardTellAgain), cardTellRetry)
+	wait := min(max(2*k.refuse[card].wait, cardTellAgain), limit)
 	k.refuse[card] = cardRefusal{k.c.Now().Add(wait), wait}
 }
 
