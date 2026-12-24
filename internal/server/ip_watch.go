@@ -141,7 +141,8 @@ type ipWant struct {
 	addr  netip.Addr
 	free  bool // it already counts against the quota
 	rank  int
-	limit int // quota threshold to enforce when the request actually runs
+	limit int   // quota threshold to enforce when the request actually runs
+	last  int64 // the latest answer when this was listed
 }
 
 type ipBack struct {
@@ -1041,7 +1042,7 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		w := ipWant{addr: c.Addr, free: charged[c.Addr], rank: 9}
 		age := time.Duration(1<<62 - 1)
 		if c.Lookup != nil {
-			age = now.Sub(c.Lookup.At)
+			w.last, age = c.Lookup.ID, now.Sub(c.Lookup.At)
 		}
 		// What a pause rests on has to be recent. A use that goes on is proven
 		// again a few times a day, or its answers would pile up.
@@ -1123,22 +1124,34 @@ func (s *Server) nextIPLookup(ctx context.Context) {
 		i.mu.Unlock()
 		return
 	}
+	for {
+		next, ok := i.takeWant(now)
+		if !ok {
+			return
+		}
+		// A round during the previous lookup did not know its answer yet.
+		if known, err := s.egress.store.LatestLookups(ctx, []netip.Addr{next.addr}); err == nil && known[next.addr].ID != next.last {
+			continue
+		}
+		_, _ = s.lookUpIPWithin(ctx, next.addr, next.limit)
+		return
+	}
+}
+
+// takeWant takes the most urgent address that may be asked about now.
+func (i *ipServer) takeWant(now time.Time) (ipWant, bool) {
 	i.mu.Lock()
-	var next *ipWant
-	if !now.Before(i.nextLookup) {
-		for n := range i.want {
-			if i.want[n].free || !now.Before(i.quotaOut) {
-				w := i.want[n]
-				next = &w
-				i.want = slices.Delete(slices.Clone(i.want), n, n+1)
-				break
-			}
+	defer i.mu.Unlock()
+	if now.Before(i.nextLookup) {
+		return ipWant{}, false
+	}
+	for n, w := range i.want {
+		if w.free || !now.Before(i.quotaOut) {
+			i.want = slices.Delete(slices.Clone(i.want), n, n+1)
+			return w, true
 		}
 	}
-	i.mu.Unlock()
-	if next != nil {
-		_, _ = s.lookUpIPWithin(ctx, next.addr, next.limit)
-	}
+	return ipWant{}, false
 }
 
 // lookUpIP asks about one address and keeps the answer.

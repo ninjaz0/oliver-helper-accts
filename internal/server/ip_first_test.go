@@ -44,3 +44,26 @@ func TestPauseBeforeTheLoginEndsTheWait(t *testing.T) {
 		t.Fatal("still waits")
 	}
 }
+
+// A round that starts while a lookup is under way still lists that address. Its
+// answer must not be asked for once more.
+func TestOneLookupForOneSignin(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.waiting("one")
+	e.src.score[ipUS] = 90
+	e.rules(store.IPOff, store.IPPause)
+	e.sample(d)
+	e.must(e.st.RecordClientPresence(d.id, "clean"))
+	if !e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("did not wait")
+	}
+	e.src.during = func() { e.must(e.s.watchIP(t.Context())) }
+	e.must(e.s.watchIP(t.Context()))
+	e.s.nextIPLookup(t.Context())
+	e.src.during = nil
+	e.s.nextIPLookup(t.Context()) // it was told to, during the first one
+	if n := len(e.src.calls); n != 1 {
+		t.Fatal("asked", n, "times")
+	}
+}
