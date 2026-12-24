@@ -1365,6 +1365,7 @@ dialog.modal.is-leaving {
   color: var(--ink-secondary);
 }
 .exit-strip { min-height: 46px; background: var(--surface-sunken); border-bottom: 1px solid var(--hairline); }
+.exit-strip:has(> .num:empty) { display: none; }
 .exit-pager { border-top: 1px solid var(--hairline); }
 .exit-record summary {
   display: grid;

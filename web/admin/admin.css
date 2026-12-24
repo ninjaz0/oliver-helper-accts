@@ -222,3 +222,6 @@
 @media (max-width: 640px) {
   .table-wrap > table:not(.list-table) tr > :first-child:not([colspan]) { position: sticky; left: 0; z-index: 1; min-width: min(42vw, 190px); max-width: min(42vw, 190px); background: var(--under); white-space: normal; overflow-wrap: anywhere; }
 }
+
+/* Seven numbers: the goods in one row, the money in the next. */
+@media (min-width: 1081px) { .kpi-grid--shop { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 40px; } }

@@ -565,11 +565,11 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
     const { current, history: h } = model;
     $('#exit-stamp').textContent = !model.asOf ? '' : model.failed ? `刷新失败 · 最近成功 ${beijing(model.asOf).slice(11)}` : `每 5 秒刷新 · ${beijing(model.asOf).slice(11)} 更新`;
     put($('#exit-notes'), exitNotes(model));
-    const empty = (title, desc = '') => `<div class="empty"><div class="empty__title">${title}</div>${desc && `<div class="empty__desc">${desc}</div>`}</div>`;
+    const empty = (title) => `<div class="empty"><div class="empty__title">${title}</div></div>`;
     if (current?.devices?.length) putRows($('#exit-current'), new Map(current.devices.map((d) => [d.id, currentRow(d)])));
     else {
-      put($('#exit-current'), !current ? `<div class="usage-loading">${model.failed ? '服务暂不可用，当前地址未知' : '读取中…'}</div>`
-        : empty('暂无设备', '该用户没有已登录的设备。'));
+      put($('#exit-current'), !current ? `<div class="usage-loading">${model.failed ? '当前地址未知' : '读取中…'}</div>`
+        : empty('没有电脑'));
     }
     if (current || !model.signedIn) put($('#exit-device'), deviceOptions(current, h.deviceId));
     $('#exit-family').hidden = configured(current?.entries).length < 2;
@@ -584,11 +584,11 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
     const box = $('#exit-rows');
     const signedOut = (r) => Boolean(model.signedIn) && !model.signedIn.has(r.deviceId);
     const again = '<button type="button" class="btn btn--sm" data-exit-turn="again">重试</button>';
-    if (!h.page) put(box, h.failed ? `<div class="usage-section-error">${esc(h.failed)}<div>${again}</div></div>` : '<div class="usage-loading">读取中…</div>');
+    if (!h.page) put(box, h.failed ? `<div class="usage-section-error">${h.failed === model.failed ? '' : esc(h.failed)}<div>${again}</div></div>` : '<div class="usage-loading">读取中…</div>');
     else if (h.page.records.length) putRows(box, new Map(h.page.records.map((r) => [r.id, recordRow(r, signedOut(r))])));
-    else if (h.trail.length > 1) put(box, empty('本页没有更多记录', '记录可能已过期或已在前页显示。'));
+    else if (h.trail.length > 1) put(box, empty('本页没有更多记录'));
     else if (h.deviceId || h.family || h.days !== 180) put(box, `<div class="empty"><div class="empty__title">没有符合条件的记录</div><button type="button" class="btn btn--sm" data-exit-clear="1">清除筛选条件</button></div>`);
-    else put(box, empty('暂无记录', '该用户近 180 天内没有可显示的出口 IP 记录。'));
+    else put(box, empty('暂无记录'));
 
     for (const r of h.page?.records || []) {
       const end = box.querySelector(`[data-end="${r.id}"]`);
@@ -601,7 +601,7 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
     put($('#exit-total'), h.news ? `<button type="button" class="btn btn--sm" data-exit-turn="0">有新记录，回到第一页</button>` : total + late);
     const at = h.trail.length;
     $('#exit-pager').hidden = !h.page || (!h.page.records.length && at === 1);
-    put($('#exit-pager'), `<span class="muted num">第 ${at} 页 · 展开查看首末时间和前次地址</span>
+    put($('#exit-pager'), `<span class="muted num">第 ${at} 页</span>
       <div class="row-actions">
         <button type="button" class="btn btn--sm" data-exit-turn="-1" ${at > 1 ? '' : 'disabled'}>上一页</button>
         <button type="button" class="btn btn--sm" data-exit-turn="1" ${h.page?.next ? '' : 'disabled'}>下一页</button>

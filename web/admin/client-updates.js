@@ -48,7 +48,7 @@ export function releaseActions(data, r) {
 }
 
 function releases(data) {
-  if (!data.releases.length) return '<div class="empty"><div class="empty__title">还没有可推送的版本</div><div class="empty__desc">发布时签名并上传后会显示在这里。</div></div>';
+  if (!data.releases.length) return '<div class="empty"><div class="empty__title">还没有可推送的版本</div></div>';
   return `<div class="table-wrap client-releases"><table><thead><tr><th>版本</th><th>适用于</th><th>说明</th><th>状态</th><th class="actions-heading">操作</th></tr></thead><tbody>${data.releases.map((r) => {
     const a = releaseActions(data, r);
     return `<tr data-key="${esc(r.build)}"><td><div class="cell-main">${r.version ? `v${esc(r.version)}` : '—'}</div><div class="cell-sub">构建 ${r.build}${r.publishedAt ? ` · ${esc(fmtDateTime(r.publishedAt))}` : ''}</div></td>

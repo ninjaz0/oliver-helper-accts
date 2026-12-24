@@ -162,9 +162,9 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       const kpi = (label, value, sub = '') => `<div class="kpi-card"><div class="kpi-card__label">${label}</div><div class="kpi-card__value">${value}</div><div class="kpi-card__sub">${sub}</div></div>`;
       const plan = map => ['plus', 'pro'].map(p => `${p === 'plus' ? 'Plus' : 'Pro'} ${map?.[p] || 0}`).join('，');
       return (o.mismatches?.length ? `<div class="banner banner--danger" role="alert"><div class="banner__body">${o.mismatches.length} 个用户的余额和流水对不上，请先暂停商店再核对：${esc(o.mismatches.map(nameOf).join('、'))}</div></div>` : '') +
-        `<div class="kpi-grid">${kpi('今天充值', yuan(o.todayTopups), o.topupIssues ? `${o.topupIssues} 笔待核对` : '')}${kpi('今天订单', yuan(o.todayOrders), o.todayRefunds ? `退款 ${yuan(o.todayRefunds)}` : '')}
-          ${kpi('库存', plan(o.stock), `3 天内换新 ${plan(o.renewals)}`)}${kpi('排队', plan(o.waiting), o.manual ? `人工服务 ${o.manual}` : '')}
-          ${kpi('售后中', o.aftersale, [o.help && `${o.help} 个新申请`, o.autoReissued && `24 小时内自动补发 ${o.autoReissued}`].filter(Boolean).join('，'))}${kpi('7 天内到期', o.endingSoon || 0)}${kpi('用户余额合计', yuan(o.balances))}</div>`;
+        `<div class="kpi-grid kpi-grid--shop">${kpi('库存', plan(o.stock), `3 天内换新 ${plan(o.renewals)}`)}${kpi('排队', plan(o.waiting), o.manual ? `人工服务 ${o.manual}` : '')}
+          ${kpi('售后中', o.aftersale, [o.help && `${o.help} 个新申请`, o.autoReissued && `24 小时内自动补发 ${o.autoReissued}`].filter(Boolean).join('，'))}${kpi('7 天内到期', o.endingSoon || 0)}
+          ${kpi('今天充值', yuan(o.todayTopups), o.topupIssues ? `${o.topupIssues} 笔待核对` : '')}${kpi('今天订单', yuan(o.todayOrders), o.todayRefunds ? `退款 ${yuan(o.todayRefunds)}` : '')}${kpi('用户余额合计', yuan(o.balances))}</div>`;
     },
     settings: ({ settings: s, canTopup }) => `<form id="shop-settings" class="form-stack shop-form" novalidate>
           <label class="checkbox-row"><input type="checkbox" role="switch" id="set-paused" ${s.paused ? 'checked' : ''}><span>暂停商店，停止下单和充值</span></label>
