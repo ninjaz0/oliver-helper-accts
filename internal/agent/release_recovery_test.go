@@ -109,3 +109,40 @@ func TestReleaseBrokenMarkerChecksBackup(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseOpenSave(t *testing.T) {
+	c, h := releaseFixture(t)
+	path := filepath.Join(h, "auth.json")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err = f.WriteString("{"); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.cleanup(c.daemon, true); err != nil {
+		t.Fatal(err)
+	}
+	// The original writer finishes after the grace period.
+	if _, err = f.WriteString(personalLogin[1:] + " "); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.life.Conflicts) != 0 { // Windows may deny replacement while open.
+		wantFile(t, path, personalLogin+" ")
+		if err = c.cleanup(c.daemon, true); err != nil || len(c.life.Conflicts) != 0 {
+			t.Fatal(err, c.life.Conflicts)
+		}
+		wantFile(t, path, personalLogin+" ")
+		return
+	}
+	wantFile(t, path, personalLogin)
+	kept, _ := filepath.Glob(c.daemon.Writer.homeStashDir(h) + "-previous-*/originals/auth.json.kept-*")
+	if len(kept) != 1 {
+		t.Fatal("missing concurrent save")
+	}
+	wantFile(t, kept[0], personalLogin+" ")
+}

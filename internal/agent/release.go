@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -76,7 +77,7 @@ func (c *Core) releaseHome(h string, d *Daemon, st LocalState, probe bool) (touc
 	}
 	if !keep {
 		if auth != nil {
-			if err := w.setAside(stash, "auth.json", auth); err != nil {
+			if err := w.keepLogin(stash, authPath, auth); err != nil {
 				return true, err
 			}
 		}
@@ -144,6 +145,54 @@ func (w *CodexWriter) releaseConfig(h, stash string, m *ManagedMarker) error {
 	return w.changeFrom(path, cfg, after, false)
 }
 
+// A slow writer can finish through its open handle even after auth.json
+// has been replaced. Keep the file itself, not just its incomplete contents.
+func (w *CodexWriter) keepLogin(stash, path string, raw []byte) error {
+	if json.Valid(raw) {
+		return w.setAside(stash, "auth.json", raw)
+	}
+	if err := ensurePrivateDir(stash); err != nil {
+		return err
+	}
+	name := "auth.json.kept-" + fileSHA256(raw)[:12]
+	dest := filepath.Join(stash, name)
+	if old, err := os.Lstat(dest); err == nil {
+		if live, err := os.Lstat(path); err == nil && os.SameFile(old, live) {
+			return syncDir(stash)
+		}
+		dest += "-" + rand.Text()
+	}
+	if w.beforeWrite != nil {
+		if err := w.beforeWrite(dest); err != nil {
+			return err
+		}
+	}
+	if err := os.Link(path, dest); err != nil {
+		// A home on another volume cannot link into the state directory.
+		if fileInUse(err) {
+			return err
+		}
+		stash, err = os.MkdirTemp(filepath.Dir(path), ".accts-kept-*")
+		if err != nil {
+			return err
+		}
+		if err := hardenPrivatePath(stash, true); err != nil {
+			return err
+		}
+		if err := syncDir(filepath.Dir(path)); err != nil {
+			return err
+		}
+		dest = filepath.Join(stash, name)
+		if err := os.Link(path, dest); err != nil {
+			return err
+		}
+	}
+	if err := checkUnchanged(dest, raw); err != nil {
+		return err
+	}
+	return syncDir(stash)
+}
+
 // setAside keeps what a home had next to its backup.
 func (w *CodexWriter) setAside(stash, name string, raw []byte) error {
 	if err := ensurePrivateDir(stash); err != nil {
@@ -156,7 +205,10 @@ func (w *CodexWriter) setAside(stash, name string, raw []byte) error {
 		}
 	}
 	if _, err := os.Lstat(path); err == nil {
-		return nil
+		if checkUnchanged(path, raw) == nil {
+			return syncDir(stash)
+		}
+		path += "-" + rand.Text()
 	}
 	return atomicCreateFile(path, raw)
 }
