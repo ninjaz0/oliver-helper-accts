@@ -194,6 +194,9 @@
 .stat__hint { font-size: var(--text-sm); color: var(--ink-muted); }
 .login { padding-block: 14px; border-top: 1px solid var(--border); }
 
+.shop-what { display: flex; align-items: baseline; gap: 12px; font-size: var(--text-lg); color: var(--ink-secondary); }
+.shop-what strong { font-weight: 600; color: var(--ink); }
+
 /* ---------- signing in ---------- */
 .auth { min-height: 100dvh; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 20px; background: var(--surface-1); }
 .auth__art { position: relative; border-radius: var(--radius-xl); overflow: hidden; background: var(--accent-container); }

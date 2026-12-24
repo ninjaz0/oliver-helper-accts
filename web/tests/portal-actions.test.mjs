@@ -114,7 +114,10 @@ test('deadline repaints grant and disables rotation while snapshot refresh fails
   act({ pRotate: 'g' });
   assert.ok(!$('#confirm-action').disabled);
   state.mock.mockImplementation(async () => { throw new APIError('离线', 503); });
-  assert.match($('#portal-content').innerHTML, /使用中，还剩/);
+  const shown = $('#portal-content').innerHTML;
+  assert.match(shown, /还能用/);
+  assert.equal(shown.match(/data-p-rotate="g"/g).length, 1, 'what is at the top is not offered again below');
+  assert.doesNotMatch(shown, /data-p-assign="a"/);
   advance(1000);
   await drain();
   const html = $('#portal-content').innerHTML;

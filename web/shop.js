@@ -382,18 +382,15 @@ export function createShop({ root, open, modal, toast, refresh, now, go, onMoney
     const pay = directPay(p.price, shop);
     const waits = p.effect === 'exclusive' && !p.stock;
     const trigger = $(`[data-buy="${CSS.escape(p.id)}"]`) || undefined;
-    open(p.effect === 'exclusive_renew' ? '续费' : '确认购买', `<form class="form-stack" id="buy-form">
-      <div><strong>${esc(p.name)}</strong><div class="cell-sub">${esc(productTerms(p))}</div></div>
+    open(p.effect === 'exclusive_renew' ? '续费' : waits ? '付款排队' : '确认购买', `<form class="form-stack" id="buy-form">
+      <div class="shop-what"><strong>${esc(p.name)}</strong>${p.days ? `<span>${p.days} 天</span>` : ''}</div>
       ${choices.length ? `<div class="field"><label class="field__label" for="buy-parent">续费的账号</label><select class="select" id="buy-parent">${choices.map(o =>
         `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select></div>` : ''}
-      <dl class="shop-sum"><div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
-        <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div></dl>
-      ${pay ? `<p class="field__hint">付款后自动下单。${pay > short ? `单笔最低支付 ${yuan(pay)}，多出的 ${yuan(pay - short)} 留在余额。` : ''}无法下单时，款项留在余额。</p>` : ''}
-      ${waits ? '<p class="field__hint">暂时无货，付款后排队，补货后按付款顺序自动交付。交付前可以取消，全额退回余额。</p>' : ''}
-      ${p.effect === 'exclusive' ? `<p class="field__hint">交付后开始计算 ${p.days} 天。购买后在客户端点「一键上号」。</p>` : ''}</form>`,
+      <dl class="shop-sum">${waits ? `<div><dt>排队</dt><dd>${p.waiting ? `前面 ${p.waiting} 人` : '下一个'}</dd></div>` : ''}<div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
+        <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div>${pay > short && short > 0 ? `<div><dt>多付的进余额</dt><dd class="num">${yuan(pay - short)}</dd></div>` : ''}</dl></form>`,
     `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
-      ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">支付宝支付 ${yuan(pay)}</button>` : ''}`
-      : `<button type="submit" form="buy-form" class="btn btn--primary">付款 ${yuan(p.price)}</button>`}`, trigger);
+      ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">${waits ? '付款排队' : '支付宝支付'} ${yuan(pay)}</button>` : ''}`
+      : `<button type="submit" form="buy-form" class="btn btn--primary">${waits ? '付款排队' : '付款'} ${yuan(p.price)}</button>`}`, trigger);
     const form = document.querySelector('#buy-form');
     if (!form) return;
     const body = { productId: p.id, parentId: '', price: p.price, idem: newIdem() };
@@ -541,7 +538,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go, onMoney
     }
   }
 
-  const waiting = t => t.status === 'paid' ? `<p role="status">${esc(purchaseNote(t))}</p>` : `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${esc(fmtDateTime(t.expiresAt))} 前有效。${t.purchase ? `到账后自动购买「${esc(t.purchase.name)}」。` : '到账后这里会自动更新。'}
+  const waiting = t => t.status === 'paid' ? `<p role="status">${esc(purchaseNote(t))}</p>` : `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${t.purchase ? `用于购买「${esc(t.purchase.name)}」，` : ''}${esc(fmtDateTime(t.expiresAt))} 前有效
       <div class="toolbar"><a class="btn btn--sm btn--primary" href="/pay/${esc(t.no)}" target="_blank" rel="noopener">打开付款页</a>
       <button type="button" class="btn btn--sm" data-check-topup="${esc(t.no)}">我已付款</button></div></div></div>`;
 

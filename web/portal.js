@@ -880,10 +880,11 @@ function poolHome(ctx, s) {
     note: [sick && `<span class="is-wrong">${esc(sick)}</span>`, grant.endsAt ? `还能用 ${left(grant.endsAt, clock)}` : ''].filter(Boolean).join('，'), windows: account ? poolWindows(account, clock) : [], actions: grantActions(grant, rules, 'btn') })
     : hero({ above, now, side, title: device ? '选一个账号' : '还没有电脑', note: device ? `给${esc(deviceName(device.id))}用` : '', actions: device ? '' : '<button type="button" class="btn btn--primary btn--lg" data-open-download>下载客户端</button>' });
   const usable = [...choices.values()].includes('');
-  const list = poolAccounts(ctx.accounts, choices, clock, { health: accountHealth, empty: ctx.activePools.length ? '暂无可用账号' : '号池还没有开通，请联系管理员',
+  // What the top of the page shows, and can be done there, is not listed again.
+  const list = poolAccounts(ctx.accounts.filter(a => a !== account), choices, clock, { health: accountHealth, empty: account ? '没有其他账号' : ctx.activePools.length ? '暂无可用账号' : '号池还没有开通，请联系管理员',
     add: active.length ? `<button type="button" class="btn btn--primary" data-p-action="grant" ${usable ? '' : 'disabled'}>分配账号</button>` : '' });
   // Every grant that is not over: the one in use and those that wait.
-  const below = d => ctx.grants.filter(g => g.deviceId === d.id).map(g => `<div class="computer__grant" data-key="${esc(g.id)}"><div class="row-title">${esc(g.accountEmail || g.accountLabel)}</div>
+  const below = d => ctx.grants.filter(g => g.deviceId === d.id && g.id !== grant?.id).map(g => `<div class="computer__grant" data-key="${esc(g.id)}"><div class="row-title">${esc(g.accountEmail || g.accountLabel)}</div>
     <div class="row-note">${g.pending ? '<span class="badge badge--warn">待核对</span>' : esc({ active: '使用中', standby: '备用', returning: '归还中' }[g.status] || grantStatusMeta(g.status).label)}，${g.pending || !g.endsAt ? g.endsAt ? '有效期待核对' : '长期有效' : '还剩 ' + left(g.endsAt, clock)}${g.followPoolExpiry ? '，跟随号池' : ''}</div>
     <div class="row-actions">${grantActions(g, rules, 'btn btn--sm')}</div></div>`).join('');
   return top + `<div class="wrap home">${list}<div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, below })}${week(s)}</div></div>`;
