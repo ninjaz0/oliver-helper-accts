@@ -110,7 +110,9 @@ func Open(path, installationID string, keyCheck KeyCheckFunc, cfg Config) (*Stor
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
-	db, err := sql.Open("sqlite", path+sep+"_pragma=busy_timeout(5000)&_txlock=immediate")
+	// The service may write nowhere but in its data folder. Without temp_store a
+	// large sort would look for another place and fail with a disk I/O error.
+	db, err := sql.Open("sqlite", path+sep+"_pragma=busy_timeout(5000)&_pragma=temp_store(2)&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}

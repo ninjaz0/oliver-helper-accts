@@ -224,7 +224,9 @@ func Open(path string, v *vault.Vault) (*Store, error) {
 	if v == nil {
 		return nil, errors.New("vault is required")
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=secure_delete(1)&_pragma=busy_timeout(5000)&_txlock=immediate")
+	// The service may write nowhere but in its data folder. Without temp_store a
+	// large sort would look for another place and fail with a disk I/O error.
+	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=secure_delete(1)&_pragma=busy_timeout(5000)&_pragma=temp_store(2)&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}

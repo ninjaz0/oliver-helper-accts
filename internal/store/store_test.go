@@ -1108,3 +1108,18 @@ func TestCreateTenantRequiresCredentials(t *testing.T) {
 		t.Fatalf("legacy tenant should log in after configuring credentials, got %v", err)
 	}
 }
+
+// Every connection sorts in memory, also one that is opened later.
+func TestTemporaryDataStaysInMemory(t *testing.T) {
+	s := newPoolFixture(t).st
+	s.db.SetMaxIdleConns(0) // each query opens a connection of its own
+	for range 3 {
+		var got int
+		if err := s.db.QueryRow("PRAGMA temp_store").Scan(&got); err != nil || got != 2 {
+			t.Fatal(got, err)
+		}
+	}
+	if opened := s.db.Stats().MaxIdleClosed; opened < 3 {
+		t.Fatal("asked the same connection", opened)
+	}
+}
