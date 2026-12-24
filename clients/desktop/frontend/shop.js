@@ -163,8 +163,10 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
   const row = (key, title, text, ...end) => h('div', { class: 'row setting-row shop-row', role: 'listitem', dataset: { key } },
     h('div', { class: 'setting-row__text' }, h('div', { class: 'setting-row__title ellipsis', title }, title), h('div', { class: 'setting-row__desc num' }, text)),
     h('div', { class: 'setting-row__end' }, ...end));
-  const section = (title, rows) => h('div', { class: 'section' }, h('div', { class: 'section-h' }, h('span', null, title)),
-    h('div', { class: 'card', role: 'list', 'aria-label': title }, ...rows));
+  const tile = (key, title, text, price, buy) => h('div', { class: 'card shop-tile', role: 'listitem', dataset: { key } },
+    h('div', { class: 'shop-tile__title', title }, title), h('div', { class: 'shop-tile__text num' }, text), h('div', { class: 'shop-price' }, price), buy);
+  const section = (title, items, cls = 'card') => h('div', { class: 'section' }, h('div', { class: 'section-h' }, h('span', null, title)),
+    h('div', { class: cls, role: 'list', 'aria-label': title }, ...items));
 
   function header() {
     preserveFocus(actions, () => fill(actions, shop ? [
@@ -201,9 +203,9 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     if (products.length) {
       nodes.push(section('购买', products.map((p) => {
         const l = productLine(p);
-        return row(p.id, p.name, l.text, h('span', { class: 'shop-price' }, yuan(p.price)),
+        return tile(p.id, p.name, l.text, yuan(p.price),
           btn({ label: '购买', variant: 'secondary', size: 'sm', fkey: 'buy:' + p.id, disabled: locked || !l.can, onClick: () => choose(p.id) }));
-      })));
+      }), 'shop-tiles'));
     } else if (!lines.length) nodes.push(h('div', { class: 'card empty-state' }, h('div', { class: 'empty-state__title' }, '暂无商品')));
     return nodes;
   }
