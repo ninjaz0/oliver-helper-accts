@@ -117,9 +117,10 @@ type ipComputer struct {
 	Would    []string // rules that would pause it, or have
 	Limited  bool     // too many at once, waits for the administrator
 	Switches int
-	Moved    bool     // another country within two hours
-	Shares   []string // names of other users with the same address
-	Silent   bool     // hosting, but no samples
+	Moved    bool      // another country within two hours
+	Shares   []string  // names of other users with the same address
+	Silent   bool      // hosting, but no samples
+	useFrom  time.Time // uninterrupted evidence for this card after the choice
 }
 
 type ipWant struct {
@@ -584,6 +585,17 @@ func (s *Server) applyIP(j ipJudge, computers map[string]*ipComputer, blocked ma
 			if err := s.noteIPHit(c, rule, ready); err != nil {
 				return err
 			}
+			if waived && c.eligible() && c.Score.Fresh && c.Score.Now == ipwatch.Hit && j.rules.Score == store.IPPause &&
+				c.CardID != "" && c.Local == "installed" && !c.OwnLogin && len(c.Holds) == 0 {
+				// An address alone says nothing about which card was in use.
+				// Any break in the evidence, including a restart, starts over.
+				c.useFrom = c.Seen
+				prev := i.now[id]
+				if prev != nil && !prev.useFrom.IsZero() && prev.TenantID == c.TenantID && prev.CardID == c.CardID &&
+					prev.WaivedAt == c.WaivedAt && prev.Addr == c.Addr && c.Seen.Sub(prev.Seen) <= ipwatch.Gap && !prev.Seen.Before(c.Score.Since) {
+					c.useFrom = prev.useFrom
+				}
+			}
 			if !ready {
 				continue
 			}
@@ -605,26 +617,19 @@ func (s *Server) applyIP(j ipJudge, computers map[string]*ipComputer, blocked ma
 	return nil
 }
 
-// proven reports whether the answer behind a score is from after the use that it
-// is about began, or recent.
-func (c *ipComputer) proven() bool {
-	return c.Lookup != nil && !c.Lookup.At.Before(c.usedSince())
-}
-
-// usedSince is when the present use of a low address began to count.
-func (c *ipComputer) usedSince() time.Time {
-	if chosen := time.Unix(c.WaivedAt, 0); c.WaivedAt > 0 && c.Score.Since.Before(chosen) {
-		return chosen
-	}
-	return c.Score.Since
+// A choice is stored to the second. A query started in that same second
+// might predate the choice, so it cannot be used against the customer.
+func (c *ipComputer) proven(now time.Time) bool {
+	return !c.useFrom.IsZero() && c.confirmedScore(now) && c.Lookup.At.Unix() > c.WaivedAt &&
+		!c.Lookup.At.Before(c.useFrom) && !c.Lookup.At.After(now)
 }
 
 // useIP writes down that a computer goes on with a bad address by the choice of
 // its user. The time before that choice does not count, and neither does a
 // computer that has not said that it has the login.
 func (s *Server) useIP(j ipJudge, c *ipComputer) error {
-	from, to := c.usedSince(), c.Score.Since.Add(c.Score.For)
-	if j.rules.Score != store.IPPause || c.CardID == "" || c.Local != "installed" || to.Sub(from) < s.ip.cfg.Timing.Score || !c.proven() {
+	from, to := c.useFrom, c.Seen
+	if !c.proven(j.now) || to.Sub(from) < s.ip.cfg.Timing.Score {
 		return nil
 	}
 	return s.store.RecordIPUse(store.IPUse{DeviceID: c.ID, TenantID: c.TenantID, CardID: c.CardID, Addr: c.Addr, Score: *c.Lookup.Score, From: from, To: to})
@@ -881,7 +886,7 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		}
 		switch {
 		case c.Score.Now == ipwatch.Hit && c.eligible() && c.Score.For >= i.cfg.Timing.Score && rules.Score == store.IPPause && c.heldFor(store.IPScore) == nil &&
-			(c.WaivedAt == 0 && !c.confirmedScore(now) || c.WaivedAt > 0 && !c.proven()):
+			(c.WaivedAt == 0 && !c.confirmedScore(now) || c.WaivedAt > 0 && !c.useFrom.IsZero() && !c.proven(now)):
 			w.rank = 0 // a pause, or what counts as one, waits for it
 		case c.heldFor(store.IPScore) != nil && age > ipRecheckHeld:
 			w.rank = 1
@@ -971,10 +976,11 @@ func (s *Server) lookUpIP(ctx context.Context, addr netip.Addr) (egressstore.Loo
 	if !ok {
 		return egressstore.Lookup{}, cleanip.ErrQuota
 	}
+	started := s.egress.store.Now()
 	l, err := i.cfg.Source.Check(ctx, addr)
 	now := s.store.Now()
 	if err == nil {
-		l.At = s.egress.store.Now()
+		l.At = started
 		err = s.egress.store.SaveLookup(ctx, l)
 	}
 	if ctx.Err() != nil {

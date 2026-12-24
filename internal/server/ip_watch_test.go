@@ -1176,3 +1176,60 @@ func TestIPGeoChangeSurvivesRestart(t *testing.T) {
 	e.run(time.Minute)
 	e.want(d, "")
 }
+
+func TestIPUseNeedsNewCheckAndContinuousInstallation(t *testing.T) {
+	for _, name := range []string{"same second", "already in flight", "not installed", "region hold", "score improved"} {
+		t.Run(name, func(t *testing.T) {
+			e := newIPEnv(t)
+			d := e.computer("one")
+			e.src.score[ipUS] = 18
+			e.rules(store.IPPause, store.IPPause)
+			e.run(6 * time.Minute)
+			e.want(d, "score")
+			check := func() {
+				_, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(ipUS))
+				e.must(err)
+			}
+			switch name {
+			case "same second":
+				check()
+				e.clock.Add(300)
+				e.goOn(d)
+				e.src.score[ipUS] = 90
+			case "already in flight":
+				e.src.during = func() {
+					e.clock.Add(1000)
+					e.goOn(d)
+					e.clock.Add(1000)
+				}
+				check()
+				e.src.during = nil
+				e.src.score[ipUS] = 90
+			case "not installed":
+				e.goOn(d)
+				e.must(e.st.RecordClientPresence(d.id, "clean"))
+				e.run(4 * time.Minute)
+				e.must(e.st.RecordClientPresence(d.id, "installed"))
+			case "region hold":
+				e.goOn(d)
+				d.ip = ipCN
+				e.src.score[ipCN] = 18
+			case "score improved":
+				e.goOn(d)
+				e.run(time.Minute)
+				e.src.score[ipUS] = 90
+				check()
+				e.run(3 * time.Minute)
+				e.src.score[ipUS] = 18
+				check()
+			}
+			e.run(2 * time.Minute)
+			if name != "not installed" && name != "score improved" {
+				e.run(4 * time.Minute)
+			}
+			if e.uses() != 0 {
+				t.Fatal("insufficient evidence was recorded against warranty")
+			}
+		})
+	}
+}

@@ -124,6 +124,7 @@ func (s *Store) RecordIPUse(u IPUse) error {
 	var counts bool
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM ip_waivers w JOIN grants g ON g.device_id=w.device_id AND g.account_id=w.card_id AND g.status='active'
  WHERE w.device_id=?1 AND w.card_id=?2 AND w.tenant_id=?3 AND w.at<=?4
+ AND NOT EXISTS(SELECT 1 FROM ip_holds h WHERE h.device_id=w.device_id)
  AND NOT EXISTS(SELECT 1 FROM ip_passes p WHERE p.tenant_id=?3 AND (p.until=0 OR p.until>?5)))`, u.DeviceID, u.CardID, u.TenantID, from, s.now().Unix()).Scan(&counts); err != nil || !counts {
 		return err
 	}
@@ -183,7 +184,7 @@ func excludeOrderTx(tx *sql.Tx, card string, now int64) (bool, error) {
 	var device string
 	err = tx.QueryRow(`SELECT u.device_id,w.device_name,w.at,w.ip,w.score,w.notice,u.ip,u.score,u.first_at,u.last_at
  FROM ip_uses u JOIN ip_waivers w ON w.device_id=u.device_id AND w.card_id=u.card_id AND w.tenant_id=u.tenant_id
- WHERE u.card_id=? AND u.tenant_id=? AND u.last_at>=? AND u.first_at>=w.at AND u.first_at<=? ORDER BY u.last_at DESC,u.id DESC LIMIT 1`, card, tenant, now-ipCoverWindow, now).
+ WHERE u.card_id=? AND u.tenant_id=? AND u.last_at>=? AND u.first_at>=w.at AND u.last_at<=? ORDER BY u.last_at DESC,u.id DESC LIMIT 1`, card, tenant, now-ipCoverWindow, now).
 		Scan(&device, &x.Device, &x.WaivedAt, &x.WaivedIP, &x.WaivedScore, &x.Notice, &x.UsedIP, &x.UsedScore, &x.UsedFrom, &x.UsedTo)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
