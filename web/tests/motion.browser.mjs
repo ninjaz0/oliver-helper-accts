@@ -947,3 +947,35 @@ test('a wallet read that settles a payment leaves usable bill filters if the nex
   });
   assert.deepEqual(result, ['¥1.00', '已到账', false]);
 });
+
+test('slow orders do not hold up money or overwrite another visit', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 50000 });
+    api.wallet = async () => ({ wallet: { cash: 350, bonus: 0 }, entries: [], topups: [] });
+    let finish;
+    api.orders = () => new Promise(resolve => { finish = resolve; });
+    const shop = createShop({ root, toast() {} });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    shop.show('wallet');
+    await flush();
+    const amount = root.querySelector('#topup-amount');
+    if (!amount) return 'blocked';
+    amount.value = '5';
+    amount.focus();
+    finish({ orders: [{ id: 'a', name: 'A', status: 'queued' }] });
+    await flush();
+    const seen = [root.querySelector('.lead__sum').textContent, document.activeElement === amount, amount.value];
+    root.querySelector('[data-bills=orders]').click();
+    shop.show('wallet');
+    await flush();
+    const previous = finish;
+    api.orders = async () => ({ orders: [{ id: 'b', name: 'B', status: 'queued' }] });
+    shop.show('wallet');
+    await flush();
+    previous({ orders: [] });
+    await flush();
+    return [...seen, root.querySelector('[data-cancel-order]')?.dataset.cancelOrder];
+  });
+  assert.deepEqual(result, ['¥3.50', true, '5', 'b']);
+});

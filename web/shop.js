@@ -268,12 +268,29 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       }
       buy(product, parent);
     }),
-    wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task),
-      // A payment is followed here, also while the orders cannot be read.
-      api.orders({ limit: 100 }, task).catch((err) => { if (err.status === 401) throw err; return null; })]), ([w, data, list]) => {
+    wallet: wanted => load('wallet', async task => {
+      // Start together, but a slow order history must not hold up a payment.
+      const history = {};
+      history.read = api.orders({ limit: 100 }, task).then(list => { history.list = list; },
+        err => { if (err.status !== 401) history.list = null; });
+      const [w, data] = await Promise.all([api.wallet({}, task), api.shop(task)]);
+      return { w, data, history, task };
+    }, ({ w, data, history, task }) => {
       shop = data;
-      if (list) { orders = list.orders || []; orderNext = list.next || 0; }
-      bills = { partial: !list, topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
+      if (!seen.has('wallet')) { orders = []; orderNext = 0; }
+      bills = { topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
+      const applyOrders = () => {
+        const { list } = history;
+        bills.partial = list === null;
+        bills.loading = list === undefined ? task : null;
+        if (list) { orders = list.orders || []; orderNext = list.next || 0; }
+      };
+      applyOrders();
+      if (bills.loading) history.read.then(() => {
+        if (!requests.isCurrent(task)) return;
+        applyOrders();
+        drawBills();
+      });
       onMoney(w.wallet);
       // The list holds the latest few, and may have been read before the payment was made.
       const current = w.topups.find(t => t.no === watching?.no) || (watching && newest?.t.no === watching.no ? newest.t : undefined);
@@ -357,7 +374,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
           : '<p class="lead__note">在线充值还没开通，请联系管理员加款</p>'}</div>
         ${paymentSlot(bills.open)}</div>
       ${paused()}<div class="wrap home home--bills"><div class="segmented" id="bill-kinds" role="group" aria-label="记录种类" data-key="kinds">${kinds.map(([id, name]) => `<button type="button" class="segmented__item${id === kind ? ' is-active' : ''}" aria-pressed="${id === kind}" data-key="${id}" data-bills="${id}">${name}</button>`).join('')}</div>
-      ${bills.partial ? '<div class="banner banner--warn" role="alert" data-key="partial"><div class="banner__body">订单暂时读不到<button type="button" class="btn btn--sm" data-reload>重试</button></div></div>' : ''}<div id="bill-list" data-key="list">${rows.length ? byMonth(rows, !rest) : `<div class="empty"><div class="empty__title">${{ orders: '还没有订单', topups: '还没有充值', rebates: '还没有返利' }[kind] || '还没有记录'}</div>${kind === 'orders' || kind === 'all' ? '<button type="button" class="btn" data-go="shop">去商店</button>' : ''}</div>`}${next}</div></div>`);
+      ${bills.partial ? '<div class="banner banner--warn" role="alert" data-key="partial"><div class="banner__body">订单暂时读不到<button type="button" class="btn btn--sm" data-reload>重试</button></div></div>' : ''}<div id="bill-list" data-key="list">${rows.length ? byMonth(rows, !rest) : kind === 'orders' && bills.loading ? '<div class="empty is-late" role="status">载入中…</div>' : `<div class="empty"><div class="empty__title">${{ orders: '还没有订单', topups: '还没有充值', rebates: '还没有返利' }[kind] || '还没有记录'}</div>${kind === 'orders' || kind === 'all' ? '<button type="button" class="btn" data-go="shop">去商店</button>' : ''}</div>`}${next}</div></div>`);
   }
   const plainRange = s => `${s.topupMin / 100} 至 ${s.topupMax / 100}`;
 
@@ -541,7 +558,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       if (page && !page.closed) page.location.replace(payUrl);
       if (prefer(topup, turn) && view === 'wallet') {
         if (form.isConnected) {
-          requests.abort(); // an earlier wallet read predates this payment
+          if (!requests.isCurrent(bills.loading)) requests.abort(); // an earlier wallet read predates this payment
           if (afterTopup) afterTopup.no = topup.no;
         }
         watch(topup);
