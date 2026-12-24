@@ -21,6 +21,7 @@ func init() {
 	}
 	_ = os.WriteFile(filepath.Join(os.Args[2], "cookies"), []byte("x"), 0600)
 	send := func(m signinMessage) { raw, _ := json.Marshal(m); _, _ = os.Stdout.Write(append(raw, '\n')) }
+	lost := map[uint64]bool{}
 	for in := bufio.NewScanner(os.Stdin); in.Scan(); {
 		var m signinMessage
 		_ = json.Unmarshal(in.Bytes(), &m)
@@ -32,6 +33,8 @@ func init() {
 			send(signinMessage{Do: "ready"})
 		case m.Do == "eval" && m.Text == "bad":
 			send(signinMessage{Do: "result", ID: m.ID, Problem: "SyntaxError"})
+		case m.Do == "eval" && m.Text == "too early" && !lost[m.ID]:
+			lost[m.ID] = true
 		case m.Do == "eval" && m.Text != "silence":
 			send(signinMessage{Do: "result", ID: m.ID + 1000}) // of nobody
 			send(signinMessage{Do: "result", ID: m.ID, Text: "ran " + m.Text, Origin: "https://auth.openai.com"})
@@ -120,4 +123,30 @@ func TestSigninWindowInItsOwnProcess(t *testing.T) {
 		t.Fatal(err, time.Since(begin))
 	}
 	gone(t, dir)
+}
+
+// What is sent before there is a page gets lost. That must not cost the whole
+// time that a page may take to answer.
+func TestSigninWindowAsksAgainUntilThereIsAPage(t *testing.T) {
+	w, _, err := startFakeChild(t, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close()
+	ask := func(limit time.Duration) (string, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
+		defer cancel()
+		text, _, err := w.Eval(ctx, "too early")
+		return text, err
+	}
+	for range 2 {
+		if text, err := ask(4 * time.Second); err != nil || text != "ran too early" {
+			t.Fatal(text, err)
+		}
+		// Once a page has answered, nothing is done twice.
+		if text, err := ask(3 * signinAsk); err == nil {
+			t.Fatal("sent again", text)
+		}
+		w.load("y")
+	}
 }
