@@ -657,3 +657,30 @@ test('a device that disappeared while asking cannot be switched', async () => {
   await page.waitForSelector('#portal-content[aria-busy=false]');
   assert.equal(requests.some(([url]) => url.endsWith('/exclusive/current')), false);
 });
+
+test('the console remembers the successful method but drops all login fields on sign-out', async () => {
+  page.setDefaultTimeout(4000);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.route('https://motion.test/admin/', route => route.fulfill({ path: new URL('../admin/index.html', import.meta.url).pathname }));
+  let signedIn = false;
+  await page.route('https://motion.test/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/auth/login') signedIn = true;
+    if (path === '/api/auth/logout') signedIn = false;
+    if (path === '/api/state' && !signedIn) return route.fulfill({ status: 401, json: {} });
+    return route.fulfill({ json: { role: 'platform', serverTime: new Date().toISOString(), summary: {},
+      pools: [], devices: [], tenants: [], accounts: [], grants: [], tokenEvents: [], auditLogs: [], swapRequests: [] } });
+  });
+  await page.goto('https://motion.test/admin/');
+  await page.locator('[data-login-mode=account]').click();
+  await page.locator('#login-user').fill('example-user');
+  await page.locator('#login-pass').fill('example-password');
+  await page.locator('#login-submit').click();
+  await page.locator('#btn-logout').click();
+  await page.locator('#view-login').waitFor();
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#login-form input')].map(el => el.value)), ['', '', '', '']);
+  assert.deepEqual(await page.evaluate(() => ({ ...localStorage })), { 'accts-login-mode': 'account' });
+  await page.reload();
+  await page.locator('#login-user').waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'login-user');
+});

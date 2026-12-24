@@ -465,6 +465,7 @@ $('#login-form').addEventListener('submit', async (e) => {
     const res = loginMode === 'key' ? await api.login(key, attempt) : await signIn({ username, password, ...(code && { code }) }, attempt);
     if (!login.isCurrent(attempt)) return;
     resetSensitiveFields();
+    $('#login-user').value = '';
     rememberLoginMode();
     if (res?.role !== 'platform') {
       // A regular user signed in here: their session belongs to the portal.
