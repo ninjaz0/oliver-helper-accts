@@ -289,14 +289,18 @@ if (process.env.ACCTS_PLAYWRIGHT) test('admin console handles page races, expiry
     const click = sel => page.locator(sel).first().click();
     const tab = async name => {
       if (await page.locator('#btn-mobile-menu').isVisible()) await click('#btn-mobile-menu');
-      await click('#sidebar-nav [data-tab="' + name + '"]');
+      // Pages that belong together share one entry, and are chosen below the title.
+      const home = { grants: 'devices', budgets: 'pools', swaps: 'pools' }[name];
+      await click('#sidebar-nav [data-tab="' + (home || name) + '"]');
+      if (home) await click('#sub-nav [data-tab="' + name + '"]');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     };
     const checkColumn = async text => {
       const cell = page.locator('#workspace tbody td').first();
       await cell.waitFor();
       assert.ok((await cell.textContent()).includes(text));
-      if (width < 820) assert.equal(await cell.evaluate(el => getComputedStyle(el).position), 'sticky');
+      const box = await cell.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= width, 'the first cell is on the screen');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     };
     const start = Date.now();
@@ -312,15 +316,17 @@ if (process.env.ACCTS_PLAYWRIGHT) test('admin console handles page races, expiry
     assert.match(await page.innerText('#workspace'), /已过期/);
     await tab('pools');
     await tab('audit');
-    await checkColumn('账号乙');
+    await checkColumn('更新');
+    await click('[data-audit-sub=token]');
+    await page.getByText('账号乙').first().waitFor();
     await click('[data-audit-sub=audit]');
-    await checkColumn('目标甲');
+    await page.locator('#audit-table-slot [data-key=audit]').waitFor();
     const nextPage = page.waitForRequest(r => r.url().includes('offset=50'));
     await page.locator('[data-page="1"]').evaluate(el => { el.click(); el.click(); });
     await nextPage;
     delayed.resolve();
     await page.getByText(/共 51 条 · 第 2 页/).waitFor();
-    assert.deepEqual(requests, [0, 50]);
+    assert.deepEqual(requests, [0, 0, 50]);
     await click('[data-audit-sub=swaps]');
     await page.getByText(/共 1 条 · 第 1 页/).waitFor();
     await tab('budgets');

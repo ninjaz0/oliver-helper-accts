@@ -189,7 +189,7 @@ export async function ordersWith(status, opts) {
  * root holds the five views. open(modal arguments) is the page's own dialog,
  * modal its controller. refresh reloads the account snapshot.
  */
-export function createShop({ root, open, modal, toast, refresh, now, go, onMoney = () => {} }) {
+export function createShop({ root, open, modal, toast, refresh, now = Date.now, go, onMoney = () => {} }) {
   const requests = createLatestRequest();
   let view = '', shop, orders = [], orderNext = 0, bills = null, kind = 'all', afterTopup, watching, returning, draws = 0, session = 0;
   const seen = new Map(); // what each view showed last, until the session ends
@@ -264,9 +264,12 @@ export function createShop({ root, open, modal, toast, refresh, now, go, onMoney
       }
       buy(product, parent);
     }),
-    wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task), api.orders({ limit: 100 }, task)]), ([w, data, list]) => {
-      shop = data; orders = list?.orders || []; orderNext = list?.next || 0;
-      bills = { topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
+    wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task), 
+      // A payment is followed here, also while the orders cannot be read.
+      api.orders({ limit: 100 }, task).catch((err) => { if (err.status === 401) throw err; return null; })]), ([w, data, list]) => {
+      shop = data;
+      if (list) { orders = list.orders || []; orderNext = list.next || 0; }
+      bills = { partial: !list, topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
       onMoney(w.wallet);
       const current = w.topups.find(t => t.no === watching?.no);
       if (current && settle(current)) return;
@@ -343,7 +346,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go, onMoney
           : '<p class="lead__note">在线充值还没开通，请联系管理员加款</p>'}</div>
         <div class="wrap" id="topup-status" aria-live="polite">${bills.open ? waiting(bills.open) : ''}</div></div>
       ${paused()}<div class="wrap home home--bills"><div class="segmented" id="bill-kinds" role="group" aria-label="记录种类" data-key="kinds">${kinds.map(([id, name]) => `<button type="button" class="segmented__item${id === kind ? ' is-active' : ''}" aria-pressed="${id === kind}" data-key="${id}" data-bills="${id}">${name}</button>`).join('')}</div>
-      <div id="bill-list" data-key="list">${rows.length ? byMonth(rows, !rest) : `<div class="empty"><div class="empty__title">${{ orders: '还没有订单', topups: '还没有充值', rebates: '还没有返利' }[kind] || '还没有记录'}</div>${kind === 'orders' || kind === 'all' ? '<button type="button" class="btn" data-go="shop">去商店</button>' : ''}</div>`}${next}</div></div>`);
+      ${bills.partial ? '<div class="banner banner--warn" role="alert" data-key="partial"><div class="banner__body">订单暂时读不到<button type="button" class="btn btn--sm" data-reload>重试</button></div></div>' : ''}<div id="bill-list" data-key="list">${rows.length ? byMonth(rows, !rest) : `<div class="empty"><div class="empty__title">${{ orders: '还没有订单', topups: '还没有充值', rebates: '还没有返利' }[kind] || '还没有记录'}</div>${kind === 'orders' || kind === 'all' ? '<button type="button" class="btn" data-go="shop">去商店</button>' : ''}</div>`}${next}</div></div>`);
   }
   const plainRange = s => `${s.topupMin / 100} 至 ${s.topupMax / 100}`;
 
@@ -703,7 +706,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go, onMoney
     async market(task) {
       try {
         const [data, ...lists] = await Promise.all([api.shop(task), ordersWith('active', task), ordersWith('aftersale', task)]);
-        return { shop: data, orders: lists.flat().filter(forCard) };
+        return Array.isArray(data.products) ? { shop: data, orders: lists.flat().filter(forCard) } : null;
       } catch { return null; }
     },
   };

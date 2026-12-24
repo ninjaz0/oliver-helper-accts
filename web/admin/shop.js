@@ -489,8 +489,8 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     /** Another page sends somebody here, for one kind of work. */
     open(name) {
       orderFilter = name === 'queued' ? 'queued' : '';
-      attention = name === 'topups';
-      view = name === 'queued' ? 'orders' : name;
+      attention = name === 'issues';
+      view = { queued: 'orders', issues: 'topups' }[name] || name;
       if ($('#shop-admin')) load();
     },
     /** The dialog of one order, from any page. */

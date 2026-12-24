@@ -81,11 +81,13 @@ test('an earlier session cannot append orders after reset while the new first pa
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
     let more;
     api.shop = async () => ({ products: [] });
+    api.wallet = async () => ({ wallet: { cash: 0, bonus: 0 }, topups: [], entries: [] });
     api.orders = async () => ({ orders: [{ id: 'old', name: '旧', status: 'queued' }], next: 10 });
     const shop = createShop({ root, toast() {} });
     shop.show('orders');
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
     await flush();
+    root.querySelector('[data-bills=orders]').click();
     api.orders = ({ before }) => new Promise(resolve => { if (before) more = resolve; });
     root.querySelector('[data-more-orders]').click();
     shop.reset();
@@ -102,11 +104,13 @@ test('returning to cached orders keeps the matching data while a different view 
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
     api.shop = async () => ({ products: [], wallet: { cash: 0, bonus: 0 } });
     api.orders = async ({ status }) => ({ orders: status ? [] : [{ id: 'queued', name: '测试单', status: 'queued' }] });
+    api.wallet = async () => ({ wallet: { cash: 0, bonus: 0 }, topups: [], entries: [] });
     let opened = '';
     const shop = createShop({ root, toast() {}, open: (_, body) => { opened = body; } });
     const flush = () => new Promise(resolve => setTimeout(resolve, 0));
     shop.show('orders');
     await flush();
+    root.querySelector('[data-bills=orders]').click();
     shop.show('shop');
     await flush();
     api.orders = async () => { throw Error('offline'); };
@@ -127,6 +131,7 @@ test('wallet refresh preserves a retry key and a pause takes effect even while c
     const ids = [];
     api.shop = async () => ({ wallet, canTopup: true, topupMin: 100, topupMax: 50000, paused });
     api.wallet = async () => ({ wallet, topups: [], entries: [] });
+    api.orders = async () => ({ orders: [], next: 0 });
     api.createTopup = ({ idem }) => new Promise((resolve, reject) => { ids.push(idem); fail = () => reject(Error('offline')); });
     window.open = () => null;
     const shop = createShop({ root, toast() {} });
@@ -581,6 +586,7 @@ test('an invitation opened while signed in is discarded even on the same page', 
   const requests = await openPortal(customer(), '#invite=FIRST');
   await page.evaluate(() => { location.hash = 'invite=SECOND'; });
   await page.waitForFunction(() => !location.hash);
+  await page.locator('#btn-account').click();
   await page.locator('#btn-portal-logout').click();
   await page.locator('#portal-login').waitFor();
   assert.equal(await page.locator('#reg-invite').inputValue(), '');
@@ -630,7 +636,7 @@ test('the newest snapshot wins when a visibility refresh joins an exclusive read
 test('consecutive accepted changes survive a failed read-back and cancelling another switch', async () => {
   await openPortal(exclusiveCustomer());
   await page.route('https://motion.test/api/state', route => route.fulfill({ status: 503, json: {} }));
-  const choice = page.locator('[data-exclusive-device=d]'), toggle = page.locator('[data-exclusive-auto-switch]');
+  const choice = page.locator('select[data-exclusive-device=d]'), toggle = page.locator('[data-exclusive-auto-switch]');
   await choice.selectOption('b');
   await page.locator('#switch-ok').click();
   await page.waitForSelector('#portal-content[aria-busy=false]');
@@ -648,7 +654,7 @@ test('a device that disappeared while asking cannot be switched', async () => {
   const state = exclusiveCustomer();
   state.devices[0].exclusiveCurrentId = '';
   const requests = await openPortal(state);
-  const choice = page.locator('[data-exclusive-device=d]');
+  const choice = page.locator('select[data-exclusive-device=d]');
   await choice.selectOption('b');
   state.devices = [];
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
@@ -689,7 +695,9 @@ test('a verified renewal removes the reminder and retries only the original paym
   const target = { id: 'first', status: 'active', effect: 'exclusive', name: '测试账号', plan: 'plus',
     endsAt: new Date(Date.now() + 86400000).toISOString() };
   const later = { ...target, id: 'later', endsAt: new Date(Date.now() + 7 * 86400000).toISOString() };
-  await openPortal(customer(), '', [later, target]);
+  const card = { id: 'card', email: 'a@example.test', status: 'assigned', tenantId: 't', planType: 'plus', quota: [], endsAt: target.endsAt };
+  target.cardId = card.id;
+  await openPortal({ ...customer(), exclusiveAccounts: [card] }, '', [later, target]);
   const writes = [];
   await page.route('https://motion.test/api/shop', route => route.fulfill({ json: {
     products: [{ id: 'renew', effect: 'exclusive_renew', name: '续费', price: 100, plan: 'plus', days: 28 }],
@@ -701,7 +709,8 @@ test('a verified renewal removes the reminder and retries only the original paym
     if (writes.length === 1) return route.fulfill({ status: 503, json: {} });
     return route.fulfill({ json: { id: 'done', status: 'queued' } });
   });
-  await page.locator('#shop-notice button').click();
+  await page.locator('#btn-portal-refresh').click();
+  await page.locator('[data-home-renew=first]').click();
   await page.locator('#buy-parent').waitFor();
   assert.equal(await page.locator('#buy-parent').inputValue(), 'first');
   assert.equal(writes.length, 0);
@@ -711,5 +720,7 @@ test('a verified renewal removes the reminder and retries only the original paym
   assert.equal(writes.length, 2);
   assert.equal(writes[0].parentId, 'first');
   assert.deepEqual(writes[0], writes[1]);
-  await page.locator('#shop-notice').waitFor({ state: 'hidden', timeout: 1500 });
+  await page.locator('[data-view=service]').first().click();
+  await page.locator('.due').getByText('已续费').waitFor({ timeout: 1500 });
+  assert.equal(await page.locator('[data-home-renew]').count(), 0);
 });

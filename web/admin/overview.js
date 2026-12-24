@@ -23,7 +23,7 @@ export function todos(snap, more = {}, clock = Date) {
   for (const o of more.help || []) add('help:' + o.id, `${o.tenantName || '用户'}申请售后`, quote(o.help), `data-shop-order="${esc(o.id)}"`, '处理');
   const unseen = (shop?.help || 0) - (more.help?.length || 0);
   if (unseen > 0) add('help', `${more.help?.length ? '还有 ' : ''}${unseen} 个售后申请`, '', 'data-goto-shop="orders"', '查看');
-  for (const t of more.topups || []) add('topup:' + t.no, `${t.tenantName || '用户'}充值 ${yuan(t.amount)} 待核对`, t.problem || fmtDateTime(t.createdAt), 'data-goto-shop="topups"', '核对');
+  for (const t of more.topups || []) add('topup:' + t.no, `${t.tenantName || '用户'}充值 ${yuan(t.amount)} 待核对`, t.problem || fmtDateTime(t.createdAt), 'data-goto-shop="issues"', '核对');
   if (shop?.manual) add('manual', `${shop.manual} 个人工服务订单`, '', 'data-goto-shop="queued"', '处理');
   for (const r of more.swaps || []) add('swap:' + r.id, `${r.tenantName || '用户'}申请换号`, quote(r.reason) || fmtRelative(r.createdAt, now), 'data-goto-tab="swaps"', '处理');
   const swaps = (snap.summary?.pendingSwapRequests || 0) - (more.swaps?.length || 0);
@@ -95,8 +95,8 @@ export function createOverview({ workspace, snapshot, clock, onCount, onTitle })
     if (!requests.isCurrent(task)) return;
     const got = Object.fromEntries(names.map((name, i) => [name, answers[i].status === 'fulfilled' ? answers[i].value : undefined]));
     const failed = answers.find(a => a.status === 'rejected' && a.reason?.status !== 404 && a.reason?.status !== 401)?.reason?.message || '';
-    more = { loaded: true, failed, shop: got.shop ?? more.shop, help: got.help ? got.help.flatMap(p => p.orders).filter(o => o.help) : more.help, topups: got.topups?.topups ?? more.topups, swaps: got.swaps?.items ?? more.swaps,
-      alerts: got.alerts ? got.alerts.alerts.filter(a => !a.seen).length : more.alerts, errors: got.errors ? got.errors.newReports + got.errors.openServerErrors : more.errors };
+    more = { loaded: true, failed, shop: got.shop ?? more.shop, help: got.help ? got.help.flatMap(p => p.orders || []).filter(o => o.help) : more.help, topups: got.topups?.topups ?? more.topups, swaps: got.swaps?.items ?? more.swaps,
+      alerts: got.alerts?.alerts?.filter(a => !a.seen).length ?? more.alerts, errors: got.errors ? (got.errors.newReports || 0) + (got.errors.openServerErrors || 0) : more.errors };
     draw();
   }
   return {

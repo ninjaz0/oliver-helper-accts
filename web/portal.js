@@ -455,6 +455,7 @@ function resetScope() {
 // The button itself says that it works and that it is done. Words are for what
 // could not be read.
 async function manualRefresh() {
+  loadMarket();
   if (view !== 'service') shop.show(view);
   const s = state.scope;
   if (!s) { await poller.refresh(); return; }
