@@ -522,6 +522,8 @@ type ipPauseView struct {
 	Notice      string `json:"notice,omitempty"`
 	CardID      string `json:"cardId,omitempty"`
 	HeldAt      int64  `json:"heldAt,omitempty"`
+	// Signin: nothing is paused, a sign-in to CardID was refused.
+	Signin bool `json:"signin,omitempty"`
 }
 
 // ipLine is the lowest score that is accepted, or 0 if the rules cannot be
@@ -736,6 +738,13 @@ func (s *Server) continueIP(w http.ResponseWriter, r *http.Request, in ipContinu
 		return
 	}
 	defer s.lockDevice(in.DeviceID)()
+	if done, err := s.continueSignin(in, tenant, actor); err != nil {
+		writeStoreErr(w, err)
+		return
+	} else if done {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
 	s.ip.mu.Lock()
 	var addr netip.Addr
 	if c := s.ip.now[in.DeviceID]; c != nil && c.TenantID == tenant {

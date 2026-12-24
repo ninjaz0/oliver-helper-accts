@@ -81,7 +81,11 @@ type ipServer struct {
 	want []ipWant
 	// back are the computers whose login waits for a good address.
 	back map[string]ipBack
-	hits map[[2]string]bool
+	// signing are the computers whose sign-in to a card waits for a score, asked
+	// those that were refused for one, see ip_signin.go.
+	signing map[string]bool
+	asked   map[string]ipSigninAsk
+	hits    map[[2]string]bool
 	// problems say why a rule rests, by rule.
 	problems map[string]string
 	started  time.Time // the first look
@@ -146,7 +150,7 @@ type ipBack struct {
 }
 
 func newIPServer(cfg *IPConfig) *ipServer {
-	i := &ipServer{wake: make(chan struct{}, 1), ask: make(chan struct{}, 1), now: map[string]*ipComputer{}, back: map[string]ipBack{}, problems: map[string]string{}, switches: map[string]int{}}
+	i := &ipServer{wake: make(chan struct{}, 1), ask: make(chan struct{}, 1), now: map[string]*ipComputer{}, back: map[string]ipBack{}, signing: map[string]bool{}, asked: map[string]ipSigninAsk{}, problems: map[string]string{}, switches: map[string]int{}}
 	if cfg != nil {
 		i.cfg = *cfg
 	}
@@ -1040,6 +1044,7 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 			stale = !c.useFrom.IsZero() && (age > ipRecheckHeld || c.Lookup.At.Before(c.useFrom) || c.Lookup.At.Unix() <= c.WaivedAt)
 		}
 		_, waiting := i.back[c.ID]
+		waiting = waiting || i.signing[c.ID]
 		urgent := rules.Score == store.IPPause && (waiting || c.Hosting && c.Local == "installed") && i.atOnce(c, charged)
 		switch {
 		case waiting && urgent && (c.Lookup == nil || c.Score.Now == ipwatch.Hit && !c.confirmedScore(now)):

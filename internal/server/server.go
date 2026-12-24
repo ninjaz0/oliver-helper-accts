@@ -567,6 +567,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 			writeStoreErr(w, err)
 			return
 		}
+		paused = s.signinAsksOf(a.tenantID, paused)
 		quality = s.ipQualitiesOf(a.tenantID)
 	} else {
 		attention = s.ip.attention()
