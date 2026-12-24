@@ -29,22 +29,36 @@ export function fmtWan(n) {
 /** A whole number that never promises more than there is. */
 const whole = n => n > 0 && n < 1 ? '&lt;1' : String(Math.floor(n));
 
-export function left(iso, clock) {
+/** 还剩 3 天, or 已到期 once it has passed. */
+export function remains(iso, clock, before = '还剩 ', after = '') {
   const ms = Date.parse(iso) - at(clock);
-  if (clock.inBand?.(Date.parse(iso)) || !(ms > 0)) return '到期待核对';
-  if (ms >= DAY) return `${Math.floor(ms / DAY)} 天`;
-  return ms >= 3600000 ? `${Math.floor(ms / 3600000)} 小时` : `${Math.max(1, Math.floor(ms / 60000))} 分钟`;
+  if (!(ms > 0)) return '已到期';
+  return before + (ms >= DAY ? `${Math.floor(ms / DAY)} 天` : ms >= 3600000 ? `${Math.floor(ms / 3600000)} 小时` : `${Math.max(1, Math.floor(ms / 60000))} 分钟`) + after;
 }
 export const urgent = (iso, clock) => !!iso && Date.parse(iso) - at(clock) <= 3 * DAY;
 
 // ---------- what is left ----------
 
-/** The windows of an exclusive account. null: it could not be read. */
+/** How long a reading counts as the present one, as quotaShown on the server. */
+const SHOWN = 45 * 60000;
+
+/** A window as it was read last. What was left then can only have become less,
+ * until the reset. After that it says nothing any more, so it is not told. */
+function oldWindow(name, seconds, remaining, resetAt, readAt, clock) {
+  const now = at(clock), read = Date.parse(readAt), reset = Date.parse(resetAt);
+  const over = reset <= now || now - read >= seconds * 1000;
+  return { name, remaining: null, resetAt: resetAt || '', old: { remaining: over ? null : remaining, age: fmtRelative(readAt, now) } };
+}
+
+/** The windows of an exclusive account. remaining is null when there is no
+ * present reading. Then old has the last one, unless there never was any. */
 export function cardWindows(card, clock) {
   const known = !card.quotaError && windowFreshness(card.quotaValidUntil, clock).state === 'current';
   return (card.planType === 'plus' ? [18000, 604800] : [604800]).map(seconds => {
-    const w = known && card.quota?.find(q => q.seconds === seconds);
-    return { name: seconds === 18000 ? '5 小时' : '本周', remaining: w ? w.remaining : null, resetAt: w?.resetAt || '' };
+    const name = seconds === 18000 ? '5 小时' : '本周', w = known && card.quota?.find(q => q.seconds === seconds);
+    if (w) return { name, remaining: w.remaining, resetAt: w.resetAt || '' };
+    const last = card.quotaUpdatedAt && card.lastQuota?.find(q => q.seconds === seconds);
+    return last ? oldWindow(name, seconds, last.remaining, last.resetAt, card.quotaUpdatedAt, clock) : { name, remaining: null, resetAt: '' };
   });
 }
 
@@ -58,17 +72,20 @@ export function poolWindows(account, clock) {
     if (!Number.isFinite(used) || there === false || (!there && !used)) return [];
     const seconds = q[key + 'WindowSeconds'];
     const name = seconds === 604800 ? '本周' : seconds >= 86400 ? `${Math.round(seconds / 86400)} 天` : seconds ? `${Math.round(seconds / 3600)} 小时` : i ? '本周' : '5 小时';
-    return [{ name, remaining: fresh[key].stale ? null : Math.max(0, 100 - used), resetAt: fresh[key].stale ? '' : q[key + 'ResetAt'] }];
+    const remaining = Math.max(0, 100 - used), resetAt = q[key + 'ResetAt'], readAt = account.quotaUpdatedAt;
+    return [fresh[key].stale || at(clock) - Date.parse(readAt) >= SHOWN ? oldWindow(name, seconds || Infinity, remaining, resetAt, readAt, clock) : { name, remaining, resetAt }];
   });
 }
 
 const tone = n => n <= 10 ? 'meter--danger' : n <= 30 ? 'meter--warn' : '';
-const bar = (w, cls) => `<progress class="meter ${cls}" aria-label="${esc(w.name)}还剩" max="100" value="${w.remaining ?? 0}"></progress>`;
-const figure = (w, now, i) => `<div class="figure" data-key="${esc(w.name)}"><div class="figure__name">${esc(w.name)}还剩</div>
-  <div class="figure__value num">${w.remaining === null ? '—' : `<span>${whole(w.remaining)}</span><small>%</small>`}</div>
-  ${bar(w, tone(w.remaining ?? 100) || (i ? 'meter--second' : 'meter--first'))}
-  <div class="figure__note">${w.remaining === null ? '暂时读不到' : w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : '&nbsp;'}</div></div>`;
-export const small = w => `<div class="mini" data-key="${esc(w.name)}"><div class="mini__head"><span>${esc(w.name)}</span><strong class="num">${w.remaining === null ? '—' : whole(w.remaining) + '%'}</strong></div>${bar(w, tone(w.remaining ?? 100))}</div>`;
+const shown = w => w.remaining ?? w.old?.remaining ?? null;
+const bar = (w, cls) => `<progress class="meter ${cls}" aria-label="${esc(w.name)}还剩" max="100" value="${shown(w) ?? 0}"></progress>`;
+const figure = (w, now, i) => `<div class="figure${w.old ? ' is-old' : ''}" data-key="${esc(w.name)}"><div class="figure__name">${esc(w.name)}还剩</div>
+  <div class="figure__value num">${shown(w) === null ? '—' : `<span>${whole(shown(w))}</span><small>%</small>`}</div>
+  ${bar(w, tone(shown(w) ?? 100) || (i ? 'meter--second' : 'meter--first'))}
+  <div class="figure__note">${w.old ? w.old.remaining === null ? '已重置' : esc(w.old.age) : w.remaining === null ? '还没有读数' : w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : '&nbsp;'}</div></div>`;
+export const small = w => `<div class="mini${w.old ? ' is-old' : ''}" data-key="${esc(w.name)}"><div class="mini__head"><span>${esc(w.name)}</span><strong class="num">${
+  shown(w) !== null ? `${whole(shown(w))}%${w.old ? `<span class="mini__age"> · ${esc(w.old.age)}</span>` : ''}` : w.old ? '已重置' : '—'}</strong></div>${bar(w, tone(shown(w) ?? 100))}</div>`;
 
 // ---------- the top of the page ----------
 
@@ -106,7 +123,7 @@ export function trouble(card, clock) {
   if (card.status === 'needs_relogin') return '登录失效';
   // A reading that failed once comes back by itself. An hour of it does not.
   const since = Date.parse(card.quotaUpdatedAt) || Date.parse(card.createdAt) || 0;
-  if (card.quotaError && at(clock) - since > 3600000) return '一直读不到额度';
+  if (card.quotaFailed && at(clock) - since > 3600000) return '一直读不到额度';
   return '';
 }
 
@@ -123,14 +140,14 @@ function dueCard(card, market, clock) {
   const answer = order?.helpReply ? `<p class="due__text">管理员回复：${esc(order.helpReply)}</p>` : '';
   if (wrong) {
     return `<aside class="due due--wrong" data-key="due"><h2 class="due__title">${order?.excluded ? '账号被封' : wrong}</h2>${order?.excluded ? '<p class="due__text">不在质保内</p>' : ''}
-      ${card.endsAt ? `<p class="due__text">还剩 ${left(card.endsAt, clock)}</p>` : '<p class="due__text">已暂停计时</p>'}${answer}
+      ${card.endsAt ? `<p class="due__text">${remains(card.endsAt, clock)}</p>` : '<p class="due__text">已暂停计时</p>'}${answer}
       ${order ? helpButton(order, 'btn--primary btn--lg btn--block') : '<p class="due__text">请联系管理员处理</p>'}</aside>`;
   }
   if (!card.endsAt) {
     return `<aside class="due" data-key="due"><h2 class="due__title">已暂停计时</h2><p class="due__text">在电脑上登录后继续</p>${answer}</aside>`;
   }
   const days = Math.floor((Date.parse(card.endsAt) - at(clock)) / DAY), lit = Math.max(1, Math.min(28, days));
-  return `<aside class="due" data-key="due"><div class="due__head"><h2 class="due__title">还剩 <span data-exclusive-expiry>${left(card.endsAt, clock)}</span></h2>
+  return `<aside class="due" data-key="due"><div class="due__head"><h2 class="due__title"><span data-exclusive-expiry>${remains(card.endsAt, clock)}</span></h2>
       <time class="due__date" datetime="${esc(card.endsAt)}">${esc(fmtDay(card.endsAt, at(clock)))}到期</time></div>
     <div class="due__days" aria-hidden="true">${Array.from({ length: 28 }, (_, i) => `<i class="${i >= 28 - lit ? 'is-left' : ''}"></i>`).join('')}</div>
     ${order?.renewalId ? '<p class="due__text">已续费</p>' : renew}${answer}</aside>`;
@@ -222,7 +239,7 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
     const about = [exclusivePlan(c), users.length && `${users.map(d => formatDeviceLabel(d, devices)).join('、')}在用`].filter(Boolean).join('，');
     return `<article class="account-row" data-key="${esc(c.id)}"><div class="account-row__name"><div class="row-title">${esc(c.email)}</div><div class="row-note">${esc(about)}</div></div>
       <div class="account-row__left">${wrong ? `<span class="is-wrong">${order?.excluded ? '账号被封，不在质保内' : wrong}</span>` : c.status === 'renewing' ? '<span class="row-note">正在恢复登录</span>' : cardWindows(c, clock).map(small).join('')}</div>
-      <div class="account-row__end${urgent(c.endsAt, clock) ? ' is-warn' : ''}">${c.endsAt ? order?.renewalId ? '已续费' : `${left(c.endsAt, clock)}后到期` : '已暂停计时'}</div>
+      <div class="account-row__end${urgent(c.endsAt, clock) ? ' is-warn' : ''}">${c.endsAt ? order?.renewalId ? '已续费' : remains(c.endsAt, clock, '', '后到期') : '已暂停计时'}</div>
       <div class="account-row__do">${wrong && order ? helpButton(order, '') : useButton(c, device, cards, busy, clock)}
         ${!wrong && can && urgent(c.endsAt, clock) ? `<button type="button" class="btn btn--primary" data-home-renew="${esc(order.id)}">续费</button>` : ''}</div></article>`;
   };
@@ -237,7 +254,7 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
 export function poolsCard(pools, clock) {
   if (!pools.length) return '';
   return `<aside class="due due--pools" data-key="due"><h2 class="due__title">号池</h2>${pools.map(p =>
-    `<div class="due__pool" data-key="${esc(p.poolId)}"><span>${esc(p.poolName)}</span><strong class="${p.expired ? 'is-wrong' : p.pending || urgent(p.expiresAt, clock) ? 'is-warn' : ''}">${p.expired ? '已到期' : p.pending ? '待核对' : p.expiresAt ? '还剩 ' + left(p.expiresAt, clock) : '长期有效'}</strong></div>`).join('')}</aside>`;
+    `<div class="due__pool" data-key="${esc(p.poolId)}"><span>${esc(p.poolName)}</span><strong class="${p.expired ? 'is-wrong' : p.pending || urgent(p.expiresAt, clock) ? 'is-warn' : ''}">${p.expired ? '已到期' : p.pending ? '待核对' : p.expiresAt ? remains(p.expiresAt, clock) : '长期有效'}</strong></div>`).join('')}</aside>`;
 }
 
 export const accountAbout = a => [fmtPlan(a.planType) || 'ChatGPT', a.showActiveUsers && a.dispatchMode === 'share' && a.activeUsers > 0 && `${a.activeUsers} 人在用`].filter(Boolean).join('，');
@@ -249,7 +266,7 @@ export function poolAccounts(accounts, choices, clock, { empty, health, add }) {
       const why = choices.get(a.id), note = [accountAbout(a), a.poolName, a.dispatchMode === 'lease' && '同时只能给一台电脑用'].filter(Boolean).join('，'), sick = health(a);
       return `<article class="account-row" data-key="${esc(a.id)}"><div class="account-row__name"><div class="row-title">${esc(a.email || a.label)}</div><div class="row-note">${esc(note)}</div></div>
         <div class="account-row__left">${sick ? `<span class="is-wrong">${esc(sick)}</span>` : poolWindows(a, clock).map(small).join('') || '<span class="row-note">暂时读不到额度</span>'}</div>
-        <div class="account-row__end${urgent(a.availableUntil, clock) ? ' is-warn' : ''}">${a.availableUntil ? `${left(a.availableUntil, clock)}后到期` : '长期有效'}</div>
+        <div class="account-row__end${urgent(a.availableUntil, clock) ? ' is-warn' : ''}">${a.availableUntil ? remains(a.availableUntil, clock, '', '后到期') : '长期有效'}</div>
         <div class="account-row__do">${why ? `<span class="row-why">${esc(why)}</span>` : ''}<button type="button" class="btn" data-p-assign="${esc(a.id)}" ${why ? 'disabled' : ''}>分配</button></div></article>`;
     }).join('') : `<div class="empty"><div class="empty__title">${empty}</div></div>`}</section>`;
 }

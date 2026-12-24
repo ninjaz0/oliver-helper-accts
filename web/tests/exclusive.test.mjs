@@ -4,9 +4,9 @@ import { editPayload, loginList, loginModeNote, openLogins } from '../admin/card
 import { accountDetail, accountItems, accountList, chooseAccounts } from '../admin/accounts.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
-import { cardsInService, exclusiveForUser, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
+import { cardsInService, exclusiveExhausted, exclusiveForUser, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
 
-import { cardWindows, exclusiveHome, trouble } from '../home.js';
+import { cardWindows, exclusiveHome, poolWindows, remains, trouble } from '../home.js';
 
 const exclusivePortal = (cards, clock, tenant = {}, busy = false, devices = [], market = null) => exclusiveHome({ cards, clock, tenant, busy, devices, market });
 // The console shows an account twice: its row, and the pane with everything.
@@ -343,15 +343,16 @@ test('automatic switching shows with two accounts in service, and uncertain read
 
 test('a recent reading alone never certifies an assigned automatic candidate', () => {
   const assigned = { ...card, status: 'assigned', autoCandidate: false, quotaValidUntil: '',
-    quotaUpdatedAt: new Date(now).toISOString(), quota: [{ seconds: 604800, remaining: 88 }] };
+    quotaUpdatedAt: new Date(now - 7200000).toISOString(), quota: [{ seconds: 604800, remaining: 88 }], lastQuota: [{ seconds: 604800, remaining: 88 }] };
   const untrusted = exclusivePortal([assigned], now);
-  assert.match(untrusted, /暂时读不到/);
-  assert.doesNotMatch(untrusted, /<span>88|额度用完/);
+  assert.match(untrusted, /figure is-old" data-key="本周"[^]*<span>88<[^]*2 小时前/, 'marked as old');
+  assert.match(untrusted, /还没有读数/, 'never read');
+  assert.doesNotMatch(untrusted, /额度用完/);
   const device = { id: 'd', exclusiveCurrentId: assigned.id, exclusiveAllExhausted: true };
   assert.doesNotMatch(exclusiveSelect(device, [assigned], now), /额度已用完|已耗尽/);
   const trusted = { ...assigned, autoCandidate: true, quotaValidUntil: new Date(now + 3000).toISOString() };
   assert.match(exclusivePortal([trusted], now), /<span>88<\/span><small>%/);
-  assert.doesNotMatch(exclusivePortal([trusted], now + 3000), /<span>88/);
+  assert.match(exclusivePortal([trusted], now + 3000), /is-old[^]*<span>88/);
 });
 
 test('a card that its owner signs in to shows its computers, and what went wrong', () => {
@@ -425,11 +426,11 @@ test('whoever has trouble with an account can report it from the first page', ()
   assert.match(page({}), /data-home-renew="o">续费 ¥118</);
   assert.doesNotMatch(page({}), /申请售后/);
   const old = new Date(now - 2 * 3600000).toISOString();
-  for (const over of [{ status: 'fault', endsAt: '' }, { status: 'needs_relogin' }, { quotaError: '读取失败', quotaUpdatedAt: old }]) {
+  for (const over of [{ status: 'fault', endsAt: '' }, { status: 'needs_relogin' }, { quotaError: '读取失败', quotaFailed: true, quotaUpdatedAt: old }]) {
     assert.match(page(over), /data-home-help="o">申请售后/);
     assert.doesNotMatch(page(over), /data-home-renew/);
   }
-  assert.equal(trouble({ ...mine, quotaError: '读取失败', quotaUpdatedAt: new Date(now - 60000).toISOString() }, now), '', 'one failed reading is nothing yet');
+  assert.equal(trouble({ ...mine, quotaError: '读取失败', quotaFailed: true, quotaUpdatedAt: new Date(now - 60000).toISOString() }, now), '', 'one failed reading is nothing yet');
   const asked = { ...market, orders: [{ ...order, help: '登录不了' }] };
   assert.match(page({ status: 'fault' }, asked), /售后处理中/);
   assert.doesNotMatch(page({ status: 'fault' }, asked), /data-home-help/);
@@ -438,6 +439,46 @@ test('whoever has trouble with an account can report it from the first page', ()
   assert.match(page({}, renewed), /已续费/);
   assert.doesNotMatch(page({}, renewed), /data-home-renew/);
   assert.equal(cardWindows({ ...mine, planType: 'pro' }, now).length, 1);
+});
+
+test('the last reading stays in view, marked as old, until its window is reset', () => {
+  const read = new Date(now - 2 * 3600000).toISOString(), ahead = new Date(now + 86400000).toISOString();
+  const a = { ...card, status: 'assigned', canAssign: false, quota: [], quotaValidUntil: '', quotaUpdatedAt: read,
+    lastQuota: [{ seconds: 18000, remaining: 70, resetAt: later }, { seconds: 604800, remaining: 41, resetAt: ahead }] };
+  const cells = (over = {}, at = now) => accountList(accountItems({ exclusiveAccounts: [{ ...a, ...over }] }, { clock: at })).split('<td').slice(4, 6);
+  let [five, week] = cells();
+  assert.match(five, /mini is-old[^]*70%<span class="mini__age"> · 2 小时前</);
+  assert.match(week, />41%<span class="mini__age"> · 2 小时前</);
+  [five, week] = cells({ quotaError: '额度已重置' }, Date.parse(later));
+  assert.match(five, />已重置<[^]*value="0"/, 'what was left before the reset says nothing now');
+  assert.doesNotMatch(five, /70/);
+  assert.match(week, />41%<span class="mini__age"> · 3 小时前</, 'the other window goes on');
+  assert.match(cells({ endsAt: ahead, lastQuota: [{ seconds: 18000, remaining: 70 }] }, now + 3 * 3600000)[0], />已重置</, 'no window outlives its length');
+  assert.ok(cells({ lastQuota: undefined, quotaUpdatedAt: '' }).every(c => />—</.test(c)));
+  const [reset] = accountItems({ exclusiveAccounts: [{ ...a, serverLogin: 'active', quotaError: '额度已重置' }] }, { clock: now });
+  assert.equal(reset.wrong, '', 'a computer that is off is no trouble');
+  const [failed] = accountItems({ exclusiveAccounts: [{ ...a, serverLogin: 'active', quotaError: '网络错误', quotaFailed: true }] }, { clock: now });
+  assert.equal(failed.wrong, '读不到额度');
+  assert.match(accountList([failed]), /要处理 1[^]*acc-note is-warn">读不到额度<[^]*70%<span[^>]*> · 2 小时前/);
+  assert.match(accountDetail(failed, { clock: now }), /读不到额度[^]*网络错误[^]*重试[^]*70%<[^]*读取，2 小时前<\/div>/);
+  assert.equal(exclusiveExhausted({ ...a, autoCandidate: false }, now), false, 'an old reading decides nothing');
+});
+
+test('an old reading of a pool account is marked, too', () => {
+  const quota = { hasPrimaryWindow: true, primaryWindowSeconds: 18000, primaryUsedPercent: 30, primaryResetAt: later };
+  const [w] = poolWindows({ quota, quotaUpdatedAt: new Date(now - 44 * 60000).toISOString() }, now);
+  assert.deepEqual([w.remaining, w.old], [70, undefined]);
+  const read = new Date(now - 50 * 60000).toISOString();
+  assert.deepEqual(poolWindows({ quota, quotaUpdatedAt: read }, now)[0].old, { remaining: 70, age: '50 分钟前' });
+  assert.equal(poolWindows({ quota, quotaUpdatedAt: read }, Date.parse(later))[0].old.remaining, null);
+});
+
+test('a term that is over says so', () => {
+  const [item] = accountItems({ exclusiveAccounts: [{ ...card, status: 'fault', endsAt: earlier }] }, { clock: now });
+  assert.equal(item.term, '已到期');
+  assert.equal(remains(earlier, now), '已到期');
+  assert.equal(remains(later, { now: () => now, inBand: () => true }), '还剩 1 小时');
+  assert.equal(remains(later, now, '', '后到期'), '1 小时后到期');
 });
 
 test('the sign-in switch says when nobody could take part', () => {
@@ -451,7 +492,7 @@ test('one list holds sold and pooled accounts, trouble first, and can be narrowe
   const pool = { id: 'p1', email: 'pool@example.test', label: '号池 <A>', planType: 'pro', mode: 'shared', dispatchMode: 'share', refreshOwner: 'server', hasRefreshToken: true, activeUsers: 2, activeGrants: 3, poolIds: ['x'], generation: 4, atExpiresAt: new Date(now + 9 * 86400000).toISOString(),
     quota: { hasPrimaryWindow: true, primaryWindowSeconds: 18000, primaryUsedPercent: 75, primaryResetAt: later, hasSecondaryWindow: true, secondaryWindowSeconds: 604800, secondaryUsedPercent: 60, secondaryResetAt: later } };
   const snap = { tenants: [user], devices: [], pools: [{ id: 'x', name: '主力池' }], accounts: [pool, { ...pool, id: 'p2', email: 'b@example.test', mode: 'needs_relogin' }, { ...pool, id: 'p3', email: 'c@example.test', atExpiresAt: later }],
-    exclusiveAccounts: [{ ...card, status: 'assigned', canAssign: false, tenantId: 'u' }, { ...card, id: 'unread', status: 'assigned', canAssign: false, tenantId: 'u', serverLogin: 'active', quotaError: '网络错误', quotaUpdatedAt: old }] };
+    exclusiveAccounts: [{ ...card, status: 'assigned', canAssign: false, tenantId: 'u' }, { ...card, id: 'unread', status: 'assigned', canAssign: false, tenantId: 'u', serverLogin: 'active', quotaError: '网络错误', quotaFailed: true, quotaUpdatedAt: old }] };
   const items = accountItems(snap, { clock: now }), by = Object.fromEntries(items.map(i => [i.id, i]));
   assert.deepEqual([by.p1.wrong, by.p2.wrong, by.p3.wrong, by.e.wrong, by.unread.wrong], ['', '登录失效', '登录快过期', '', '读不到额度']);
   assert.deepEqual(by.p1.windows.map(w => w.remaining), [25, 40], 'what is left, as for sold accounts');

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -240,10 +241,16 @@ type ExclusiveCard struct {
 	QuotaValidUntil string            `json:"quotaValidUntil,omitempty"`
 	QuotaUpdatedAt  string            `json:"quotaUpdatedAt,omitempty"`
 	QuotaError      string            `json:"quotaError,omitempty"`
-	SampleID        string            `json:"sampleId,omitempty"`
-	CanAssign       bool              `json:"canAssign,omitempty"`
-	CanDiscard      bool              `json:"canDiscard,omitempty"`
-	IsCurrent       bool              `json:"isCurrent,omitempty"`
+	// LastQuota is the last complete reading as it was, for display only. Quota
+	// lacks the windows that have been reset since.
+	LastQuota []ExclusiveWindow `json:"lastQuota,omitempty"`
+	// QuotaFailed: the last check did not work. A window that has been reset
+	// also sets QuotaError, but nothing is wrong then.
+	QuotaFailed bool   `json:"quotaFailed,omitempty"`
+	SampleID    string `json:"sampleId,omitempty"`
+	CanAssign   bool   `json:"canAssign,omitempty"`
+	CanDiscard  bool   `json:"canDiscard,omitempty"`
+	IsCurrent   bool   `json:"isCurrent,omitempty"`
 	// Login says how the card reaches the computer that asks, see reach.
 	Login        string `json:"login,omitempty"`
 	LoginVersion int64  `json:"loginVersion,omitempty"`
@@ -361,6 +368,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	// Without stock in the last minutes, the service is about to stop.
 	a.Renewed = a.Renewed && ends > now+handoverLead
 	a.sampledAt, a.endsUnix, a.hasSample, a.failed, a.now = sampled, ends, a.SampleID != "", a.QuotaError != "", now
+	a.QuotaFailed = a.failed
 	a.CreatedAt, a.EndsAt, a.QuotaUpdatedAt = FormatTime(created), serviceEnd(ends), FormatTime(sampled)
 	a.VerifiedAt, a.FaultAt = FormatTime(verified), FormatTime(faultAt)
 	a.clients = a.mode == ClientLoginOn || a.mode == ClientLoginTest && insider
@@ -377,6 +385,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		if err = json.Unmarshal([]byte(raw), &a.Quota); err != nil {
 			return a, err
 		}
+		a.LastQuota = slices.Clone(a.Quota)
 		valid := a.Quota[:0]
 		for _, w := range a.Quota {
 			if w.ResetAt != "" {

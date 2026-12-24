@@ -4,6 +4,7 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -142,6 +143,43 @@ func TestExclusiveSecretOnlyForLiveOwner(t *testing.T) {
 				t.Fatal("still refreshable")
 			}
 		})
+	}
+}
+
+// Pages go on showing the last reading, marked as old. What decides about
+// switching does not change with that.
+func TestLastReadingOutlivesItsWindows(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "last")
+	id := f.assign(u, "last", "plus")
+	f.sample(id, 30, 59)
+	card := func() ExclusiveCard { return mustSnap(t, s, "tenant", u).ExclusiveAccounts[0] }
+	read := card()
+	if len(read.Quota) != 2 || !slices.Equal(read.LastQuota, read.Quota) || read.QuotaFailed || !read.AutoCandidate {
+		t.Fatal(read)
+	}
+	_, err := s.db.Exec(`UPDATE exclusive_accounts SET ends_at=?,quota_json=json_set(quota_json,'$[0].resetAt',?,'$[1].resetAt',?) WHERE id=?`,
+		f.unix(500*time.Hour), FormatTime(f.unix(5*time.Hour)), FormatTime(f.unix(100*time.Hour)), id)
+	exclusiveOK(t, err)
+	// One window after the other is reset, and nobody reads.
+	for i, wait := range []time.Duration{5 * time.Hour, 95 * time.Hour} {
+		f.now = f.now.Add(wait)
+		c := card()
+		if len(c.LastQuota) != 2 || c.LastQuota[0].Remaining != 70 || c.LastQuota[1].Remaining != 41 || c.QuotaUpdatedAt != read.QuotaUpdatedAt {
+			t.Fatal("the last reading is gone", c)
+		}
+		if len(c.Quota) != 1-i || c.AutoCandidate || c.QuotaValidUntil != "" {
+			t.Fatal("an old reading counts", c)
+		}
+		if c.QuotaError == "" || c.QuotaFailed {
+			t.Fatal("a reset is no failure", c)
+		}
+	}
+	_, err = s.db.Exec(`UPDATE exclusive_accounts SET quota_error='no answer',sample_id='' WHERE id=?`, id)
+	exclusiveOK(t, err)
+	if c := card(); !c.QuotaFailed || len(c.LastQuota) != 2 {
+		t.Fatal(c)
 	}
 }
 

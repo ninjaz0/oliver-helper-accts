@@ -49,7 +49,7 @@ test('the log speaks plainly and keeps what is stored', () => {
 });
 
 test('a quota check in progress cannot be started again from overview', () => {
-  const unread = { ...card, status: 'assigned', serverLogin: true, quotaError: 'offline' };
+  const unread = { ...card, status: 'assigned', serverLogin: true, quotaError: 'offline', quotaFailed: true };
   const state = { ...snap, summary: {}, exclusiveAccounts: [unread] };
   assert.equal(todos(state, {}, clock)[0].label, '重试');
   assert.equal(todos(state, { checks: new Map([[card.id, true]]) }, clock)[0].attrs, 'disabled');

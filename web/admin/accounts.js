@@ -3,8 +3,8 @@
 // Only HTML and decisions. app.js owns the data and what the buttons do.
 import { exclusiveDevices, exclusivePlan } from '../exclusive.js';
 import { accountFreshness } from '../freshness.js';
-import { accountModeMeta, accountUse, dispatchModeMeta, esc, fmtDateTime, fmtPlan, fmtRemaining, healthMeta, probeLevelLabel } from '../format.js';
-import { cardWindows, fmtDay, left, poolWindows, small, urgent } from '../home.js';
+import { accountModeMeta, accountUse, dispatchModeMeta, esc, fmtDateTime, fmtPlan, fmtRelative, fmtRemaining, healthMeta, probeLevelLabel } from '../format.js';
+import { cardWindows, fmtDay, poolWindows, remains, small, urgent } from '../home.js';
 import { openLogins } from './card-logins.js';
 
 const HOUR = 3600000;
@@ -18,16 +18,17 @@ const act = (name, id) => `data-exclusive="${name}" data-id="${esc(id)}"`;
 function sold(a, ctx) {
   const user = ctx.users.get(a.tenantId), now = at(ctx.clock), using = exclusiveDevices(a, ctx.devices).length;
   const since = Date.parse(a.quotaUpdatedAt) || Date.parse(a.createdAt) || 0;
-  const unread = !!a.quotaError && ['assigned', 'ready'].includes(a.status);
+  const unread = !!a.quotaFailed && ['assigned', 'ready'].includes(a.status);
   const wrong = a.status === 'needs_relogin' ? '登录失效' : a.status === 'fault' ? '登录异常' : unread && now - since > HOUR ? '读不到额度' : '';
+  const windows = ['assigned', 'ready'].includes(a.status) ? cardWindows(a, ctx.clock) : [];
   const readable = !!a.serverLogin || openLogins(a).length > 0;
   const action = ctx.checks.has(a.id) ? ['disabled', '读取中…'] : a.status === 'needs_relogin' ? [act('authorize', a.id), '重新授权'] : a.status === 'pending' ? [act('authorize', a.id), '继续授权']
     : a.status === 'fault' ? [act('manage', a.id), '修改资料'] : wrong && readable ? [act('check', a.id), '重试'] : null;
   return { key: 'exclusive:' + a.id, id: a.id, kind: 'exclusive', raw: a, email: a.email, note: '', plan: exclusivePlan(a), wrong, action,
     state: a.status, group: a.status === 'ready' ? 'ready' : a.status === 'assigned' ? 'assigned' : a.status,
     who: a.tenantId ? user?.name || user?.username || '已分配' : '', assign: !!a.canAssign && a.status !== 'expired', checking: ctx.checks.has(a.id),
-    windows: ['assigned', 'ready'].includes(a.status) ? cardWindows(a, ctx.clock) : [], quiet: ['assigned', 'ready'].includes(a.status) ? '' : exclusiveStatusLabel(a.status),
-    term: a.status === 'expired' ? '已到期' : a.endsAt ? '剩 ' + left(a.endsAt, ctx.clock) : a.tenantId ? '已暂停计时' : `交付后 ${a.serviceDays} 天`, soon: a.status !== 'expired' && urgent(a.endsAt, ctx.clock),
+    windows, told: wrong === '读不到额度' && windows.some(w => w.old), quiet: ['assigned', 'ready'].includes(a.status) ? '' : exclusiveStatusLabel(a.status),
+    term: a.status === 'expired' ? '已到期' : a.endsAt ? remains(a.endsAt, ctx.clock, '剩 ') : a.tenantId ? '已暂停计时' : `交付后 ${a.serviceDays} 天`, soon: a.status !== 'expired' && urgent(a.endsAt, ctx.clock),
     ends: Date.parse(a.endsAt) || Infinity, created: a.createdAt || '', using, readable,
     words: [a.email, a.planType, '独享', exclusiveStatusLabel(a.status), wrong, user?.name, user?.username] };
 }
@@ -43,7 +44,7 @@ function pooled(a, ctx) {
   return { key: 'pool:' + a.id, id: a.id, kind: 'pool', raw: a, email: a.email || a.label, note: a.email && a.label && a.label !== a.email ? a.label : '', plan: fmtPlan(a.planType), wrong,
     action: lost ? [`data-acc-reauth="${esc(a.id)}"`, '重新登录'] : wrong === '登录快过期' && renewable ? [`data-acc-refresh="${esc(a.id)}"`, '续期'] : null,
     state: accountUse(a), group: accountUse(a), who: [names.join('、') || '不在号池里', used].filter(Boolean).join('，'), assign: false, windows: poolWindows(a, ctx.clock),
-    quiet: health === 'rate_limited' ? '限流中' : '', term: a.atExpiresAt ? '剩 ' + left(a.atExpiresAt, ctx.clock).replace('到期待核对', '待核对') : '—', soon: lapsing, ends: Date.parse(a.atExpiresAt) || Infinity, created: a.createdAt || '', renewable, lost, names, used,
+    quiet: health === 'rate_limited' ? '限流中' : '', term: a.atExpiresAt ? remains(a.atExpiresAt, ctx.clock, '剩 ') : '—', soon: lapsing, ends: Date.parse(a.atExpiresAt) || Infinity, created: a.createdAt || '', renewable, lost, names, used,
     words: [a.label, a.email, a.planType, '号池', a.chatgptAccountId, accountModeMeta(accountUse(a)).label, dispatchModeMeta(a.dispatchMode).label, a.healthStatus && healthMeta(health).label, a.healthStatus && healthMeta(a.healthStatus).label, wrong, ...names] };
 }
 
@@ -61,7 +62,7 @@ export function chooseAccounts(items, { scope = 'all', filter = 'all', search = 
 }
 
 function row(i, chosen) {
-  const middle = i.wrong ? `<td colspan="2"><div class="acc-wrong"><span class="is-wrong">${esc(i.wrong)}</span>${i.action ? button(i.action[0], i.action[1], 'btn--sm') : ''}</div></td>`
+  const middle = i.wrong && !i.told ? `<td colspan="2"><div class="acc-wrong"><span class="is-wrong">${esc(i.wrong)}</span>${i.action ? button(i.action[0], i.action[1], 'btn--sm') : ''}</div></td>`
     : i.quiet || !i.windows.length ? `<td colspan="2"><div class="acc-wrong"><span>${esc(i.quiet || '还没有读数')}</span>${i.action ? button(i.action[0], i.action[1], 'btn--sm') : ''}</div></td>`
       : i.windows.some(w => !['5 小时', '本周'].includes(w.name))
         ? `<td colspan="2">${i.windows.map(small).join('')}</td>`
@@ -70,7 +71,7 @@ function row(i, chosen) {
           return `<td>${window ? small(window) : ''}</td>`;
         }).join('');
   return `<tr data-key="${esc(i.key)}" data-account-row="${esc(i.id)}" class="acc-row${chosen ? ' is-chosen' : ''}">
-    <td><button type="button" class="acc-open" data-account-open="${esc(i.key)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(i.email)}</span></button>${i.note ? `<span class="acc-note">${esc(i.note)}</span>` : ''}</td>
+    <td><button type="button" class="acc-open" data-account-open="${esc(i.key)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(i.email)}</span></button>${i.told ? `<span class="acc-note is-warn">${esc(i.wrong)}</span>` : i.note ? `<span class="acc-note">${esc(i.note)}</span>` : ''}</td>
     <td class="acc-plan">${esc(i.plan)}</td><td class="acc-who">${i.who ? esc(i.who) : i.assign ? button(act('assign', i.id) + off(i.checking), '分配', 'btn--sm') : '—'}</td>
     ${middle}<td class="acc-term${i.soon ? ' is-warn' : ''}">${esc(i.term)}</td></tr>`;
 }
@@ -85,17 +86,17 @@ export function accountList(items, chosen, { empty = '没有匹配的账号' } =
 
 const fact = (name, value, attrs = '') => value ? `<div class="fact"><span>${name}</span>${attrs ? `<button type="button" class="fact__go" ${attrs}>${value}<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>` : `<span>${value}</span>`}</div>` : '';
 const op = (icon, attrs, text, danger = false) => `<button type="button" class="menu__item${danger ? ' menu__item--danger' : ''}" ${attrs}><svg class="icon" aria-hidden="true"><use href="#${icon}"></use></svg><span>${text}</span></button>`;
-const reading = (i, updated, now) => i.windows.length ? `<div class="detail__windows">${i.windows.map(w => `<div>${small(w)}<div class="row-note">${w.remaining === null ? '暂时读不到' : w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : ''}</div></div>`).join('')}</div>${updated ? `<div class="row-note">${esc(fmtDateTime(updated))} 读取</div>` : ''}` : '';
+const reading = (i, updated, now) => i.windows.length ? `<div class="detail__windows">${i.windows.map(w => `<div>${small(w)}<div class="row-note">${w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : ''}</div></div>`).join('')}</div>${updated ? `<div class="row-note">${esc(fmtDateTime(updated))} 读取${i.windows.some(w => w.old) ? `，${esc(fmtRelative(updated, now))}` : ''}</div>` : ''}` : '';
 
 function soldDetail(i, { clock, busy }) {
   const a = i.raw, own = openLogins(a), lost = own.filter(l => l.state === 'broken').length, now = at(clock), over = a.status === 'expired';
   const main = i.action && (i.wrong || a.status === 'pending') ? button(i.action[0], i.action[1], 'btn--primary btn--block') : i.assign ? button(act('assign', a.id) + off(busy), '分配', 'btn--primary btn--block') : '';
   const note = a.loginNote || (i.wrong === '读不到额度' ? a.quotaError : '');
   return `${i.wrong || a.status === 'pending' ? `<div class="detail__wrong"><strong><span class="dot ${i.wrong ? 'dot--revoked' : 'dot--offline'}"></span>${esc(i.wrong || i.quiet)}</strong>${note ? `<p>${esc(note)}</p>` : ''}${main}</div>` : main ? `<div class="detail__main">${main}</div>` : ''}
-    ${i.wrong ? '' : reading(i, a.quotaUpdatedAt, now)}${!i.wrong && a.quotaError ? `<p class="is-warn">${esc(a.quotaError)}</p>` : ''}${!i.wrong && a.loginNote && a.status !== 'pending' ? `<p class="row-note">${esc(a.loginNote)}</p>` : ''}
+    ${i.wrong && !i.told ? '' : reading(i, a.quotaUpdatedAt, now)}${!i.wrong && a.quotaFailed ? `<p class="is-warn">${esc(a.quotaError)}</p>` : ''}${!i.wrong && a.loginNote && a.status !== 'pending' ? `<p class="row-note">${esc(a.loginNote)}</p>` : ''}
     <div class="facts">${fact('状态', i.wrong ? '' : esc(exclusiveStatusLabel(a.status)) + (a.status === 'ready' && !a.verifiedAt ? '，未登录过' : ''))}
       ${fact('用户', a.tenantId ? esc(i.who) : '还没分配', a.tenantId ? `data-tenant-edit="${esc(a.tenantId)}"` : '')}
-      ${fact('有效期', a.endsAt ? `${esc(fmtDay(a.endsAt, now))}，${over ? '已到期' : '剩 ' + left(a.endsAt, clock)}` : esc(i.term))}
+      ${fact('有效期', a.endsAt ? `${esc(fmtDay(a.endsAt, now))}，${over ? '已到期' : remains(a.endsAt, clock, '剩 ')}` : esc(i.term))}
       ${fact('正在使用', i.using ? `${i.using} 台电脑` : '没有电脑')}
       ${fact('登录的电脑', `${own.length} 台${lost ? `，${lost} 台要重新登录` : ''}`, over ? '' : act('manage', a.id) + off(busy))}
       ${fact('添加', esc(fmtDateTime(a.createdAt)))}</div>
