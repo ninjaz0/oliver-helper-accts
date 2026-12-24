@@ -23,7 +23,7 @@ import (
 type ipSigninAsk struct {
 	tenant, card string
 	addr         netip.Addr
-	score        int
+	score, line  int // as the user reads them
 	at           int64
 }
 
@@ -130,8 +130,8 @@ func (s *Server) judgeSignin(ctx context.Context, d store.Device, card string) (
 	case !i.canScore(now, len(charged)):
 		return nil, 0, false, nil
 	case c.confirmedScore(now):
-		ask := ipSigninAsk{tenant: d.TenantID, card: card, addr: c.Addr, score: *c.Lookup.Score, at: now.Unix()}
-		if was, ok := i.asked[d.ID]; ok && was.card == ask.card && was.addr == ask.addr && was.score == ask.score && now.Unix()-was.at < int64(ipSigninAskLife/time.Second)/2 {
+		ask := ipSigninAsk{tenant: d.TenantID, card: card, addr: c.Addr, score: *c.Lookup.Score, line: rules.Line, at: now.Unix()}
+		if was, ok := i.asked[d.ID]; ok && was.card == ask.card && was.addr == ask.addr && was.score == ask.score && was.line == ask.line && now.Unix()-was.at < int64(ipSigninAskLife/time.Second)/2 {
 			ask.at = was.at // the question may be on screen
 		}
 		i.asked[d.ID] = ask
@@ -155,7 +155,7 @@ func (i *ipServer) signinAsk(device string, rules store.IPRules, now time.Time) 
 	}
 	c := i.now[device]
 	age := now.Unix() - a.at
-	if age < 0 || age > int64(ipSigninAskLife/time.Second) || rules.Score != store.IPPause || a.score >= rules.Line || c != nil && c.Addr.IsValid() && c.Addr != a.addr {
+	if age < 0 || age > int64(ipSigninAskLife/time.Second) || rules.Score != store.IPPause || a.line != rules.Line || c != nil && c.Addr.IsValid() && c.Addr != a.addr {
 		delete(i.asked, device)
 		return a, false
 	}
@@ -213,7 +213,7 @@ func (s *Server) continueSignin(in ipContinueRequest, tenant, actor string) erro
 		}
 		return store.ErrIPChanged
 	}
-	err = s.store.ContinueIPSignin(store.IPContinue{DeviceID: in.DeviceID, TenantID: tenant, CardID: a.card, HeldAt: a.at, Addr: a.addr, Actor: actor}, a.score)
+	err = s.store.ContinueIPSignin(store.IPContinue{DeviceID: in.DeviceID, TenantID: tenant, CardID: a.card, HeldAt: a.at, Addr: a.addr, Actor: actor}, a.score, a.line)
 	if err != nil {
 		return err
 	}

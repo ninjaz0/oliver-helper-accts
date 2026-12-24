@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,4 +118,32 @@ func TestCrowdAtTheSigninAndTheLogin(t *testing.T) {
 		t.Error("held a login back")
 	}
 	e.want(d, "")
+}
+
+// What is written down is what the user has read, also if the line moves while
+// the question is on screen.
+func TestSigninAnswerIsToTheTextOnScreen(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.waiting("one")
+	e.src.score[ipUS] = 41
+	e.rules(store.IPOff, store.IPPause)
+	e.sample(d)
+	if got, _ := e.asksToSignIn(d, d.card); got == "" {
+		t.Fatal("not refused")
+	}
+	p := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any)
+	if p["title"] != "IP 评分 41，低于 60" {
+		t.Fatal(p)
+	}
+	r, err := e.st.IPRules()
+	e.must(err)
+	r.Line = 80
+	_, _, err = e.st.SetIPRules(r, nil, "platform")
+	e.must(err)
+	raw, _ := json.Marshal(map[string]any{"deviceId": d.id, "cardId": d.card, "heldAt": p["heldAt"], "signin": true})
+	e.user(d, "POST", "/api/ip/continue", string(raw), 409)
+	if yes, err := e.st.IPWaived(d.tenant, d.id, d.card); err != nil || yes {
+		t.Fatal("agreed to something that was not on screen", err)
+	}
 }
