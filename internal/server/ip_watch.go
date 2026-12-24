@@ -450,7 +450,7 @@ func (j ipJudge) crowds(computers map[string]*ipComputer, reports map[string]egr
 		arrived map[string]bool
 	}
 	by := map[netip.Addr]*group{}
-	for id, c := range computers {
+	for _, c := range computers {
 		if !c.Fresh {
 			continue
 		}
@@ -460,8 +460,16 @@ func (j ipJudge) crowds(computers map[string]*ipComputer, reports map[string]egr
 			by[c.Addr] = g
 		}
 		g.names[c.TenantID] = c.TenantName
-		if last := reports[id].Stretches[0]; last.Changed && j.now.Sub(last.Start) < ipCrowdSpan {
-			g.arrived[c.TenantID] = true
+	}
+	// A user who has moved on still arrived within the ten-minute window.
+	for _, w := range reports {
+		for _, st := range w.Stretches {
+			if j.now.Sub(st.Start) >= ipCrowdSpan {
+				break
+			}
+			if g := by[st.Addr]; g != nil && st.Changed {
+				g.arrived[w.TenantID] = true
+			}
 		}
 	}
 	for _, c := range computers {

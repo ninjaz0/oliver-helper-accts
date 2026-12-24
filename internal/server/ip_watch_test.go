@@ -1148,3 +1148,18 @@ func TestIPBetterScoreNeedsRecoveryTime(t *testing.T) {
 	e.run(5 * time.Second)
 	e.want(d, "")
 }
+
+func TestIPCrowdIncludesRecentDepartures(t *testing.T) {
+	e := newIPEnv(t)
+	a, b, c := e.computer("a1"), e.computer("b1"), e.computer("c1")
+	e.rules(store.IPPause, store.IPPause)
+	e.run(time.Minute)
+	a.ip, b.ip, c.ip = ipCN, ipCN, ipCN
+	e.run(time.Minute)
+	c.ip = ipUS
+	e.run(2 * time.Minute)
+	e.want(a, "")
+	e.want(b, "")
+	e.run(8 * time.Minute)
+	e.want(a, "region")
+}
