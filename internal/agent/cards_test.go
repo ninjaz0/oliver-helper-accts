@@ -20,6 +20,7 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"github.com/ninjaz0/oliver-helper-accts/internal/codexlogin"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
@@ -168,6 +169,16 @@ func newSigninGateway(t *testing.T) *signinGateway {
 	})
 	g.must(g.db.SetClientLogin(store.ClientLoginOn, "platform"))
 	return g
+}
+
+// unplug takes the way to the server away. A stream that is open already goes as
+// well: the test server does not close those by itself.
+func (g *signinGateway) unplug() {
+	g.cut.Store(true)
+	g.server.CloseClientConnections()
+	for _, id := range g.hub.Hosting() {
+		g.hub.DisconnectWithCode(id, hub.CloseCodeServerClosing, "unplugged", nil)
+	}
 }
 
 // page stands in for the page of OpenAI.
@@ -398,8 +409,7 @@ func TestOwnLoginWithoutContact(t *testing.T) {
 	g.signIn(id, "one")
 	g.host(id)
 	g.until("not installed", func() bool { return g.installed("one") })
-	g.cut.Store(true)
-	g.server.CloseClientConnections()
+	g.unplug()
 	g.skew.Store(int64(23 * time.Hour))
 	time.Sleep(700 * time.Millisecond)
 	if !g.installed("one") {
@@ -427,13 +437,12 @@ func TestOwnLoginRenewedByTheServer(t *testing.T) {
 	g.signIn(id, "one")
 	g.host(id)
 	g.until("not installed", func() bool { return g.installed("one") })
-	g.cut.Store(true)
-	g.server.CloseClientConnections()
+	g.unplug()
 	away := int64(11 * 24 * time.Hour)
 	g.skew.Store(away)
 	// A request that came in before the cut still counts as contact, at the time
 	// when the server is done with it.
-	g.until("still installed", func() bool { return !g.installed("one") && g.busy.Load() == 0 })
+	g.until("still installed", func() bool { g.unplug(); return !g.installed("one") && g.busy.Load() == 0 })
 	g.offset.Store(away) // the server heard from it 11 days ago
 	own, err := g.db.OwnLogins(id)
 	g.must(err)

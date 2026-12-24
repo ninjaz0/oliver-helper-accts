@@ -158,10 +158,9 @@ func TestRenewalUnderWay(t *testing.T) {
 func TestRenewalReportedTooLate(t *testing.T) {
 	g := newRestingGateway(t)
 	answer := g.halfway()
-	g.cut.Store(true)
-	g.server.CloseClientConnections()
+	g.unplug()
 	answer()
-	g.until("not kept", func() bool { v, _ := g.file(g.id); return v == 2 && g.busy.Load() == 0 })
+	g.until("not kept", func() bool { g.unplug(); v, _ := g.file(g.id); return v == 2 && g.busy.Load() == 0 })
 	g.later(renewalDue + 11*24*time.Hour)
 	g.cut.Store(false)
 	g.slow("lost the login", func(agent.LocalSnapshot) bool {
@@ -170,7 +169,9 @@ func TestRenewalReportedTooLate(t *testing.T) {
 		if v == 0 {
 			t.Fatal("threw the login away")
 		}
-		return v == 3 && g.installed("one")
+		// It has the new login first and tells the server right afterwards.
+		own, err := g.db.OwnLogins(g.id)
+		return v == 3 && g.installed("one") && err == nil && len(own) == 1 && own[0].Version == 3
 	})
 	own, err := g.db.OwnLogins(g.id)
 	g.must(err)
@@ -198,7 +199,9 @@ func TestRenewalReportSleeps(t *testing.T) {
 		if v == 0 {
 			t.Fatal("threw the login away")
 		}
-		return v == 3 && g.installed("one")
+		// It has the new login first and tells the server right afterwards.
+		own, err := g.db.OwnLogins(g.id)
+		return v == 3 && g.installed("one") && err == nil && len(own) == 1 && own[0].Version == 3
 	})
 	if own, err := g.db.OwnLogins(g.id); err != nil || len(own) != 1 || own[0].Version != 3 || g.openai.open() != 1 {
 		t.Fatal("not one good login", own, err, g.openai.open())
@@ -214,11 +217,10 @@ func TestLoginChangesWhilePaused(t *testing.T) {
 	g.pause()
 	g.rests()
 	// The access token ends, and nobody renews it from here.
-	g.cut.Store(true)
-	g.server.CloseClientConnections()
+	g.unplug()
 	away := 11 * 24 * time.Hour
 	g.skew.Store(int64(away))
-	g.slow("still connected", func(agent.LocalSnapshot) bool { return g.busy.Load() == 0 && !g.hub.IsOnline(g.device()) })
+	g.slow("still connected", func(agent.LocalSnapshot) bool { g.unplug(); return g.busy.Load() == 0 && !g.hub.IsOnline(g.device()) })
 	g.offset.Store(int64(away))
 	own, err := g.db.OwnLogins(g.id)
 	g.must(err)
