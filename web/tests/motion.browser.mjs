@@ -1185,3 +1185,25 @@ test('renewal from bills uses the balance currently displayed on the page', asyn
   });
   assert.deepEqual(result, ['¥2.00', false]);
 });
+
+test('keyboard focus stays on the visible account at phone width and returns on Escape', async () => {
+  page.setDefaultTimeout(3000);
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.route('https://motion.test/admin/', route => route.fulfill({ path: new URL('../admin/index.html', import.meta.url).pathname }));
+  await page.route('https://motion.test/api/**', route => route.fulfill({ json: {
+    role: 'platform', serverTime: new Date().toISOString(), summary: {}, pools: [], devices: [], tenants: [],
+    accounts: [{ id: 'a', label: '测试账号', mode: 'idle', poolIds: [] }], grants: [], tokenEvents: [], auditLogs: [],
+  } }));
+  await page.goto('https://motion.test/admin/');
+  await page.locator('#btn-mobile-menu').click();
+  await page.locator('#sidebar-nav [data-tab=accounts]').click();
+  const row = page.locator('[data-account-open="pool:a"]');
+  await row.press('Enter');
+  await page.locator('#account-detail.is-open').waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await page.locator('#account-detail').evaluate(el => el.contains(document.activeElement)), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await row.evaluate(el => el === document.activeElement), true);
+});

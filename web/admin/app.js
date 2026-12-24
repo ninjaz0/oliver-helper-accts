@@ -1048,8 +1048,16 @@ function closeDetail() {
   [...document.querySelectorAll('[data-account-open]')].find(el => el.dataset.accountOpen === key)?.focus({ preventScroll: true });
 }
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || e.defaultPrevented || modal.open || wideDetail.matches || !state.accountKey || !$('#account-list')) return;
-  closeDetail();
+  if (e.defaultPrevented || modal.open || wideDetail.matches || !state.accountKey || !$('#account-list')) return;
+  if (e.key === 'Escape') { closeDetail(); return; }
+  // When the pane fills the screen, the list behind it is out of sight.
+  const pane = $('#account-detail');
+  if (e.key !== 'Tab' || !pane.contains(e.target) || pane.offsetWidth < document.documentElement.clientWidth) return;
+  const items = [...pane.querySelectorAll('button:enabled, summary')].filter(el => el.getClientRects().length);
+  if (items.length && (e.target === items.at(e.shiftKey ? 0 : -1) || (e.shiftKey && e.target.id === 'detail-title'))) {
+    e.preventDefault();
+    items.at(e.shiftKey ? -1 : 0).focus();
+  }
 });
 
 export function matchesSearch(query, fields) {
