@@ -552,8 +552,8 @@ func (g egressReply) trouble() string {
 	switch {
 	case g.status != 0:
 		return "HTTP " + strconv.Itoa(g.status)
-	case errors.Is(g.err, context.DeadlineExceeded):
-		return "超时"
+	case errors.Is(g.err, context.DeadlineExceeded) || errors.Is(g.err, os.ErrDeadlineExceeded):
+		return "超时" // the connection has the same deadline and may be first
 	case errors.As(g.err, &cert):
 		return "证书校验失败"
 	case errors.As(g.err, &op) && op.Op == "proxyconnect":
