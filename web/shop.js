@@ -145,7 +145,7 @@ export async function ordersWith(status, opts) {
  */
 export function createShop({ root, open, modal, toast, refresh, now, go }) {
   const requests = createLatestRequest();
-  let view = '', shop, orders = [], orderNext = 0, afterTopup, timer, watching, draws = 0, session = 0;
+  let view = '', shop, orders = [], orderNext = 0, afterTopup, watching, returning, draws = 0, session = 0;
   const seen = new Map(); // what each view showed last, until the session ends
   const $ = sel => root.querySelector(sel);
   const panel = (title, body, extra = '') => `<section class="panel" data-key="${title}"><div class="panel__head"><h2 class="panel__title">${title}</h2>${extra}</div>${body}</section>`;
@@ -170,7 +170,10 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
         root.dataset.view = name;
       } else delete root.dataset.view;
       root.innerHTML = cached?.html || '<section class="panel empty is-late" role="status">载入中…</section>';
-      if (name === 'wallet') watching = $('[data-check-topup]')?.dataset.checkTopup;
+      if (name === 'wallet') {
+        const no = $('[data-check-topup]')?.dataset.checkTopup;
+        if (no && !watching) watching = { no };
+      }
     }
     try {
       const data = await read(task);
@@ -209,7 +212,11 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     }),
     wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task)]), ([w, data]) => {
       shop = data;
-      const open = w.topups.find(t => t.status === 'pending' && Date.parse(t.expiresAt) > now());
+      const current = w.topups.find(t => t.no === watching?.no);
+      if (current && settle(current)) return;
+      const pending = t => t.status === 'pending' && Date.parse(t.expiresAt) > now();
+      const open = current && (pending(current) || current.purchase?.status === 'waiting' && current.status === 'paid')
+        ? current : w.topups.find(pending);
       paint(panel('账户余额', balance(w.wallet) + `<p class="field__hint shop-note">余额不能提现。</p>` +
         (data.canTopup ? `<form class="shop-topup" id="topup-form" novalidate><div class="field"><label class="field__label" for="topup-amount">充值金额（元）</label>
           <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${yuan(data.topupMin)} 至 ${yuan(data.topupMax)}" ${data.paused ? 'disabled' : ''}></div>
@@ -220,10 +227,11 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           return `<tr data-key="${esc(t.no)}"><td class="num muted">${esc(fmtDateTime(t.createdAt))}</td><td class="num">${yuan(t.amount)}</td><td><span class="badge badge--${tone}">${label}</span>${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}</td><td class="mono">${esc(t.no)}</td></tr>`;
         }).join('')}</tbody></table></div>`) : '') +
         panel('余额流水', `<div id="wallet-entries">${entriesTable(w.entries)}</div>${w.entries.length === 50 ? `<div class="shop-more"><button type="button" class="btn btn--sm" data-more-entries="${w.entries.at(-1).id}">更早的流水</button></div>` : ''}`));
-      if (wanted && !data.paused) afterTopup = wanted;
+      if (wanted?.short && !data.paused) afterTopup = wanted;
       if (wanted?.short && $('#topup-amount') && !$('#topup-amount').value) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (open) watch(open);
-      else { clearTimeout(timer); watching = null; }
+      else stopWatching();
+      if (returning) { returning = false; lookUp(); }
     }),
     invite: () => load('invite', task => api.invite(task), (v) => {
       paint(panel('邀请好友', v.code && v.status === 'active' ? `<div class="shop-invite">
@@ -363,7 +371,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     } });
     if (result?.ok && made) {
       if (page && !page.closed) page.location.replace(made.payUrl);
-      go('wallet');
+      go('wallet', { payment: made.topup });
       return;
     }
     page?.close();
@@ -435,6 +443,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       retries.delete(form);
       if (page && !page.closed) page.location.replace(payUrl);
       if (form.isConnected) {
+        requests.abort(); // an earlier wallet read predates this payment
         if (afterTopup) afterTopup.no = topup.no;
         watch(topup);
       }
@@ -448,51 +457,79 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
     }
   }
 
-  const waiting = t => `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${esc(fmtDateTime(t.expiresAt))} 前有效。${t.purchase ? `到账后自动购买「${esc(t.purchase.name)}」。` : '到账后这里会自动更新。'}
+  const waiting = t => t.status === 'paid' ? `<p role="status">${esc(purchaseNote(t))}</p>` : `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${esc(fmtDateTime(t.expiresAt))} 前有效。${t.purchase ? `到账后自动购买「${esc(t.purchase.name)}」。` : '到账后这里会自动更新。'}
       <div class="toolbar"><a class="btn btn--sm btn--primary" href="/pay/${esc(t.no)}" target="_blank" rel="noopener">打开付款页</a>
       <button type="button" class="btn btn--sm" data-check-topup="${esc(t.no)}">我已付款</button></div></div></div>`;
 
+  function stopWatching() {
+    clearTimeout(watching?.timer);
+    clearTimeout(watching?.again);
+    watching = null;
+    returning = false;
+  }
+
   function watch(t) {
-    clearTimeout(timer);
-    watching = t.no;
+    if (watching && watching.no !== t.no) stopWatching();
+    const active = watching ??= { no: t.no };
     const slot = $('#topup-status');
     if (!slot) return;
     morph(slot, waiting(t));
+    if (active.timer) return;
     const poll = async () => {
       let latest;
       try { latest = await api.topup(t.no); } catch (err) { if (err.status === 401) return; }
-      if (watching !== t.no) return;
-      if (latest && settle(latest)) return;
+      if (watching !== active || (latest && settle(latest))) return;
       if (latest?.status === 'expired') {
-        watching = null;
+        stopWatching();
         if (slot.isConnected) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
         return;
       }
-      timer = setTimeout(poll, document.hidden ? 15000 : 3000);
+      active.timer = setTimeout(poll, document.hidden ? 15000 : 3000);
     };
-    timer = setTimeout(poll, 3000);
+    active.timer = setTimeout(poll, 3000);
   }
 
-  // Somebody who comes back from the payment page has probably paid. Ask the
-  // provider then, and once more a little later. The server answers one payment
-  // at most every ten seconds, and places its order once.
-  const askEvery = 10500;
-  let asked = 0, askedFor, again;
-  async function lookUp(last = false) {
-    const no = watching;
-    if (!no || (askedFor === no && now() - asked < askEvery - 500)) return;
-    clearTimeout(again);
-    [asked, askedFor] = [now(), no];
+  // The button and both return events share one check per payment. A new
+  // visit has its own timers even if the same payment is still pending.
+  const asked = new Map();
+  async function lookUp(manual = false, last = false) {
+    const active = watching;
+    if (!active) return;
+    if (active.checking) {
+      if (manual) active.manual = true;
+      return active.checking;
+    }
+    const { no } = active;
+    if (asked.has(no) && now() - asked.get(no) < 10000) {
+      if (manual) toast('还没有查到付款，请稍候再试', '');
+      return;
+    }
+    clearTimeout(active.again);
+    asked.set(no, now());
+    active.manual = manual;
+    active.checking = checkPayment(active, !manual && !last);
+    try { await active.checking; } finally { active.checking = null; }
+  }
+
+  async function checkPayment(active, repeat) {
     let t;
-    try { t = await api.checkTopup(no); } catch { return; } // the ordinary reads go on
-    if (watching !== no || settle(t) || last || t.status !== 'pending') return;
-    again = setTimeout(() => lookUp(true), askEvery);
+    try {
+      t = await api.checkTopup(active.no);
+    } catch (err) {
+      if (active.manual && active === watching && err.status !== 401) toast(err.message, 'error');
+      return;
+    }
+    if (active !== watching || t.no !== active.no || settle(t)) return;
+    if (active.manual) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
+    if (repeat && t.status === 'pending') {
+      active.again = setTimeout(() => { if (active === watching) lookUp(false, true); }, 10500);
+    }
   }
 
   function settle(t) {
     if (t.status !== 'paid' || t.purchase?.status === 'waiting') return false;
-    watching = null;
-    clearTimeout(timer);
+    stopWatching();
+    seen.delete('wallet');
     if (t.purchase) {
       const placed = t.purchase.status === 'placed';
       toast(placed ? `付款成功，${purchaseNote(t)}` : purchaseNote(t), placed ? 'success' : 'error');
@@ -544,8 +581,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
           if (page.entries.length === 50) d.moreEntries = page.entries.at(-1).id;
           else btn.remove();
         } else if (d.checkTopup) {
-          const t = await api.checkTopup(d.checkTopup);
-          if (owner === session && watching === t.no && !settle(t)) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
+          if (watching?.no === d.checkTopup) await lookUp(true);
         } else {
           await api.endOtherSessions(false);
           if (owner !== session) return;
@@ -563,16 +599,20 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
   return {
     show(name, purchase) {
       if (name !== 'wallet' || purchase) afterTopup = null;
-      if (view !== name) { clearTimeout(timer); watching = null; }
+      if (view !== name) stopWatching();
+      if (purchase?.payment) watching = { no: purchase.payment.no };
       view = name;
       views[name](purchase);
     },
-    hide() { afterTopup = null; view = ''; clearTimeout(timer); watching = null; requests.abort(); root.replaceChildren(); delete root.dataset.view; },
+    hide() { afterTopup = null; view = ''; stopWatching(); requests.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
-    back() { lookUp(); },
+    back() {
+      if (watching) lookUp();
+      else if (view === 'wallet') returning = true;
+    },
     /** Opens the renewal of this order. Paying still needs a click. */
     renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
-    reset() { session++; clearTimeout(again); this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; },
+    reset() { session++; asked.clear(); this.hide(); orderNext = 0; seen.clear(); shop = undefined; orders = []; },
     async reminders() {
       try { return endingSoon(await ordersWith('active'), now()); } catch { return []; }
     },
