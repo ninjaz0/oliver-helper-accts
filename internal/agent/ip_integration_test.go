@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -367,7 +368,11 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.waitHold(t, false)
 			// A running task may not be interrupted: this waits for the user.
 			p.stays(t, "ChatGPT still open", "own", 5*time.Second)
-			if n := p.says(t, "待退出", "IP 已合格。ChatGPT 未退出，请先处理它的提示。"); n.ActionLabel != "恢复" || n.Action != "retry_desktop" || !p.core.Snapshot().View.PauseOver {
+			text := "IP 已合格。ChatGPT 未退出，请先处理它的提示。"
+			if runtime.GOOS == "windows" {
+				text = "IP 已合格。恢复会重启 ChatGPT，运行中的任务会中断。"
+			}
+			if n := p.says(t, "待退出", text); n.ActionLabel != "恢复" || n.Action != "retry_desktop" || !p.core.Snapshot().View.PauseOver {
 				t.Fatalf("%+v", n)
 			}
 			p.call(t, "retry_desktop", "")
