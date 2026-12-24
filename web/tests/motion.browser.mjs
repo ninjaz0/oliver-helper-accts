@@ -194,6 +194,38 @@ test('bill filters and late orders cannot leave the previous payment clickable a
   assert.deepEqual(result, ['/pay/new', 'new', 1, '/pay/new', 'new', 1]);
 });
 
+test('creating a payment during a refresh cannot strand the orders filter in loading', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const shop = createShop({ root, now: () => 0, toast() {} });
+    let created, refreshing = false;
+    const delayed = [];
+    const wait = value => new Promise(resolve => delayed.push(() => resolve(value)));
+    window.open = () => null;
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = () => wait({ orders: [{ id: 'a', name: '测试订单', status: 'queued' }] });
+    api.wallet = async () => {
+      const data = { wallet: { cash: 0, bonus: 0 }, entries: [], topups: [] };
+      return refreshing ? wait(data) : data;
+    };
+    api.createTopup = () => new Promise(resolve => { created = () => resolve({
+      topup: { no: 'new', amount: 200, status: 'pending', expiresAt: '2030-01-01' },
+    }); });
+    shop.show('wallet'); await flush();
+    root.querySelector('#topup-amount').value = '2';
+    root.querySelector('#topup-form button').click();
+    root.querySelector('[data-bills=orders]').click();
+    refreshing = true;
+    shop.show('wallet');
+    created(); await flush();
+    delayed.forEach(done => done()); await flush();
+    return [root.querySelector('#topup-status a')?.getAttribute('href'),
+      root.querySelector('[data-cancel-order]')?.dataset.cancelOrder, !!root.querySelector('#bill-list .is-late')];
+  });
+  assert.deepEqual(result, ['/pay/new', 'a', false]);
+});
+
 test('orders arriving during bill pagination keep the next page and the same top-up retry', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');

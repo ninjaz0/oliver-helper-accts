@@ -282,31 +282,17 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     }),
     wallet: () => load('wallet', async task => {
       // Start together, but a slow order history must not hold up a payment.
-      const history = {}, active = watching;
-      history.read = api.orders({ limit: 100 }, task).then(list => { history.list = list; },
-        err => { if (err.status !== 401) history.list = null; });
+      const history = readHistory(task), active = watching;
       const [w, data] = await Promise.all([api.wallet({}, task), api.shop(task)]);
       return { w, data, history, active };
-    }, ({ w, data, history, active }, task) => {
+    }, ({ w, data, history, active }) => {
       // What the page says about the balance is what a renewal reckons with.
       shop = { ...data, wallet: w.wallet };
       // A check may have confirmed expiry while this read was on its way.
       const topups = active?.expired ? markExpired(w.topups, active.no) : w.topups;
       const open = topups.find(payable);
       bills = { wallet: w.wallet, open, topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
-      // Orders carry actions, so none are offered before they were read.
-      const applyOrders = () => {
-        const { list } = history;
-        bills.partial = list === null;
-        bills.loading = list === undefined ? task : null;
-        orders = list?.orders || []; orderNext = list?.next || 0;
-      };
-      applyOrders();
-      if (bills.loading) history.read.then(() => {
-        if (!requests.isCurrent(task)) return;
-        applyOrders();
-        drawBills();
-      });
+      useHistory(history);
       onMoney(w.wallet);
       drawBills({ fresh: true });
       retry = null;
@@ -345,6 +331,30 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   };
 
   // ---------- orders and money on one page ----------
+
+  function readHistory(task) {
+    const history = { task };
+    history.read = api.orders({ limit: 100 }, task).then(list => { history.list = list; },
+      err => { if (err.status !== 401) history.list = null; });
+    return history;
+  }
+
+  function useHistory(history) {
+    const { task } = history;
+    // Orders carry actions, so none are offered before they were read.
+    const applyOrders = () => {
+      const { list } = history;
+      bills.partial = list === null;
+      bills.loading = list === undefined ? task : null;
+      orders = list?.orders || []; orderNext = list?.next || 0;
+    };
+    applyOrders();
+    if (bills.loading) history.read.then(() => {
+      if (!requests.isCurrent(task)) return;
+      applyOrders();
+      drawBills();
+    });
+  }
 
   const kinds = [['all', '全部'], ['orders', '订单'], ['topups', '充值'], ['rebates', '返利']];
   const renews = o => !shop.paused && renewable([o]).length > 0 && shop.products.some(p => p.effect === 'exclusive_renew' && p.plan === o.plan);
@@ -573,7 +583,11 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       if (form.isConnected && shown === bills) {
         retry = null;
         // An earlier wallet read predates this payment. Orders may still come.
-        if (!requests.isCurrent(bills.loading)) requests.abort();
+        if (!requests.isCurrent(bills.loading)) {
+          // A refresh already cancelled our history. Replace just that read.
+          if (bills.loading) useHistory(readHistory(requests.next('wallet')));
+          else requests.abort();
+        }
         if (pending) watch(topup);
         else if (topup.status === 'expired' || topup.status === 'pending') expire(topup.no);
         else if (!settle(topup)) views.wallet();
