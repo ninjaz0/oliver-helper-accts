@@ -773,3 +773,39 @@ func TestMailCodeAsksAsTheServerUnderstands(t *testing.T) {
 		})
 	}
 }
+
+// A server that does not know the website still says how long to wait.
+func TestMailCodeWithoutTheWebsite(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	inner := g.server.Config.Handler
+	var known atomic.Bool
+	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/exclusive/secret" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, asks := body["visit"]; asks && !known.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"value":"","waitMs":90000,"visit":%t}`, body["visit"] == "able" && body["waits"] == true)
+	})
+	g.run(t)
+	g.login()
+	for _, knows := range []bool{false, true} {
+		known.Store(knows)
+		s := g.start(id)
+		var got store.ExclusiveSecret
+		for until := time.Now().Add(8 * time.Second); got.ExpiresInMs == 0 && time.Now().Before(until); time.Sleep(50 * time.Millisecond) {
+			out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","visit":"able"}`, s.Flow)))
+			g.must(err)
+			got = out.(store.ExclusiveSecret)
+		}
+		if got.ExpiresInMs != 90000 || got.Visit != knows {
+			t.Fatal(knows, got.ExpiresInMs, got.Visit)
+		}
+	}
+}
