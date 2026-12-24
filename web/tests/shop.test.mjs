@@ -201,7 +201,7 @@ async function walletPage(t) {
   const shop = createShop({ root, toast: text => said.push(text), now: () => clock, go: page => went.push(page), refresh() {} });
   shop.show('wallet');
   await drain();
-  return { shop, calls, went, said, check, load, poll, pending, paid, wallet,
+  return { shop, slot, calls, went, said, check, load, poll, pending, paid, wallet,
     manual() { return click({ target: { closest: () => ({ dataset: { checkTopup: 'a' }, textContent: '我已付款' }) } }); },
     async advance(ms) { clock += ms; t.mock.timers.tick(ms); await drain(); } };
 }
@@ -251,6 +251,20 @@ test('an old wallet read cannot restart polling or settle on a later visit to th
   shop.reset();
   await advance(60000);
   assert.equal(poll.mock.callCount(), 2);
+});
+
+test('a new payment replaces the remembered one even if the wallet cannot be read', async t => {
+  const { shop, load, poll, pending, advance, slot } = await walletPage(t);
+  shop.hide();
+  load.mock.mockImplementation(async () => { throw new Error('offline'); });
+  shop.show('wallet', { payment: { ...pending, no: 'b', amount: 500 } });
+  await drain();
+  assert.match(slot.innerHTML, /\/pay\/b"/);
+  assert.match(slot.innerHTML, /data-check-topup="b"/);
+  assert.doesNotMatch(slot.innerHTML, /\/pay\/a"/);
+  await advance(3000);
+  assert.equal(poll.mock.calls.at(-1).arguments[0], 'b');
+  shop.reset();
 });
 
 test('a wallet refresh which already sees the purchase settles it without waiting for another poll', async t => {

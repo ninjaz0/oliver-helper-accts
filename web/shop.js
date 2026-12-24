@@ -607,6 +607,9 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       if (purchase?.payment) watching = { no: purchase.payment.no };
       view = name;
       views[name](purchase);
+      // The remembered page may still offer another payment, and stays if the
+      // read fails.
+      if (purchase?.payment) watch(purchase.payment);
     },
     hide() { afterTopup = null; view = ''; stopWatching(); requests.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
