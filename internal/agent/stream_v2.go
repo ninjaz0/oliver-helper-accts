@@ -543,14 +543,17 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			}
 			return err
 		}
-		wait := c.redialAfter(backoff)
+		// The deadline loop must also be able to interrupt a retry delay:
+		// the ordinary backoff can outlast the entire verification window.
+		retry, wake := context.WithTimeout(ctx, c.redialAfter(backoff))
+		c.cancelStream = wake
 		c.lifeMu.Unlock()
 		d.emit(DaemonEvent{Kind: "connection", State: "reconnecting", Detail: UserErrorText(oauth.SanitizeError(err))})
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
-		}
+		<-retry.Done()
+		wake()
+		c.lifeMu.Lock()
+		c.cancelStream = nil
+		c.lifeMu.Unlock()
 	}
 	return ctx.Err()
 }
