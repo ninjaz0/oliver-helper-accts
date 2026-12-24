@@ -151,6 +151,43 @@ test('wallet refresh preserves a retry key and a pause takes effect even while c
   assert.deepEqual(result, [2, true, true]);
 });
 
+test('a payment made while the wallet was left replaces the older one, before or after the reply', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const wallet = { cash: 0, bonus: 0 };
+    const make = no => ({ no, amount: 100, status: 'pending', createdAt: '2029-12-31', expiresAt: '2030-01-01' });
+    let topups, created;
+    api.shop = async () => ({ products: [], wallet, canTopup: true, topupMin: 100, topupMax: 50000 });
+    api.orders = async () => ({ orders: [] });
+    api.wallet = async () => ({ wallet, topups: [...topups], entries: [] });
+    api.createTopup = () => new Promise(resolve => { created = resolve; });
+    window.open = () => null;
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const seen = [];
+    for (const early of [true, false]) {
+      const shop = createShop({ root, toast() {}, now: () => 0 });
+      topups = [make('old')];
+      shop.show('wallet');
+      await flush();
+      root.querySelector('#topup-amount').value = '1';
+      root.querySelector('#topup-form [type=submit]').click();
+      shop.show('orders');
+      await flush();
+      if (early) { shop.show('wallet'); await flush(); }
+      const topup = make('new');
+      topups.unshift(topup);
+      created({ topup, payUrl: '/pay/new' });
+      await flush();
+      if (!early) { shop.show('wallet'); await flush(); }
+      await flush();
+      seen.push(root.querySelector('#topup-status a').getAttribute('href'), root.querySelector('[data-check-topup]').dataset.checkTopup);
+      shop.reset();
+    }
+    return seen;
+  });
+  assert.deepEqual(result, ['/pay/new', 'new', '/pay/new', 'new']);
+});
+
 test('a refresh cannot retarget a focused action or drop the action next to a busy button', async () => {
   assert.deepEqual(await page.evaluate(async () => {
     const { morph } = await import('/motion.js'), { setBusy } = await import('/format.js');

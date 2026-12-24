@@ -378,6 +378,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       go('wallet', { payment: made.topup });
       return;
     }
+    if (made) seen.delete('wallet');
     page?.close();
     if (['price_changed', 'amount_changed', 'balance_enough', 'sold_out', 'renewal_exists', 'not_renewable'].includes(result?.error?.code)) {
       toast(result.error.message, 'error');
@@ -445,11 +446,14 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       const { topup, payUrl } = await api.createTopup(retries.get(form));
       if (owner !== session) { page?.close(); return; }
       retries.delete(form);
+      seen.delete('wallet'); // it offers an older payment, even if the user has left
       if (page && !page.closed) page.location.replace(payUrl);
-      if (form.isConnected) {
-        requests.abort(); // an earlier wallet read predates this payment
+      if (view === 'wallet') {
+        // An earlier wallet read predates this payment.
+        if (form.isConnected) requests.abort();
+        else views.wallet(); // left and came back in the meantime
         if (afterTopup) afterTopup.no = topup.no;
-        paying(topup);
+        watch(topup);
       }
     } catch (err) {
       page?.close();
@@ -491,12 +495,6 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       active.timer = setTimeout(poll, document.hidden ? 15000 : 3000);
     };
     active.timer = setTimeout(poll, 3000);
-  }
-
-  // A payment was just made, so what the wallet showed before is out of date.
-  function paying(t) {
-    seen.delete('wallet');
-    watch(t);
   }
 
   // The button and both return events share one check per payment. A new
@@ -615,7 +613,7 @@ export function createShop({ root, open, modal, toast, refresh, now, go }) {
       views[name](purchase);
       // The page on screen may still offer another payment, and stays if the
       // read fails.
-      if (purchase?.payment) paying(purchase.payment);
+      if (purchase?.payment) { seen.delete('wallet'); watch(purchase.payment); }
     },
     hide() { afterTopup = null; view = ''; stopWatching(); requests.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
