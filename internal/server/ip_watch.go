@@ -1026,10 +1026,23 @@ func (s *Server) RunIPRelease(ctx context.Context) {
 // refuseIP answers for a computer that may not use its account now. It tells
 // the reason, which clients up to 0.7.1 have no other way to learn.
 func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device) bool {
-	held, err := s.store.IPHoldsOf(d.ID)
+	hold, line, err := s.ipRefusal(r.Context(), d)
 	if err != nil {
 		writeStoreErr(w, err)
 		return true
+	}
+	if hold == nil {
+		return false
+	}
+	writeCodedErr(w, http.StatusConflict, "ip_paused", hold.Reason(line)+"，"+hold.Remedy()+"后再试", nil)
+	return true
+}
+
+// ipRefusal says why a computer may not use its account now, nil if it may.
+func (s *Server) ipRefusal(ctx context.Context, d store.Device) (hold *store.IPHold, line int, err error) {
+	held, err := s.store.IPHoldsOf(d.ID)
+	if err != nil {
+		return nil, 0, err
 	}
 	rules, err := s.store.IPRules()
 	if err != nil {
@@ -1038,20 +1051,19 @@ func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device
 	}
 	if err == nil && len(held) == 0 && rules.Region == store.IPPause && s.egress.collecting() && s.ipBlocked(s.store.Now())[store.IPRegion] == "" {
 		// Not paused, because nothing was in use. It must not start here.
-		if info, err := s.store.IPDevice(r.Context(), d.ID); err == nil && !info.OwnLogin && info.Local != "installed" {
+		if info, err := s.store.IPDevice(ctx, d.ID); err == nil && !info.OwnLogin && info.Local != "installed" {
 			passes, err := s.store.IPPasses()
 			if _, exempt := passes[d.TenantID]; err == nil && !exempt {
-				if c, err := s.lookAtIP(r.Context(), info, rules, s.store.Now()); err == nil && c.Fresh && c.Region.Now == ipwatch.Hit {
+				if c, err := s.lookAtIP(ctx, info, rules, s.store.Now()); err == nil && c.Fresh && c.Region.Now == ipwatch.Hit {
 					held = []store.IPHold{{Rule: store.IPRegion, Country: c.ISO, Place: ipCustomerLabel(c.Place.Place.Country)}}
 				}
 			}
 		}
 	}
 	if len(held) == 0 {
-		return false
+		return nil, 0, nil
 	}
-	writeCodedErr(w, http.StatusConflict, "ip_paused", held[0].Reason(rules.Line)+"，"+held[0].Remedy()+"后再试", nil)
-	return true
+	return &held[0], rules.Line, nil
 }
 
 // ---------- lookups ----------

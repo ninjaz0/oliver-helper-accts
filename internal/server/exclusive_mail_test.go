@@ -599,7 +599,8 @@ func TestSavingNothingEndsNothing(t *testing.T) {
 	save(map[string]any{"password": "test-only-new"}, 0)
 }
 
-// A computer that may not use an account gets no code either.
+// A computer that may not use an account gets no code either. That this one then
+// gives up says nothing about the account.
 func TestNoMailCodeWhilePaused(t *testing.T) {
 	f := newMailFixture(t, false)
 	f.ask()
@@ -614,5 +615,11 @@ func TestNoMailCodeWhilePaused(t *testing.T) {
 	}
 	if r := f.agentCall("exclusive/secret", map[string]any{"id": f.id, "field": "mail", "flow": f.flow}, 409); r["code"] != "ip_paused" || strings.Contains(f.reply, "918273") {
 		t.Fatal(r)
+	}
+	if r := f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail", "passwordRefused": true}, 409); r["code"] != "mail_late" {
+		t.Fatal(r)
+	}
+	if card, err := f.store.Exclusive(f.id); err != nil || card.Fault != "" || card.TenantID != f.device.TenantID {
+		t.Fatal(card, err)
 	}
 }

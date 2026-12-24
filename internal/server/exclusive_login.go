@@ -171,7 +171,12 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		body.Fault = signin.FaultPlan
 	}
 	if body.Fault == signin.FaultMail && body.PasswordRefused {
-		body.Fault = signin.FaultPassword // the code was only the way around it
+		// The code was only the way around it. But a computer that may not use an
+		// account gets no code, and a client up to 0.7.1 takes that for a missing
+		// one. This must not cost the account.
+		if hold, _, err := s.ipRefusal(r.Context(), d); err == nil && hold == nil {
+			body.Fault = signin.FaultPassword
+		}
 	}
 	out, err := s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
 	if err != nil {
