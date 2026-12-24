@@ -63,7 +63,7 @@ function row(i, chosen) {
   const middle = i.wrong ? `<td colspan="2"><div class="acc-wrong"><span class="is-wrong">${esc(i.wrong)}</span>${i.action ? button(i.action[0], i.action[1], 'btn--sm') : ''}</div></td>`
     : i.quiet || !i.windows.length ? `<td colspan="2"><div class="acc-wrong"><span>${esc(i.quiet || '还没有读数')}</span>${i.action ? button(i.action[0], i.action[1], 'btn--sm') : ''}</div></td>`
       : `<td>${i.windows.length > 1 ? small(i.windows[0]) : ''}</td><td>${small(i.windows.at(-1))}</td>`;
-  return `<tr data-key="${esc(i.key)}" data-account-row="${esc(i.id)}" class="${chosen ? 'is-chosen' : ''}">
+  return `<tr data-key="${esc(i.key)}" data-account-row="${esc(i.id)}" class="acc-row${chosen ? ' is-chosen' : ''}">
     <td><button type="button" class="acc-open" data-account-open="${esc(i.key)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(i.email)}</span></button>${i.note ? `<span class="acc-note">${esc(i.note)}</span>` : ''}</td>
     <td class="acc-plan">${esc(i.plan)}</td><td class="acc-who">${i.who ? esc(i.who) : i.assign ? button(act('assign', i.id), '分配', 'btn--sm') : '—'}</td>
     ${middle}<td class="acc-term${i.soon ? ' is-warn' : ''}">${esc(i.term)}</td></tr>`;

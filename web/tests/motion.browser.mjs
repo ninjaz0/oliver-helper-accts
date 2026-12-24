@@ -320,6 +320,18 @@ test('a refresh cannot retarget a focused action or drop the action next to a bu
   }), [true, 1, 'id']);
 });
 
+test('choosing an account keeps the focus on its row', async () => {
+  assert.equal(await page.evaluate(async () => {
+    const { morph } = await import('/motion.js'), { accountList } = await import('/admin/accounts.js');
+    const items = ['a', 'b'].map(id => ({ key: id, id, email: id + '@example.test', plan: 'Plus', windows: [], term: '' }));
+    morph(root, accountList(items, 'a'));
+    const second = root.querySelector('[data-account-open=b]');
+    second.focus();
+    morph(root, accountList(items, 'b'));
+    return second === document.activeElement && second.getAttribute('aria-pressed');
+  }), 'true');
+});
+
 test('reloading releases and budgets keeps each action attached to its original row', async () => {
   assert.deepEqual(await page.evaluate(async () => {
     const { morph } = await import('/motion.js');
