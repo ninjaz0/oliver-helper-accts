@@ -1515,3 +1515,30 @@ test('IP rules lock the whole preview, require a fresh click after 409 and block
   assert.ok(await ok.isDisabled());
   assert.deepEqual(writes, [['d'], ['other']]);
 });
+
+test('IP continuation follows the displayed card and retires a superseded pause after a lost reply', async () => {
+  const state = exclusiveCustomer();
+  const pause = { text: '评分低', title: '评分', notice: '确认', canContinue: true, cardId: 'b', heldAt: 17 };
+  state.ipPaused = { d: pause };
+  await openPortal(state);
+  const launch = page.locator('[data-ip-continue]');
+  assert.equal(await launch.count(), 0);
+  pause.cardId = 'a';
+  await page.locator('#btn-portal-refresh').click();
+  await launch.click();
+  const sent = [];
+  await page.route('**/api/ip/continue', route => {
+    sent.push(route.request().postDataJSON());
+    pause.heldAt++;
+    return route.abort();
+  });
+  await page.locator('#ip-go-on').click();
+  await page.locator('#portal-modal .modal__check').click();
+  await page.locator('#portal-modal').waitFor({ state: 'hidden' });
+  assert.deepEqual(sent, [{ deviceId: 'd', cardId: 'a', heldAt: 17 }]);
+  await launch.click();
+  pause.cardId = 'b';
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#portal-modal').waitFor({ state: 'hidden' });
+  assert.equal(sent.length, 1);
+});
