@@ -770,3 +770,19 @@ test('pausing wipes the previously rendered password and code', async () => {
   assert.doesNotMatch(old.map(n => n.text).join(' '), /pw-a|761 983/);
   assert.doesNotMatch(m.text(), /密码|两步码/);
 });
+
+test('a pause during the pre-click refresh cancels the pending action', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] }, { refresh: async () => {
+    m.view = { ...m.view, pause: { rule: 'region' } };
+    m.draw();
+  } });
+  await m.click('xc:login');
+  assert.deepEqual(m.ops, []);
+});
+
+test('a paused card suppresses quota alerts and fallback sign-in', () => {
+  const m = mount({ exclusiveAccounts: [{ ...plus(), login: 'server' }], pause: { rule: 'region' },
+    exclusiveAllExhausted: true }, { signin: { phase: 'failed', id: 'a' } });
+  assert.doesNotMatch(m.text(), /额度|上号/);
+  assert.ok(m.find('xc:signin-ok'));
+});

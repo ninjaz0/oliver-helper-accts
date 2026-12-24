@@ -478,7 +478,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
           'aria-busy': refreshing ? 'true' : null, dataset: { fkey: 'xc:refresh' }, disabled: !!busy || cut || accountsLocked(view) || signing() || needsLogin(card) || !isUsable(card, now) && card.status !== 'quota_pending',
           on: { click: async () => {
             const turn = epoch, valid = () => same(turn, card.id);
-            if (!valid() || busy || signing() || cut) return;
+            if (!valid() || view.pause || view.pauseOver || busy || signing() || cut) return;
             refreshStatus = '正在刷新…';
             const ok = await op('exclusive-refresh', () => call('refresh_exclusive', { id: card.id }), valid);
             if (!valid()) return;
@@ -501,7 +501,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     try { await refresh?.(); } catch (e) { onError(e.message); return; } finally { asked = false; }
     // Each of these has redrawn the button. A window that lost the focus has not:
     // the click still counts.
-    if (busy || installed !== view?.installedEmail || wanted !== view?.exclusiveCurrentId || card.id !== viewed || accountsLocked(view) || signing() || running()) return;
+    if (!shown || view?.pause || view?.pauseOver || busy || installed !== view?.installedEmail || wanted !== view?.exclusiveCurrentId || card.id !== viewed || accountsLocked(view) || signing() || running()) return;
     if (!told && restarts(first)) redraw();
     else run();
   }
@@ -559,7 +559,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const act = (label, method, key, params) => btn({ label, variant: 'ghost', size: 'sm', fkey: 'xc:' + key, disabled: !!busy,
       onClick: () => op('exclusive-signin', () => call(method, params)) });
     if (s.phase === 'failed') {
-      const old = list.find((a) => a.id === s.id && a.login === 'server');
+      const old = !view.pause && !view.pauseOver && list.find((a) => a.id === s.id && a.login === 'server');
       return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert', dataset: { part: 'signin', enter: '' } }, h('div', null, s.error || '没有登录成功，请重试。'),
         h('div', { class: 'xc-callout__end' }, act('知道了', 'stop_card_signin', 'signin-ok'),
           old ? act('先用原来的方式上号', 'set_exclusive_current', 'signin-old', { id: old.id }) : null));
@@ -631,7 +631,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const resting = v.pause || v.pauseOver;
     const nodes = [
       progress(list),
-      v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
+      !resting && v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
         list.every(a => exclusiveExhausted(a, now)) ? '所有账号的额度都已用完，恢复后会自动使用。' :
           '当前账号额度已用完，暂无已确认可用的替代账号。') : null,
       h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting || v.secretsPaused ? [] : details(card, now))),
