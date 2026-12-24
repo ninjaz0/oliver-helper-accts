@@ -1,0 +1,62 @@
+//go:build darwin && cgo
+
+package appinstall
+
+/*
+#cgo CFLAGS: -x objective-c -fobjc-arc
+#cgo LDFLAGS: -framework Foundation -framework Security
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+
+static int acctsSignedApp(const char *path) {
+	@autoreleasepool {
+		CFStringRef rule = CFSTR("anchor apple generic"
+			" and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+			" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+			" and certificate leaf[subject.OU] = \"2DC432GLL2\" and identifier \"com.openai.codex\"");
+		SecRequirementRef req = NULL;
+		if (SecRequirementCreateWithString(rule, 0, &req) != errSecSuccess) return -1;
+		NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+		SecStaticCodeRef code = NULL;
+		BOOL trusted = NO;
+		if (SecStaticCodeCreateWithPath((__bridge CFURLRef)url, 0, &code) == errSecSuccess) {
+			SecCSFlags flags = kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate;
+			trusted = SecStaticCodeCheckValidity(code, flags, req) == errSecSuccess;
+			CFRelease(code);
+		}
+		CFRelease(req);
+		return trusted;
+	}
+}
+*/
+import "C"
+
+import (
+	"context"
+	"errors"
+	"os/exec"
+	"time"
+	"unsafe"
+)
+
+func verify(ctx context.Context, app string) error {
+	path := C.CString(app)
+	defer C.free(unsafe.Pointer(path))
+	switch C.acctsSignedApp(path) {
+	case -1:
+		return errors.New("invalid signing requirement")
+	case 0:
+		return errBroken
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/spctl", "--assess", "--type", "execute", "--verbose=4", app).CombinedOutput()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return assessment(exit.ExitCode(), string(out))
+	}
+	return err
+}
