@@ -781,6 +781,11 @@ func (s *Server) currentIPEvidence(c *ipComputer, rule string) (bool, error) {
 
 func (s *Server) pauseIP(j ipJudge, c *ipComputer, rule string, limit int) error {
 	defer s.lockDevice(c.ID)()
+	return s.pauseLockedIP(j, c, rule, limit)
+}
+
+// pauseLockedIP is pauseIP for somebody who has locked the device.
+func (s *Server) pauseLockedIP(j ipJudge, c *ipComputer, rule string, limit int) error {
 	if ok, err := s.currentIPEvidence(c, rule); err != nil || !ok {
 		return err
 	}
@@ -900,7 +905,7 @@ func (s *Server) waitsForScore(ctx context.Context, c *ipComputer, rules store.I
 	case !known:
 		return false
 	case c.confirmedScore(now):
-		return s.pauseFirst(c, rules, now)
+		return s.pauseFirst(c, rules, now, waited)
 	case !may || waited >= ipHoldBackWait:
 		return false
 	}
@@ -913,16 +918,22 @@ func (s *Server) waitsForScore(ctx context.Context, c *ipComputer, rules store.I
 }
 
 // pauseFirst pauses a computer before it has the login, so that nothing has to
-// be taken back, and its user learns at once why and what to do.
-func (s *Server) pauseFirst(c *ipComputer, rules store.IPRules, now time.Time) bool {
+// be taken back, and its user learns at once why and what to do. All waiting
+// logins pass through here one by one, so none may stop the others.
+func (s *Server) pauseFirst(c *ipComputer, rules store.IPRules, now time.Time, waited time.Duration) bool {
 	if s.hub == nil {
 		return false
 	}
+	unlock, ok := s.tryLockDevice(c.ID)
+	if !ok {
+		return waited < ipHoldBackWait
+	}
+	defer unlock()
 	c.session = s.hub.Current(c.ID)
 	if c.Hosting = c.session.Activated; !c.Hosting {
 		return false
 	}
-	if err := s.pauseIP(ipJudge{Server: s, now: now, rules: rules}, c, store.IPScore, ipwatch.Limit(len(s.hub.Hosting()))); err != nil {
+	if err := s.pauseLockedIP(ipJudge{Server: s, now: now, rules: rules}, c, store.IPScore, ipwatch.Limit(len(s.hub.Hosting()))); err != nil {
 		log.Printf("上号前停用失败，照常下发: %s", oauth.SanitizeError(err))
 		return false
 	}

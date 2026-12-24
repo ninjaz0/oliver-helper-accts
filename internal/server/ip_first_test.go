@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -176,4 +177,53 @@ func TestSigninQuestionOutlivesAnOlderRound(t *testing.T) {
 	if all[d.id] == nil {
 		t.Fatal("told to answer a question that is not there")
 	}
+}
+
+// Somebody's own request may keep a computer busy for as long as OpenAI takes to
+// answer. The others get their login all the same.
+func TestBusyComputerDoesNotKeepOthersWaiting(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	busy := e.waiting("busy")
+	busy.ip = ipUS2
+	e.src.score = map[string]int{ipUS: 90, ipUS2: 41}
+	e.rules(store.IPOff, store.IPPause)
+	devs := []*ipDev{busy}
+	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		devs = append(devs, e.waiting(name))
+	}
+	e.clock.Add(5000)
+	for _, d := range devs {
+		e.report(d)
+		e.must(e.st.RecordClientPresence(d.id, "clean"))
+		if !e.s.holdBackIP(d.id, d.conn) {
+			t.Fatal("did not wait")
+		}
+		for len(d.send) > 0 {
+			<-d.send
+		}
+	}
+	for _, ip := range []string{ipUS, ipUS2} {
+		if _, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(ip)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	free := e.s.lockDevice(busy.id)
+	done := make(chan struct{})
+	go func() { defer close(done); e.s.releaseIP() }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("one computer that is busy stops everybody")
+	}
+	free()
+	<-done
+	for _, d := range devs[1:] {
+		if len(d.send) == 0 {
+			t.Error("no login")
+		}
+	}
+	e.want(busy, "")
+	e.s.releaseIP()
+	e.want(busy, "score") // as soon as it is not busy any more
 }
