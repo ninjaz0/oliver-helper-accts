@@ -285,6 +285,7 @@ const exclusive = createExclusiveAdmin({
   toast, refreshState, openLogin,
   redraw() {
     if ($('#account-list')) preserveView(() => renderAccountManagement(state.snap));
+    else if (state.tab === 'overview') overview.render(true);
   },
   showList() {
     state.tab = 'exclusive';
@@ -296,7 +297,7 @@ const exclusive = createExclusiveAdmin({
   },
 });
 const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: () => state.snap, openModal, closeModal, dialogs, toast, changed: () => overview.reload() });
-const overview = createOverview({ workspace: () => $('#workspace'), snapshot: () => state.snap, clock, onTitle(title, about, done) {
+const overview = createOverview({ checks: exclusive.checks, workspace: () => $('#workspace'), snapshot: () => state.snap, clock, onTitle(title, about, done) {
   if (state.tab !== 'overview') return;
   $('#page-title').textContent = title;
   $('#page-about').textContent = about;

@@ -24,7 +24,7 @@ function sold(a, ctx) {
     : a.status === 'fault' ? [act('manage', a.id), '修改资料'] : wrong && readable ? [act('check', a.id), '重试'] : null;
   return { key: 'exclusive:' + a.id, id: a.id, kind: 'exclusive', raw: a, email: a.email, note: '', plan: exclusivePlan(a), wrong, action,
     state: a.status, group: a.status === 'ready' ? 'ready' : a.status === 'assigned' ? 'assigned' : a.status,
-    who: a.tenantId ? user?.name || user?.username || '已分配' : '', assign: !!a.canAssign && a.status !== 'expired',
+    who: a.tenantId ? user?.name || user?.username || '已分配' : '', assign: !!a.canAssign && a.status !== 'expired' && !ctx.checks.has(a.id),
     windows: ['assigned', 'ready'].includes(a.status) ? cardWindows(a, ctx.clock) : [], quiet: ['assigned', 'ready'].includes(a.status) ? '' : exclusiveStatusLabel(a.status),
     term: a.status === 'expired' ? '已到期' : a.endsAt ? '剩 ' + left(a.endsAt, ctx.clock) : a.tenantId ? '已暂停计时' : `交付后 ${a.serviceDays} 天`, soon: a.status !== 'expired' && urgent(a.endsAt, ctx.clock),
     ends: Date.parse(a.endsAt) || Infinity, created: a.createdAt || '', using, readable,
@@ -96,9 +96,9 @@ function soldDetail(i, { clock, busy }) {
       ${fact('用户', a.tenantId ? esc(i.who) : '还没分配', a.tenantId ? `data-tenant-edit="${esc(a.tenantId)}"` : '')}
       ${fact('有效期', a.endsAt ? `${esc(fmtDay(a.endsAt, now))}，${over ? '已到期' : '剩 ' + left(a.endsAt, clock)}` : esc(i.term))}
       ${fact('正在使用', i.using ? `${i.using} 台电脑` : '没有电脑')}
-      ${fact('登录的电脑', `${own.length} 台${lost ? `，${lost} 台要重新登录` : ''}`, over ? '' : act('manage', a.id))}
+      ${fact('登录的电脑', `${own.length} 台${lost ? `，${lost} 台要重新登录` : ''}`, over || busy ? '' : act('manage', a.id))}
       ${fact('添加', esc(fmtDateTime(a.createdAt)))}</div>
-    <div class="detail__ops">${over ? '' : op('i-key', act('manage', a.id), '资料与登录')}${!over && a.status !== 'pending' && i.readable ? op('i-refresh', `${act('check', a.id)} ${busy ? 'disabled' : ''}`, busy ? '读取中…' : '刷新额度') : ''}
+    <div class="detail__ops">${over || busy ? '' : op('i-key', act('manage', a.id), '资料与登录')}${!over && a.status !== 'pending' && i.readable ? op('i-refresh', `${act('check', a.id)} ${busy ? 'disabled' : ''}`, busy ? '读取中…' : '刷新额度') : ''}
       ${op('i-log', `data-account-log="${esc(a.id)}"`, '记录')}${op('i-trash', `data-acc-del="${esc(a.id)}"`, '删除', true)}</div>`;
 }
 

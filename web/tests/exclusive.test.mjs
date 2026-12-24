@@ -457,3 +457,12 @@ test('a lone pool window stays in its own column, including a weekly primary', (
     assert.doesNotMatch(cells[seconds === 18000 ? 5 : 4], /75%/);
   }
 });
+
+test('checking a card suspends assignment and editing in both the list and detail', () => {
+  const checks = new Map([[card.id, true]]);
+  const [item] = accountItems({ exclusiveAccounts: [{ ...card, serverLogin: true }] }, { clock: now, checks });
+  const page = accountList([item]) + accountDetail(item, { clock: now, checks });
+  assert.doesNotMatch(page, /data-exclusive="(?:assign|manage)"/);
+  assert.match(page, /读取中/);
+  assert.match(page, /data-acc-del=/);
+});
