@@ -577,10 +577,12 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       const { topup, payUrl } = await api.createTopup(retry);
       if (owner !== session) { page?.close(); return; }
       // Retrying the same number can return a payment that has already ended.
-      const pending = payable(topup);
-      if (!pending) page?.close();
+      const pending = payable(topup), current = form.isConnected && shown === bills;
+      // A later wallet read may already offer another payment, or none at all.
+      const canOpen = current || (offered() && watching.no === topup.no);
+      if (!pending || !canOpen) page?.close();
       else if (page && !page.closed) page.location.replace(payUrl);
-      if (form.isConnected && shown === bills) {
+      if (current) {
         retry = null;
         // An earlier wallet read predates this payment. Orders may still come.
         if (!requests.isCurrent(bills.loading)) {

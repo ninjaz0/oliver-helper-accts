@@ -303,6 +303,33 @@ test('retrying a lost top-up never opens a payment that has already expired or s
   assert.deepEqual(result, [[true, false, true, false, true, false], []]);
 });
 
+test('a delayed creation reply cannot open a payment the wallet has already retired or replaced', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const shop = createShop({ root, toast() {}, now: () => 0 });
+    const payment = { no: 'a', status: 'pending', amount: 200, expiresAt: '2030-01-01' };
+    const opened = [], links = [];
+    window.open = () => ({ close() {}, location: { replace: url => opened.push(url) } });
+    api.shop = async () => ({ products: [], canTopup: true, topupMin: 100, topupMax: 5000 });
+    api.orders = async () => ({ orders: [] });
+    for (const status of ['paid', 'expired', 'replaced', 'pending']) {
+      let reply, topups = [];
+      api.wallet = async () => ({ wallet: { cash: 0, bonus: 0 }, entries: [], topups });
+      api.createTopup = () => new Promise(resolve => { reply = resolve; });
+      shop.reset(); shop.show('wallet'); await flush();
+      root.querySelector('#topup-amount').value = '2';
+      root.querySelector('#topup-form button').click();
+      topups = status === 'replaced' ? [{ ...payment, no: 'b' }, payment] : [{ ...payment, status }];
+      shop.show('wallet'); await flush();
+      reply({ topup: payment, payUrl: '/pay/a' }); await flush();
+      links.push(root.querySelector('#topup-status a')?.getAttribute('href') || '');
+    }
+    return [opened, links];
+  });
+  assert.deepEqual(result, [['/pay/a'], ['', '', '/pay/b', '/pay/a']]);
+});
+
 test('a payment made while the wallet was left replaces the older one, before or after the reply', async () => {
   const result = await page.evaluate(async () => {
     const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
