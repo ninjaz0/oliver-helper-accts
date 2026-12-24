@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -174,6 +176,32 @@ func TestRenewalReportedTooLate(t *testing.T) {
 	g.must(err)
 	if len(own) != 1 || own[0].Version != 3 || g.issued() != 3 || g.openai.open() != 1 {
 		t.Fatal("not one good login", len(own), g.issued(), g.openai.open())
+	}
+}
+
+// The computer falls asleep while it reports the renewed login, and the report
+// arrives when the access token in it has ended.
+func TestRenewalReportSleeps(t *testing.T) {
+	g := newRestingGateway(t)
+	var once sync.Once
+	sleep := func(r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+			once.Do(func() { g.later(renewalDue + 11*24*time.Hour) })
+		}
+	}
+	g.asked.Store(&sleep)
+	answer := g.halfway()
+	answer()
+	g.slow("lost the login", func(agent.LocalSnapshot) bool {
+		g.core.TriggerGrantsRefresh()
+		v, _ := g.file(g.id)
+		if v == 0 {
+			t.Fatal("threw the login away")
+		}
+		return v == 3 && g.installed("one")
+	})
+	if own, err := g.db.OwnLogins(g.id); err != nil || len(own) != 1 || own[0].Version != 3 || g.openai.open() != 1 {
+		t.Fatal("not one good login", own, err, g.openai.open())
 	}
 }
 
