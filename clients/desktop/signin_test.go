@@ -26,6 +26,7 @@ type signinCore struct {
 
 	visits bool     // on a website
 	visit  []string // what the shell said about that
+	until  time.Time
 	cards  store.ExclusiveState
 	hold   chan struct{} // no answer before this is closed
 }
@@ -55,7 +56,10 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 		}
 		if p.Field == "mail" && c.visits {
 			c.visit = append(c.visit, p.Visit)
-			return store.ExclusiveSecret{ExpiresInMs: 600000, Visit: p.Visit == "able"}, nil
+			if c.until.IsZero() {
+				c.until = time.Now().Add(10 * time.Minute)
+			}
+			return store.ExclusiveSecret{ExpiresInMs: time.Until(c.until).Milliseconds(), Visit: p.Visit == "able"}, nil
 		}
 		if p.Field == "mail" {
 			return store.ExclusiveSecret{ExpiresInMs: 700}, nil // and then its time is over
@@ -342,6 +346,34 @@ func TestSigninRefusedAccount(t *testing.T) {
 	if s = f.wait("failed"); s.NewID != "" || !strings.Contains(s.Error, "次数过多") || !f.core.called("exclusive_login_cancel") {
 		t.Fatal(s, f.core.calls)
 	}
+}
+
+// goneSignin is a window in a process of its own: that says so when it ends, also
+// if this program has closed it.
+type goneSignin struct{ *fakeSignin }
+
+func (w goneSignin) close() {
+	w.fakeSignin.close()
+	select {
+	case w.happen <- signinClosed:
+	default:
+	}
+}
+
+// The window of a refused account closes before the server has another one. That
+// is not somebody who gives up.
+func TestSigninRefusedAccountWhoseWindowEnds(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/log-in","state":"complete","heads":["Your account has been deactivated"],"buttons":[{"tag":"button","text":"OK"}]}`
+	f.open = func(string) (signinWindow, error) { return goneSignin{f.window}, nil }
+	f.begin()
+	f.wait("window")
+	release := f.core.holdUp()
+	defer release()
+	f.wait("saving")
+	time.Sleep(300 * time.Millisecond)
+	release()
+	f.opens("new")
 }
 
 func TestSigninSurvivesAShortBreak(t *testing.T) {
@@ -660,6 +692,18 @@ func TestSigninWithoutTheWebsite(t *testing.T) {
 	if again {
 		t.Fatal("tries a website that does not work once more")
 	}
+}
+
+// Once the second window is gone, nobody is asked to click in it any more.
+func TestSigninForgetsTheCheckOfTheWebsite(t *testing.T) {
+	f, site := visitFixture(t, `{"state":"complete","check":{"hole":{"x":9,"y":9,"w":300,"h":65},"whole":true}}`)
+	f.eventually("no check", func() bool { return f.current().Show == signin.ShowHole })
+	site.happen <- signinClosed
+	f.eventually("the window stays", func() bool { return site.count(&site.closed) == 1 })
+	f.eventually("still wants a click", func() bool {
+		s := f.current()
+		return s.Phase == "window" && s.Step == signin.StepMailWait && !s.Ask && s.Until > 0
+	})
 }
 
 // Cancelling in the second window ends all of it.

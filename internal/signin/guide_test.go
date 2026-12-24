@@ -892,3 +892,51 @@ func TestWaitingForAMailEndsEarly(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A hint that stood there before the password was sent is no answer, also if the
+// page takes it away while it works and then shows it again.
+func TestAHintThatComesBackIsNoAnswer(t *testing.T) {
+	hint := passwordPage()
+	hint.Alerts = []string{"密码区分大小写"}
+	w := newScreen(t)
+	w.stays(hint, 1300*time.Millisecond, ShowCover)
+	hint = filled(hint)
+	w.stays(hint, 1300*time.Millisecond, ShowCover)
+	if len(w.acts) != 2 || !w.g.flow.passwordSent {
+		t.Fatal(w.acts)
+	}
+	busy := filled(passwordPage())
+	busy.Busy = true
+	w.stays(busy, 3*time.Second, ShowCover)
+	if err := w.pass(hint, 10*time.Second); err != nil {
+		t.Fatal("blames the password", err)
+	}
+	// This one is an answer.
+	hint.Alerts = append(hint.Alerts, "出了点差错")
+	var no *Refused
+	if err := w.pass(hint, 2*time.Second); !errors.As(err, &no) || no.Fault != FaultPassword {
+		t.Fatal(err)
+	}
+}
+
+// Once the page shows, what somebody types into it stays there, and so does the
+// page.
+func TestSomebodyFillsItInByHand(t *testing.T) {
+	w := newScreen(t)
+	grey := filled(passwordPage())
+	grey.Buttons = slices.Clone(grey.Buttons)
+	for i := range grey.Buttons {
+		grey.Buttons[i].Disabled = true
+	}
+	w.within(grey, 35*time.Second, ShowPage)
+	w.no, w.acts = "typed", nil // and the page is content with that
+	w.stays(filled(passwordPage()), 10*time.Second, ShowPage)
+	w.no = ""
+	if w.g.flow.stale {
+		t.Fatal("fills it in again")
+	}
+	w.within(codePage(), 3*time.Second, ShowCover) // sent by hand
+	if err := w.pass(codePage(), 2*time.Second); err != nil || !slices.Contains(w.acts, "fill code") {
+		t.Fatal(err, w.acts)
+	}
+}

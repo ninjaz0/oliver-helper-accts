@@ -206,6 +206,40 @@ func TestOldMailIsNotTaken(t *testing.T) {
 	}
 }
 
+// A two-step code is good for half a minute, and people take longer to click.
+func TestTwoStepCodeIsFilledInLast(t *testing.T) {
+	w := newScreen(t)
+	box := signin.Rect{W: 300, H: 65}
+	w.v.Job.Password, w.v.Job.Secret = "", ""
+	w.v.OTP = func(context.Context) (string, error) { return "654321", nil }
+	w.page.Fields, w.page.Empty = []string{"email", "otp"}, []string{"email", "otp"}
+	w.page.Check = &Check{Hole: box, Whole: true}
+	w.pass(50 * time.Second)
+	if !slices.Equal(w.acts, []string{"fill email a@example.test"}) || w.shown().Show != signin.ShowHole {
+		t.Fatal(w.acts, w.shown())
+	}
+	w.page.Check.Passed = true
+	w.pass(2 * time.Second)
+	if !slices.Equal(w.acts, []string{"fill email a@example.test", "fill otp 654321", "click submit"}) {
+		t.Fatal(w.acts)
+	}
+}
+
+// A time that is read wrong, or by the clock of another zone, must not make an
+// old mail a new one.
+func TestTimeOfAnotherKindIsNotTrusted(t *testing.T) {
+	zone := time.FixedZone("", 8*3600)
+	now := time.Date(2026, 12, 24, 18, 0, 0, 0, zone)
+	v := &Visitor{Job: Job{Site: rules}, Since: now.Add(-time.Minute), clock: func() time.Time { return now }}
+	v.Job.Site.Time = "#time"
+	for text, want := range map[string]bool{"12-24 17:59:30": true, "12-24 18:04:00": true, // the clock here is slow
+		"12-24 17:20:00": false, "12-25 02:00:00": false, "Dec 24, 2026 17:20:00": false, "24/12/2026 17:20:00": false, "Thu, 24 Dec 2026 17:20:00 +0800": false} {
+		if v.fresh(Page{Time: text}) != want {
+			t.Error(text, !want)
+		}
+	}
+}
+
 // A website can want everything in one field, and take its check away once that
 // has passed.
 func TestOneLineForEverything(t *testing.T) {

@@ -538,6 +538,50 @@ func TestMailVisit(t *testing.T) {
 	}
 }
 
+// A computer that has found a code on the website does not say so. It just stops
+// asking, and is at work with the code.
+func TestCodeFromTheWebsiteIsAtWork(t *testing.T) {
+	f := newMailFixture(t, false)
+	exclusiveRequest(t, f.gatewayFixture, "PUT", "/api/admin/client-login", "admin-session", map[string]any{"mailSite": `{"url":"https://codes.example.test/","email":"#e","submit":"#s","code":"#c"}`}, 200)
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "visit"}, 200)
+	f.start()
+	missed := func() int {
+		t.Helper()
+		r := exclusiveRequest(t, f.gatewayFixture, "GET", "/api/state", "admin-session", nil, 200)
+		list, _ := r["mailMissed"].([]any)
+		return len(list)
+	}
+	swap := func(code string) {
+		t.Helper()
+		r := exclusiveRequest(t, f.gatewayFixture, "POST", "/api/admin/shop/orders/ord_none/reissue", "admin-session", map[string]any{"cardId": f.id, "unused": true}, map[string]int{"code_given": 409, "": 404}[code])
+		if got, _ := r["code"].(string); code != "" && got != code {
+			t.Fatal(r)
+		}
+	}
+	f.at(0)
+	f.ask("waits", true, "visit", "able")
+	f.at(170 * time.Second) // the second visit: OpenAI has refused the first code
+	f.ask("waits", true, "visit", "able")
+	f.agentCallRaw("exclusive/secret", map[string]any{"id": f.id, "field": "visit", "flow": f.flow}, 200)
+	f.at(mailVisitFirst) // so the administrator is asked as well
+	f.ask("waits", true, "visit", "able")
+	if list, _ := f.waits(""); len(list) != 1 {
+		t.Fatal(list)
+	}
+	f.at(mailVisitFirst + mailSilence + time.Second) // it has the code by now
+	if n := missed(); n != 0 {
+		t.Fatal("shown as missed", n)
+	}
+	swap("code_given")
+	// It says that nothing came of it, and then that it has given up.
+	f.ask("waits", true, "visit", "failed")
+	swap("")
+	f.at(mailVisitFirst + 3*mailSilence)
+	if n := missed(); n != 1 {
+		t.Fatal("not shown as missed", n)
+	}
+}
+
 // Saving an account's data without a change does not end a sign-in.
 func TestSavingNothingEndsNothing(t *testing.T) {
 	f := newMailFixture(t, false)

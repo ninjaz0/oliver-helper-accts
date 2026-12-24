@@ -186,6 +186,9 @@ const (
 	maxPresses    = 3
 	// The clocks of this computer and of the mail server differ a little.
 	clockApart = 90 * time.Second
+	// A mail from further ahead is told by the clock of another time zone, or in a
+	// way that mailTime does not know. Then nothing is known about it.
+	zoneApart = 20 * time.Minute
 )
 
 // Why a visit came to nothing. None of it is for the person: the administrator
@@ -232,7 +235,7 @@ func (v *Visitor) fresh(p Page) bool {
 		return true
 	}
 	at, ok := mailTime(p.Time, v.now())
-	return ok && at.After(v.Since.Add(-clockApart))
+	return ok && at.After(v.Since.Add(-clockApart)) && at.Before(v.now().Add(zoneApart))
 }
 
 func (v *Visitor) now() time.Time {
@@ -368,6 +371,9 @@ func (v *Visitor) fill(ctx context.Context, p Page) (bool, error) {
 		if name == "otp" {
 			if v.OTP == nil {
 				return false, errChanged
+			}
+			if p.Check != nil && !p.Check.Passed {
+				continue // it would be too old once somebody has clicked
 			}
 			var err error
 			if value, err = v.OTP(ctx); err != nil {

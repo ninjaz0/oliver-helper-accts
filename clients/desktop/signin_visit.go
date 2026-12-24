@@ -143,6 +143,7 @@ func (c *signinController) visitMail(ctx context.Context, flow string, used []st
 		}
 	}()
 	asked := false
+	var said signin.Status
 	visitor := &mailsite.Visitor{Window: w, Job: job, Used: used, Since: since, Until: until,
 		OTP: func(ctx context.Context) (string, error) {
 			code, _, err := c.secret(ctx, flow, "code", signin.MailAsk{})
@@ -153,12 +154,17 @@ func (c *signinController) visitMail(ctx context.Context, flow string, used []st
 			if s.Ask && !asked {
 				w.show()
 			}
-			asked = s.Ask
+			asked, said = s.Ask, s
 			c.set(func(state *signinState) {
 				if state.Phase == "window" {
 					state.Status = s
 				}
 			})
 		}}
+	defer c.set(func(state *signinState) { // the first window goes on waiting
+		if state.Status == said && said.Ask {
+			state.Status = signin.Status{Step: signin.StepMailWait, Until: until.UnixMilli()}
+		}
+	})
 	return visitor.Run(ctx)
 }

@@ -521,6 +521,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 			missed := no.Fault == signin.FaultMail && s.Mail
 			if !missed {
 				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
+				events = nil // on Windows it says that it is closed, also when that was not the person
 				c.drop()
 			}
 			s, err := c.meanwhile(ctx, events, c.later(ctx, "exclusive_login_fail", map[string]any{"flow": s.Flow, "fault": no.Fault}))
