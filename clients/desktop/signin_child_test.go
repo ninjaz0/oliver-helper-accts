@@ -8,8 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
-	"strings"
 	"testing"
 	"time"
 
@@ -122,43 +120,4 @@ func TestSigninWindowInItsOwnProcess(t *testing.T) {
 		t.Fatal(err, time.Since(begin))
 	}
 	gone(t, dir)
-}
-
-// The title bar of the window on Windows cut the end of a sentence off that tells
-// the person what to do.
-func TestSigninTitleFits(t *testing.T) {
-	raw, err := os.ReadFile("../../internal/signin/flow.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	columns := func(s string) (n int) {
-		for _, r := range s {
-			n++
-			if r > 0x2e80 {
-				n++
-			}
-		}
-		return n
-	}
-	notes := regexp.MustCompile(`(?:Note: |f\.lost\(now, )"([^"]+)"`).FindAllStringSubmatch(string(raw), -1)
-	if len(notes) < 8 {
-		t.Fatal("does not find the notes", len(notes))
-	}
-	for _, n := range notes {
-		for _, step := range []string{signin.StepHuman, signin.StepManual, signin.StepCheck, signin.StepEmailCode} {
-			title := signinTitle(step, n[1])
-			if columns(title) > signinTitleRoom || !strings.HasSuffix(title, n[1]) {
-				t.Errorf("%d columns: %s", columns(title), title)
-			}
-		}
-	}
-	if got := signinTitle(signin.StepHuman, "请在登录窗口里完成安全验证，完成后会自动继续"); got != "请在登录窗口里完成安全验证，完成后会自动继续" {
-		t.Fatal(got)
-	}
-	if got := signinTitle(signin.StepManual, "请手动登录"); got != "没认出的页面：请手动登录" {
-		t.Fatal(got)
-	}
-	if got := signinTitle(signin.StepPassword, ""); got != signin.StepPassword {
-		t.Fatal(got)
-	}
 }

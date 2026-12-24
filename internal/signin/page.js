@@ -44,6 +44,13 @@
       alerts: Array.from(document.querySelectorAll('[role=alert],[aria-live=assertive],[aria-live=polite],[id$=error],[id$=error-message],[class*=error i]'))
         .filter(shown).slice(0, 6).map((e) => clean(e.innerText, 200)).filter(Boolean),
       check: !!document.querySelector('input[name="cf-turnstile-response"],iframe[src*="challenges.cloudflare.com"],#challenge-running,#challenge-stage'),
+      // Beside a form the check has its own answer, empty until it has passed.
+      open: Array.from(document.querySelectorAll('input[name="cf-turnstile-response"]')).some((e) => !e.value),
+      // The check itself is out of reach, but not the room that it takes.
+      box: Array.from(document.querySelectorAll('input[name="cf-turnstile-response"]')).some((e) => {
+        const r = (e.parentElement || e).getBoundingClientRect();
+        return r.height >= 40 && r.width >= 120;
+      }),
       fields: fields.map(field), buttons: buttons.map(button),
     });
   }

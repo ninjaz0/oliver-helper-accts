@@ -37,14 +37,96 @@ static void onMain(void (^block)(void)) {
 }
 @end
 
+// The colours are those of the client, see web/tokens.css.
+static NSColor *tint(uint32_t light, uint32_t dark) {
+	return [NSColor colorWithName:nil
+	              dynamicProvider:^NSColor *(NSAppearance *look) {
+		              BOOL night = [[look bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]] isEqualToString:NSAppearanceNameDarkAqua];
+		              uint32_t v = night ? dark : light;
+		              return [NSColor colorWithSRGBRed:((v >> 16) & 255) / 255.0 green:((v >> 8) & 255) / 255.0 blue:(v & 255) / 255.0 alpha:1];
+	              }];
+}
+
+@interface AcctsButton : NSButton
+@property BOOL primary;
+@end
+
+@implementation AcctsButton
+- (NSSize)intrinsicContentSize {
+	NSSize s = [self.attributedTitle size];
+	BOOL small = self.controlSize == NSControlSizeSmall;
+	return NSMakeSize(ceil(s.width) + (small ? 20 : 28), small ? 28 : 34);
+}
+- (void)drawRect:(NSRect)dirty {
+	NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:9 yRadius:9];
+	NSColor *fill = self.primary ? tint(0x2563EB, 0x2563EB) : tint(0xFFFFFF, 0x20242E);
+	[(self.highlighted ? [fill blendedColorWithFraction:0.12 ofColor:NSColor.blackColor] ?: fill : fill) setFill];
+	[shape fill];
+	if (!self.primary) {
+		[tint(0xDDE2EA, 0x363C49) setStroke];
+		[shape stroke];
+	}
+	NSDictionary *style = @{NSFontAttributeName : self.font, NSForegroundColorAttributeName : self.primary ? NSColor.whiteColor : tint(0x11141A, 0xEEF1F6)};
+	NSSize s = [self.title sizeWithAttributes:style];
+	[self.title drawAtPoint:NSMakePoint((self.bounds.size.width - s.width) / 2, (self.bounds.size.height - s.height) / 2) withAttributes:style];
+}
+- (void)drawFocusRingMask {
+	[[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
+}
+- (NSRect)focusRingMaskBounds {
+	return self.bounds;
+}
+@end
+
+// The page keeps its size while the window is small. It lies under the cover in
+// the same window, so for the page nothing changes: WebKit goes by the window.
+@interface AcctsStage : NSView
+@property(strong) NSView *page;
+@property(strong) NSView *bar;
+@property(strong) NSView *cover;
+@property NSSize pageSize;
+@property BOOL covered;
+@end
+
+@implementation AcctsStage
+- (BOOL)isFlipped {
+	return YES;
+}
+- (void)layout {
+	[super layout];
+	NSSize s = self.bounds.size;
+	self.cover.hidden = !self.covered;
+	self.bar.hidden = self.covered;
+	if (self.covered) {
+		self.page.frame = NSMakeRect(0, 0, self.pageSize.width, self.pageSize.height);
+		self.cover.frame = self.bounds;
+		return;
+	}
+	CGFloat top = [self barHeight:s.width];
+	self.bar.frame = NSMakeRect(0, 0, s.width, top);
+	self.page.frame = NSMakeRect(0, top, s.width, MAX(s.height - top, 0));
+}
+- (CGFloat)barHeight:(CGFloat)width {
+	self.bar.frame = NSMakeRect(0, 0, width, 100);
+	[self.bar layoutSubtreeIfNeeded];
+	return ceil(self.bar.fittingSize.height);
+}
+@end
+
 @interface AcctsSignin : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
 @property uintptr_t handle;
 @property(strong) NSWindow *window;
 @property(strong) WKWebView *web;
 @property(strong) NSURL *link;
 @property(strong) NSTextField *step;
-@property(strong) NSTextField *note;
 @property(strong) NSStackView *tools;
+@property(strong) AcctsStage *stage;
+@property(strong) NSProgressIndicator *busy;
+@property(strong) NSImageView *alert;
+@property(strong) NSTextField *title;
+@property(strong) NSTextField *detail;
+@property(strong) NSStackView *actions;
+@property(strong) NSString *showing;
 @end
 
 @implementation AcctsSignin
@@ -57,12 +139,91 @@ static void onMain(void (^block)(void)) {
 	[self tell:sender.identifier];
 }
 
-- (NSButton *)button:(NSString *)title event:(NSString *)event {
-	NSButton *b = [NSButton buttonWithTitle:title target:self action:@selector(tool:)];
+- (NSButton *)button:(NSString *)title event:(NSString *)event small:(BOOL)small primary:(BOOL)primary {
+	AcctsButton *b = [AcctsButton new];
+	b.bordered = NO;
+	b.primary = primary;
+	b.controlSize = small ? NSControlSizeSmall : NSControlSizeRegular;
+	b.font = [NSFont systemFontOfSize:small ? 12 : 13 weight:NSFontWeightMedium];
+	b.title = title;
+	b.target = self;
+	b.action = @selector(tool:);
 	b.identifier = event;
-	b.controlSize = NSControlSizeSmall;
-	b.font = [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeSmall]];
+	if (primary) {
+		b.keyEquivalent = @"\r";
+	}
 	return b;
+}
+
+- (NSTextField *)label:(CGFloat)size weight:(NSFontWeight)weight color:(NSColor *)color {
+	NSTextField *t = [NSTextField wrappingLabelWithString:@""];
+	t.font = [NSFont systemFontOfSize:size weight:weight];
+	t.textColor = color;
+	t.selectable = NO;
+	[t setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+	return t;
+}
+
+- (NSBox *)plate:(NSColor *)color {
+	NSBox *b = [NSBox new];
+	b.boxType = NSBoxCustom;
+	b.borderWidth = 0;
+	b.contentViewMargins = NSZeroSize;
+	b.fillColor = color;
+	return b;
+}
+
+- (void)fill:(NSBox *)box with:(NSView *)inside insets:(NSEdgeInsets)in {
+	inside.translatesAutoresizingMaskIntoConstraints = NO;
+	[box.contentView addSubview:inside];
+	[NSLayoutConstraint activateConstraints:@[
+		[inside.topAnchor constraintEqualToAnchor:box.contentView.topAnchor constant:in.top],
+		[inside.bottomAnchor constraintEqualToAnchor:box.contentView.bottomAnchor constant:-in.bottom],
+		[inside.leadingAnchor constraintEqualToAnchor:box.contentView.leadingAnchor constant:in.left],
+		[inside.trailingAnchor constraintEqualToAnchor:box.contentView.trailingAnchor constant:-in.right],
+	]];
+}
+
+// makeCover builds what lies over the page: the step, or why it does not go on.
+- (NSBox *)makeCover {
+	_busy = [NSProgressIndicator new];
+	_busy.style = NSProgressIndicatorStyleSpinning;
+	_busy.controlSize = NSControlSizeSmall;
+	_busy.displayedWhenStopped = NO;
+	_alert = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"exclamationmark.circle.fill" accessibilityDescription:nil] ?: [NSImage new]];
+	_alert.contentTintColor = tint(0x92400E, 0xFBBF24);
+	_title = [self label:15 weight:NSFontWeightSemibold color:tint(0x11141A, 0xEEF1F6)];
+	_detail = [self label:13 weight:NSFontWeightRegular color:tint(0x4B5565, 0xA9B2C2)];
+	NSStackView *text = [NSStackView stackViewWithViews:@[ _title, _detail ]];
+	text.orientation = NSUserInterfaceLayoutOrientationVertical;
+	text.alignment = NSLayoutAttributeLeading;
+	text.spacing = 3;
+	NSStackView *head = [NSStackView stackViewWithViews:@[ _busy, _alert, text ]];
+	head.alignment = NSLayoutAttributeTop;
+	head.spacing = 12;
+	head.detachesHiddenViews = YES;
+	for (NSView *v in @[ _busy, _alert ]) {
+		[v.widthAnchor constraintEqualToConstant:18].active = YES;
+		[v.heightAnchor constraintEqualToConstant:20].active = YES;
+	}
+	_actions = [NSStackView new];
+	_actions.spacing = 8;
+	NSView *all = [NSView new];
+	for (NSView *v in @[ head, _actions ]) {
+		v.translatesAutoresizingMaskIntoConstraints = NO;
+		[all addSubview:v];
+	}
+	[NSLayoutConstraint activateConstraints:@[
+		[head.topAnchor constraintEqualToAnchor:all.topAnchor],
+		[head.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
+		[head.trailingAnchor constraintLessThanOrEqualToAnchor:all.trailingAnchor],
+		[_actions.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
+		[_actions.bottomAnchor constraintEqualToAnchor:all.bottomAnchor],
+		[_actions.topAnchor constraintGreaterThanOrEqualToAnchor:head.bottomAnchor constant:8],
+	]];
+	NSBox *cover = [self plate:tint(0xFFFFFF, 0x191C24)];
+	[self fill:cover with:all insets:NSEdgeInsetsMake(24, 22, 18, 22)];
+	return cover;
 }
 
 - (instancetype)initWithLink:(NSURL *)link agent:(NSString *)agent handle:(uintptr_t)handle {
@@ -79,62 +240,44 @@ static void onMain(void (^block)(void)) {
 	_web.navigationDelegate = self;
 	_web.UIDelegate = self;
 
-	_step = [NSTextField labelWithString:@"正在打开登录页"];
-	_step.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-	_step.lineBreakMode = NSLineBreakByTruncatingTail;
-	_note = [NSTextField wrappingLabelWithString:@""];
-	_note.font = [NSFont systemFontOfSize:12];
-	_note.textColor = NSColor.secondaryLabelColor;
-	_note.selectable = NO;
+	// Above the page, when there is something to do on it.
+	_step = [self label:14 weight:NSFontWeightSemibold color:tint(0x92400E, 0xFBBF24)];
 	_tools = [NSStackView stackViewWithViews:@[
-		[self button:@"复制邮箱" event:@"email"], [self button:@"复制密码" event:@"password"],
-		[self button:@"复制两步码" event:@"code"], [self button:@"改用浏览器" event:@"browser"]
+		[self button:@"复制邮箱" event:@"email" small:YES primary:NO], [self button:@"复制密码" event:@"password" small:YES primary:NO],
+		[self button:@"复制两步码" event:@"code" small:YES primary:NO], [self button:@"改用浏览器" event:@"browser" small:YES primary:NO]
 	]];
 	_tools.spacing = 6;
-	NSStackView *bar = [NSStackView stackViewWithViews:@[ _step, _note, _tools ]];
-	bar.orientation = NSUserInterfaceLayoutOrientationVertical;
-	bar.alignment = NSLayoutAttributeLeading;
-	bar.spacing = 6;
-	bar.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
-	[bar setHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
-	NSBox *line = [NSBox new];
-	line.boxType = NSBoxSeparator;
-
-	NSView *content = [NSView new];
-	for (NSView *v in @[ bar, line, _web ]) {
-		v.translatesAutoresizingMaskIntoConstraints = NO;
-		[content addSubview:v];
-		[v.leadingAnchor constraintEqualToAnchor:content.leadingAnchor].active = YES;
-		[v.trailingAnchor constraintEqualToAnchor:content.trailingAnchor].active = YES;
-	}
-	[NSLayoutConstraint activateConstraints:@[
-		[bar.topAnchor constraintEqualToAnchor:content.topAnchor],
-		[line.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
-		[line.heightAnchor constraintEqualToConstant:1],
-		[_web.topAnchor constraintEqualToAnchor:line.bottomAnchor],
-		[_web.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-		[_step.trailingAnchor constraintLessThanOrEqualToAnchor:bar.trailingAnchor constant:-14],
-		[_note.trailingAnchor constraintLessThanOrEqualToAnchor:bar.trailingAnchor constant:-14],
-	]];
-	// A long text must not make the window wider.
-	for (NSTextField *text in @[ _step, _note ]) {
-		[text setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-	}
+	NSStackView *lines = [NSStackView stackViewWithViews:@[ _step, _tools ]];
+	lines.orientation = NSUserInterfaceLayoutOrientationVertical;
+	lines.alignment = NSLayoutAttributeLeading;
+	lines.spacing = 10;
+	lines.detachesHiddenViews = YES;
+	NSBox *bar = [self plate:tint(0xF7ECE6, 0x3A3222)];
+	[self fill:bar with:lines insets:NSEdgeInsetsMake(12, 16, 12, 16)];
 
 	NSRect room = (NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
-	NSRect frame = NSMakeRect(0, 0, 520, MIN(820, room.size.height - 40));
-	_window = [[AcctsSigninPanel alloc] initWithContentRect:frame
-	                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+	_stage = [[AcctsStage alloc] initWithFrame:NSMakeRect(0, 0, 380, 168)];
+	_stage.page = _web;
+	_stage.bar = bar;
+	_stage.cover = [self makeCover];
+	_stage.pageSize = NSMakeSize(520, MIN(760, room.size.height - 120));
+	_stage.covered = YES;
+	for (NSView *v in @[ _web, bar, _stage.cover ]) { // the cover is on top
+		v.translatesAutoresizingMaskIntoConstraints = YES;
+		[_stage addSubview:v];
+	}
+
+	_window = [[AcctsSigninPanel alloc] initWithContentRect:_stage.frame
+	                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
 	                                                backing:NSBackingStoreBuffered
 	                                                  defer:NO];
 	_window.title = @"登录 ChatGPT 账号";
 	_window.releasedWhenClosed = NO;
 	_window.tabbingMode = NSWindowTabbingModeDisallowed;
-	_window.contentMinSize = NSMakeSize(420, 480);
-	_window.contentView = content;
+	_window.contentView = _stage;
 	_window.delegate = self;
-	[_window setContentSize:frame.size];
 	[_window center];
+	[self show:@"" step:@"正在打开登录页" note:@""];
 	[_web loadRequest:[NSURLRequest requestWithURL:link]];
 	return self;
 }
@@ -145,6 +288,50 @@ static void onMain(void (^block)(void)) {
 		[self.window deminiaturize:nil];
 	}
 	[self.window makeKeyAndOrderFront:nil];
+}
+
+// show changes between the cover and the page. The page itself notices nothing but
+// the few points that the bar takes from its height.
+- (void)show:(NSString *)what step:(NSString *)step note:(NSString *)note {
+	BOOL failed = [what isEqualToString:@"failed"];
+	BOOL covered = failed || what.length == 0;
+	self.step.stringValue = note.length > 0 ? note : step;
+	self.tools.hidden = ![what isEqualToString:@"page"];
+	self.title.stringValue = failed ? step : @"正在登录";
+	self.detail.stringValue = failed ? note : (note.length > 0 ? note : step);
+	self.alert.hidden = !failed;
+	self.busy.hidden = failed;
+	if (failed) {
+		[self.busy stopAnimation:nil];
+	} else {
+		[self.busy startAnimation:nil];
+	}
+	if ([what isEqualToString:self.showing]) {
+		return;
+	}
+	self.showing = what;
+	NSArray *buttons = failed ? @[ [self button:@"改用浏览器" event:@"browser" small:NO primary:NO], [self button:@"重试" event:@"retry" small:NO primary:YES] ]
+	                          : @[ [self button:@"取消" event:@"cancel" small:NO primary:NO] ];
+	for (NSView *v in self.actions.arrangedSubviews.copy) {
+		[v removeFromSuperview];
+	}
+	for (NSView *v in buttons) {
+		[self.actions addArrangedSubview:v];
+	}
+	self.stage.covered = covered;
+	NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+	self.window.styleMask = covered ? style : style | NSWindowStyleMaskResizable;
+	NSSize size = covered ? NSMakeSize(380, 168) : NSMakeSize(self.stage.pageSize.width, self.stage.pageSize.height + [self.stage barHeight:self.stage.pageSize.width]);
+	self.window.contentMinSize = covered ? size : NSMakeSize(420, 420);
+	// Around the middle of the top edge, and not off the screen.
+	NSRect old = self.window.frame, room = (self.window.screen ?: NSScreen.mainScreen).visibleFrame;
+	NSRect now = [self.window frameRectForContentRect:NSMakeRect(0, 0, size.width, size.height)];
+	now.size.height = MIN(now.size.height, room.size.height);
+	now.origin.x = MAX(NSMinX(room), MIN(NSMidX(old) - now.size.width / 2, NSMaxX(room) - now.size.width));
+	now.origin.y = MAX(NSMinY(room), NSMaxY(old) - now.size.height);
+	[self.window setFrame:now display:YES];
+	self.stage.needsLayout = YES;
+	[self.window makeFirstResponder:covered ? nil : self.web];
 }
 
 - (void)letGo {
@@ -189,8 +376,9 @@ static void onMain(void (^block)(void)) {
 	if (error.code == NSURLErrorCancelled || [error.domain isEqualToString:@"WebKitErrorDomain"]) {
 		return;
 	}
-	self.step.stringValue = @"打不开登录页，正在重试";
-	self.note.stringValue = [@"请检查网络或代理。" stringByAppendingString:error.localizedDescription ?: @""];
+	if (self.showing.length == 0) {
+		self.detail.stringValue = @"打不开登录页，正在重试";
+	}
 	NSURL *again = error.userInfo[NSURLErrorFailingURLErrorKey] ?: self.link;
 	__weak AcctsSignin *weak = self;
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -254,13 +442,13 @@ void acctsSigninLoad(void *window, const char *link) {
 	});
 }
 
-void acctsSigninSay(void *window, const char *step, const char *note, int ask) {
+void acctsSigninSay(void *window, const char *step, const char *note, const char *show) {
 	AcctsSignin *s = (__bridge AcctsSignin *)window;
-	NSString *first = @(step), *second = @(note);
+	NSString *first = @(step), *second = @(note), *what = @(show);
 	dispatch_async(dispatch_get_main_queue(), ^{
-		s.step.stringValue = first;
-		s.step.textColor = ask ? NSColor.systemOrangeColor : NSColor.labelColor;
-		s.note.stringValue = second;
+		if (s.window != nil) {
+			[s show:what step:first note:second];
+		}
 	});
 }
 

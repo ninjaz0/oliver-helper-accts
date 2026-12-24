@@ -424,3 +424,20 @@ func TestSigninComesForwardWhenSomebodyIsNeeded(t *testing.T) {
 		t.Fatal("came forward", n, "times")
 	}
 }
+
+// The buttons on the cover of the window.
+func TestSigninCoverButtons(t *testing.T) {
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.window.happen <- signinRetry
+	f.window.happen <- signinCancel
+	for until := time.Now().Add(5 * time.Second); f.running() || f.current() != (signinState{}); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatal("goes on, or leaves something behind", f.current())
+		}
+	}
+	if !f.core.called("exclusive_login_cancel") || f.window.count(&f.window.closed) != 1 {
+		t.Fatal(f.core.calls, f.window.closed)
+	}
+}

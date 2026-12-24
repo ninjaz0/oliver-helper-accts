@@ -28,6 +28,8 @@ type signinWindow interface {
 const (
 	signinClosed  = "closed"
 	signinBrowser = "browser" // go on in the web browser of this computer
+	signinCancel  = "cancel"
+	signinRetry   = "retry"
 )
 
 var errNoSigninWindow = errors.New("这台电脑不能打开登录窗口")
@@ -308,6 +310,7 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 	defer leave()
 	var guided chan error
 	var events <-chan string
+	retry := func() {}
 	browse := func() error {
 		leave()
 		guided = nil
@@ -350,6 +353,7 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 				})
 			}}
 		result := guided
+		retry = g.Retry
 		go func() { result <- g.Run(guide) }()
 	}
 
@@ -366,6 +370,10 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 				if s, err := c.ask(ctx, "exclusive_login_status", flow); err == nil && s.Phase == agent.SigninOpen {
 					return "", errors.New("登录窗口关闭了，还没有登录成功")
 				}
+			case signinCancel:
+				go c.stop() // like the button on the card, which leaves nothing behind
+			case signinRetry:
+				retry()
 			case signinBrowser:
 				events = nil
 				if err := browse(); err != nil {

@@ -147,14 +147,11 @@ func (w *macSignin) load(link string) {
 }
 
 func (w *macSignin) say(s signin.Status) {
-	step, note := C.CString(s.Step), C.CString(s.Note)
+	step, note, show := C.CString(s.Step), C.CString(s.Note), C.CString(s.Show)
 	defer C.free(unsafe.Pointer(step))
 	defer C.free(unsafe.Pointer(note))
-	ask := C.int(0)
-	if s.Ask {
-		ask = 1
-	}
-	w.with(func(native unsafe.Pointer) { C.acctsSigninSay(native, step, note, ask) })
+	defer C.free(unsafe.Pointer(show))
+	w.with(func(native unsafe.Pointer) { C.acctsSigninSay(native, step, note, show) })
 }
 
 func (w *macSignin) show() {

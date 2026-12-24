@@ -134,6 +134,8 @@ type Page struct {
 	Heads   []string `json:"heads"`
 	Alerts  []string `json:"alerts"`
 	Check   bool     `json:"check"`
+	Open    bool     `json:"open"`  // a check on the page has not passed yet
+	Box     bool     `json:"box"`   // and it takes room on the page
 	Busy    bool     `json:"busy"`  // the page is sending something
 	Marks   string   `json:"marks"` // what Busy was judged by
 	Fields  []Field  `json:"fields"`
@@ -250,6 +252,7 @@ type Action struct {
 	Secret string // which value to fill: email, password, code or mail
 	Button Button
 	Note   string
+	Seen   time.Duration // how long a security check is there already
 	// Stuck: the page does not move. Opening the sign-in once more may help.
 	Stuck bool
 
@@ -379,9 +382,9 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 			f.check = now
 		}
 		if now.Sub(f.check) < checkWait {
-			return Action{Step: StepCheck, Note: "通常会自动通过。如果出现方框，请点一下"}
+			return Action{Step: StepCheck, Seen: now.Sub(f.check)}
 		}
-		return Action{Step: StepHuman, Note: "请在登录窗口里完成安全验证，完成后会自动继续"}
+		return Action{Step: StepHuman}
 	}
 	f.check = time.Time{}
 	if !slices.Contains(r.click, p.origin()) && !slices.Contains(r.fill, p.origin()) {
@@ -465,7 +468,7 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 			return f.press(StepNext, StepNext+" "+p.path(), b, now)
 		}
 	}
-	a := f.lost(now, "没认出这个页面，请在登录窗口里手动完成这一步")
+	a := f.lost(now, "请填好这一页，再点「继续」")
 	a.Stuck = a.Step == StepManual && len(p.Fields)+len(p.Buttons) == 0
 	return a
 }

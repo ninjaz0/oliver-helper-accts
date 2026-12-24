@@ -1,0 +1,60 @@
+package main
+
+import (
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestCoverPaint(t *testing.T) {
+	c := coverTheme(false)
+	at := func(p *picture, x, y int) rgb { return rgb(p.pix[y*p.w+x]) }
+
+	b := newPicture(80, 34, c.plate)
+	b.button(accentColour, accentColour, 9, 1)
+	if at(b, 40, 17) != accentColour || at(b, 0, 0) != c.plate || at(b, 79, 33) != c.plate || at(b, 40, 0) != accentColour {
+		t.Fatalf("button %06x %06x %06x", at(b, 40, 17), at(b, 0, 0), at(b, 40, 0))
+	}
+	plain := newPicture(80, 34, c.plate)
+	plain.button(c.button, c.edge, 9, 1)
+	if at(plain, 40, 17) != c.button || at(plain, 40, 0) != c.edge {
+		t.Fatalf("edge %06x", at(plain, 40, 0))
+	}
+	ring := newPicture(18, 18, c.plate)
+	ring.ring(c.edge, accentColour, 2.4, 0) // from the right to the bottom
+	if at(ring, 9, 9) != c.plate || at(ring, 14, 14) == at(ring, 3, 3) {
+		t.Fatalf("ring %06x %06x %06x", at(ring, 9, 9), at(ring, 14, 14), at(ring, 3, 3))
+	}
+	turned := newPicture(18, 18, c.plate)
+	turned.ring(c.edge, accentColour, 2.4, .5)
+	if at(turned, 14, 14) != at(ring, 3, 3) {
+		t.Fatal("does not turn")
+	}
+	mark := newPicture(18, 18, c.plate)
+	mark.alert(c.warn, c.plate)
+	if at(mark, 3, 9) != c.warn || at(mark, 9, 6) == c.warn || at(mark, 0, 0) != c.plate {
+		t.Fatalf("alert %06x %06x", at(mark, 3, 9), at(mark, 9, 6))
+	}
+	if dir := os.Getenv("PAINT"); dir != "" {
+		for name, p := range map[string]*picture{"button": b, "plain": plain, "ring": ring, "alert": mark} {
+			img := image.NewRGBA(image.Rect(0, 0, p.w*8, p.h*8))
+			for y := range p.h * 8 {
+				for x := range p.w * 8 {
+					v := p.pix[y/8*p.w+x/8]
+					img.Set(x, y, color.RGBA{uint8(v >> 16), uint8(v >> 8), uint8(v), 255})
+				}
+			}
+			f, err := os.Create(filepath.Join(dir, name+".png"))
+			if err == nil {
+				err = png.Encode(f, img)
+				_ = f.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

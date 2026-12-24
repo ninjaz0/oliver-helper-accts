@@ -344,3 +344,79 @@ func (l *liar) Eval(_ context.Context, script string) (string, string, error) {
 	page, _ := json.Marshal(emailPage())
 	return string(page), "https://evil.example", nil
 }
+
+// scripted shows one page after the other, without a browser.
+type scripted struct{ page Page }
+
+func (s *scripted) Eval(context.Context, string) (string, string, error) {
+	raw, err := json.Marshal(s.page)
+	return string(raw), s.page.origin(), err
+}
+
+// The page stays covered, but never when a person has something to do on it.
+func TestWhatTheWindowShows(t *testing.T) {
+	const at = "https://auth.openai.com/log-in"
+	w := &scripted{}
+	var said Status
+	g := &Guide{Window: w, Rules: RulesOr(nil), Email: "a@example.test", Say: func(s Status) { said = s },
+		Secret: func(context.Context, string, bool) (string, time.Duration, error) {
+			return "", 0, errors.New("offline")
+		}}
+	g.flow, g.logged, g.known = NewFlow(g.Rules), map[string]bool{}, time.Now()
+	turn := func(p Page, want string, ask bool) Status {
+		t.Helper()
+		w.page = p
+		g.wait, g.flow.quiet = time.Time{}, time.Time{}
+		g.flow.path = p.path()
+		if err := g.turn(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if said.Show != want || said.Ask != ask {
+			t.Fatalf("shows %+v, want %q %v", said, want, ask)
+		}
+		return said
+	}
+	check := Page{URL: at, State: "complete", Check: true, Open: true}
+	password := Page{URL: at + "/password", State: "complete", Fields: []Field{{Type: "password", Name: "password"}}}
+
+	turn(check, ShowCover, false)
+	g.flow.check, g.checking = time.Now().Add(-8*time.Second), time.Now().Add(-8*time.Second)
+	if s := turn(check, ShowCheck, false); s.Note != checkNote {
+		t.Fatal(s)
+	}
+	g.flow.check = time.Now().Add(-16 * time.Second)
+	turn(check, ShowCheck, true)
+	turn(Page{URL: at, State: "loading"}, ShowCover, false)
+
+	// A check beside the form.
+	turn(password, ShowCover, false)
+	beside := password
+	beside.Check, beside.Open = true, true
+	turn(beside, ShowCover, false)
+	g.checking = time.Now().Add(-4 * time.Second)
+	turn(beside, ShowCover, false) // most have passed by then, the window must not flicker
+	g.checking = time.Now().Add(-8 * time.Second)
+	turn(beside, ShowCheck, false)
+	turn(password, ShowCover, false)
+	// Its box comes only when it wants a click. Then there is no waiting.
+	turn(beside, ShowCover, false)
+	g.boxless = time.Now().Add(-2 * time.Second)
+	beside.Box = true
+	turn(beside, ShowCheck, true)
+	turn(password, ShowCover, false)
+	turn(beside, ShowCover, false) // this one had a box from the start
+	turn(password, ShowCover, false)
+
+	// Nobody can fill in a page behind the cover.
+	strange := Page{URL: at + "/other", State: "complete", Text: "?", Fields: []Field{{Type: "text", Name: "pet"}}}
+	turn(strange, ShowCover, false)
+	g.flow.unknown = time.Now().Add(-time.Minute)
+	turn(strange, ShowPage, true)
+	turn(password, ShowCover, false)
+
+	// Nothing to see on a page that does not open.
+	g.known, g.flow.unknown = time.Now().Add(-time.Minute), time.Time{}
+	if s := turn(Page{URL: at, State: "loading"}, ShowError, true); s.Note == "" {
+		t.Fatal(s)
+	}
+}

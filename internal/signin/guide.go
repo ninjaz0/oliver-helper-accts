@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,7 +29,20 @@ type Status struct {
 	Step string `json:"step"`
 	Note string `json:"note,omitempty"`
 	Ask  bool   `json:"ask,omitempty"` // the person has to do something
+	// Show is what the window shows, see below. Usually its own cover hides the
+	// page, which has nothing for the person.
+	Show string `json:"show,omitempty"`
 }
+
+const (
+	ShowCover = ""       // the step, over the page
+	ShowCheck = "check"  // the page, for a security check that wants a click
+	ShowPage  = "page"   // the page and what it takes to fill it in by hand
+	ShowError = "failed" // why it does not go on, over the page
+)
+
+// checkNote is all that the person needs to know when a check wants a click.
+const checkNote = "请点一下方框，完成安全验证"
 
 // Refused ends a sign-in that cannot succeed. Fault says why OpenAI does not
 // accept the account. It is empty if the account is not to blame.
@@ -64,7 +78,15 @@ type Guide struct {
 	onlyMail  time.Time
 	wait      time.Time
 	restarts  int
+	checking  time.Time // since when a check beside a form has no answer
+	boxless   time.Time // since when a check takes no room
+	asks      bool      // it has shown its box since, so it wants a click
+	retry     atomic.Bool
 }
+
+// Retry opens the sign-in from the start because the person wants that. It may
+// be called while Run is at work.
+func (g *Guide) Retry() { g.retry.Store(true) }
 
 const (
 	lookEvery   = 600 * time.Millisecond
@@ -74,6 +96,12 @@ const (
 	mailLimit   = 2 * time.Minute
 	onlyMailFor = 8 * time.Second // the way back to the password may show late
 	maxRestarts = 2
+	// Nobody can see behind the cover that a check wants a click. By themselves
+	// they passed within 3.6 to 4.1 seconds on a Mac, covered or not, and a slow
+	// connection takes longer. Sooner than this the window would only flicker.
+	checkHidden = 7 * time.Second
+	// A check that took no room at first shows its box when it wants a click.
+	checkSilent = time.Second
 	codeMargin  = 4 * time.Second
 )
 
@@ -98,8 +126,14 @@ func (g *Guide) Run(ctx context.Context) error {
 	}
 }
 
-func (g *Guide) say(step, note string, ask bool) {
-	if s := (Status{step, note, ask}); s != g.said {
+func (g *Guide) say(step, note string, ask bool) { g.show(step, note, ask, ShowCover) }
+
+func (g *Guide) show(step, note string, ask bool, show string) {
+	// A check beside the form is the person's business, whatever else goes on.
+	if show == ShowCover && !g.checking.IsZero() && time.Since(g.checking) > checkHidden {
+		step, note, show = StepCheck, checkNote, ShowCheck
+	}
+	if s := (Status{step, note, ask, show}); s != g.said {
 		g.said = s
 		g.Say(s)
 	}
@@ -109,8 +143,28 @@ func (g *Guide) turn(ctx context.Context) error {
 	if time.Now().Before(g.wait) {
 		return nil
 	}
+	if g.retry.Swap(false) {
+		g.restarts = 0
+		g.restart("重试", "")
+		return nil
+	}
 	p, err := g.look(ctx)
 	now := time.Now()
+	if err != nil || !p.Open {
+		g.checking = time.Time{}
+	} else if g.checking.IsZero() {
+		g.checking = now
+	}
+	switch {
+	case err != nil || !p.Open:
+		g.boxless, g.asks = time.Time{}, false
+	case !p.Box:
+		if g.boxless.IsZero() {
+			g.boxless = now
+		}
+	case !g.boxless.IsZero() && now.Sub(g.boxless) > checkSilent:
+		g.asks = true
+	}
 	if err == nil && finishing(p) {
 		g.say("正在完成登录", "", false)
 		return nil
@@ -127,9 +181,23 @@ func (g *Guide) turn(ctx context.Context) error {
 		if g.restart("页面没有响应", p.path()) {
 			return nil
 		}
-		g.say("页面没有响应", "可能打不开 OpenAI。请检查网络或代理，也可以改用浏览器登录", true)
+		g.show("没有登录成功", "打不开 OpenAI 的登录页，请检查网络或代理。", true, ShowError)
+	}
+	if g.asks {
+		g.known = now
+		g.show(StepHuman, checkNote, true, ShowCheck)
+		return nil
 	}
 	if a.Step == StepWait {
+		if !g.checking.IsZero() && now.Sub(g.checking) > checkHidden {
+			step, ask := StepCheck, now.Sub(g.checking) > checkWait
+			if ask {
+				step = StepHuman
+			}
+			g.show(step, checkNote, ask, ShowCheck)
+		} else if err == nil && g.said.Show == ShowCheck && !p.Check {
+			g.say("正在继续登录", "", false) // passed, and the next page is on its way
+		}
 		return nil
 	}
 	if a.Step != StepEmailCode {
@@ -148,13 +216,21 @@ func (g *Guide) turn(ctx context.Context) error {
 		}
 		g.say(a.Step, a.Note, false)
 	case StepCheck:
-		g.say(a.Step, a.Note, false)
+		if a.Seen > checkHidden {
+			g.show(a.Step, checkNote, false, ShowCheck)
+		} else {
+			g.say(a.Step, "", false)
+		}
 	case StepHuman, StepManual:
 		if a.Stuck && g.restart(a.Note, p.path()) {
 			return nil
 		}
 		g.log(a.Step, p.path(), a.Note+" "+describe(p))
-		g.say(map[string]string{StepManual: "需要你帮一下", StepHuman: a.Step}[a.Step], a.Note, true)
+		if a.Step == StepHuman {
+			g.show(a.Step, checkNote, true, ShowCheck)
+		} else {
+			g.show("需要你帮一下", a.Note, true, ShowPage)
+		}
 	}
 	switch a.Do {
 	case "click":
@@ -216,7 +292,7 @@ func (g *Guide) value(ctx context.Context, a Action, now time.Time) (string, err
 	case ctx.Err() != nil:
 		return "", ctx.Err()
 	case err != nil:
-		g.say("暂时取不到登录资料", err.Error(), true)
+		g.say("暂时取不到登录资料", err.Error(), false)
 		g.wait = now.Add(mailEvery)
 	case a.Secret == "code" && (value == g.usedCode || valid < codeMargin):
 		g.say("等下一个两步码", "旧的已经用过或快过期了，最多等 30 秒", false)

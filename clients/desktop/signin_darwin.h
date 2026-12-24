@@ -4,6 +4,6 @@
 void *acctsSigninOpen(const char *link, const char *agent, uintptr_t handle);
 void acctsSigninEval(void *window, uint64_t call, const char *script);
 void acctsSigninLoad(void *window, const char *link);
-void acctsSigninSay(void *window, const char *step, const char *note, int ask);
+void acctsSigninSay(void *window, const char *step, const char *note, const char *show);
 void acctsSigninShow(void *window);
 void acctsSigninClose(void *window);
