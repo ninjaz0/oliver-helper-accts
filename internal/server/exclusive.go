@@ -23,6 +23,8 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/check", s.requireAuth(true, s.handleExclusiveCheck))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/assign", s.requireAuth(true, s.handleExclusiveAssign))
+	mux.HandleFunc("GET /api/admin/mail-codes", s.requireAuth(true, s.handleMailWaits))
+	mux.HandleFunc("POST /api/admin/mail-codes/{flow}", s.requireAuth(true, s.handleMailEnter))
 	mux.HandleFunc("PATCH /api/admin/exclusive/{id}/profile", s.requireAuth(true, s.handleExclusiveEdit))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/logins/{login}/renew", s.requireAuth(true, s.handleOwnLogin))
 	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/logins/{login}", s.requireAuth(true, s.handleOwnLogin))
@@ -258,14 +260,18 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 	var body struct {
 		ID    string `json:"id"`
 		Field string `json:"field"`
-		Flow  string `json:"flow"` // the sign-in that a code from the mailbox is for
+		Flow  string `json:"flow"` // the sign-in that a code sent by email is for
+		// About such a code, see mailAsk. Older clients leave them out.
+		PasswordRefused bool `json:"passwordRefused"`
+		Waits           bool `json:"waits"`
+		Resent          int  `json:"resent"`
 	}
 	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
 	if !ok {
 		return
 	}
 	if body.Field == "mail" {
-		s.mailCode(w, r, d, body.ID, body.Flow)
+		s.mailCode(w, r, d, body.ID, body.Flow, mailAsk{body.PasswordRefused, body.Waits, body.Resent})
 		return
 	}
 	if s.refuseIP(w, r, d) {
