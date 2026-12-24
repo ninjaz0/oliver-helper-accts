@@ -72,11 +72,29 @@ func (r *refusal) final() bool {
 // exclusiveRequest sends one request about the user's cards and decodes a
 // successful reply into out. Errors are ready to show.
 func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, out any) error {
+	return c.deviceRequest(ctx, verb, "exclusive/"+path, body, out)
+}
+
+func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out any) error {
 	c.mu.Lock()
 	if !c.isEnrolledLocked() {
 		c.mu.Unlock()
 		return errors.New("请先登录")
 	}
+	// Validate the question under the same lock that selects this identity.
+	if consent, ok := body.(addressConsent); ok {
+		p := c.pauseLocked()
+		if p == nil || p.Rule != "score" || !p.CanContinue || p.CardID != consent.CardID || p.HeldAt != consent.HeldAt {
+			c.mu.Unlock()
+			return errors.New("状态已变化，请刷新后重试")
+		}
+	}
+	field := path == "exclusive/secret"
+	if field && c.pauseLocked() != nil {
+		c.mu.Unlock()
+		return errors.New("状态已变化，请刷新后重试")
+	}
+	epoch := c.secretEpoch
 	srv := c.cfg.ServerURL
 	hc, _, err := c.buildClientLocked()
 	c.mu.Unlock()
@@ -85,7 +103,7 @@ func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, ou
 	}
 	defer hc.CloseIdleConnections()
 	data, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, verb, strings.TrimRight(srv, "/")+"/agent/v1/exclusive/"+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, verb, strings.TrimRight(srv, "/")+"/agent/v1/"+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -98,6 +116,14 @@ func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, ou
 	if res.StatusCode == http.StatusOK {
 		if out != nil && json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(out) != nil {
 			return errors.New("服务器响应无效，请稍后重试")
+		}
+		if field {
+			c.mu.Lock()
+			changed := epoch != c.secretEpoch
+			c.mu.Unlock()
+			if changed {
+				return errors.New("状态已变化，请刷新后重试")
+			}
 		}
 		return nil
 	}

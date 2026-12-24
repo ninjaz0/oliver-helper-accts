@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,10 +20,25 @@ func AttachSessionParent(c *Core) { c.parent.Store(true) }
 
 // SignsIn makes this program one that can show OpenAI's sign-in page. begin
 // stands in for Codex.
+// Several cores can run at once: only the first one turns that on, and the last
+// one to end turns it off again.
 func SignsIn(c *Core, begin func() (*codexlogin.Attempt, error)) (undo func()) {
+	ShowsPage(c, begin)
+	if signers.Add(1) == 1 {
+		signsInHere = true
+	}
+	return func() {
+		if signers.Add(-1) == 0 {
+			signsInHere = false
+		}
+	}
+}
+
+var signers atomic.Int32
+
+// ShowsPage is SignsIn for one more core of such a program.
+func ShowsPage(c *Core, begin func() (*codexlogin.Attempt, error)) {
 	c.cards.begin = func(context.Context, *oauth.Client, codexlogin.Command) (*codexlogin.Attempt, error) { return begin() }
-	signsInHere = true
-	return func() { signsInHere = false }
 }
 
 // ContinueResumed is what follows when the shell of a session has connected.

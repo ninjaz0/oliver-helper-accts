@@ -118,3 +118,11 @@ test('what is said only once waits until it is on screen', (t) => {
   t.mock.timers.tick(60000);
   assert.equal(seen, 1);
 });
+
+test('the way back after a pause says it once', () => {
+  const q = new NoticeQueue(() => {});
+  const notice = { id: 'desktop_transition', priority: 1, tone: 'warn', text: 'IP 已合格。恢复会重启 ChatGPT，运行中的任务会中断。', action: 'retry_desktop', actionLabel: '恢复' };
+  const [shown] = q.items({ notices: [notice], lifecycle: { desktopPhase: 'waiting_install' } }, '', { identity: 'a' });
+  assert.equal(shown.text, notice.text);
+  assert.equal(shown.defer, true);
+});

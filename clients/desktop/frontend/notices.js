@@ -114,7 +114,7 @@ export class NoticeQueue {
       if (n.id === 'last_error') continue;
       if (n.id === 'desktop_transition' && ['waiting_install', 'waiting_personal'].includes(this.waiting)) {
         if (this.deferred) continue;
-        n = { ...n, text: (n.text || '') + '退出 ChatGPT 后自动重试。', defer: true };
+        n = { ...n, text: (n.text || '') + (n.actionLabel === '恢复' ? '' : '退出 ChatGPT 后自动重试。'), defer: true };
       }
       if (opts.exclude && !n.stepper && (opts.exclude.has('id:' + n.id) || opts.exclude.has(n.text))) continue;
       if (opts.readOnly && n.action && !READONLY_SAFE_ACTIONS.has(n.action)) n = { ...n, action: '', actionLabel: '' };

@@ -639,3 +639,10 @@ func TestDisconnectedReadMarksCache(t *testing.T) {
 		t.Fatal(v, err)
 	}
 }
+
+func TestOldPeerDeclinesIPConsentWithoutDisconnecting(t *testing.T) {
+	c := &ipcClient{hello: agent.Hello{SupportedMethods: []string{"get_snapshot"}}}
+	if _, err := c.Call(t.Context(), "ip_continue", nil); err != errUpgradeHelper || c.seq != 0 {
+		t.Fatalf("missing optional method treated as a broken connection: %v", err)
+	}
+}

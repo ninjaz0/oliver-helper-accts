@@ -126,7 +126,7 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 		v.ExclusivePaused = v.InstalledEmail == "" && (s.Lifecycle.ExclusiveHold || s.Lifecycle.Intent == "stopped")
 		if !v.ExclusivePaused && (s.ConnectionState == "online" || s.ConnectionState == "connecting") {
 			for _, a := range s.ExclusiveAccounts {
-				v.ExclusiveSwitching = v.ExclusiveSwitching || a.IsCurrent && a.Email != v.InstalledEmail
+				v.ExclusiveSwitching = v.ExclusiveSwitching || v.Pause == nil && a.IsCurrent && a.Email != v.InstalledEmail
 			}
 		}
 	}
@@ -134,6 +134,7 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 	v.HeaderTitle, v.HeaderSubtitle = "Oliver ACCTS", ""
 	if s.Enrolled {
 		v.HeaderTitle, v.HeaderSubtitle = v.DeviceDisplayName, strings.TrimSpace(s.Config.TenantName)
+		v.Address = s.Address
 	}
 	v.Lifecycle = lifecycleView(s)
 	v.Budgets = budgetViews(s)
@@ -166,6 +167,10 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 		v.Notices = v.desktopNotices(s, now)
 	} else if v.RestartsDesktop && v.ExclusiveState == nil {
 		v.Notices = append(v.Notices, DesktopNotice{ID: "desktop_restart", Priority: NoticePriorityHint, Tone: "info", Icon: "info", Text: "ChatGPT 正在运行，切换账号时会自动重启，运行中的任务会中断。"})
+	}
+	if v.Pause != nil {
+		// Nothing here can bring the account back before the address is good.
+		v.PrimaryActions = slices.DeleteFunc(v.PrimaryActions, func(a ActionButtonView) bool { return a.ID == "connect" || a.ID == "pull_now" })
 	}
 	if v.ExclusiveState != nil {
 		// The account card has its own sign-in and sign-out buttons.
@@ -233,6 +238,14 @@ func transitionNotice(s LocalSnapshot) DesktopNotice {
 		n.Icon = "alert-triangle"
 		n.Action = "retry_desktop"
 	}
+	if s.returnsAfterPause() {
+		// Nobody clicked anything: say why this comes up now.
+		n.ActionLabel, n.Text = "恢复", "IP 已合格。ChatGPT 未退出，请先处理它的提示。"
+		if desktopCannotAsk {
+			n.Text = "IP 已合格。恢复会重启 ChatGPT，运行中的任务会中断。"
+		}
+		return n
+	}
 	if desktopCannotAsk && strings.HasPrefix(s.Lifecycle.DesktopPhase, "waiting_") {
 		// Closing its window would only hide it.
 		n.Text = strings.TrimPrefix(n.Text, "ChatGPT 未退出，") + "重试会重启 ChatGPT 并中断任务，也可自行按 Ctrl+Q 退出。"
@@ -259,7 +272,11 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 		}
 	}
 	if l.DesktopPhase != "" {
-		return []DesktopNotice{transitionNotice(s)}
+		out = []DesktopNotice{transitionNotice(s)}
+		if v.Pause != nil {
+			out = append(out, pauseNotice(v.Pause))
+		}
+		return out
 	}
 	if p := l.PendingReturn; p != nil {
 		add("lifecycle_pending_return", p.Tone, p.Text)
@@ -288,7 +305,9 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 			out = append(out, DesktopNotice{ID: "personal_switch", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "检测到账号已切换，已暂停同步。"})
 		case s.Usage != nil && s.Usage.NeedsNewSession && v.HasActiveShare:
 			out = append(out, DesktopNotice{ID: "usage_identity_gap", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: "旧对话的用量无法归属。请在当前账号下新建对话。"})
-		case s.OfflineWiped:
+		case v.Pause != nil:
+			out = append(out, pauseNotice(v.Pause))
+		case s.awaitsServer():
 			out = append(out, DesktopNotice{ID: "offline_wiped", Priority: NoticePriorityPaused, Tone: "warn", Icon: "alert-triangle", Text: offlineWipedText(s)})
 		}
 		if n, ok := v.expiringNotice(s, now); ok {
@@ -329,6 +348,10 @@ func (v *SnapshotView) desktopNotices(s LocalSnapshot, now time.Time) []DesktopN
 				break
 			}
 			if text := UserErrorText(s.LastError); text != "" {
+				// A generic retry hint must not displace the specific reason.
+				if text == genericOperationErrorText && slices.ContainsFunc(out, func(n DesktopNotice) bool { return n.ID == "ip_pause" }) {
+					break
+				}
 				out = append(out, DesktopNotice{ID: "last_error", Priority: NoticePriorityError, Tone: "warn", Icon: "alert-triangle", Text: text})
 			}
 		}
@@ -526,6 +549,8 @@ func LoginErrorText(msg string) string {
 	return msg
 }
 
+const genericOperationErrorText = "操作未完成，请稍后重试。"
+
 // UserErrorText turns a background or operation failure into copy safe for the
 // desktop UI. Chinese messages from the server or Core pass through unchanged;
 // raw transport errors, URLs and protocol terms never reach the user.
@@ -559,7 +584,7 @@ func UserErrorText(msg string) string {
 			return "连接服务器失败，请稍后重试。"
 		}
 	}
-	return "操作未完成，请稍后重试。"
+	return genericOperationErrorText
 }
 
 // networkErrorText maps Go transport failures (including proxy errors) to copy.

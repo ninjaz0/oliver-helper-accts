@@ -92,7 +92,8 @@ func hosting(t *testing.T, kind string) *hostedComputer {
 	rand.Read(key)
 	v, err := vault.New(key)
 	h.check(err)
-	h.db, err = store.Open(filepath.Join(t.TempDir(), "gateway.db"), v)
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	h.db, err = store.Open(path, v)
 	h.check(err)
 	t.Cleanup(func() { h.db.Close() })
 	oa := oauth.NewClient()
@@ -114,8 +115,7 @@ func hosting(t *testing.T, kind string) *hostedComputer {
 	t.Setenv("OLIVER_ACCTS_SERVER_URL", ts.URL)
 	t.Setenv("OLIVER_ACCTS_CA", writeCertPEM(t, ts))
 	for _, name := range []string{"one", "two"} {
-		_, err = h.db.CreateTenant(store.TenantInput{Name: name, Username: name, Password: "password-fixture-1", MaxDevices: 3, Mode: &store.TenantModeConfig{AccessMode: store.AccessPoolFree}}, "platform")
-		h.check(err)
+		addUser(t, path, name, "password-fixture-1", store.UserKindPool)
 	}
 	h.check(os.WriteFile(filepath.Join(h.home, "auth.json"), []byte(h.personal), 0600))
 	h.start()

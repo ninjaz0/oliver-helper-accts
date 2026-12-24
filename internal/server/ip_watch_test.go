@@ -592,6 +592,40 @@ func TestNothingIsJudgedWhileTheEntryIsInDoubt(t *testing.T) {
 	e.want(d, "")
 }
 
+// The first self-check comes some seconds after a start. The page does not warn
+// about that, but it does if the check is still missing after a minute.
+func TestStartIsNoWarning(t *testing.T) {
+	t.Parallel()
+	const why = "观测入口还没有通过自检"
+	e := newIPEnv(t)
+	d := e.computer("one")
+	d.ip = ipCN
+	h := &e.s.egress.health
+	h.mu.Lock()
+	h.of(egress.V4).checked = time.Time{}
+	h.mu.Unlock()
+	resting := func() map[string]any {
+		t.Helper()
+		e.clock.Add(5000)
+		e.report(d)
+		e.look()
+		got, _ := e.admin("GET", "/api/admin/ip/overview", "", 200)["resting"].(map[string]any)
+		return got
+	}
+	for range 12 {
+		if got := resting(); got != nil || e.s.ipBlocked(e.now())[store.IPRegion] != why {
+			t.Fatal("warns right after the start, or judges without a check", got)
+		}
+	}
+	if got := resting(); got[store.IPRegion] != why || got[store.IPScore] != why {
+		t.Fatal("does not say that the check is missing", got)
+	}
+	e.checked("")
+	if got := resting(); got != nil {
+		t.Fatal("still warns after the check", got)
+	}
+}
+
 func TestRegionFileIsMissingOrOld(t *testing.T) {
 	t.Parallel()
 	e := newIPEnv(t)
@@ -1068,7 +1102,7 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 		t.Fatal(q)
 	}
 	p := state["ipPaused"].(map[string]any)[d.id].(map[string]any)
-	if p["text"] != "当前 IP 评分 41，低于 60。换个 IP后自动恢复" && p["text"] != "当前 IP 评分 41，低于 60。换 IP 后自动恢复" || p["restart"] != true || p["canContinue"] != true ||
+	if p["text"] != "停用时 IP 评分 41，低于 60。换个 IP后自动恢复" && p["text"] != "停用时 IP 评分 41，低于 60。换 IP 后自动恢复" || p["restart"] != true || p["canContinue"] != true ||
 		p["title"] != "IP 评分 41，低于 60" || p["notice"] != "继续使用后，如果账号被封，不补发、不退款。" {
 		t.Fatal(p)
 	}
@@ -1185,10 +1219,18 @@ func TestLoginWaitsForAGoodAddress(t *testing.T) {
 	if len(d.send) != 0 {
 		t.Fatal("released too early")
 	}
+	// It would look like a connection that takes for ever.
+	e.run(10 * time.Second)
+	if p, _ := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any); p["text"] != "当前 IP 在中国大陆。换到支持的地区后自动恢复" || p["canContinue"] == true {
+		t.Fatal(p)
+	}
 	d.ip = ipUS
 	e.run(5 * time.Second)
 	if len(d.send) == 0 {
 		t.Fatal("not released with a good address")
+	}
+	if _, ok := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any); ok && !e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("still shown as held back")
 	}
 	d.ip = ipCN
 	e.run(5 * time.Second)
@@ -1197,6 +1239,54 @@ func TestLoginWaitsForAGoodAddress(t *testing.T) {
 	if e.s.holdBackIP(d.id, d.conn) {
 		t.Fatal("held back in spite of a pass")
 	}
+}
+
+// The pages know from the start that a score will come, and when it is due.
+func TestScoreIsOnItsWay(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 71}
+	look := func() (row, portal map[string]any) {
+		t.Helper()
+		row = e.admin("GET", "/api/admin/ip/overview", "", 200)["computers"].([]any)[0].(map[string]any)
+		portal, _ = e.user(d, "GET", "/api/state", "", 200)["ipQuality"].(map[string]any)[d.id].(map[string]any)
+		return row, portal
+	}
+	waits := func(what string, asking, soon bool) {
+		t.Helper()
+		row, portal := look()
+		for _, v := range []map[string]any{row, portal} {
+			if (v["asking"] == true) != asking || (v["soon"] == true) != soon {
+				t.Fatal(what, row, portal)
+			}
+		}
+	}
+	e.run(10 * time.Second)
+	waits("a new address", true, false)
+	e.run(105 * time.Second)
+	waits("due", true, true)
+	if len(e.src.calls) != 0 {
+		t.Fatal("asked too early", e.src.calls)
+	}
+	e.run(20 * time.Second)
+	waits("answered", false, false)
+	if _, portal := look(); portal["score"] != 71.0 || len(e.src.calls) != 1 {
+		t.Fatal(portal, e.src.calls)
+	}
+	// Known to the service, but without a score: that is an answer as well.
+	d.ip = "8.8.4.4"
+	e.run(10 * time.Second)
+	waits("another address", true, false)
+	e.run(2 * time.Minute)
+	waits("no score", false, false)
+	// Nor does anything come while the service cannot be asked.
+	e.src.err = errors.New("down")
+	d.ip = "8.8.8.9"
+	e.run(10 * time.Second)
+	waits("a third address", true, false)
+	e.run(2 * time.Minute)
+	waits("a service that is down", false, false)
 }
 
 // Without a sample the login waits for seconds, not for ever.
@@ -1216,6 +1306,52 @@ func TestLoginDoesNotWaitForAMissingSample(t *testing.T) {
 	e.s.ip.mu.Unlock()
 	if e.s.holdBackIP(d.id, d.conn) {
 		t.Fatal("waits although nothing comes")
+	}
+}
+
+// Unreadable rules pause nobody, but the pauses that there are stay in force.
+// Their users must still be able to open the portal and read why.
+func TestPausesAreShownWithoutRules(t *testing.T) {
+	e := newIPEnv(t)
+	d, free := e.computer("one"), e.computer("two")
+	d.ip, free.ip = ipUS, "8.8.4.4"
+	e.src.score = map[string]int{ipUS: 41, "8.8.4.4": 90}
+	e.rules(store.IPPause, store.IPPause)
+	e.run(6 * time.Minute)
+	e.want(d, "score")
+	db, err := sql.Open("sqlite", e.main+"?_pragma=busy_timeout(5000)")
+	e.must(err)
+	defer db.Close()
+	// A readable number in an invalid rule is not a valid threshold.
+	for _, raw := range []string{"{", `{"line":99,"region":"invalid","score":"pause"}`} {
+		_, err = db.Exec(`UPDATE meta SET value=? WHERE key='ip_rules'`, raw)
+		e.must(err)
+		if _, err := e.st.IPRules(); err == nil {
+			t.Fatal("the rules are readable")
+		}
+		const text = "停用时 IP 评分 41。换 IP 后自动恢复"
+		p := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any)
+		if p["text"] != text || p["canContinue"] == true {
+			t.Fatal(p)
+		}
+		if e.user(free, "GET", "/api/state", "", 200)["ipPaused"] != nil {
+			t.Fatal("paused without a rule")
+		}
+		for _, c := range []struct {
+			d      *ipDev
+			paused bool
+		}{{d, true}, {free, false}} {
+			dev := store.Device{ID: c.d.id, TenantID: c.d.tenant}
+			resp := map[string]any{}
+			e.must(e.s.addAgentIP(resp, httptest.NewRequest("GET", "/agent/v1/state", nil), dev))
+			if v, paused := resp["ipPause"].(ipPauseView); paused != c.paused || paused && v.Text != text || resp["ip"] != nil {
+				t.Fatal(resp)
+			}
+			w := httptest.NewRecorder()
+			if e.s.refuseIP(w, httptest.NewRequest("GET", "/", nil), dev) != c.paused || c.paused && !strings.Contains(w.Body.String(), "当前 IP 评分过低，换 IP 后再试") {
+				t.Fatal(w.Code, w.Body)
+			}
+		}
 	}
 }
 

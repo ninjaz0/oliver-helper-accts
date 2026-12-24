@@ -161,6 +161,13 @@ type LocalSnapshot struct {
 	// ClientUpdate is what the server wants this computer to run, nil if it has
 	// not said anything.
 	ClientUpdate *UpdatePolicy `json:"clientUpdate,omitempty"`
+	// Address is nil while nothing recent is known.
+	Address *AddressQuality `json:"address,omitempty"`
+	Pause   *AddressPause   `json:"pause,omitempty"`
+	// AddressUntil is a local deadline in Unix milliseconds, also for cached windows.
+	AddressUntil int64 `json:"addressUntil,omitempty"`
+	// PauseOver: the login may come back and has not yet.
+	PauseOver bool `json:"pauseOver,omitempty"`
 	// UpdateLocked: the shell has ended hosting until the update.
 	UpdateLocked bool `json:"updateLocked,omitempty"`
 }
@@ -440,20 +447,27 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 	kept := time.NewTicker(c.KeptReturnInterval)
 	defer kept.Stop()
 	retry := false
+	var soon <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-soon:
+			soon = nil
+			c.triggerGrantsRefresh()
 		case <-ticker.C:
 			c.expireUpdateLock()
 			c.refreshIdlePresence()
-			// A connected stream need not send a second change notification
-			// if fetching the replacement list failed the first time.
+			// The stream does not tell when the address of this computer gets
+			// another quality, or whether there is one to show at all.
 			c.lifeMu.Lock()
 			waitingCleanup := c.desk.phase == "waiting_cleanup" && c.life.TargetGrant != nil
 			c.lifeMu.Unlock()
 			c.mu.Lock()
-			if waitingCleanup || c.connectionState == "online" && (retry || c.exclusive != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
+			if c.connectionState == "cert_expired" || c.connectionState == "revoked" {
+				c.cards.nudge() // A previous attempt to confirm revocation may have failed.
+			}
+			if waitingCleanup || c.connectionState == "online" {
 				c.triggerGrantsRefresh()
 			}
 			c.mu.Unlock()
@@ -475,9 +489,16 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 		case <-c.grantsRefreshCh:
 			changed, read, err := c.readCloudGrants(ctx)
 			retry = err != nil
-			if errors.Is(err, errStateUnauthorized) {
+			soon = nil
+			c.mu.Lock()
+			if q := c.addressLocked(); !retry && c.connectionState == "online" && q != nil && q.Soon {
+				soon = time.After(addressSoon)
+			}
+			c.mu.Unlock()
+			if read.answer == grantsRefused {
 				c.lifeMu.Lock()
-				pending := c.life.PendingReturn != nil || len(c.life.Conflicts) != 0
+				pending := c.life.PendingReturn != nil || len(c.life.Conflicts) != 0 ||
+					c.desk.phase == "waiting_install" || c.desk.phase == "waiting_cleanup"
 				c.lifeMu.Unlock()
 				if pending {
 					c.opMu.Lock()
@@ -627,6 +648,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			c.connectionState = "login_required"
 			changed = true
 		}
+		c.cards.nudge()
 		read := grantRead{grantsRefused, gen, c.appliedStateRefreshSeq}
 		c.mu.Unlock()
 		return changed, read, err
@@ -669,6 +691,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	c.shopOpen, c.renewOrders = remote.Shop, remote.RenewOrders
 	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
 	c.cards.nudge()
+	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
 		c.listServerTime, c.listSent = at, reqSent
@@ -692,7 +715,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			log.Printf("保存本地配置失败: %s", localError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged, grantRead{grantsListed, gen, reqSeq}, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged || addressChanged, grantRead{grantsListed, gen, reqSeq}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
@@ -731,10 +754,12 @@ func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
 		}
 	case "cert_expired":
 		c.connectionState = "cert_expired"
+		c.cards.nudge()
 		c.lastError = "证书已过期"
 		c.appendLogLocked("cert_expired", "登录凭证已过期，本地登录未受影响")
 	case "revoked":
 		c.connectionState = "revoked"
+		c.cards.nudge()
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
 		c.forgetCardsLocked()
@@ -1015,7 +1040,16 @@ func (c *Core) desktopSnapshot(running bool) LocalSnapshot {
 // Only the read-only cloud helper omits the inventory. Its caller merges the
 // result with the local inventory before publishing it to the UI.
 func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
+	for {
+		if s, ok := c.snapshotOnce(readApps); ok {
+			return s
+		}
+	}
+}
+
+func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapshot, bool) {
 	c.mu.Lock()
+	gen := c.identityGen
 	cfg := c.cfg
 	cfg.CodexHomes = slices.Clone(cfg.CodexHomes)
 	cfg.UsageDedicatedHomes = slices.Clone(cfg.UsageDedicatedHomes)
@@ -1082,8 +1116,23 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
+	// The app probe may span a logout or a new sign-in. Never pair the
+	// previous profile with the new device's cards or IP information.
+	if gen != c.identityGen {
+		c.mu.Unlock()
+		return LocalSnapshot{}, false
+	}
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
-	exclusive, shopOpen, renewOrders := c.exclusive, c.shopOpen, c.renewOrders
+	shopOpen, renewOrders := c.shopOpen, c.renewOrders
+	exclusive, address, pause := c.exclusive, c.addressLocked(), c.pauseLocked()
+	if activeRef.Source == "cloud" {
+		c.pauseOver = false
+	}
+	pauseOver := c.pauseOver && c.addressFreshLocked()
+	var addressUntil int64
+	if address != nil || pause != nil || pauseOver {
+		addressUntil = c.addressRead.wall.Add(addressAge).UnixMilli()
+	}
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
@@ -1121,6 +1170,10 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		CanRequestSwap:   swapState.CanRequestSwap,
 		PendingSwap:      swapState.PendingSwap,
 		ClientUpdate:     clientUpdate,
+		Address:          address,
+		Pause:            pause,
+		PauseOver:        pauseOver,
+		AddressUntil:     addressUntil,
 		UpdateLocked:     updateLocked,
 	}
 	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)
@@ -1152,7 +1205,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	if skewKnown {
 		snap.View.ServerTime = time.Now().Add(skew).UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	}
-	return snap
+	return snap, true
 }
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -1180,7 +1233,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return c.hello(raw)
 	case "get_snapshot":
 		return c.snapshotWithInventory(desktopRunningForWindow), nil
-	case "exclusive_secret", "refresh_exclusive":
+	case "exclusive_secret", "refresh_exclusive", "ip_continue":
 		// These change nothing on this computer, so they neither queue behind
 		// an account switch nor wait for a conflict to be resolved.
 		c.lifeMu.Lock()
@@ -1191,6 +1244,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		if method == "exclusive_secret" {
 			return c.exclusiveSecret(ctx, raw)
+		}
+		if method == "ip_continue" {
+			return c.continueAddress(ctx, raw)
 		}
 		return c.refreshExclusive(ctx, raw)
 

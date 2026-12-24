@@ -46,6 +46,21 @@ test('the list has those that need a look first, and counts what the rules did',
   assert.doesNotMatch(listHTML(data([pc(cn)]), arrange(data([pc(cn)]))), /的所有电脑/);
 });
 
+test('a score on its way is not a missing one', () => {
+  const show = extra => { const d = data([pc(extra)]), sorted = arrange(d); return [listHTML(d, sorted), detailHTML(sorted.fine[0], d)]; };
+  for (const html of show({ lookup: undefined, asking: true })) {
+    assert.match(html, /class="waits"/);
+    assert.doesNotMatch(html, /—/);
+  }
+  for (const html of show({ lookup: undefined })) {
+    assert.match(html, /—/);
+    assert.doesNotMatch(html, /class="waits"/);
+  }
+  assert.doesNotMatch(show({ asking: true })[0], /class="waits"/);
+  assert.match(qualityLine({ place: '美国 洛杉矶', asking: true }), /class="waits".*美国 洛杉矶/s);
+  assert.doesNotMatch(qualityLine({ place: '美国 洛杉矶' }), /class="waits"/);
+});
+
 test('the pane tells how long and what the computer has now', () => {
   const c = { ...pc({ ...cn, held: [{ rule: 'region', text: '当前 IP 在中国大陆', since: ago(3) }], account: 'card@example.com', endsAt: '2027-01-10T12:00:00Z' }) };
   c.is = situation(c, rules('pause'), now);
@@ -109,13 +124,13 @@ test('the rules and those they would pause', () => {
 const clock = { now: () => now, inBand: () => false };
 const card = { id: 'c1', email: 'lin@example.com', planType: 'plus', status: 'assigned', endsAt: '2027-01-10T12:00:00Z', createdAt: at };
 const home = (extra = {}) => exclusiveHome({ cards: [card], clock, tenant: { maxDevices: 2 }, devices: [{ id: 'd1', name: 'PC', status: 'active', online: true, exclusiveCurrentId: 'c1' }], ...extra });
-const low = { rule: 'score', text: '当前 IP 评分 41，低于 60。换 IP 后自动恢复', canContinue: true, cardId: 'c1', heldAt: 17 };
+const low = { rule: 'score', text: '停用时 IP 评分 41，低于 60。换 IP 后自动恢复', canContinue: true, cardId: 'c1', heldAt: 17 };
 
 test('a customer reads why a computer is paused, and only Windows needs a hand', () => {
   const mac = home({ paused: { d1: low } });
   assert.doesNotMatch(home({ paused: { d1: { ...low, cardId: 'c2' } } }), /data-ip-continue/);
   assert.doesNotMatch(home({ paused: { d1: low }, busy: true }), /data-ip-continue/);
-  assert.match(mac, /已暂停.*当前 IP 评分 41，低于 60。换 IP 后自动恢复。<.*data-ip-continue="d1">继续使用/s);
+  assert.match(mac, /已暂停.*停用时 IP 评分 41，低于 60。换 IP 后自动恢复。<.*data-ip-continue="d1">继续使用/s);
   assert.doesNotMatch(mac, /关掉 ChatGPT|还剩 <span data-exclusive-expiry/);
   assert.match(pausedCard('d1', { ...low, restart: true }), /自动恢复，没恢复就关掉 ChatGPT 再打开。/);
   const region = pausedCard('d1', { rule: 'region', text: '当前 IP 在中国大陆。换到支持的地区后自动恢复' });

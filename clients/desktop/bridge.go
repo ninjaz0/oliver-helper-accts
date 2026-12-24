@@ -199,7 +199,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 		"retry_crash_report", "delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
-		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive",
+		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive", "ip_continue",
 		"start_card_signin", "show_card_signin", "stop_card_signin",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
 		"retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
@@ -246,7 +246,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 }
 
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	if startsHosting(method, params) {
+	if method == "ip_continue" || startsHosting(method, params) {
 		if err := b.updates.allowHosting(); err != nil {
 			return nil, err
 		}

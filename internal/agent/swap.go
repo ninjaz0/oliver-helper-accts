@@ -44,6 +44,8 @@ type RemoteDeviceState struct {
 	ClientUpdate   *UpdatePolicy           `json:"clientUpdate"`
 	Shop           bool                    `json:"shop"`
 	RenewOrders    map[string]string       `json:"renewOrders"`
+	Address        *AddressQuality         `json:"ip"`
+	Pause          *AddressPause           `json:"ipPause"`
 	RemoteDeviceProfile
 	RemoteSwapState
 }

@@ -11,7 +11,7 @@ const EVERY = 5000, TIMEOUT = 8000;
 export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHead, redraw, openModal, closeModal, dialogs, runRow, toast }) {
   const $ = (sel) => document.querySelector(sel);
   const wide = window.matchMedia('(min-width: 1240px)');
-  let view = { name: 'list' }, data, sorted, failed = '', chosen = '', timer, reading, y = 0, address, active = false, missed = false;
+  let view = { name: 'list' }, data, sorted, failed = '', chosen = '', timer, reading, y = 0, address, active = false, missed = false, marked = 0, soon;
 
   const alive = () => !!$('#ip-list');
   wide.addEventListener?.('change', () => {
@@ -25,6 +25,7 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
 
   function beat() {
     clearInterval(timer);
+    clearTimeout(soon);
     timer = alive() && !document.hidden ? setInterval(() => read(true), EVERY) : undefined;
   }
   async function read(poll = false) {
@@ -37,8 +38,12 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
         failed = ''; missed = false;
         // Keep the displayed list and its action targets together during interaction.
         const selection = document.getSelection();
-        if (poll && data && !got.problem && (workspace.querySelector('.menu:popover-open, [data-busy]') ||
-            !selection.isCollapsed && workspace.contains(selection.anchorNode))) return;
+        if (poll && data && !got.problem) {
+          if (workspace.querySelector('.menu:popover-open, [data-busy]')) return;
+          // Text stays selected long after somebody has copied it.
+          if (selection.isCollapsed || !workspace.contains(selection.anchorNode)) marked = 0;
+          else if (Date.now() - (marked ||= Date.now()) < 10000) return;
+        }
         data = got; sorted = arrange(got);
       } catch (err) {
         if (mine !== reading || err.status === 401) return;
@@ -47,7 +52,13 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
         failed = err.message || '读取失败';
         if (err.status === 403) data = sorted = undefined;
       } finally {
-        if (mine === reading) { reading = undefined; if (alive()) preserveView(paint); }
+        if (mine === reading) {
+          reading = undefined;
+          if (alive()) preserveView(paint);
+          clearTimeout(soon);
+          // A score comes within seconds.
+          if (timer && data?.computers?.some(c => c.soon)) soon = setTimeout(() => read(true), 2000);
+        }
       }
     })();
     return mine.done;
@@ -55,6 +66,7 @@ export function createIPAdmin({ workspace, snapshot, egress, preserveView, onHea
 
   function stop() {
     clearInterval(timer);
+    clearTimeout(soon);
     timer = undefined;
     reading?.controller.abort();
     address?.controller?.abort();

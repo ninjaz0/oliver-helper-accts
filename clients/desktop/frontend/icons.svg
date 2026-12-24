@@ -4,6 +4,7 @@
        fill:none; stroke:currentColor (CSP forbids inline styles). -->
 
   <!-- 品牌（§3.1）：tile = color，ring = stroke，dot = fill，由 .brand-mark 设置 -->
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><path d="M3.75 12h16.5"/><path d="M12 3.75c2.4 2.3 3.6 5 3.6 8.25s-1.2 5.95-3.6 8.25c-2.4-2.3-3.6-5-3.6-8.25s1.2-5.95 3.6-8.25Z"/></symbol>
   <symbol id="i-brand" viewBox="0 0 64 64"><rect width="64" height="64" rx="15" fill="currentColor" stroke="none"/><circle cx="24" cy="32" r="10" fill="none" stroke-width="6"/><circle cx="45.5" cy="32" r="5.5" stroke="none"/></symbol>
   <!-- 来源 -->
   <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.5 18.5h9.75a4.25 4.25 0 0 0 .55-8.46A6 6 0 0 0 6.2 10.6 4 4 0 0 0 7.5 18.5Z"/></symbol>

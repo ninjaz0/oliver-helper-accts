@@ -2,7 +2,7 @@
 import {
   carry, pressing,
   h, fill, brand, btn, call, onWindow, identityKey, createOperation, confirmationKey, accountSummary, leaveNote, switchNote, createSwitchCheck, reconcile, setDrawer, preserveFocus, spinner,
-  statusPill, budgetRows, accountRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
+  statusPill, budgetRows, accountRow, addressRow, groupHeader, swapChip, confirmDrawer, swapDrawer,
   NoticeQueue, noticeSlot, renderNoticeSlot, renderUpdateBar,
   actionIcon, actionBusyLabel, installGuards, createSession, closeMenu, finishBoot,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
@@ -221,6 +221,7 @@ function renderCard(snap, v) {
     if (cloud.length) nodes.push(rowsFor(cloud, v, cloudList));
     else if (v.shop) nodes.push(emptyShop(() => openShop()));
     else nodes.push(h('div', { class: 'list-empty' }, snap.cloudListHint || '暂无可用账号'));
+    nodes.push(addressRow(v.address));
   }
   if (local.length) {
     const hdr = groupHeader('本机');

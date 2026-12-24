@@ -50,7 +50,7 @@ var CoreMethods = []string{
 	"pull_now",
 	"switch_account",
 	"remove_personal_slot",
-	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive",
+	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive", "ip_continue",
 	"shop_get", "shop_buy", "shop_payment", "shop_seen", "shop_payment_link", "register", "register_at_server", "can_register",
 	"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel",
 	"voluntary_return",
@@ -168,7 +168,12 @@ type Core struct {
 	shopOpen               bool
 	renewOrders            map[string]string
 	shop                   shopState
-	cardsAsked             time.Time     // when the state above was requested, zero if it does not count any more
+	cardsAsked             time.Time // when the state above was requested, zero if it does not count any more
+	secretEpoch            uint64    // invalidate pending field reads on a pause or identity change
+	address                *AddressQuality
+	pause                  *AddressPause
+	pauseOver              bool          // one has ended, and the login is not back yet
+	addressRead            sentAt        // of both, including elapsed sleep
 	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool
