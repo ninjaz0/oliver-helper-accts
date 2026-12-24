@@ -748,7 +748,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 ## 出口 IP 观测
 
-规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。没有开关。没有配置入口或观测库打不开时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，`current` 和 `history` 返回 `{"problem":"…","serverTime":"…"}`，管理台显示为异常。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current`、`history` 和 [IP 规则与评分](#ip-规则与评分)的管理接口中，不进入 `/api/state`、用户门户和设备响应。
+规则见[设计](egress-ip/README.md)，参数和入口要求见[部署与维护](egress-ip/operations.md)。没有开关。没有配置入口或观测库打不开时，设备接口返回 `{"enabled":false,"retryAfterMs":600000}`，`current` 和 `history` 返回 `{"problem":"…","serverTime":"…"}`，管理台显示为异常。时间为带毫秒的 RFC 3339 UTC。完整地址只出现在下面的 `current`、`history` 和 [IP 规则与评分](#ip-规则与评分)的管理接口（含订单详情的质保证据）中，不进入 `/api/state`、用户门户和设备响应。
 
 ### 设备接口
 
@@ -785,33 +785,33 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
   - 翻页固定原始查询时刻 `asOf`，同时按当前服务端时间执行 180 天的保留限制。清理时被裁剪的记录可能再次出现在后页，管理页按记录 ID 去重。
   - 记录的 `kind` 为 `address` 或 `gap`，`event` 为 `first`、`change`、`resume`（断档后恢复）、`restart`（停止后重新开始）、`gap`、`absent`（开始后从未观测到）。`startedBeforeWindow` 表示真正的开始早于查询范围，此时不返回更早的地址。
   - 混用其他用户的设备或游标返回 400，用户不存在返回 404，正在清除返回 409。从未上报的设备返回空列表。
-- **`GET /api/admin/egress/views`** 返回 `{views}`。仅平台管理员可读。最近 200 条查看记录，字段同 `auditLogs`，没有配置入口时也能查看。这些记录不占用 `/api/state` 的 `auditLogs`，选中「出口 IP 查看记录」后才请求。
+- **`GET /api/admin/egress/views`** 返回 `{views}`。仅平台管理员可读。最近 200 条查看记录，字段同 `auditLogs`，没有配置入口时也能查看。这些记录不占用 `/api/state` 的 `auditLogs`，选中「查看出口 IP」后才请求。
 
 前两个接口在返回数据前写入审计，写入失败则不返回数据。已打开的页面自动刷新时传 `poll=1`，按会话和目标合并为一条「自动刷新 N 次」，最长一小时写一次。翻页、换用户或换一批设备不算刷新，单独记录。
 
 ## IP 规则与评分
 
-规则见[设计](ip-quality/README.md)。管理接口仅平台会话，不缓存，`overview`、`address` 和名单会写入查看记录，记录里没有地址。
+规则见[设计](ip-quality/README.md)。管理接口仅平台会话，不缓存，`overview`、`address`、`raw` 和预览或冲突时返回的名单会写入查看记录，记录里没有地址。
 
 | 接口 | 说明 |
 | --- | --- |
-| `GET /api/admin/ip/overview` | `{serverTime, rules, resting, computers, used, quota, lookups, geo}`。`resting` 是某条规则暂时不判断的原因，`lookups` 是评分查询的故障。`computers[]` 的 `held` 是正在停用的原因，`rules` 是命中的规则，`limited` 表示等管理员确认，`unsure` 为 `sources`、`file` 或 `crowd`，`waived` 是客户确认继续使用的时间。自动刷新传 `poll=1` |
-| `GET /api/admin/ip/changes` | `tenantId`、`days`（1 至 180）。`{changes, countries, line, pass, passEnds}`，`kind` 为 `hit`、`clear`、`pause`、`resume`、`pass`、`unpass`、`continue`、`ban` |
-| `GET /api/admin/ip/address` | `ip`。`{ip, place, country, line, users, history, latest, source, at}`，`latest` 是最近一次查询的原文 |
-| `GET /api/admin/ip/raw` | `id` 取自 `history`，返回那一次的原文 |
+| `GET /api/admin/ip/overview` | `{serverTime, rules, resting, computers, used, quota, lookups, geo}`。`resting` 是某条规则暂时不判断的原因，`lookups` 是评分查询故障或额度提醒，额度快用完时仍可判断。`computers[]` 的 `held` 是正在停用的原因，`rules` 是命中的规则，`limited` 表示等管理员确认，`unsure` 为 `sources`、`file` 或 `crowd`，`waived` 是客户确认继续使用的时间。自动刷新传 `poll=1` |
+| `GET /api/admin/ip/changes` | `tenantId`、`days`（1 至 180）。最多返回最近 500 条。`{changes, countries, line, pass, passEnds}` 中未放行时省略后两项，`continue` 事件省略的 `score` 为 0，`kind` 为 `hit`、`clear`、`pause`、`resume`、`pass`、`unpass`、`continue`、`ban` |
+| `GET /api/admin/ip/address` | `ip`。`{ip, place, country, line, users, history, latest, source, at}`，`latest` 是最近一次查询的原文，`users` 最多 50 条，`history` 最多 200 条 |
+| `GET /api/admin/ip/raw` | `id` 取自 `history`，返回 `{raw}`，内容是那一次的原文 |
 | `POST /api/admin/ip/lookup` | `{ip}`，立即重查。只能查有电脑用过的 IP，每分钟 10 次 |
 | `POST /api/admin/ip/rules/preview` | 传整份规则 `{region, countries, score, line, version}`，返回保存后会停用的 `computers`。`region` 和 `score` 为 `off`、`observe`、`pause` |
-| `PUT /api/admin/ip/rules` | 同上，加 `confirm`（设备编号）。和实际会停用的不一致时返回 409 `ip_list_changed` 和最新的 `computers` |
+| `PUT /api/admin/ip/rules` | 同上，加 `confirm`（设备编号数组）。名单不一致返回 409 `ip_list_changed` 和最新的 `computers`，须重新确认。版本过期返回 409 `rules_changed`，须重新读取规则 |
 | `POST /api/admin/ip/confirm` | `{deviceIds}`，停用因数量限制在等确认的电脑 |
 | `PUT /api/admin/ip/passes/{tenant}` | `{days}`，0 为一直。`DELETE` 取消 |
-| `POST /api/admin/shop/orders/{id}/cover` | 不在质保内的订单改为按售后处理。订单详情的 `exclusion` 是证据，订单的 `excluded` 表示不在质保内 |
-| `POST /api/ip/continue` | 客户本人，`{deviceId, cardId, heldAt}`，取自 `ipPaused`。号池账号返回 403 `ip_shared`，地区停用返回 409 `ip_region`，已变化返回 409 `ip_changed` |
+| `POST /api/admin/shop/orders/{id}/cover` | 请求体 `{}`，把仍在服务期且不在质保内的订单改为按售后处理。管理端 `GET /api/admin/shop/orders/{id}` 的 `exclusion` 是证据，订单的 `excluded` 表示不在质保内 |
+| `POST /api/ip/continue` | 客户本人，`{deviceId, cardId, heldAt}`，取自 `ipPaused`。号池账号返回 403 `ip_shared`，地区停用返回 409 `ip_region`，卡或停用时间不符返回 409 `ip_changed`，找不到当前账号返回 404。停用已解除时重复确认不再记录 |
 | `POST /agent/v1/ip/continue` | 设备认证，`{cardId, heldAt}`，同上 |
 
 - `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt}`，不含地址。`restart` 只对 Windows 为真。平台得到 `ipAttention`，是停用中和等确认的台数。
 - `/agent/v1/state`：多出 `ip`（`place`、`score`、`grade`、`type`、`low`）和 `ipPause`，结构同上。0.7.0 和 0.7.1 忽略它们。客户端在 `X-Accts-Features` 里声明 `ip-pause`，表示停用时会保留并停止使用本机登录。
 - 停用期间，设备接口的选择账号、查看密码和验证码、开始本机登录返回 409 `ip_paused`。申请售后时，不在质保内的订单返回 409 `not_covered`。
-- `/api/admin/egress/history` 的地址记录多出 `country`（国家代码）和 `lookup`（当时的评分）。
+- `/api/admin/egress/history` 的地址记录多出 `country`（按当前地区库查得的国家代码）和 `lookup`（记录结束前最后一次评分，没有时取该地址最早一次评分）。`place` 仍为观测时保存的地区。
 
 ## 商店、钱包与登录安全
 
