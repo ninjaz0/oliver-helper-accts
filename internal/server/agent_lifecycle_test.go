@@ -391,6 +391,35 @@ func TestV2RechecksGrantAtActivation(t *testing.T) {
 	}
 }
 
+// The limit reaches the client, and a rented account keeps the short one.
+func TestSilenceIsPartOfTheConfirmation(t *testing.T) {
+	for _, rental := range []bool{false, true} {
+		f := newGatewayFixture(t, nil)
+		f.contactGrace = 30 * time.Minute
+		a := addShareAccount(t, f.store, "silent")
+		create, want := f.store.CreateShareGrantTerm, float64(1800)
+		if rental {
+			db := rawDB(t, f.dbPath)
+			if _, err := db.Exec("UPDATE accounts SET dispatch_mode='lease' WHERE id=?", a); err != nil {
+				t.Fatal(err)
+			}
+			create, want = f.store.CreateRentalGrantTerm, 0
+		}
+		g, _, err := create(a, f.device.ID, "", store.GrantTerm{Minutes: 60}, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := dialV2(t, f)
+		m := activation(c.request(hub.AgentMessage{Type: "verify", Intent: "resume", GrantID: g.ID}, "verify_result"))
+		c.request(m, "activated")
+		c.read("token_push")
+		m.Type = "heartbeat"
+		if ack := c.request(m, "heartbeat_ack"); ack["graceSeconds"] != want || ack["endsAt"] == "" {
+			t.Fatal(rental, ack)
+		}
+	}
+}
+
 func TestHTTPReturnReasons(t *testing.T) {
 	for _, reason := range []string{"stop", "user_return"} {
 		t.Run(reason, func(t *testing.T) {

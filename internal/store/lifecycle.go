@@ -186,6 +186,7 @@ type Verdict struct {
 	VerifyBy                 int64     // The part of EndsAt that is a usage check, not the grant's term.
 	OwnLogin                 bool      // The computer keeps the login, Generation is its version.
 	IPPaused                 bool      // It may not use the account now, see ip_pause.go.
+	Rental                   bool      // Nobody else may have the account meanwhile.
 }
 
 // RecordClientPresence is only for display. Reading the account list cannot
@@ -218,11 +219,11 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 	v = Verdict{Decision: "none", Seq: d.Seq, ServerTime: at}
 	var status, outcome, access, target string
 	var late, cleaned bool
-	err = tx.QueryRow(`SELECT g.id,g.account_id,g.kind,g.status,g.return_outcome,`+deliveredVersionSQL("g", "a")+`,g.login_id<>'',g.ends_at,
+	err = tx.QueryRow(`SELECT g.id,g.account_id,g.kind,g.status,g.return_outcome,`+deliveredVersionSQL("g", "a")+`,g.login_id<>'',g.rental,g.ends_at,
  t.access_mode,CASE WHEN t.access_mode='single' THEN t.single_account_id ELSE t.current_account_id END,
  `+closedLeaseSQL+`,g.late_returned_at>0
  FROM grants g JOIN accounts a ON a.id=g.account_id JOIN tenants t ON t.id=g.tenant_id
- WHERE g.device_id=? AND ((?<>'' AND g.id=?) OR (?='' AND g.status IN ('active','returning')))`, id, c.GrantID, c.GrantID, c.GrantID).Scan(&v.GrantID, &v.AccountID, &v.Mode, &status, &outcome, &v.Generation, &v.OwnLogin, &v.EndsAt, &access, &target, &late, &cleaned)
+ WHERE g.device_id=? AND ((?<>'' AND g.id=?) OR (?='' AND g.status IN ('active','returning')))`, id, c.GrantID, c.GrantID, c.GrantID).Scan(&v.GrantID, &v.AccountID, &v.Mode, &status, &outcome, &v.Generation, &v.OwnLogin, &v.Rental, &v.EndsAt, &access, &target, &late, &cleaned)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return v, err
 	}

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -176,8 +177,8 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	}
 	verifyBy := store.FormatTime(v.VerifyBy)
 	reply := hub.ServerMessage{VerifyBy: &verifyBy, Type: kind, ReqID: msg.ReqID, Decision: v.Decision, DeviceID: dev.ID, TenantID: dev.TenantID, GrantID: v.GrantID, AccountID: v.AccountID, Mode: v.Mode, DeviceSeq: v.Seq, Generation: v.Generation, ServerTime: v.ServerTime.UTC().Format(streamTime), EndsAt: store.FormatTime(v.EndsAt)}
-	if v.OwnLogin && !v.IPPaused {
-		reply.GraceSeconds = ownLoginGrace
+	if v.Decision == "active" {
+		reply.GraceSeconds = s.graceFor(dev, v)
 	}
 	switch kind {
 	case "verify_result":
@@ -220,6 +221,33 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		}
 	}
 	return &reply, true
+}
+
+// graceFor returns for how many seconds a computer may go on without contact.
+// Clients take two minutes at least and a day at most. A computer that sleeps,
+// changes its network or updates its client loses contact for longer than that,
+// and then has to close ChatGPT although its grant is as good as before.
+//
+// This only covers silence. EndsAt still ends a confirmation on time, also for a
+// usage check and a paused address, and whatever changes while the computer is
+// connected takes effect at once.
+func (s *Server) graceFor(dev store.Device, v store.Verdict) int64 {
+	switch {
+	case v.IPPaused:
+		return 0
+	case v.OwnLogin:
+		return ownLoginGrace
+	case v.Mode != store.GrantShare || v.Rental:
+		// Whoever gets the account next expects to have it alone, and it is free
+		// again as soon as the grant is revoked, not when this computer hears it.
+		return 0
+	}
+	grace := int64(s.contactGrace / time.Second)
+	if left, limited := s.updateLeft(dev); limited {
+		// Silence must not carry an outdated client beyond its time.
+		grace = min(grace, left)
+	}
+	return max(0, grace)
 }
 
 func validReason(reason string) bool {

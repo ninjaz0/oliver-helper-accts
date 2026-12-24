@@ -325,6 +325,23 @@ func (s *Server) outdated(tenant, device string, build int, platform string, gra
 	return err == nil && !refuses
 }
 
+// updateLeft returns how many seconds a computer may still host with its build,
+// if there is a limit.
+func (s *Server) updateLeft(dev store.Device) (int64, bool) {
+	d, err := s.store.ClientDevice(dev.ID)
+	if err != nil || d.Build == 0 || d.Platform == "" {
+		return 0, err != nil
+	}
+	p, since := s.policyFor(dev.TenantID, d.Build, d.Platform)
+	if !p.Required || d.Build >= p.Build {
+		return 0, false
+	}
+	if refuses, err := s.store.ClientRefuses(dev.ID, p.Build); err != nil || refuses {
+		return 0, err != nil
+	}
+	return since + int64(updateDeadline/time.Second) - s.store.Now().Unix(), true
+}
+
 // RunClientUpdates ends the hosting of computers that have not updated in time.
 func (s *Server) RunClientUpdates(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
