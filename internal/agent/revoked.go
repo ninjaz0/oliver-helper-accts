@@ -71,7 +71,7 @@ func (c *Core) settleRevoked(ctx context.Context) {
 		grant = p.GrantID
 		recorded = p.ReceiptStatus == "revoked"
 	}
-	blocked := c.invalidLife || grant == "" && len(c.life.Conflicts) == 0
+	blocked := c.invalidLife || grant == "" && len(c.life.Conflicts) == 0 && c.desk.phase != "waiting_install"
 	c.lifeMu.Unlock()
 	if blocked || !recorded && !c.deviceRevoked(ctx, grant) {
 		return
@@ -112,6 +112,13 @@ func (c *Core) settleRevoked(ctx context.Context) {
 	c.life.PendingReturn = nil
 	if c.saveLife() != nil {
 		return
+	}
+	// Nothing is left to install or clean. A personal login made during
+	// the wait can also complete cleanup without ever asking the app to quit.
+	if c.desk.phase == "waiting_install" || c.desk.phase == "waiting_cleanup" {
+		c.desk.phase, c.desk.personal, c.desk.cloud, c.desk.retry = "", "", "", false
+		c.desk.firstLease = nil
+		c.reopenSoonLocked()
 	}
 	c.mu.Lock()
 	c.supersedeGrantReadsLocked()
