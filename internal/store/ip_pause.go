@@ -296,7 +296,7 @@ func (h IPHold) Reason(line int) string {
 // Remedy says what to do about it.
 func (h IPHold) Remedy() string {
 	if h.Rule == IPScore {
-		return "换个 IP"
+		return "换 IP "
 	}
 	return "换到支持的地区"
 }

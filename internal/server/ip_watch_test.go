@@ -1,0 +1,1052 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/cleanip"
+	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
+	"github.com/ninjaz0/oliver-helper-accts/internal/egressstore"
+	"github.com/ninjaz0/oliver-helper-accts/internal/geoip"
+	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
+	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+)
+
+const (
+	ipCN, ipCN2, ipHK = "223.5.5.5", "223.5.5.6", "103.6.84.1"
+	ipUS, ipUS2, ipTW = "8.8.8.8", "8.8.8.9", "168.95.1.1"
+	ipNowhere         = "9.9.9.9"
+)
+
+// ipEnv drives the watch round by round, on a clock of its own.
+type ipEnv struct {
+	*testing.T
+	s     *Server
+	st    *store.Store
+	es    *egressstore.Store
+	hub   *hub.Hub
+	src   *fakeIPSource
+	clock atomic.Int64
+	devs  map[string]*ipDev
+	users int
+	geo   string
+	path  string
+}
+
+type ipDev struct {
+	id, tenant, card string
+	conn             uint64
+	send             chan hub.ServerMessage
+	session          string
+	round            int64
+	ip               string // "" = it does not report
+}
+
+type fakeIPSource struct {
+	score  map[string]int
+	iso    map[string]string
+	age    time.Duration
+	err    error
+	calls  []string
+	during func()
+	now    func() time.Time
+	off    bool
+}
+
+func (f *fakeIPSource) Ready() bool { return !f.off }
+func (f *fakeIPSource) Check(_ context.Context, a netip.Addr) (egressstore.Lookup, error) {
+	f.calls = append(f.calls, a.String())
+	if f.during != nil {
+		f.during()
+	}
+	if f.err != nil {
+		return egressstore.Lookup{}, f.err
+	}
+	l := egressstore.Lookup{Addr: a, Source: "test", Type: "IDC", ISO: f.iso[a.String()], DataAt: f.now().Add(-f.age), Raw: []byte(fmt.Sprintf(`{"ip":%q,"n":%d}`, a, len(f.calls)))}
+	if n, ok := f.score[a.String()]; ok {
+		l.Score, l.Grade = &n, "X"
+	}
+	return l, nil
+}
+
+func newIPEnv(t *testing.T) *ipEnv {
+	t.Helper()
+	e := &ipEnv{T: t, devs: map[string]*ipDev{}, hub: hub.New(), path: filepath.Join(t.TempDir(), "egress.db"), geo: filepath.Join(t.TempDir(), "geo.mmdb")}
+	e.clock.Store(time.Now().Truncate(time.Second).UnixMilli())
+	e.src = &fakeIPSource{score: map[string]int{}, iso: map[string]string{}, now: e.now}
+	v, err := vault.New(make([]byte, 32))
+	e.must(err)
+	e.st, err = store.Open(filepath.Join(t.TempDir(), "accts.db"), v)
+	e.must(err)
+	t.Cleanup(func() { e.st.Close() })
+	e.st.SetClock(e.now)
+	e.region("2026-12-01", nil)
+	db := geoip.Open(e.geo, e.now)
+	t.Cleanup(db.Close)
+	e.es, err = egressstore.Open(e.path, egressstore.Config{Now: e.now, Active: e.st.ActiveDevices, Locate: db.Lookup})
+	e.must(err)
+	t.Cleanup(func() { e.es.Close() })
+	oa := oauth.NewClient()
+	t.Cleanup(oa.CloseIdleConnections)
+	e.s = New(e.st, oa, scheduler.New(e.st, oa, e.hub, scheduler.DefaultConfig()), e.hub, Config{AdminKey: "admin-fixture-12345678901234567",
+		Egress: &EgressConfig{Store: e.es, Geo: db, Entries: map[egress.Family]string{egress.V4: "https://v4.accts.test"}}, IP: &IPConfig{Source: e.src, Quota: 500}})
+	e.s.egress.health.now = e.now
+	e.checked("")
+	return e
+}
+
+func (e *ipEnv) now() time.Time { return time.UnixMilli(e.clock.Load()) }
+
+func (e *ipEnv) must(err error) {
+	e.Helper()
+	if err != nil {
+		e.Fatal(err)
+	}
+}
+
+// region writes a region file. extra replaces or adds networks.
+func (e *ipEnv) region(built string, extra map[string]testutil.MMDBPlace) {
+	e.Helper()
+	at, err := time.Parse("2006-01-02", built)
+	e.must(err)
+	nets := map[string]testutil.MMDBPlace{
+		"223.5.5.0/24":        {ISO: "CN", Country: testutil.NamesZH("中国", "China"), City: testutil.NamesZH("杭州", "Hangzhou")},
+		"103.6.84.0/22":       {ISO: "HK", Country: testutil.NamesZH("香港", "Hong Kong"), City: map[string]string{"en": "Kowloon"}},
+		"8.8.8.0/24":          {ISO: "US", Country: testutil.NamesZH("美国", "United States"), City: map[string]string{"en": "Mountain View"}},
+		"2001:4860:4860::/48": {ISO: "US", Country: testutil.NamesZH("美国", "United States")},
+		"168.95.0.0/16":       {ISO: "TW", Country: testutil.NamesZH("台湾", "Taiwan"), City: map[string]string{"en": "Taipei"}},
+	}
+	for k, v := range extra {
+		nets[k] = v
+	}
+	e.must(os.WriteFile(e.geo, testutil.BuildMMDB(testutil.MMDBFile{Type: "DBIP-City-Lite", Built: at, Records: nets}), 0o600))
+}
+
+// checked sets what the self-check of the entry found just now.
+func (e *ipEnv) checked(problem string) {
+	h := &e.s.egress.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	f := h.of(egress.V4)
+	f.checked, f.problem = e.now(), problem
+}
+
+// computer adds one that uses a card of its own user.
+func (e *ipEnv) computer(name string) *ipDev {
+	e.Helper()
+	e.users++
+	user, err := e.st.CreateTenant(store.TenantInput{Name: name, Username: name, Password: "password-123456", MaxDevices: 5, UserKind: "exclusive"}, "platform")
+	e.must(err)
+	card := e.newCard(user, name)
+	return e.join(name, user, card)
+}
+
+func (e *ipEnv) newCard(user, name string) string {
+	e.Helper()
+	email := name + "@example.test"
+	id, err := e.st.CreateExclusive(store.ExclusiveInput{Email: email, Password: "fake-password", TOTPSecret: "JBSWY3DPEHPK3PXP", ValidDays: 28}, "platform")
+	e.must(err)
+	e.must(e.st.SaveExclusiveLogin(id, 0, store.AccountUpsertInput{Email: email, PlanType: "pro", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: e.now().Add(240 * time.Hour).Unix(),
+		Bundle: vault.TokenBundle{AccessToken: "at-" + name, RefreshToken: "rt-" + name, ChatGPTAccountID: id}, SourceKind: "login", Actor: "platform"}))
+	e.must(e.st.AssignExclusive(id, user, "platform"))
+	return id
+}
+
+func (e *ipEnv) join(name, user, card string) *ipDev {
+	e.Helper()
+	dev, _, _, err := e.st.LoginDevice(e.username(user), "password-123456", name, "windows", "amd64", name, store.AppInfo{})
+	e.must(err)
+	e.must(e.st.EnsureExclusiveDeviceGrant(user, dev.ID))
+	d := &ipDev{id: dev.ID, tenant: user, card: card, ip: ipUS}
+	e.devs[name] = d
+	e.connect(d)
+	e.must(e.st.RecordClientPresence(d.id, "installed"))
+	return d
+}
+
+func (e *ipEnv) username(id string) string {
+	t, err := e.st.GetTenantAccess(id)
+	e.must(err)
+	return t.Username
+}
+
+func (e *ipEnv) connect(d *ipDev) {
+	e.Helper()
+	d.send = make(chan hub.ServerMessage, 64)
+	d.conn = e.hub.Register(d.id, d.send, make(chan hub.CloseDirective, 1), func() {})
+	g, err := e.st.GetActiveGrantForDevice(d.id)
+	e.must(err)
+	st, err := e.st.DispatchState(d.id)
+	e.must(err)
+	if !e.hub.Activate(d.id, d.conn, hub.ServerMessage{Type: "activated", GrantID: g.ID, DeviceSeq: st.Seq}) {
+		e.Fatal("not activated")
+	}
+	<-d.send
+}
+
+func (e *ipEnv) report(d *ipDev) {
+	e.Helper()
+	if d.ip == "" {
+		return
+	}
+	if d.session == "" {
+		id, err := e.es.Begin(e.Context(), egressstore.Device{ID: d.id, TenantID: d.tenant, Name: "pc"}, "", []egress.Family{egress.V4})
+		e.must(err)
+		d.session, d.round = id, 0
+	}
+	d.round++
+	v, err := e.es.Observe(e.Context(), egressstore.Sample{DeviceID: d.id, SessionID: d.session, Round: d.round, Family: egress.V4, Addr: netip.MustParseAddr(d.ip), At: e.now()})
+	e.must(err)
+	if v != egressstore.Recorded {
+		e.Fatal("sample not recorded", v)
+	}
+}
+
+func (e *ipEnv) look() {
+	e.Helper()
+	e.must(e.s.watchIP(e.Context()))
+	e.s.nextIPLookup(e.Context())
+}
+
+// run lets time pass, with a sample of every computer in each round.
+func (e *ipEnv) run(d time.Duration) {
+	e.Helper()
+	for end := e.now().Add(d); e.now().Before(end); {
+		e.clock.Add(5000)
+		// Connections are timed with the real clock.
+		e.s.ip.mu.Lock()
+		for id, b := range e.s.ip.back {
+			b.since = b.since.Add(-5 * time.Second)
+			e.s.ip.back[id] = b
+		}
+		e.s.ip.mu.Unlock()
+		if e.now().Unix()%300 < 5 {
+			e.checked("")
+		}
+		for _, d := range e.devs {
+			e.report(d)
+		}
+		e.must(e.es.Sweep(e.Context()))
+		e.look()
+	}
+}
+
+// later lets time pass without any sample, as if every computer had been off.
+func (e *ipEnv) later(d time.Duration) {
+	e.clock.Add(d.Milliseconds())
+	e.checked("")
+	for _, d := range e.devs {
+		d.session = ""
+	}
+}
+
+func (e *ipEnv) held(d *ipDev) string {
+	e.Helper()
+	list, err := e.st.IPHoldsOf(d.id)
+	e.must(err)
+	var out []string
+	for _, h := range list {
+		out = append(out, h.Rule)
+	}
+	slices.Sort(out)
+	return strings.Join(out, "+")
+}
+
+func (e *ipEnv) want(d *ipDev, held string) {
+	e.Helper()
+	if got := e.held(d); got != held {
+		e.Fatalf("held by %q, want %q", got, held)
+	}
+}
+
+func (e *ipEnv) rules(region, score string) {
+	e.Helper()
+	r, err := e.st.IPRules()
+	e.must(err)
+	r.Region, r.Score = region, score
+	_, free, err := e.st.SetIPRules(r, nil, "platform")
+	e.must(err)
+	e.s.freeIP(free, nil)
+}
+
+func (e *ipEnv) seen(d *ipDev) *ipComputer {
+	e.s.ip.mu.Lock()
+	defer e.s.ip.mu.Unlock()
+	return e.s.ip.now[d.id]
+}
+
+func TestRegionRule(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.run(time.Minute)
+	d.ip = ipCN
+	e.run(5 * time.Minute)
+	e.want(d, "") // only observed
+	if c := e.seen(d); fmt.Sprint(c.Would) != "[region]" {
+		t.Fatal(c.Would)
+	}
+	list, err := e.st.IPChanges(t.Context(), d.tenant, e.now().Add(-time.Hour), 10)
+	e.must(err)
+	if len(list) != 1 || list[0].Kind != "hit" || list[0].Country != "CN" {
+		t.Fatalf("%+v", list)
+	}
+	d.ip = ipUS
+	e.run(time.Minute)
+
+	e.rules(store.IPPause, store.IPObserve)
+	d.ip = ipCN
+	e.run(2 * time.Minute) // the first sample is where the time begins
+	e.want(d, "")
+	e.run(5 * time.Second)
+	e.want(d, "region")
+	// Another address in a listed country does not help, and neither do a few
+	// good samples.
+	d.ip = ipHK
+	e.run(5 * time.Minute)
+	e.want(d, "region")
+	d.ip = ipUS
+	e.run(time.Minute)
+	e.want(d, "region")
+	e.run(5 * time.Second)
+	e.want(d, "")
+	if len(d.send) == 0 {
+		t.Fatal("the login was not offered again")
+	}
+}
+
+func TestShortVisitsDoNotCount(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.rules(store.IPPause, store.IPPause)
+	for range 10 {
+		d.ip = ipCN
+		e.run(2 * time.Minute)
+		d.ip = ipUS
+		e.run(5 * time.Second)
+	}
+	e.want(d, "")
+	// The network may be gone for a moment. Longer, and it starts over.
+	d.ip = ipCN
+	e.run(90 * time.Second)
+	d.ip = ""
+	e.run(30 * time.Second)
+	d.ip, d.session = ipCN, ""
+	e.run(90 * time.Second)
+	e.want(d, "")
+	e.run(40 * time.Second)
+	e.want(d, "region")
+}
+
+func TestTaiwanAndUnknownPlacesAreFine(t *testing.T) {
+	e := newIPEnv(t)
+	e.rules(store.IPPause, store.IPPause)
+	for name, ip := range map[string]string{"taiwan": ipTW, "nowhere": ipNowhere} {
+		e.computer(name).ip = ip
+	}
+	e.run(10 * time.Minute)
+	for name, d := range e.devs {
+		if e.held(d) != "" {
+			t.Error(name)
+		}
+	}
+}
+
+func TestSourcesThatDisagree(t *testing.T) {
+	e := newIPEnv(t)
+	e.rules(store.IPPause, store.IPPause)
+	a, b, c := e.computer("file-says-cn"), e.computer("service-says-cn"), e.computer("both")
+	a.ip, b.ip, c.ip = ipCN, ipUS, ipHK
+	e.src.iso = map[string]string{ipCN: "JP", ipUS: "CN", ipHK: "CN"}
+	// The answers arrive after the two minutes of the region rule, so they
+	// are asked for before.
+	for _, d := range e.devs {
+		_, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(d.ip))
+		_ = err // nobody has used it yet, the answer is kept all the same
+	}
+	e.run(10 * time.Minute)
+	e.want(a, "")
+	e.want(b, "")
+	e.want(c, "region")
+	if e.seen(a).Unsure != "sources" || e.seen(b).Unsure != "sources" {
+		t.Fatal(e.seen(a).Unsure, e.seen(b).Unsure)
+	}
+}
+
+func TestScoreRule(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 41, ipUS2: 60}
+	e.rules(store.IPPause, store.IPPause)
+	e.run(5 * time.Minute)
+	e.want(d, "")
+	e.run(15 * time.Second) // the answer is asked for once more
+	e.want(d, "score")
+	if n := len(e.src.calls); n != 2 && n != 1 {
+		t.Fatal("asked", n)
+	}
+	e.run(12 * time.Minute)
+	e.want(d, "score")
+	d.ip = ipUS2
+	e.run(time.Minute)
+	e.want(d, "score")
+	e.run(5 * time.Second)
+	e.want(d, "")
+	// An address with a score that is just enough stays.
+	e.run(12 * time.Minute)
+	e.want(d, "")
+}
+
+// The same address goes on once its score is better.
+func TestScoreImproves(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 41}
+	e.rules(store.IPPause, store.IPPause)
+	e.run(6 * time.Minute)
+	e.want(d, "score")
+	e.src.score = map[string]int{ipUS: 80}
+	e.later(6 * time.Hour)
+	e.run(3 * time.Minute)
+	e.want(d, "")
+}
+
+func TestNoAnswerNeverPauses(t *testing.T) {
+	for name, change := range map[string]func(e *ipEnv){
+		"no score in the answer": func(e *ipEnv) { delete(e.src.score, ipUS) },
+		"old data":               func(e *ipEnv) { e.src.age = 31 * 24 * time.Hour },
+		"service down":           func(e *ipEnv) { e.src.err = errors.New("down") },
+		"quota used up":          func(e *ipEnv) { e.src.err = cleanip.ErrQuota },
+		"key refused":            func(e *ipEnv) { e.src.err = cleanip.ErrKey },
+		"no key":                 func(e *ipEnv) { e.src.off = true },
+		"no source":              func(e *ipEnv) { e.s.ip.cfg.Source = nil },
+		"no room in the quota": func(e *ipEnv) {
+			e.s.ip.cfg.Quota = 1
+			_, _ = e.es.Charge(context.Background(), netip.MustParseAddr("1.1.1.1"), 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIPEnv(t)
+			low, cn := e.computer("low"), e.computer("cn")
+			e.src.score = map[string]int{ipUS: 1}
+			e.rules(store.IPPause, store.IPPause)
+			change(e)
+			cn.ip = ipCN
+			e.run(12 * time.Minute)
+			e.want(low, "")
+			e.want(cn, "region") // this rule needs no answer
+		})
+	}
+}
+
+// The second answer is the one that counts. Without it nothing happens.
+func TestSecondAnswerFails(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 41}
+	e.rules(store.IPPause, store.IPObserve)
+	e.run(20 * time.Minute) // looked up once, too long ago to act on
+	e.src.err = errors.New("down")
+	e.rules(store.IPPause, store.IPPause)
+	e.run(12 * time.Minute)
+	e.want(d, "")
+	e.src.err, e.src.score = nil, map[string]int{ipUS: 75}
+	e.run(12 * time.Minute)
+	e.want(d, "")
+}
+
+// An answer about an address arrives when the computer has another one.
+func TestAnswerArrivesTooLate(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 41}
+	e.rules(store.IPPause, store.IPPause)
+	e.run(5 * time.Minute)
+	e.want(d, "")
+	// Between the look and the pause the computer moves on.
+	e.clock.Add(5000)
+	e.report(d)
+	now := e.now()
+	rules, err := e.st.IPRules()
+	e.must(err)
+	seen, err := e.s.gatherIP(t.Context(), now)
+	e.must(err)
+	j, computers := e.s.judgeIP(seen, now, rules)
+	c := computers[d.id]
+	if !c.ready(store.IPScore, e.s.ip.cfg.Timing) {
+		t.Fatal("nothing to act on")
+	}
+	e.clock.Add(5000)
+	d.ip = ipUS2
+	e.report(d)
+	e.must(e.s.pauseIP(j, c, store.IPScore, -1))
+	e.want(d, "")
+}
+
+func TestNothingIsJudgedWhileTheEntryIsInDoubt(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	d.ip = ipCN
+	e.rules(store.IPPause, store.IPPause)
+	h := &e.s.egress.health
+	doubt := func(change func(f *egressEntryHealth)) {
+		t.Helper()
+		for range 80 {
+			e.clock.Add(5000)
+			h.mu.Lock()
+			f := h.of(egress.V4)
+			f.arrived = e.now() // samples do arrive
+			change(f)
+			h.mu.Unlock()
+			e.report(d)
+			e.look()
+		}
+	}
+	doubt(func(f *egressEntryHealth) {
+		f.checked, f.problem, f.unreachable = e.now(), "服务器无法连接此入口", true
+	})
+	e.want(d, "")
+	doubt(func(f *egressEntryHealth) { f.checked, f.problem = time.Time{}, "" })
+	e.want(d, "")
+	doubt(func(f *egressEntryHealth) { f.checked, f.problem, f.faulty = e.now(), "", e.now() })
+	e.want(d, "")
+	h.mu.Lock()
+	h.of(egress.V4).faulty = time.Time{}
+	h.mu.Unlock()
+	e.checked("")
+	e.look()
+	e.want(d, "region")
+	// Whoever is paused goes on if this lasts.
+	for range 12 * 59 {
+		e.clock.Add(5000)
+		e.checked("broken")
+		e.report(d)
+		e.look()
+	}
+	e.want(d, "region")
+	for range 20 {
+		e.clock.Add(5000)
+		e.report(d)
+		e.look()
+	}
+	e.want(d, "")
+}
+
+func TestRegionFileIsMissingOrOld(t *testing.T) {
+	e := newIPEnv(t)
+	d, low := e.computer("cn"), e.computer("low")
+	d.ip = ipCN
+	e.src.score = map[string]int{ipUS: 41}
+	e.must(os.Remove(e.geo))
+	e.clock.Add(61_000)
+	e.rules(store.IPPause, store.IPPause)
+	e.run(10 * time.Minute)
+	e.want(d, "")
+	e.want(low, "score") // the other rule needs no file
+	e.region("2026-09-01", nil)
+	e.run(10 * time.Minute)
+	e.want(d, "")
+}
+
+// A new region file says something else about an address in use.
+func TestNewRegionFileWaitsForADay(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.rules(store.IPPause, store.IPPause)
+	e.run(5 * time.Minute)
+	e.region("2026-12-02", map[string]testutil.MMDBPlace{"8.8.8.0/24": {ISO: "CN", Country: testutil.NamesZH("中国", "China")}})
+	e.run(10 * time.Minute)
+	e.want(d, "")
+	if e.seen(d).Unsure != "file" {
+		t.Fatal(e.seen(d).Unsure)
+	}
+	// And the other way: a mistake is corrected, and the computer goes on.
+	d.ip = ipCN
+	e.run(3 * time.Minute)
+	e.want(d, "region")
+	e.region("2026-12-03", map[string]testutil.MMDBPlace{"223.5.5.0/24": {ISO: "JP", Country: testutil.NamesZH("日本", "Japan")}})
+	e.run(3 * time.Minute)
+	e.want(d, "")
+}
+
+func TestManyUsersWithTheSameNewAddress(t *testing.T) {
+	e := newIPEnv(t)
+	a, b, c := e.computer("a1"), e.computer("b1"), e.computer("c1")
+	e.rules(store.IPPause, store.IPPause)
+	e.run(time.Minute)
+	a.ip, b.ip = ipCN, ipCN
+	e.run(3 * time.Minute)
+	e.want(a, "region") // two may well share a node
+	a.ip, b.ip, c.ip = ipUS, ipUS, ipUS2
+	e.run(3 * time.Minute)
+	e.want(a, "")
+	a.ip, b.ip, c.ip = ipCN2, ipCN2, ipCN2
+	e.run(9 * time.Minute)
+	for _, d := range e.devs {
+		e.want(d, "")
+	}
+	e.run(3 * time.Minute) // it really is theirs
+	e.want(a, "region")
+}
+
+func TestPassesAndSwitchingOffFreeAtOnce(t *testing.T) {
+	for name, act := range map[string]func(e *ipEnv, d *ipDev){
+		"pass": func(e *ipEnv, d *ipDev) { e.admin("PUT", "/api/admin/ip/passes/"+d.tenant, `{"days":1}`, 200) },
+		"off": func(e *ipEnv, d *ipDev) {
+			r := e.currentRules()
+			r["region"], r["score"] = "observe", "off"
+			raw, _ := json.Marshal(r)
+			e.admin("PUT", "/api/admin/ip/rules", string(raw), 200)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIPEnv(t)
+			a, b := e.computer("a1"), e.computer("b1")
+			a.ip, b.ip = ipCN, ipUS
+			e.src.score = map[string]int{ipUS: 41}
+			e.rules(store.IPPause, store.IPPause)
+			e.run(6 * time.Minute)
+			e.want(a, "region")
+			e.want(b, "score")
+			for len(a.send) > 0 {
+				<-a.send
+			}
+			act(e, a)
+			e.want(a, "")
+			if len(a.send) == 0 {
+				t.Fatal("the login was not offered at once")
+			}
+			e.run(10 * time.Minute)
+			e.want(a, "")
+		})
+	}
+}
+
+func TestThirdPauseOfTheDayLastsLonger(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.rules(store.IPPause, store.IPPause)
+	for n := range 3 {
+		d.ip = ipCN
+		e.run(130 * time.Second)
+		e.want(d, "region")
+		d.ip = ipUS
+		e.run(65 * time.Second)
+		if want := map[bool]string{true: "region", false: ""}[n == 2]; e.held(d) != want {
+			t.Fatal(n, e.held(d))
+		}
+	}
+	e.run(9 * time.Minute)
+	e.want(d, "")
+}
+
+// With a few computers there is no limit. With more, the rest waits.
+func TestLimitForManyComputers(t *testing.T) {
+	e := newIPEnv(t)
+	for n := range 12 {
+		e.computer(fmt.Sprint("pc", n))
+	}
+	e.rules(store.IPPause, store.IPPause)
+	e.run(time.Minute)
+	n := 0
+	for _, d := range e.devs {
+		// Different addresses, or it would look like a broken entry.
+		d.ip = fmt.Sprintf("223.5.5.%d", 10+n)
+		n++
+	}
+	e.run(5 * time.Minute)
+	held, limited := 0, []string{}
+	for _, d := range e.devs {
+		if e.held(d) != "" {
+			held++
+		} else if e.seen(d).Limited {
+			limited = append(limited, d.id)
+		}
+	}
+	if held != 5 || len(limited) != 7 {
+		t.Fatal(held, len(limited))
+	}
+	raw, _ := json.Marshal(map[string]any{"deviceIds": limited})
+	e.admin("POST", "/api/admin/ip/confirm", string(raw), 200)
+	e.run(5 * time.Second)
+	for _, d := range e.devs {
+		e.want(d, "region")
+	}
+}
+
+// ---------- going on in spite of a low score ----------
+
+func (e *ipEnv) goOn(d *ipDev) {
+	e.Helper()
+	list, err := e.st.IPHoldsOf(d.id)
+	e.must(err)
+	e.must(e.st.ContinueIP(store.IPContinue{DeviceID: d.id, TenantID: d.tenant, CardID: d.card, HeldAt: list[0].HeldAt, Addr: netip.MustParseAddr(d.ip), Actor: "tenant"}))
+}
+
+func (e *ipEnv) uses() (n int) {
+	e.Helper()
+	list, err := e.st.IPUses("", 100)
+	e.must(err)
+	return len(list)
+}
+
+func TestOnlyWhatWouldPauseCountsAsUse(t *testing.T) {
+	setup := func(t *testing.T) (*ipEnv, *ipDev) {
+		e := newIPEnv(t)
+		d := e.computer("one")
+		e.src.score = map[string]int{ipUS: 41, ipUS2: 80}
+		e.rules(store.IPPause, store.IPPause)
+		e.run(6 * time.Minute)
+		e.want(d, "score")
+		e.goOn(d)
+		return e, d
+	}
+	t.Run("goes on with the same address", func(t *testing.T) {
+		e, d := setup(t)
+		e.run(295 * time.Second)
+		if e.uses() != 0 {
+			t.Fatal("the time before the choice counted")
+		}
+		e.run(time.Minute)
+		if e.uses() != 1 {
+			t.Fatal("not recorded")
+		}
+		e.run(12 * time.Minute)
+		if e.uses() != 1 {
+			t.Fatal("one use, many records")
+		}
+		e.want(d, "")
+	})
+	t.Run("changes to a good one at once", func(t *testing.T) {
+		e, d := setup(t)
+		d.ip = ipUS2
+		e.run(12 * time.Minute)
+		if e.uses() != 0 {
+			t.Fatal("recorded without a use")
+		}
+	})
+	t.Run("touches it for a moment", func(t *testing.T) {
+		e, d := setup(t)
+		for range 5 {
+			d.ip = ipUS2
+			e.run(5 * time.Minute)
+			d.ip = ipUS
+			e.run(4 * time.Minute)
+		}
+		if e.uses() != 0 {
+			t.Fatal("short visits counted")
+		}
+	})
+	t.Run("the login is not on the computer", func(t *testing.T) {
+		e, d := setup(t)
+		e.must(e.st.RecordClientPresence(d.id, "clean"))
+		e.run(12 * time.Minute)
+		if e.uses() != 0 {
+			t.Fatal("recorded without the account in use")
+		}
+	})
+	t.Run("the score is better by now", func(t *testing.T) {
+		e, _ := setup(t)
+		e.src.score[ipUS] = 75
+		// The answer from before the choice does not prove anything.
+		e.run(12 * time.Minute)
+		if e.uses() != 0 {
+			t.Fatal("recorded on an old answer")
+		}
+	})
+	t.Run("no answer any more", func(t *testing.T) {
+		e, _ := setup(t)
+		e.clock.Add(int64(11 * time.Minute / time.Millisecond))
+		e.src.err = cleanip.ErrQuota
+		for _, d := range e.devs {
+			d.session = ""
+		}
+		e.run(12 * time.Minute)
+		if e.uses() != 0 {
+			t.Fatal("recorded without an answer")
+		}
+	})
+	t.Run("the user is let through", func(t *testing.T) {
+		e, d := setup(t)
+		_, err := e.st.SetIPPass(d.tenant, 0, "platform")
+		e.must(err)
+		e.run(12 * time.Minute)
+		if e.uses() != 0 {
+			t.Fatal("recorded in spite of a pass")
+		}
+	})
+	t.Run("the rule only observes", func(t *testing.T) {
+		e, _ := setup(t)
+		e.rules(store.IPPause, store.IPObserve)
+		e.run(12 * time.Minute)
+		if e.uses() != 0 {
+			t.Fatal("recorded while only observing")
+		}
+	})
+}
+
+// ---------- the quota ----------
+
+func TestLookupsKeepWithinTheQuota(t *testing.T) {
+	e := newIPEnv(t)
+	e.s.ip.cfg.Quota = 10
+	on, off := e.computer("on"), e.computer("off")
+	e.hub.Unregister(off.id, off.conn)
+	n := 0
+	next := func(d *ipDev) { n++; d.ip = fmt.Sprintf("8.8.8.%d", 20+n) }
+	for range 8 {
+		next(on)
+		off.ip = on.ip
+		e.run(3 * time.Minute)
+	}
+	if len(e.src.calls) != 8 {
+		t.Fatal(e.src.calls)
+	}
+	// From 80 percent on only computers that use an account.
+	next(off)
+	e.run(5 * time.Minute)
+	if len(e.src.calls) != 8 {
+		t.Fatal("spent on a computer that uses nothing")
+	}
+	next(on)
+	e.run(3 * time.Minute)
+	next(on)
+	e.run(3 * time.Minute)
+	if len(e.src.calls) != 10 {
+		t.Fatal(e.src.calls)
+	}
+	next(on)
+	e.run(12 * time.Minute)
+	if len(e.src.calls) != 10 || e.s.ip.lookupState() == "" {
+		t.Fatal("beyond the quota", e.src.calls, e.s.ip.lookupState())
+	}
+	// One that was looked up before costs nothing.
+	on.ip = "8.8.8.21"
+	e.later(24 * time.Hour)
+	e.run(5 * time.Minute)
+	if got := e.src.calls[len(e.src.calls)-1]; len(e.src.calls) != 12 && len(e.src.calls) != 11 || got != "8.8.8.21" {
+		t.Fatal(e.src.calls)
+	}
+}
+
+func TestPassingAddressesAreNotLookedUp(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	for n := range 20 {
+		d.ip = fmt.Sprintf("8.8.8.%d", 20+n)
+		e.run(110 * time.Second)
+	}
+	if len(e.src.calls) != 0 {
+		t.Fatal(e.src.calls)
+	}
+}
+
+// ---------- pages, portal and clients ----------
+
+func (e *ipEnv) call(session, method, path, body string, status int) map[string]any {
+	e.Helper()
+	req := httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
+	w := httptest.NewRecorder()
+	e.s.Handler().ServeHTTP(w, req)
+	if w.Code != status {
+		e.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+	}
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return out
+}
+
+func (e *ipEnv) admin(method, path, body string, status int) map[string]any {
+	e.Helper()
+	e.must(e.st.CreateSession(e.s.sessionHash("admin"), "platform", "", time.Hour))
+	defer e.st.DeleteSession(e.s.sessionHash("admin"))
+	return e.call("admin", method, path, body, status)
+}
+
+func (e *ipEnv) user(d *ipDev, method, path, body string, status int) map[string]any {
+	e.Helper()
+	e.must(e.st.CreateSession(e.s.sessionHash("user"), "tenant", d.tenant, time.Hour))
+	defer e.st.DeleteSession(e.s.sessionHash("user"))
+	return e.call("user", method, path, body, status)
+}
+
+func (e *ipEnv) currentRules() map[string]any {
+	e.Helper()
+	r := e.admin("GET", "/api/admin/ip/overview", "", 200)["rules"].(map[string]any)
+	return r
+}
+
+// The list that an administrator confirms is the one that gets paused.
+func TestSwitchingOnNeedsThePresentList(t *testing.T) {
+	e := newIPEnv(t)
+	a, b, c := e.computer("a1"), e.computer("b1"), e.computer("c1")
+	a.ip, b.ip = ipCN, ipUS
+	e.src.score = map[string]int{ipUS2: 10}
+	c.ip = ipUS2
+	e.run(6 * time.Minute)
+	r := e.currentRules()
+	r["region"] = "pause"
+	raw, _ := json.Marshal(r)
+	got := e.admin("POST", "/api/admin/ip/rules/preview", string(raw), 200)["computers"].([]any)
+	if len(got) != 1 || got[0].(map[string]any)["id"] != a.id {
+		t.Fatal(got)
+	}
+	b.ip = ipHK
+	e.run(10 * time.Second)
+	r["confirm"] = []string{a.id}
+	raw, _ = json.Marshal(r)
+	changed := e.admin("PUT", "/api/admin/ip/rules", string(raw), 409)
+	if changed["code"] != "ip_list_changed" || len(changed["computers"].([]any)) != 2 {
+		t.Fatal(changed)
+	}
+	e.run(time.Minute)
+	for _, d := range e.devs {
+		e.want(d, "")
+	}
+	r["confirm"] = []string{a.id, b.id}
+	raw, _ = json.Marshal(r)
+	e.admin("PUT", "/api/admin/ip/rules", string(raw), 200)
+	e.look()
+	e.want(a, "region")
+	e.want(b, "") // it has not been there for two minutes
+	e.run(2 * time.Minute)
+	e.want(b, "region")
+	e.want(c, "")
+}
+
+func TestAddressesStayWithAdministrators(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	d.ip = ipUS
+	e.src.score = map[string]int{ipUS: 41}
+	e.rules(store.IPPause, store.IPPause)
+	e.run(6 * time.Minute)
+	e.want(d, "score")
+	for _, path := range []string{"/api/admin/ip/overview", "/api/admin/ip/address?ip=" + ipUS, "/api/admin/ip/raw?id=1", "/api/admin/ip/changes?days=7&tenantId=" + d.tenant} {
+		e.user(d, "GET", path, "", 403)
+		if out := e.admin("GET", path, "", 200); len(out) == 0 {
+			t.Fatal(path)
+		}
+	}
+	state := e.user(d, "GET", "/api/state", "", 200)
+	raw, _ := json.Marshal(state)
+	if strings.Contains(string(raw), ipUS) {
+		t.Fatal("the portal has the address")
+	}
+	p := state["ipPaused"].(map[string]any)[d.id].(map[string]any)
+	if p["text"] != "当前 IP 评分 41，低于 60。换个 IP后自动恢复" && p["text"] != "当前 IP 评分 41，低于 60。换 IP 后自动恢复" || p["restart"] != true || p["canContinue"] != true ||
+		p["title"] != "IP 评分 41，低于 60" || p["notice"] != "继续使用后，如果账号被封，不补发、不退款。" {
+		t.Fatal(p)
+	}
+	other := e.computer("other")
+	body, _ := json.Marshal(map[string]any{"deviceId": d.id, "cardId": d.card, "heldAt": p["heldAt"]})
+	e.user(other, "POST", "/api/ip/continue", string(body), 404)
+	e.want(d, "score")
+	e.user(d, "POST", "/api/ip/continue", string(body), 200)
+	e.want(d, "")
+	if _, ok := e.user(d, "GET", "/api/state", "", 200)["ipPaused"]; ok {
+		t.Fatal("still shown as paused")
+	}
+	if out := e.admin("GET", "/api/admin/ip/overview", "", 200); !strings.Contains(fmt.Sprint(out["computers"]), ipUS) {
+		t.Fatal("the console has no address")
+	}
+}
+
+func TestAskingAgainByHand(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 41}
+	e.run(time.Minute)
+	e.admin("POST", "/api/admin/ip/lookup", `{"ip":"`+ipCN+`"}`, 404) // nobody has used it
+	out := e.admin("POST", "/api/admin/ip/lookup", `{"ip":"`+ipUS+`"}`, 200)
+	if len(out["history"].([]any)) != 1 || len(out["users"].([]any)) != 1 {
+		t.Fatal(out)
+	}
+	e.src.err = cleanip.ErrQuota
+	if out := e.admin("POST", "/api/admin/ip/lookup", `{"ip":"`+ipUS+`"}`, 502); out["error"] != "CleanIP 额度已用完" {
+		t.Fatal(out)
+	}
+	_ = d
+}
+
+// ---------- a computer without a login ----------
+
+func TestLoginWaitsForAGoodAddress(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	d.ip = ipCN
+	e.run(10 * time.Second)
+	e.must(e.st.RecordClientPresence(d.id, "clean"))
+	if e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("held back while only observing")
+	}
+	e.rules(store.IPPause, store.IPPause)
+	if !e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("handed out")
+	}
+	// The computer has it already: the rule decides, not this.
+	e.must(e.st.RecordClientPresence(d.id, "installed"))
+	if e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("a login in use was held back")
+	}
+	e.must(e.st.RecordClientPresence(d.id, "clean"))
+	if !e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("handed out")
+	}
+	for len(d.send) > 0 {
+		<-d.send
+	}
+	e.s.releaseIP()
+	if len(d.send) != 0 {
+		t.Fatal("released too early")
+	}
+	d.ip = ipUS
+	e.run(5 * time.Second)
+	if len(d.send) == 0 {
+		t.Fatal("not released with a good address")
+	}
+	d.ip = ipCN
+	e.run(5 * time.Second)
+	_, err := e.st.SetIPPass(d.tenant, 1, "platform")
+	e.must(err)
+	if e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("held back in spite of a pass")
+	}
+}
+
+// Without a sample the login waits for seconds, not for ever.
+func TestLoginDoesNotWaitForAMissingSample(t *testing.T) {
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.rules(store.IPPause, store.IPPause)
+	d.ip = ""
+	if !e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("did not wait for the first sample")
+	}
+	e.s.ip.mu.Lock()
+	b := e.s.ip.back[d.id]
+	b.since = b.since.Add(-ipHoldBackWait)
+	e.s.ip.back[d.id] = b
+	e.s.ip.mu.Unlock()
+	if e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("waits although nothing comes")
+	}
+}

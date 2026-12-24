@@ -254,3 +254,25 @@ func expireIPWaiversTx(tx *sql.Tx, now int64) error {
  AND o.status NOT IN ('queued','active','aftersale') AND max(o.ends_at,o.closed_at)<=?1)`, now-ipHistory)
 	return err
 }
+
+// IPUses lists the uses that count, of one user or of all.
+func (s *Store) IPUses(tenant string, limit int) ([]IPUse, error) {
+	rows, err := s.db.Query(`SELECT device_id,tenant_id,card_id,ip,score,first_at,last_at FROM ip_uses WHERE ?1='' OR tenant_id=?1 ORDER BY last_at DESC,id DESC LIMIT ?2`, tenant, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []IPUse
+	for rows.Next() {
+		var u IPUse
+		var ip string
+		var from, to int64
+		if err := rows.Scan(&u.DeviceID, &u.TenantID, &u.CardID, &ip, &u.Score, &from, &to); err != nil {
+			return nil, err
+		}
+		u.Addr, _ = netip.ParseAddr(ip)
+		u.From, u.To = time.Unix(from, 0), time.Unix(to, 0)
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}

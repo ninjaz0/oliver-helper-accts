@@ -592,8 +592,8 @@ func (s *Server) applyIP(j ipJudge, computers map[string]*ipComputer, blocked ma
 
 // proven reports whether the answer behind a score is from after the use that it
 // is about began, or recent.
-func (c *ipComputer) proven(now time.Time) bool {
-	return c.confirmedScore(now) || c.Lookup != nil && !c.Lookup.At.Before(c.usedSince())
+func (c *ipComputer) proven() bool {
+	return c.Lookup != nil && !c.Lookup.At.Before(c.usedSince())
 }
 
 // usedSince is when the present use of a low address began to count.
@@ -609,7 +609,7 @@ func (c *ipComputer) usedSince() time.Time {
 // computer that has not said that it has the login.
 func (s *Server) useIP(j ipJudge, c *ipComputer) error {
 	from, to := c.usedSince(), c.Score.Since.Add(c.Score.For)
-	if j.rules.Score != store.IPPause || c.CardID == "" || c.Local != "installed" || to.Sub(from) < s.ip.cfg.Timing.Score || !c.proven(j.now) {
+	if j.rules.Score != store.IPPause || c.CardID == "" || c.Local != "installed" || to.Sub(from) < s.ip.cfg.Timing.Score || !c.proven() {
 		return nil
 	}
 	return s.store.RecordIPUse(store.IPUse{DeviceID: c.ID, TenantID: c.TenantID, CardID: c.CardID, Addr: c.Addr, Score: *c.Lookup.Score, From: from, To: to})
@@ -867,7 +867,7 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 		}
 		switch {
 		case c.Score.Now == ipwatch.Hit && c.eligible() && c.Score.For >= i.cfg.Timing.Score && rules.Score == store.IPPause && c.heldFor(store.IPScore) == nil &&
-			(c.WaivedAt == 0 && !c.confirmedScore(now) || c.WaivedAt > 0 && !c.proven(now)):
+			(c.WaivedAt == 0 && !c.confirmedScore(now) || c.WaivedAt > 0 && !c.proven()):
 			w.rank = 0 // a pause, or what counts as one, waits for it
 		case c.heldFor(store.IPScore) != nil && age > ipRecheckHeld:
 			w.rank = 1
