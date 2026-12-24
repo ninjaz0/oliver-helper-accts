@@ -191,7 +191,7 @@ export async function ordersWith(status, opts) {
  */
 export function createShop({ root, open, modal, toast, refresh, now = Date.now, go, onMoney = () => {} }) {
   const requests = createLatestRequest();
-  let view = '', shop, orders = [], orderNext = 0, bills = null, kind = 'all', watching, returning, draws = 0, session = 0;
+  let view = '', shop, orders = [], orderNext = 0, bills = null, kind = 'all', watching, returning, session = 0;
   let request, wanted; // a purchase to open in the shop, and one that waits for a top-up
   let retry; // the last top-up that failed, for the same request number
   let aim = false; // somebody came to type an amount
@@ -201,7 +201,6 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   const page = (title, body, extra = '') => `<div class="wrap page"><div class="page__head"><h1>${title}</h1>${extra}</div>${body}</div>`;
 
   function paint(html, remembered = html) {
-    draws++;
     seen.set(view, remembered);
     remember(false);
     if (root.dataset.view === view) morph(root, html);
@@ -537,7 +536,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   async function startTopup(form) {
     const button = form.querySelector('[type="submit"]'), error = $('#topup-error');
     if (button.disabled) return;
-    const owner = session, drawn = draws;
+    const owner = session, shown = bills;
     const amount = parseYuan($('#topup-amount').value);
     const bad = !(amount >= shop.topupMin && amount <= shop.topupMax);
     error.textContent = bad ? `请输入 ${yuan(shop.topupMin)} 至 ${yuan(shop.topupMax)}，最多两位小数` : '';
@@ -552,12 +551,12 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       const { topup, payUrl } = await api.createTopup(retry);
       if (owner !== session) { page?.close(); return; }
       if (page && !page.closed) page.location.replace(payUrl);
-      if (form.isConnected && drawn === draws) {
+      if (form.isConnected && shown === bills) {
         retry = null;
         // An earlier wallet read predates this payment. Orders may still come.
         if (!requests.isCurrent(bills.loading)) requests.abort();
         watch(topup);
-      } else if (view === 'wallet') views.wallet(); // drawn again in the meantime
+      } else if (view === 'wallet') views.wallet(); // wallet read again in the meantime
     } catch (err) {
       page?.close();
       if (!form.isConnected) return;
@@ -673,19 +672,19 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     else if (d.help) requestHelp(orders.find(o => o.id === d.help));
     else if (d.copy) copyFrom(btn, d.copy);
     else if ('moreOrders' in d || d.moreEntries || d.checkTopup || 'endSessions' in d) {
-      const at = view, drawn = draws, owner = session; // the view may be drawn again meanwhile
+      const at = view, shown = bills, owner = session; // only a new wallet read replaces the bills
       setBusy(btn, true, '载入中…');
       try {
         if ('moreOrders' in d) {
           const page = await api.orders({ before: orderNext });
           if (owner !== session || view !== at || !btn.isConnected) return;
-          if (draws !== drawn) { views[view](); return; }
+          if (bills !== shown) { views[view](); return; }
           orders = orders.concat(page.orders); orderNext = page.next;
           drawBills();
         } else if (d.moreEntries) {
           const page = await api.wallet({ before: d.moreEntries });
           if (owner !== session || view !== at || !btn.isConnected) return;
-          if (draws !== drawn) { views[view](); return; }
+          if (bills !== shown) { views[view](); return; }
           bills.entries = bills.entries.concat(page.entries);
           bills.more = page.entries.length === 50 ? page.entries.at(-1).id : 0;
           drawBills();
