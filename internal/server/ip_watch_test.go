@@ -804,6 +804,21 @@ func TestOnlyWhatWouldPauseCountsAsUse(t *testing.T) {
 		e.goOn(d)
 		return e, d
 	}
+	t.Run("timing without a warranty duration", func(t *testing.T) {
+		t.Parallel()
+		e, _ := setup(t)
+		cfg := e.s.ip.cfg
+		cfg.Timing.Use = 0 // configurations written before Use was added
+		e.s.ip = newIPServer(&cfg)
+		e.run(5 * time.Minute)
+		if e.uses() != 0 {
+			t.Fatal("recorded before five minutes from the first sample")
+		}
+		e.run(5 * time.Second)
+		if e.uses() != 1 {
+			t.Fatal("missing record after five minutes from the first sample")
+		}
+	})
 	t.Run("goes on with the same address", func(t *testing.T) {
 		t.Parallel()
 		e, d := setup(t)

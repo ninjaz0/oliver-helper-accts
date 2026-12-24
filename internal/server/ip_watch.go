@@ -157,6 +157,10 @@ func newIPServer(cfg *IPConfig) *ipServer {
 	if i.cfg.Timing == (ipwatch.Timing{}) {
 		i.cfg.Timing = ipwatch.Default
 	}
+	// Older configurations only set the pause and resume times.
+	if i.cfg.Timing.Use <= 0 {
+		i.cfg.Timing.Use = ipwatch.Default.Use
+	}
 	if i.cfg.Quota <= 0 {
 		i.cfg.Quota = 500
 	}
