@@ -604,9 +604,9 @@ func ipQualityOf(c *ipComputer, line int) ipQuality {
 }
 
 // reporting tells whether c still reports. Without looks what the last one
-// found stays, so its age counts as well.
+// found stays, so its age counts as well, by the clock that dates the samples.
 func (s *Server) reporting(c *ipComputer) bool {
-	return c != nil && c.Fresh && s.store.Now().Sub(c.Seen) <= ipwatch.Gap+ipTick
+	return c != nil && c.Fresh && s.egress.store.Now().Sub(c.Seen) <= ipwatch.Gap+ipTick
 }
 
 // ipQualitiesOf returns that for the computers of a user that report now. It is
