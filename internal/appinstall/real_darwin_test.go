@@ -19,18 +19,22 @@ func TestInstallForReal(t *testing.T) {
 	}
 	dir := t.TempDir()
 	open := func() bool { return exec.Command("/usr/bin/pgrep", "-x", "ChatGPT").Run() == nil }
-	j := NewJob(dir)
-	j.Open = func(a string) error { t.Error("opens", a); return nil }
-	j.Running = open
-	j.Log = func(s string) { t.Log(s) }
-	last := ""
-	j.Changed = func(s State) {
-		if s.Phase != last || s.Percent%20 == 0 {
-			t.Logf("%s  %+v", time.Now().Format("15:04:05"), s)
+	client := func() *Job {
+		j := NewJob(dir)
+		j.Open = func(a string) error { t.Error("opens", a); return nil }
+		j.Running = open
+		j.Log = func(s string) { t.Log(s) }
+		last := ""
+		j.Changed = func(s State) {
+			if s.Phase != last || s.Percent%20 == 0 {
+				t.Logf("%s  %+v", time.Now().Format("15:04:05"), s)
+			}
+			last = s.Phase
 		}
-		last = s.Phase
+		j.Prepare()
+		return j
 	}
-	j.Prepare()
+	j := client()
 	j.Look()
 	if !j.State().Wanted {
 		t.Log("another Codex is here")
@@ -45,7 +49,7 @@ func TestInstallForReal(t *testing.T) {
 	if _, at := j.image.have(); at == 0 {
 		t.Fatal("nothing left to go on with")
 	}
-	j.Prepare()
+	j = client()
 	if s := j.State(); s.Phase != Failed || s.Retry != "继续下载" {
 		t.Fatalf("%+v", s)
 	}

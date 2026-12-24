@@ -2,6 +2,7 @@ package appinstall
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -489,6 +490,47 @@ func TestNoCopyDuringAnUpdate(t *testing.T) {
 	}
 	d.GoOn() // no update after all
 	d.phase(t, Done)
+}
+
+// An update that is given up at once must not let go what had to stop for it.
+func TestSettleIsGivenUpForGood(t *testing.T) {
+	d := newDesk(t, "windows", nil)
+	_ = d.Start()
+	d.with(func() { d.app = there })
+	d.Look()
+	got := make(chan error)
+	go func() { got <- d.Settle(t.Context()) }()
+	time.Sleep(20 * time.Millisecond)
+	d.MakeWay(true)
+	d.GoOn()
+	d.with(func() { d.open = true })
+	if err := <-got; !errors.Is(err, errLeaving) {
+		t.Fatal(err)
+	}
+	if err := d.Settle(t.Context()); err != nil {
+		t.Fatal("the next one:", err)
+	}
+}
+
+func TestNothingBeginsAfterClose(t *testing.T) {
+	for _, system := range []string{"darwin", "windows"} {
+		o := newOrigin(t, 50_000)
+		d := newDesk(t, system, o)
+		d.Prepare()
+		looking, goOn := make(chan struct{}), make(chan struct{})
+		d.find = func() Found { looking <- struct{}{}; <-goOn; return Found{State: Missing} }
+		got := make(chan error)
+		go func() { got <- d.Start() }()
+		<-looking
+		d.Close()
+		close(goOn)
+		if err := <-got; !errors.Is(err, errLeaving) {
+			t.Error(system, err)
+		}
+		if d.busy() || len(d.opened) > 0 || len(o.ranges) > 0 {
+			t.Error(system, "began all the same")
+		}
+	}
 }
 
 // A window can ask before the clean-up of the start has run.
