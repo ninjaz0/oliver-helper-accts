@@ -547,6 +547,8 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 		Note   string `json:"note"`
 		HelpNo int64  `json:"helpNo"` // answer only
 		CardID string `json:"cardId"` // reissue only
+		// Unused reissues only a card that nobody has signed in to by now.
+		Unused bool `json:"unused"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请检查处理说明") {
 		return
@@ -564,7 +566,14 @@ func (s *Server) handleOrderAction(w http.ResponseWriter, r *http.Request, a aut
 	case "complete":
 		err = s.store.CompleteOrder(id, in.Note, actor)
 	case "reissue":
-		if err = s.store.ReissueOrder(id, in.CardID, in.Note, actor); err == nil {
+		again := s.store.ReissueOrder
+		if in.Unused {
+			if again = s.store.ReissueUnused; s.signins.busy(in.CardID, true, s.store.Now()) {
+				writeCodedErr(w, http.StatusConflict, "code_given", "验证码刚填好，请过 2 分钟再看", nil)
+				return
+			}
+		}
+		if err = again(id, in.CardID, in.Note, actor); err == nil {
 			s.signins.end(func(_ string, f signinFlow) bool { return f.card == in.CardID })
 		}
 	case "cover":

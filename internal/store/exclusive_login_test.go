@@ -1268,3 +1268,41 @@ func TestMailSources(t *testing.T) {
 		t.Fatal(kind, url)
 	}
 }
+
+// Somebody saw a customer who could not sign in, and asks for another account.
+// Meanwhile the customer has signed in.
+func TestReissueOfAnUnusedCard(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		w := newShop(t)
+		w.signsIn(ClientLoginOn)
+		user := w.user("alice", "")
+		laptop := w.laptop(user)
+		w.unseen("one", "plus")
+		w.fund(user, 2800, 0)
+		o := w.buy(user, w.plus(2800), "")
+		exclusiveOK(t, w.st.NoteMailWait(o.CardID, "Desk"))
+		if m, err := w.st.MailsMissed(); err != nil || len(m) != 1 || m[0].OrderID != o.ID {
+			t.Fatal(m, err)
+		}
+		if late {
+			w.signIn(user, laptop, o.CardID, "a")
+		}
+		box, err := w.st.ExclusiveInbox(user, laptop, o.CardID)
+		exclusiveOK(t, err)
+		if (box.Order == "") != late {
+			t.Fatal(late, box.Order)
+		}
+		err = w.st.ReissueUnused(o.ID, o.CardID, "", "platform")
+		if late {
+			wantCode(t, err, "signed_in")
+			if now := w.order(o.ID); now.Status != OrderActive || now.CardID != o.CardID {
+				t.Fatalf("%+v", now)
+			}
+			continue
+		}
+		exclusiveOK(t, err)
+		if w.order(o.ID).CardID == o.CardID {
+			t.Fatal("nothing happened")
+		}
+	}
+}

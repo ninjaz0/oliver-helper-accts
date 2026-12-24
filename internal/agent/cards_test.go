@@ -724,6 +724,68 @@ func TestMailCodeIsReadOnTheSide(t *testing.T) {
 	}
 }
 
+// A code belongs to the latest mail. What was found, or is on its way, when
+// OpenAI sends another one is over.
+func TestMailCodeOfAnOlderMail(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	inner := g.server.Config.Handler
+	hold, begun := make(chan struct{}), make(chan struct{}, 9)
+	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/agent/v1/exclusive/secret" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		var body struct{ Resent int }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		begun <- struct{}{}
+		switch body.Resent {
+		case 0:
+			fmt.Fprint(w, `{"value":"111111","waitMs":90000}`)
+		case 1:
+			<-hold
+			fmt.Fprint(w, `{"value":"222222","waitMs":90000}`)
+		case 2:
+			fmt.Fprint(w, `{"value":"333333","waitMs":90000}`)
+		default: // nothing came, and the time is over
+			fmt.Fprint(w, `{"value":"","waitMs":0}`)
+		}
+	})
+	g.run(t)
+	g.login()
+	s := g.start(id)
+	ask := func(resent int) store.ExclusiveSecret {
+		t.Helper()
+		out, err := g.core.Call(g.ctx, "exclusive_login_secret", json.RawMessage(fmt.Sprintf(`{"flow":%q,"field":"mail","resent":%d}`, s.Flow, resent)))
+		g.must(err)
+		return out.(store.ExclusiveSecret)
+	}
+	ask(0)
+	<-begun
+	time.Sleep(500 * time.Millisecond) // it is found by now
+	if v := ask(1).Value; v != "" {
+		t.Fatal("found for the first mail", v)
+	}
+	<-begun
+	ask(2) // the look for the second one is still under way
+	close(hold)
+	var got store.ExclusiveSecret
+	for until := time.Now().Add(5 * time.Second); got.Value == "" && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		got = ask(2)
+	}
+	if got.Value != "333333" {
+		t.Fatal(got.Value)
+	}
+	for until := time.Now().Add(5 * time.Second); got.ExpiresInMs >= 0 && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		if got = ask(3); got.Value != "" {
+			t.Fatal(got.Value)
+		}
+	}
+	if got.ExpiresInMs != -1 {
+		t.Fatal("does not say that the time is over")
+	}
+}
+
 // The server says how long to wait for a code. One from before that question
 // refuses it, and gets the older one.
 func TestMailCodeAsksAsTheServerUnderstands(t *testing.T) {

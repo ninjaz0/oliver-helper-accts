@@ -118,7 +118,7 @@ func (s *Store) ExclusiveInbox(tenant, device, id string) (out MailSource, err e
 	var sealed []byte
 	out = MailSource{Card: id, Address: a.Email, Tenant: tenant}
 	err = tx.QueryRow(`SELECT enc_profile,(SELECT name FROM tenants WHERE id=?),
- COALESCE((SELECT id FROM shop_orders WHERE card_id=x.id AND status='active' AND reissue=0 AND ends_at>?),'')
+ COALESCE((SELECT id FROM shop_orders WHERE card_id=x.id AND status='active' AND reissue=0 AND ends_at>? AND `+unusedCard+`),'')
  FROM exclusive_accounts x WHERE id=?`, tenant, now, id).Scan(&sealed, &out.Customer, &out.Order)
 	if err != nil {
 		return out, err

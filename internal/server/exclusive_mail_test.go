@@ -391,6 +391,25 @@ func TestAdministratorSeesWhoMissedACode(t *testing.T) {
 	}
 	missed(0)
 	f.ask()
+	missed(0) // it still waits
+	f.enter("918273", 200)
+	missed(0)
+	swap := func(code string) {
+		t.Helper()
+		r := exclusiveRequest(t, f.gatewayFixture, "POST", "/api/admin/shop/orders/ord_none/reissue", "admin-session", map[string]any{"cardId": f.id, "unused": true}, 409)
+		if r["code"] != code {
+			t.Fatal(r)
+		}
+	}
+	swap("code_given")
+	f.ask()
+	missed(0) // the page is at work with it
+	swap("code_given")
+	f.at(mailUse + 5*time.Second)
+	missed(1) // nothing came of that
+	f.at(time.Minute)
+	missed(0)
+	f.ask()
 	f.agentCall("exclusive/login/result", map[string]any{"id": f.id, "flow": f.flow, "fault": "mail"}, 409)
 	if m := missed(1)[0].(map[string]any); m["cardId"] != f.id || m["customer"] != "Gateway" || m["device"] != f.device.Name || m["at"] == "" {
 		t.Fatal(m)
@@ -434,4 +453,20 @@ func TestWebsiteForTheCodes(t *testing.T) {
 	if list, _ := f.waits(""); strings.Contains(f.reply, "codes.example") || len(list) != 1 || list[0].Site != site {
 		t.Fatal(f.reply, list)
 	}
+}
+
+// Saving an account's data without a change does not end a sign-in.
+func TestSavingNothingEndsNothing(t *testing.T) {
+	f := newMailFixture(t, false)
+	f.ask()
+	save := func(body map[string]any, waiting int) {
+		t.Helper()
+		exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", body, 200)
+		if list, _ := f.waits(""); len(list) != waiting {
+			t.Fatal(body, list)
+		}
+	}
+	save(map[string]any{}, 1)
+	save(map[string]any{"mailSource": "manual"}, 1)
+	save(map[string]any{"password": "test-only-new"}, 0)
 }

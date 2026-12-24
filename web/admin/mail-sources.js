@@ -33,3 +33,30 @@ export function bindSource(select, field) {
   sync();
   return sync;
 }
+
+/**
+ * What the address field holds while accounts are added one after the other. The
+ * same website serves many of them, so one that was typed is offered again. What
+ * came with a pasted line belongs to that account alone.
+ */
+export function createAddresses() {
+  let site = '', pasted = '';
+  return {
+    forget() { site = pasted = ''; },
+    open() { pasted = ''; },
+    pasted(address, shown, source) {
+      const next = address || (shown !== pasted ? shown : source === 'site' ? site : '');
+      pasted = address;
+      return next;
+    },
+    chosen(source, shown) {
+      if (source === 'site' && !shown) return site;
+      return source === 'link' && shown === site ? '' : shown;
+    },
+    saved(source, address) {
+      if (source === 'site' && address !== pasted) site = address;
+      pasted = '';
+      return source === 'site' ? site : '';
+    },
+  };
+}

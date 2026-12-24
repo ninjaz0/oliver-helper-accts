@@ -4,7 +4,7 @@ import { esc, setBusy } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
 import { createCardLogins } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
-import { bindSource, sourceError, sourceOptions } from './mail-sources.js';
+import { bindSource, createAddresses, sourceError, sourceOptions } from './mail-sources.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 function parseLine(line) {
@@ -39,9 +39,9 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
   openLogin, setModalLocked, showList, redraw }) {
   const checks = new Map();
   const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked });
-  let site = ''; // the same website serves many accounts
+  const addresses = createAddresses();
   function reset() {
-    site = '';
+    addresses.forget();
     for (const check of checks.values()) check.abort();
     checks.clear();
   }
@@ -127,16 +127,13 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const setSource = id => { source.value = id; showSource(); };
     source.onchange = () => {
       chosen = true;
-      if (source.value === 'site' && !inbox.value) inbox.value = site;
-      else if (source.value === 'link' && inbox.value === site) inbox.value = '';
+      inbox.value = addresses.chosen(source.value, inbox.value);
     };
     const preview = $('#exclusive-preview', form);
-    let pasted = '';
+    addresses.open();
     const takeAddress = () => {
       const address = parseLine(line.value)?.inboxUrl || '';
-      // What came with one line must not go along with the next.
-      if (address || inbox.value === pasted) inbox.value = address || (source.value === 'site' ? site : '');
-      pasted = address;
+      inbox.value = addresses.pasted(address, inbox.value, source.value);
       if (!chosen) setSource(address ? 'link' : 'manual');
     };
     const updatePreview = () => { preview.textContent = line.value ? intakePreview(line.value) : format; };
@@ -191,7 +188,6 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       const problem = entryError(entry && { ...entry, inboxUrl: '' }) || sourceError(source.value, address);
       if (problem) { showError(err, problem); return; }
       const data = { email: entry.email, password: entry.password, totpSecret: entry.totpSecret, mailSource: source.value, ...(address && { inboxUrl: address }) };
-      if (source.value === 'site') site = address;
       const targetEmail = entry.email;
       if (byUser) data.plan = plan.value;
       setBusy(submit, true, '正在保存…');
@@ -211,7 +207,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         if (byUser) {
           if (form.isConnected) {
             for (const el of [line, email, password, seed]) el.value = '';
-            if (source.value !== 'site') inbox.value = '';
+            inbox.value = addresses.saved(source.value, address);
             unlock();
             updatePreview();
             saved.textContent = `${targetEmail} 已入库。可以继续录入下一个。`;

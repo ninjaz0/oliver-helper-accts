@@ -32,6 +32,9 @@ const (
 	mailSilence = 20 * time.Second
 	// Too many wrong codes could lock the account.
 	mailTries = 3
+	// With a code, a sign-in needs a few more steps. Until this is over nobody can
+	// say that it did not succeed.
+	mailUse = 2 * time.Minute
 	// How long a page's question for who waits stays open.
 	mailHold = 20 * time.Second
 )
@@ -45,6 +48,7 @@ type mailWait struct {
 	sent                 int       // times that the computer had a new mail sent
 	wrong, resent        bool      // what became of the latest code, or mail
 	refused              bool      // OpenAI did not accept the password
+	gave                 time.Time // when the computer got the latest code
 }
 
 type mailAsk struct {
@@ -93,6 +97,19 @@ func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, n
 	return f, true
 }
 
+// busy says whether a sign-in to a card goes on: it waits, or has just got a code.
+// coded only counts those with a code.
+func (s *signinFlows) busy(card string, coded bool, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.open {
+		if f.card == card && (f.mail.code != "" && f.waiting(now) || now.Sub(f.mail.gave) < mailUse || !coded && f.waiting(now)) {
+			return true
+		}
+	}
+	return false
+}
+
 // needPerson puts a sign-in in front of the administrator.
 func (s *signinFlows) needPerson(device, id string) (first bool) {
 	s.change(func(d string, f *signinFlow) bool {
@@ -120,14 +137,14 @@ func (s *signinFlows) add(device string, f signinFlow) bool {
 }
 
 // gave ends the wait for a code, until the page asks for another one.
-func (s *signinFlows) gave(device, id string, entered bool) {
+func (s *signinFlows) gave(device, id string, entered bool, now time.Time) {
 	s.change(func(d string, f *signinFlow) bool {
 		if d != device || f.id != id {
 			return false
 		}
 		m := &f.mail
 		// Asking again after this means that OpenAI did not take it.
-		m.asked, m.seen, m.code, m.resent, m.wrong = time.Time{}, entered, "", false, entered
+		m.asked, m.seen, m.code, m.resent, m.wrong, m.gave = time.Time{}, entered, "", false, entered, now
 		return true
 	})
 }
@@ -298,7 +315,7 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 			writeStoreErr(w, err)
 			return
 		}
-		s.signins.gave(d.ID, flow, entered)
+		s.signins.gave(d.ID, flow, entered, s.store.Now())
 	} else if !reading {
 		if s.signins.needPerson(d.ID, flow) {
 			// Without this note the sign-in only is not listed later on.

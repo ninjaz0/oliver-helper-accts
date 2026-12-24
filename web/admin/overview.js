@@ -24,7 +24,7 @@ export function todos(snap, more = {}, clock = Date) {
   // Whoever has paid and cannot work comes first.
   const stuck = i => i.kind === 'exclusive' && i.raw.tenantId && i.wrong !== '读不到额度';
   wrong.filter(stuck).forEach(account);
-  for (const m of snap.mailMissed || []) if (!codes.some(c => c.cardId === m.cardId)) list.push({ key: 'missed:' + m.cardId, html: missedRow(m) });
+  for (const m of snap.mailMissed || []) if (!codes.some(c => c.cardId === m.cardId) && !more.served?.(m.cardId)) list.push({ key: 'missed:' + m.cardId, html: missedRow(m) });
   for (const o of more.help || []) add('help:' + o.id, `${o.tenantName || '用户'}申请售后`, quote(o.help), `data-shop-order="${esc(o.id)}"`, '处理');
   const unseen = (shop?.help || 0) - (more.help?.length || 0);
   if (unseen > 0) add('help', `${more.help?.length ? '还有 ' : ''}${unseen} 个售后申请`, '', 'data-goto-shop="orders"', '查看');
@@ -89,6 +89,7 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
     if (!snap) return;
     more.checks = checks;
     more.codes = codes.waiting();
+    more.served = codes.served;
     document.title = more.codes.length ? `(${more.codes.length}) ${title}` : title;
     const n = todos(snap, more, clock).length, today = new Date(clock.now());
     onCount(n);

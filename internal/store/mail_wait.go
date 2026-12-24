@@ -24,6 +24,9 @@ type mailNote struct {
 	At     int64  `json:"at"`
 }
 
+// unusedCard: no computer can use the card x.
+const unusedCard = `(x.generation=0 OR x.needs_relogin=1) AND NOT EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=x.id AND l.state='active')`
+
 // MailMissed is a sign-in that got no code.
 type MailMissed struct {
 	CardID   string `json:"cardId"`
@@ -64,7 +67,7 @@ func (s *Store) NoteMailWait(card, device string) error {
 	return tx.Commit()
 }
 
-// mailCameTx: somebody has signed in, so nothing is missing.
+// mailCameTx: somebody has signed in, or the card is gone. So nothing is missing.
 func mailCameTx(tx *sql.Tx, card string) error {
 	_, err := tx.Exec(`DELETE FROM meta WHERE key=?`, mailWaitKey+card)
 	return err
@@ -77,8 +80,7 @@ func (s *Store) MailsMissed() ([]MailMissed, error) {
 	rows, err := s.db.Query(`SELECT x.id,x.email,t.name,CAST(m.value AS TEXT),
  COALESCE((SELECT o.id FROM shop_orders o WHERE o.card_id=x.id AND o.status='active' AND o.reissue=0 AND o.ends_at>?1),'')
  FROM meta m JOIN exclusive_accounts x ON x.id=substr(m.key,?2) JOIN tenants t ON t.id=x.tenant_id
- WHERE substr(m.key,1,?2-1)=?3 AND x.ends_at>?1 AND x.fault='' AND t.status='active' AND (x.generation=0 OR x.needs_relogin=1)
- AND NOT EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.card_id=x.id AND l.state='active')`, now.Unix(), len(mailWaitKey)+1, mailWaitKey)
+ WHERE substr(m.key,1,?2-1)=?3 AND x.ends_at>?1 AND x.fault='' AND t.status='active' AND `+unusedCard, now.Unix(), len(mailWaitKey)+1, mailWaitKey)
 	if err != nil {
 		return nil, err
 	}
