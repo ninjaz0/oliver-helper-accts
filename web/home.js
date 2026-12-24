@@ -176,14 +176,14 @@ function useButton(card, device, cards, busy, clock) {
     : `<button type="button" class="btn" data-exclusive-device="${esc(device.id)}" data-card="${esc(card.id)}" ${busy ? 'disabled' : ''}>切换</button>`;
 }
 
-export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices = [], deviceId = '', market = null, week = '', extra }) {
+export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices = [], deviceId = '', market = null, customer = true, week = '', extra }) {
   const now = at(clock), ordered = cards.slice().sort(inUseOrder);
   const active = devices.filter(d => d.status === 'active'), device = chosenDevice(devices, deviceId);
   const main = ordered.find(c => c.id === device?.exclusiveCurrentId) || (device && active.length ? null : ordered[0]);
   const above = tabs(active, devices, device?.id);
   let top;
   if (!ordered.length) {
-    top = hero({ above, now, title: tenant.hasExclusiveHistory ? '账号已到期' : '还没有账号', actions: '<button type="button" class="btn btn--primary btn--lg" data-home-go="shop">去商店</button>' });
+    top = hero({ above, now, title: tenant.hasExclusiveHistory ? '账号已到期' : '还没有账号', actions: customer ? '<button type="button" class="btn btn--primary btn--lg" data-home-go="shop">去商店</button>' : '' });
   } else if (!main) {
     top = hero({ above, now, title: '选一个账号', note: `给${esc(formatDeviceLabel(device, devices))}用` });
   } else {

@@ -914,3 +914,12 @@ test('refresh on usage reloads the report without opening a shop view', async ()
   assert.equal(count(), before + 1);
   assert.equal(await page.locator('#portal-usage').isVisible(), true);
 });
+
+test('an administrator previewing an empty customer stays on services', async () => {
+  await openPortal({ ...customer(), role: 'platform', tenantId: '' });
+  await page.locator('#portal-tenant-select').selectOption('t');
+  await page.getByText('还没有账号', { exact: true }).waitFor();
+  assert.equal(await page.locator('[data-home-go=shop]').count(), 0);
+  assert.equal(await page.locator('#portal-nav').isVisible(), false);
+  assert.equal(await page.locator('[data-home-go=usage]').isVisible(), true);
+});

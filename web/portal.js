@@ -829,7 +829,7 @@ function drawContent(s) {
     const saved = s.savedExclusive || ctx;
     const shown = exclusiveWithChange(saved.tenant, saved.devices, s.change);
     html = (uncertain ? '<div class="notice-line" role="status">账号临近到期，正在核对有效期。</div>' : '') +
-      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, week: week(s), extra: d => lastSwitch(d, s) });
+      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, customer: state.snap.role !== 'platform', week: week(s), extra: d => lastSwitch(d, s) });
   } else html = poolHome(ctx, s);
   replacePanel($('#portal-content'), html);
   $('#portal-content').setAttribute('aria-busy', String(!!s.change));
