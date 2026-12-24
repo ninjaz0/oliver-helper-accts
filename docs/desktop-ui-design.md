@@ -923,7 +923,7 @@ animation: flow 1.2s linear infinite;
 
 ## 6. 三个窗口的布局
 
-### 6.1 托盘弹窗（宽 336 × 高度随内容，最大 640）
+### 6.1 托盘弹窗（宽 336 × 高度随内容，最大 820）
 
 ```
 ┌────────────────────────────────────────────┐ ← 外壳：--shell-bg；macOS 圆角 12
@@ -952,7 +952,7 @@ animation: flow 1.2s linear infinite;
 **外壳 `.popover`**
 
 ```css
-width: 336px; max-height: 640px; box-sizing: border-box; padding: 12px;
+width: 336px; max-height: 820px; box-sizing: border-box; padding: 12px;
 display: flex; flex-direction: column; gap: 12px;
 background: var(--shell-bg); border-radius: var(--r-window); overflow: hidden;
 ```
@@ -970,7 +970,7 @@ background: var(--shell-bg); border-radius: var(--r-window); overflow: hidden;
 - **头部在 macOS 上可拖动吗？不可以**，弹窗是贴着图标出现的。
 
 **账号卡** `flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;`
-- 弹窗本身最高 640，所以列表大约在第 6 行开始滚动。头部、提示、更新条越多，能放的行越少，这些都由 flex 自动计算。
+- 弹窗本身最高 820，放得下所有提示同时出现的情况，主按钮在最下面，不能被挡住。屏幕不够高时才滚动。头部、提示、更新条越多，能放的行越少，这些都由 flex 自动计算。
 - 滚动时分组标题吸顶：`position:sticky; top:-4px; background: var(--surface-1); z-index:1`。
 
 独享用户的账号卡改用[独享样稿](exclusive/prototype.html)的布局（`exclusive.js`、`.xc-*`），不显示「云端」「本机」分组，本机账号在设置窗中管理。

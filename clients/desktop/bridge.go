@@ -81,10 +81,12 @@ const (
 	windowLogin    = "login"
 )
 
-// Popover height bounds (docs §6.1: content-driven, max 640).
+// Popover height bounds (docs §6.1: content-driven). The main button
+// comes last and must not be cut off, so there is room for all notices at once. A
+// lower screen makes the panel scroll..
 const (
 	minPopoverHeight = 220
-	maxPopoverHeight = 640
+	maxPopoverHeight = 820
 )
 
 const diagnosticsFileName = "oliver-accts-diagnostics.json"

@@ -11,7 +11,7 @@ import { createExclusiveCard } from './exclusive.js';
 import { createInstaller } from './install.js';
 import { emptyShop } from './shop.js';
 
-const MAX_HEIGHT = 640;
+const MAX_HEIGHT = 820; // with every notice at once, see maxPopoverHeight
 const WIDTH = 336;
 
 const S = {
