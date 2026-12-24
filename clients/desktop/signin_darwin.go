@@ -4,7 +4,7 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework AppKit -framework WebKit
+#cgo LDFLAGS: -framework AppKit -framework WebKit -framework QuartzCore
 #include <stdlib.h>
 #include "signin_darwin.h"
 */
@@ -160,27 +160,29 @@ func (w *macSignin) say(s signin.Status) {
 // caller holds the lock.
 func (w *macSignin) write(native unsafe.Pointer) {
 	t := w.status.says(time.Now())
-	title, detail, bar, show := C.CString(t.Title), C.CString(t.Detail), C.CString(t.Bar), C.CString(w.status.Show)
-	defer C.free(unsafe.Pointer(title))
-	defer C.free(unsafe.Pointer(detail))
-	defer C.free(unsafe.Pointer(bar))
-	defer C.free(unsafe.Pointer(show))
-	urgent := C.int(0)
-	if t.Urgent {
-		urgent = 1
+	text := func(s string) *C.char { return C.CString(s) }
+	flag := func(b bool) C.int {
+		if b {
+			return 1
+		}
+		return 0
 	}
-	var hole C.AcctsHole
+	says := C.AcctsSays{title: text(t.Title), detail: text(t.Detail), time: text(t.Time), strip: text(t.Strip), show: text(w.status.Show),
+		fill: C.double(t.Fill), counting: flag(t.Counting), urgent: flag(t.Urgent), alert: flag(t.Alert)}
 	if h := w.status.Hole; w.status.Show == signin.ShowHole {
 		l := layoutHole(h)
-		hole = C.AcctsHole{x: C.double(h.X), y: C.double(h.Y), w: C.double(h.W), h: C.double(h.H), left: C.double(l.Left), top: C.double(l.Top),
-			width: C.double(l.Width), height: C.double(l.Height)}
+		says.hole.x, says.hole.y, says.hole.w, says.hole.h = C.double(h.X), C.double(h.Y), C.double(h.W), C.double(h.H)
+		says.hole.left, says.hole.top, says.hole.width, says.hole.height = C.double(l.Left), C.double(l.Top), C.double(l.Width), C.double(l.Height)
 	}
-	C.acctsSigninSay(native, title, detail, bar, show, C.double(t.Share), urgent, hole)
+	C.acctsSigninSay(native, says)
+	for _, s := range []*C.char{says.title, says.detail, says.time, says.strip, says.show} {
+		C.free(unsafe.Pointer(s))
+	}
 	if w.tick != nil {
 		w.tick.Stop()
 		w.tick = nil
 	}
-	if t.Share > 0 {
+	if t.Counting && t.Fill > 0 {
 		w.tick = time.AfterFunc(time.Second, func() { w.with(w.write) })
 	}
 }

@@ -3,6 +3,7 @@
 // Shows OpenAI's sign-in page. Nothing of it is written to the disk, and the page
 // has no way to call this program. A bar above it says what is going on.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
 #include "signin_darwin.h"
 #include "_cgo_export.h"
@@ -37,7 +38,15 @@ static void onMain(void (^block)(void)) {
 }
 @end
 
-// The colours are those of the client, see web/tokens.css.
+// The colours are those of the client, see coverTheme in signin_paint.go.
+#define CANVAS tint(0xF4F6F9, 0x111318)
+#define INK tint(0x11141A, 0xEEF1F6)
+#define SOFT tint(0x4B5565, 0xA9B2C2)
+#define WARN tint(0x92400E, 0xFBBF24)
+
+// Sizes, the same as there. The title bar is a part of the canvas.
+static const CGFloat TitleBar = 28, Side = 24, MarkSize = 40, SmallMark = 24, Gap = 14, CoverWidth = 380, CoverHeight = 140;
+
 static NSColor *tint(uint32_t light, uint32_t dark) {
 	return [NSColor colorWithName:nil
 	              dynamicProvider:^NSColor *(NSAppearance *look) {
@@ -49,32 +58,170 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 
 @interface AcctsButton : NSButton
 @property BOOL primary;
+@property BOOL over;
 @end
 
 @implementation AcctsButton
 - (NSSize)intrinsicContentSize {
-	NSSize s = [self.attributedTitle size];
 	BOOL small = self.controlSize == NSControlSizeSmall;
-	return NSMakeSize(ceil(s.width) + (small ? 20 : 28), small ? 28 : 34);
+	NSSize s = [self.title sizeWithAttributes:@{NSFontAttributeName : self.font}];
+	return NSMakeSize(ceil(s.width) + (small ? 20 : 28), small ? 28 : 36);
+}
+- (void)updateTrackingAreas {
+	[super updateTrackingAreas];
+	for (NSTrackingArea *a in self.trackingAreas.copy) {
+		[self removeTrackingArea:a];
+	}
+	[self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow owner:self userInfo:nil]];
+}
+- (void)mouseEntered:(NSEvent *)event {
+	self.over = YES;
+	self.needsDisplay = YES;
+}
+- (void)mouseExited:(NSEvent *)event {
+	self.over = NO;
+	self.needsDisplay = YES;
 }
 - (void)drawRect:(NSRect)dirty {
-	NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:9 yRadius:9];
-	NSColor *fill = self.primary ? tint(0x2563EB, 0x2563EB) : tint(0xFFFFFF, 0x20242E);
-	[(self.highlighted ? [fill blendedColorWithFraction:0.12 ofColor:NSColor.blackColor] ?: fill : fill) setFill];
+	NSColor *fill, *edge = tint(0xE9EBEF, 0x1F2126);
+	if (self.primary) {
+		fill = self.highlighted ? tint(0x1E40AF, 0x1E40AF) : self.over ? tint(0x1D4ED8, 0x1D4ED8) : tint(0x2563EB, 0x2563EB);
+	} else {
+		fill = self.highlighted ? tint(0xE2E6EE, 0x292E3A) : self.over ? tint(0xECEFF4, 0x20242E) : tint(0xFFFFFF, 0x191C24);
+	}
+	NSBezierPath *shape = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:9.5 yRadius:9.5];
+	[fill setFill];
 	[shape fill];
 	if (!self.primary) {
-		[tint(0xDDE2EA, 0x363C49) setStroke];
+		[edge setStroke];
 		[shape stroke];
 	}
-	NSDictionary *style = @{NSFontAttributeName : self.font, NSForegroundColorAttributeName : self.primary ? NSColor.whiteColor : tint(0x11141A, 0xEEF1F6)};
+	NSDictionary *style = @{NSFontAttributeName : self.font, NSForegroundColorAttributeName : self.primary ? NSColor.whiteColor : INK};
 	NSSize s = [self.title sizeWithAttributes:style];
 	[self.title drawAtPoint:NSMakePoint((self.bounds.size.width - s.width) / 2, (self.bounds.size.height - s.height) / 2) withAttributes:style];
 }
 - (void)drawFocusRingMask {
-	[[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
+	[[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:10 yRadius:10] fill];
 }
 - (NSRect)focusRingMaskBounds {
 	return self.bounds;
+}
+@end
+
+// The mark of this program, see i-brand in icons.svg, or a warning in its place.
+@interface AcctsMark : NSView
+@property(nonatomic) BOOL alert;
+@end
+
+@implementation AcctsMark
+- (BOOL)isFlipped {
+	return YES;
+}
+- (void)setAlert:(BOOL)alert {
+	_alert = alert;
+	self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+	CGFloat k = self.bounds.size.width / 64;
+	NSBezierPath *tile = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:15 * k yRadius:15 * k];
+	[(self.alert ? tint(0xEEE6E1, 0x322B1A) : tint(0x18181B, 0x2A2F3A)) setFill];
+	[tile fill];
+	if (self.alert) {
+		[WARN setFill];
+		[[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(29.4 * k, 17.4 * k, 5.2 * k, 20.2 * k) xRadius:2.6 * k yRadius:2.6 * k] fill];
+		[[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(28.8 * k, 40.8 * k, 6.4 * k, 6.4 * k)] fill];
+		return;
+	}
+	NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(14 * k, 22 * k, 20 * k, 20 * k)];
+	ring.lineWidth = 6 * k;
+	[NSColor.whiteColor setStroke];
+	[ring stroke];
+	[tint(0x3B82F6, 0x3B82F6) setFill];
+	[[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(40 * k, 26.5 * k, 11 * k, 11 * k)] fill];
+}
+@end
+
+// A plain area with round ends. Its layer does the work, so that it can slide.
+@interface AcctsBlock : NSView
+@property(nonatomic, strong) NSColor *color;
+@end
+
+@implementation AcctsBlock
+- (instancetype)initWithFrame:(NSRect)frame {
+	if ((self = [super initWithFrame:frame]) != nil) {
+		self.wantsLayer = YES;
+	}
+	return self;
+}
+- (void)setColor:(NSColor *)color {
+	_color = color;
+	self.needsDisplay = YES;
+}
+- (BOOL)wantsUpdateLayer {
+	return YES;
+}
+- (void)updateLayer {
+	self.layer.backgroundColor = self.color.CGColor;
+	self.layer.cornerRadius = self.bounds.size.height / 2;
+}
+@end
+
+@interface AcctsMeter : NSView
+@property(strong) AcctsBlock *track;
+@property(strong) AcctsBlock *bar;
+@property double value;
+@end
+
+@implementation AcctsMeter
+- (instancetype)initWithFrame:(NSRect)frame {
+	if ((self = [super initWithFrame:frame]) != nil) {
+		_track = [[AcctsBlock alloc] initWithFrame:self.bounds];
+		_track.color = tint(0xE2E6EE, 0x292E3A);
+		_bar = [[AcctsBlock alloc] initWithFrame:NSZeroRect];
+		[self addSubview:_track];
+		[self addSubview:_bar];
+	}
+	return self;
+}
+- (void)show:(double)value urgent:(BOOL)urgent slide:(BOOL)slide {
+	NSSize s = self.bounds.size;
+	NSRect to = NSMakeRect(0, 0, MAX(s.width * MIN(value, 1), s.height), s.height);
+	self.track.frame = self.bounds;
+	self.bar.hidden = value <= 0;
+	self.bar.color = urgent ? tint(0xB45309, 0xFBBF24) : tint(0x2563EB, 0x2563EB);
+	if (value == self.value && NSEqualRects(to, self.bar.frame)) {
+		return;
+	}
+	self.value = value;
+	if (!slide || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+		self.bar.frame = to;
+		return;
+	}
+	[NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+		context.duration = 0.22;
+		context.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2:0:0:1];
+		self.bar.animator.frame = to;
+	}
+	                    completionHandler:nil];
+}
+@end
+
+// A canvas, with things placed by hand as on Windows.
+@interface AcctsCanvas : NSView
+@end
+
+@implementation AcctsCanvas
+- (BOOL)isFlipped {
+	return YES;
+}
+- (void)drawRect:(NSRect)dirty {
+	[CANVAS setFill];
+	NSRectFill(dirty);
+}
+// line puts a text into the middle of its line.
+- (void)line:(NSTextField *)text x:(CGFloat)x y:(CGFloat)y width:(CGFloat)width height:(CGFloat)height {
+	CGFloat own = ceil(text.intrinsicContentSize.height);
+	text.frame = NSMakeRect(x, y + floor((height - own) / 2), width, own);
 }
 @end
 
@@ -88,17 +235,19 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 }
 @end
 
-// The cover paints everything but the hole, and leaves clicks in there to the
-// page below.
-@interface AcctsCover : NSView
-@property(strong) NSColor *color;
+// The cover says what goes on, over the page. It can have a hole: nothing is
+// painted there, and clicks go to the page below.
+@interface AcctsCover : AcctsCanvas
+@property(strong) AcctsMark *mark;
+@property(strong) NSTextField *title;
+@property(strong) NSTextField *clock;
+@property(strong) NSTextField *detail;
+@property(strong) AcctsMeter *meter;
+@property(nonatomic, copy) NSArray<NSView *> *buttons; // from the right
 @property(nonatomic) NSRect hole;
 @end
 
 @implementation AcctsCover
-- (BOOL)isFlipped {
-	return YES;
-}
 - (void)setHole:(NSRect)hole {
 	_hole = hole;
 	self.needsDisplay = YES;
@@ -109,12 +258,75 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 		[path appendBezierPathWithRect:self.hole];
 		path.windingRule = NSWindingRuleEvenOdd;
 	}
-	[self.color setFill];
+	[CANVAS setFill];
 	[path fill];
 }
 - (NSView *)hitTest:(NSPoint)point {
 	NSPoint at = [self convertPoint:point fromView:self.superview];
 	return !NSIsEmptyRect(self.hole) && NSPointInRect(at, self.hole) ? nil : [super hitTest:point];
+}
+- (void)setButtons:(NSArray<NSView *> *)buttons {
+	for (NSView *b in _buttons) {
+		[b removeFromSuperview];
+	}
+	_buttons = [buttons copy];
+	for (NSView *b in _buttons) {
+		[self addSubview:b];
+	}
+	self.needsLayout = YES;
+}
+- (void)layout {
+	[super layout];
+	NSSize s = self.bounds.size;
+	CGFloat left = Side + MarkSize + Gap, right = s.width - Side, y = TitleBar;
+	self.mark.frame = NSMakeRect(Side, y + 18, MarkSize, MarkSize);
+	CGFloat top = !self.detail.hidden ? 17 : self.meter.hidden ? 27 : 19;
+	[self line:self.title x:left - 2 y:y + top width:right - left - (self.clock.hidden ? 0 : 76) + 2 height:22];
+	[self line:self.clock x:right - 80 y:y + top + 1 width:82 height:20];
+	self.detail.frame = NSMakeRect(left - 2, y + 40, right - left + 4, 40);
+	NSRect meter = NSMakeRect(left, y + 50, right - left, 6);
+	if (!NSEqualRects(meter, self.meter.frame)) {
+		self.meter.frame = meter;
+		double value = self.meter.value;
+		self.meter.value = -1;
+		[self.meter show:value urgent:NO slide:NO];
+	}
+	for (NSView *b in self.buttons) {
+		NSSize own = b.intrinsicContentSize;
+		b.frame = NSMakeRect(right - own.width, s.height - 20 - own.height, own.width, own.height);
+		right -= own.width + 8;
+	}
+}
+@end
+
+// The strip lies above the page, when there is something to do on it.
+@interface AcctsStrip : AcctsCanvas
+@property(strong) AcctsMark *mark;
+@property(strong) NSTextField *text;
+@property(copy) NSArray<NSView *> *tools;
+@property BOOL open; // the tools show
+@end
+
+@implementation AcctsStrip
+- (CGFloat)textHeight:(CGFloat)width {
+	NSSize s = [self.text sizeThatFits:NSMakeSize(width - (Side + SmallMark + Gap) - Side, 1000)];
+	return MAX(ceil(s.height), SmallMark);
+}
+- (CGFloat)heightFor:(CGFloat)width {
+	return TitleBar + 4 + [self textHeight:width] + 16 + (self.open ? 28 + 12 : 0);
+}
+- (void)layout {
+	[super layout];
+	CGFloat width = self.bounds.size.width, left = Side + SmallMark + Gap, y = TitleBar + 4, high = [self textHeight:width];
+	self.mark.frame = NSMakeRect(Side, y, SmallMark, SmallMark);
+	NSSize own = [self.text sizeThatFits:NSMakeSize(width - left - Side, 1000)];
+	self.text.frame = NSMakeRect(left - 2, y + floor((high - ceil(own.height)) / 2), width - left - Side + 4, ceil(own.height));
+	for (NSView *b in self.tools) {
+		NSSize size = b.intrinsicContentSize;
+		b.hidden = !self.open;
+		b.frame = NSMakeRect(left, y + high + 12, size.width, size.height);
+		left += size.width + 8;
+	}
 }
 @end
 
@@ -122,7 +334,7 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 // the same window, so for the page nothing changes: WebKit goes by the window.
 @interface AcctsStage : NSView
 @property(strong) NSView *page;
-@property(strong) NSView *bar;
+@property(strong) AcctsStrip *bar;
 @property(strong) AcctsCover *cover;
 @property NSSize pageSize;
 @property NSPoint pageOrigin; // while it is covered
@@ -143,45 +355,9 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 		self.cover.frame = self.bounds;
 		return;
 	}
-	CGFloat top = [self barHeight:s.width];
+	CGFloat top = [self.bar heightFor:s.width];
 	self.bar.frame = NSMakeRect(0, 0, s.width, top);
 	self.page.frame = NSMakeRect(0, top, s.width, MAX(s.height - top, 0));
-}
-- (CGFloat)barHeight:(CGFloat)width {
-	self.bar.frame = NSMakeRect(0, 0, width, 100);
-	[self.bar layoutSubtreeIfNeeded];
-	return ceil(self.bar.fittingSize.height);
-}
-@end
-
-// The ring of a countdown, like the one beside the two-step code in the client.
-@interface AcctsRing : NSView
-@property(nonatomic) double share;
-@property(nonatomic) BOOL urgent;
-@end
-
-@implementation AcctsRing
-- (NSSize)intrinsicContentSize {
-	return NSMakeSize(28, 28);
-}
-- (void)drawRect:(NSRect)dirty {
-	const CGFloat line = 2.4;
-	NSPoint mid = NSMakePoint(NSMidX(self.bounds), NSMidY(self.bounds));
-	CGFloat r = MIN(self.bounds.size.width, self.bounds.size.height) / 2 - line / 2;
-	NSBezierPath *track = [NSBezierPath bezierPath];
-	[track appendBezierPathWithArcWithCenter:mid radius:r startAngle:0 endAngle:360];
-	track.lineWidth = line;
-	[tint(0xDDE2EA, 0x363C49) setStroke];
-	[track stroke];
-	if (self.share <= 0) {
-		return;
-	}
-	NSBezierPath *arc = [NSBezierPath bezierPath];
-	[arc appendBezierPathWithArcWithCenter:mid radius:r startAngle:90 endAngle:90 - 360 * self.share clockwise:YES];
-	arc.lineWidth = line;
-	arc.lineCapStyle = NSLineCapStyleRound;
-	[(self.urgent ? tint(0x92400E, 0xFBBF24) : tint(0x2563EB, 0x2563EB)) setStroke];
-	[arc stroke];
 }
 @end
 
@@ -190,18 +366,11 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 @property(strong) NSWindow *window;
 @property(strong) WKWebView *web;
 @property(strong) NSURL *link;
-@property(strong) NSTextField *step;
-@property(strong) NSStackView *tools;
 @property(strong) AcctsStage *stage;
-@property(strong) NSProgressIndicator *busy;
-@property(strong) NSImageView *alert;
-@property(strong) AcctsRing *ring;
 @property NSUInteger loads; // counts the pages that this app has asked for
-@property(strong) NSTextField *title;
-@property(strong) NSTextField *detail;
-@property(strong) NSStackView *actions;
 @property(strong) NSString *showing;
 @property NSSize holeSize;
+@property BOOL counted; // the bar showed the time that is left
 @end
 
 @implementation AcctsSignin
@@ -230,84 +399,41 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	return b;
 }
 
-- (NSTextField *)label:(CGFloat)size weight:(NSFontWeight)weight color:(NSColor *)color {
-	NSTextField *t = [NSTextField wrappingLabelWithString:@""];
+- (NSTextField *)label:(CGFloat)size weight:(NSFontWeight)weight color:(NSColor *)color wraps:(BOOL)wraps {
+	NSTextField *t = wraps ? [NSTextField wrappingLabelWithString:@""] : [NSTextField labelWithString:@""];
 	t.font = [NSFont systemFontOfSize:size weight:weight];
 	t.textColor = color;
 	t.selectable = NO;
-	[t setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
 	return t;
 }
 
-- (NSBox *)plate:(NSColor *)color {
-	NSBox *b = [NSBox new];
-	b.boxType = NSBoxCustom;
-	b.borderWidth = 0;
-	b.contentViewMargins = NSZeroSize;
-	b.fillColor = color;
-	return b;
-}
-
-- (void)fill:(NSBox *)box with:(NSView *)inside insets:(NSEdgeInsets)in {
-	inside.translatesAutoresizingMaskIntoConstraints = NO;
-	[box.contentView addSubview:inside];
-	[NSLayoutConstraint activateConstraints:@[
-		[inside.topAnchor constraintEqualToAnchor:box.contentView.topAnchor constant:in.top],
-		[inside.bottomAnchor constraintEqualToAnchor:box.contentView.bottomAnchor constant:-in.bottom],
-		[inside.leadingAnchor constraintEqualToAnchor:box.contentView.leadingAnchor constant:in.left],
-		[inside.trailingAnchor constraintEqualToAnchor:box.contentView.trailingAnchor constant:-in.right],
-	]];
-}
-
-// makeCover builds what lies over the page: the step, or why it does not go on.
 - (AcctsCover *)makeCover {
-	_busy = [NSProgressIndicator new];
-	_busy.style = NSProgressIndicatorStyleSpinning;
-	_busy.controlSize = NSControlSizeSmall;
-	_busy.displayedWhenStopped = NO;
-	_alert = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"exclamationmark.circle.fill" accessibilityDescription:nil] ?: [NSImage new]];
-	_alert.contentTintColor = tint(0x92400E, 0xFBBF24);
-	_ring = [AcctsRing new];
-	_title = [self label:15 weight:NSFontWeightSemibold color:tint(0x11141A, 0xEEF1F6)];
-	_detail = [self label:13 weight:NSFontWeightRegular color:tint(0x4B5565, 0xA9B2C2)];
-	NSStackView *text = [NSStackView stackViewWithViews:@[ _title, _detail ]];
-	text.orientation = NSUserInterfaceLayoutOrientationVertical;
-	text.alignment = NSLayoutAttributeLeading;
-	text.spacing = 3;
-	NSStackView *head = [NSStackView stackViewWithViews:@[ _busy, _alert, _ring, text ]];
-	head.alignment = NSLayoutAttributeTop;
-	head.spacing = 12;
-	head.detachesHiddenViews = YES;
-	for (NSView *v in @[ _busy, _alert ]) {
-		[v.widthAnchor constraintEqualToConstant:18].active = YES;
-		[v.heightAnchor constraintEqualToConstant:20].active = YES;
+	AcctsCover *c = [AcctsCover new];
+	c.mark = [AcctsMark new];
+	c.title = [self label:15 weight:NSFontWeightSemibold color:INK wraps:NO];
+	c.clock = [self label:13 weight:NSFontWeightRegular color:SOFT wraps:NO];
+	c.clock.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
+	c.clock.alignment = NSTextAlignmentRight;
+	c.detail = [self label:13 weight:NSFontWeightRegular color:SOFT wraps:YES];
+	c.meter = [[AcctsMeter alloc] initWithFrame:NSZeroRect];
+	for (NSView *v in @[ c.mark, c.title, c.clock, c.detail, c.meter ]) {
+		[c addSubview:v];
 	}
-	[_ring.widthAnchor constraintEqualToConstant:28].active = YES;
-	[_ring.heightAnchor constraintEqualToConstant:28].active = YES;
-	_actions = [NSStackView new];
-	_actions.spacing = 8;
-	NSView *all = [NSView new];
-	for (NSView *v in @[ head, _actions ]) {
-		v.translatesAutoresizingMaskIntoConstraints = NO;
-		[all addSubview:v];
+	return c;
+}
+
+- (AcctsStrip *)makeStrip {
+	AcctsStrip *b = [AcctsStrip new];
+	b.mark = [AcctsMark new];
+	b.text = [self label:15 weight:NSFontWeightSemibold color:INK wraps:YES];
+	b.tools = @[
+		[self button:@"复制邮箱" event:@"email" small:YES primary:NO], [self button:@"复制密码" event:@"password" small:YES primary:NO],
+		[self button:@"复制两步码" event:@"code" small:YES primary:NO], [self button:@"改用浏览器" event:@"browser" small:YES primary:NO]
+	];
+	for (NSView *v in [@[ b.mark, b.text ] arrayByAddingObjectsFromArray:b.tools]) {
+		[b addSubview:v];
 	}
-	[NSLayoutConstraint activateConstraints:@[
-		[head.topAnchor constraintEqualToAnchor:all.topAnchor],
-		[head.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
-		[head.trailingAnchor constraintLessThanOrEqualToAnchor:all.trailingAnchor],
-		[_actions.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
-		[_actions.bottomAnchor constraintEqualToAnchor:all.bottomAnchor],
-		[_actions.topAnchor constraintGreaterThanOrEqualToAnchor:head.bottomAnchor constant:8],
-	]];
-	AcctsCover *cover = [AcctsCover new];
-	cover.color = tint(0xFFFFFF, 0x191C24);
-	all.translatesAutoresizingMaskIntoConstraints = NO;
-	[cover addSubview:all];
-	[NSLayoutConstraint activateConstraints:@[
-		[all.topAnchor constraintEqualToAnchor:cover.topAnchor constant:24], [all.bottomAnchor constraintEqualToAnchor:cover.bottomAnchor constant:-18],
-		[all.leadingAnchor constraintEqualToAnchor:cover.leadingAnchor constant:22], [all.trailingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:-22],
-	]];
-	return cover;
+	return b;
 }
 
 - (instancetype)initWithLink:(NSURL *)link agent:(NSString *)agent handle:(uintptr_t)handle {
@@ -324,44 +450,32 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	_web.navigationDelegate = self;
 	_web.UIDelegate = self;
 
-	// Above the page, when there is something to do on it.
-	_step = [self label:14 weight:NSFontWeightSemibold color:tint(0x92400E, 0xFBBF24)];
-	_tools = [NSStackView stackViewWithViews:@[
-		[self button:@"复制邮箱" event:@"email" small:YES primary:NO], [self button:@"复制密码" event:@"password" small:YES primary:NO],
-		[self button:@"复制两步码" event:@"code" small:YES primary:NO], [self button:@"改用浏览器" event:@"browser" small:YES primary:NO]
-	]];
-	_tools.spacing = 6;
-	NSStackView *lines = [NSStackView stackViewWithViews:@[ _step, _tools ]];
-	lines.orientation = NSUserInterfaceLayoutOrientationVertical;
-	lines.alignment = NSLayoutAttributeLeading;
-	lines.spacing = 10;
-	lines.detachesHiddenViews = YES;
-	NSBox *bar = [self plate:tint(0xF7ECE6, 0x3A3222)];
-	[self fill:bar with:lines insets:NSEdgeInsetsMake(12, 16, 12, 16)];
-
 	NSRect room = (NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
-	_stage = [[AcctsStage alloc] initWithFrame:NSMakeRect(0, 0, 380, 168)];
+	_stage = [[AcctsStage alloc] initWithFrame:NSMakeRect(0, 0, CoverWidth, TitleBar + CoverHeight)];
 	_stage.page = _web;
-	_stage.bar = bar;
+	_stage.bar = [self makeStrip];
 	_stage.cover = [self makeCover];
 	_stage.pageSize = NSMakeSize(520, MIN(760, room.size.height - 120));
 	_stage.covered = YES;
-	for (NSView *v in @[ _web, bar, _stage.cover ]) { // the cover is on top
+	for (NSView *v in @[ _web, _stage.bar, _stage.cover ]) { // the cover is on top
 		v.translatesAutoresizingMaskIntoConstraints = YES;
 		[_stage addSubview:v];
 	}
 
 	_window = [[AcctsSigninPanel alloc] initWithContentRect:_stage.frame
-	                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+	                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView
 	                                                backing:NSBackingStoreBuffered
 	                                                  defer:NO];
-	_window.title = @"登录 ChatGPT 账号";
+	_window.title = @"登录 ChatGPT 账号"; // for the menu of windows and screen readers
+	_window.titleVisibility = NSWindowTitleHidden;
+	_window.titlebarAppearsTransparent = YES;
+	_window.backgroundColor = CANVAS;
 	_window.releasedWhenClosed = NO;
 	_window.tabbingMode = NSWindowTabbingModeDisallowed;
 	_window.contentView = _stage;
 	_window.delegate = self;
 	[_window center];
-	[self show:@"" title:@"正在登录" detail:@"正在打开登录页" bar:@"" share:-1 urgent:NO hole:(AcctsHole){0}];
+	[self show:@"" title:@"正在登录" detail:@"" time:@"" strip:@"" fill:0 counting:NO urgent:NO alert:NO part:NSZeroRect hole:NSZeroRect size:NSZeroSize];
 	[_web loadRequest:[NSURLRequest requestWithURL:link]];
 	return self;
 }
@@ -376,51 +490,63 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 
 // show changes between the cover and the page. The page itself notices nothing but
 // the few points that the bar takes from its height.
-- (void)show:(NSString *)what title:(NSString *)title detail:(NSString *)detail bar:(NSString *)bar share:(double)share urgent:(BOOL)urgent hole:(AcctsHole)hole {
+- (void)show:(NSString *)what
+       title:(NSString *)title
+      detail:(NSString *)detail
+        time:(NSString *)time
+       strip:(NSString *)strip
+        fill:(double)fill
+    counting:(BOOL)counting
+      urgent:(BOOL)urgent
+       alert:(BOOL)alert
+        part:(NSRect)part
+        hole:(NSRect)hole
+        size:(NSSize)holeWindow {
 	BOOL open = [what isEqualToString:@"hole"];
-	BOOL late = [what isEqualToString:@"late"];
-	BOOL failed = late || [what isEqualToString:@"failed"];
-	BOOL covered = failed || open || what.length == 0;
-	BOOL counting = !failed && share >= 0;
-	self.step.stringValue = bar;
-	self.tools.hidden = ![what isEqualToString:@"page"];
-	self.title.stringValue = title;
-	self.detail.stringValue = detail;
-	self.detail.hidden = detail.length == 0;
-	self.detail.textColor = urgent ? tint(0x92400E, 0xFBBF24) : tint(0x4B5565, 0xA9B2C2);
-	self.alert.hidden = !failed;
-	self.busy.hidden = failed || counting || open;
-	self.ring.hidden = !counting;
-	self.ring.share = share;
-	self.ring.urgent = urgent;
-	self.ring.needsDisplay = YES;
-	if (failed || counting || open) {
-		[self.busy stopAnimation:nil];
-	} else {
-		[self.busy startAnimation:nil];
+	BOOL late = [what isEqualToString:@"late"], failed = [what isEqualToString:@"failed"];
+	BOOL covered = late || failed || open || what.length == 0;
+	AcctsCover *c = self.stage.cover;
+	AcctsStrip *b = self.stage.bar;
+	b.text.stringValue = strip;
+	b.open = [what isEqualToString:@"page"];
+	b.needsLayout = YES;
+	c.mark.alert = alert;
+	c.title.stringValue = title;
+	c.detail.stringValue = detail;
+	c.detail.hidden = detail.length == 0;
+	c.clock.stringValue = time;
+	c.clock.hidden = time.length == 0;
+	c.clock.textColor = urgent ? WARN : SOFT;
+	// The bar slides from step to step. The time that is left just is what it is.
+	BOOL slide = !counting && !self.counted && !c.meter.hidden && fill >= c.meter.value;
+	c.meter.hidden = fill < 0;
+	self.counted = counting;
+	if (fill >= 0) {
+		[c.meter show:fill urgent:urgent slide:slide];
 	}
-	self.stage.cover.hole = open ? NSMakeRect(hole.left, hole.top, hole.w, hole.h) : NSZeroRect;
-	self.stage.pageOrigin = open ? NSMakePoint(hole.left - hole.x, hole.top - hole.y) : NSZeroPoint;
+	c.needsLayout = YES;
 	self.stage.needsLayout = YES;
-	NSSize part = open ? NSMakeSize(hole.w, hole.h) : NSZeroSize;
-	if ([what isEqualToString:self.showing] && NSEqualSizes(part, self.holeSize)) {
+	// The page moves below the cover, so that its part lies in the hole.
+	hole.origin.y += TitleBar;
+	c.hole = open ? hole : NSZeroRect;
+	self.stage.pageOrigin = open ? NSMakePoint(hole.origin.x - part.origin.x, hole.origin.y - part.origin.y) : NSZeroPoint;
+	if ([what isEqualToString:self.showing] && NSEqualSizes(self.holeSize, holeWindow)) {
 		return;
 	}
 	self.showing = what;
-	self.holeSize = part;
-	NSArray *buttons = late ? @[ [self button:@"取消" event:@"cancel" small:NO primary:NO], [self button:@"重试" event:@"retry" small:NO primary:YES] ]
-	                   : failed ? @[ [self button:@"改用浏览器" event:@"browser" small:NO primary:NO], [self button:@"重试" event:@"retry" small:NO primary:YES] ]
-	                          : @[ [self button:@"取消" event:@"cancel" small:NO primary:NO] ];
-	for (NSView *v in self.actions.arrangedSubviews.copy) {
-		[v removeFromSuperview];
-	}
-	for (NSView *v in buttons) {
-		[self.actions addArrangedSubview:v];
+	self.holeSize = holeWindow;
+	NSButton *cancel = [self button:@"取消" event:@"cancel" small:NO primary:NO];
+	if (late) {
+		c.buttons = @[ [self button:@"重试" event:@"retry" small:NO primary:YES], cancel ];
+	} else if (failed) {
+		c.buttons = @[ [self button:@"重试" event:@"retry" small:NO primary:YES], [self button:@"改用浏览器" event:@"browser" small:NO primary:NO] ];
+	} else {
+		c.buttons = @[ cancel ];
 	}
 	self.stage.covered = covered;
-	NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+	NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView;
 	self.window.styleMask = covered ? style : style | NSWindowStyleMaskResizable;
-	NSSize size = open ? NSMakeSize(hole.width, hole.height) : covered ? NSMakeSize(380, 168) : NSMakeSize(self.stage.pageSize.width, self.stage.pageSize.height + [self.stage barHeight:self.stage.pageSize.width]);
+	NSSize size = open ? NSMakeSize(holeWindow.width, TitleBar + holeWindow.height) : covered ? NSMakeSize(CoverWidth, TitleBar + CoverHeight) : NSMakeSize(self.stage.pageSize.width, self.stage.pageSize.height + [b heightFor:self.stage.pageSize.width]);
 	self.window.contentMinSize = covered ? size : NSMakeSize(420, 420);
 	// Around the middle of the top edge, and not off the screen.
 	NSRect old = self.window.frame, room = (self.window.screen ?: NSScreen.mainScreen).visibleFrame;
@@ -474,9 +600,6 @@ static NSColor *tint(uint32_t light, uint32_t dark) {
 	// Another page took over, or this app stopped it.
 	if (error.code == NSURLErrorCancelled || [error.domain isEqualToString:@"WebKitErrorDomain"]) {
 		return;
-	}
-	if (self.showing.length == 0) {
-		self.detail.stringValue = @"打不开登录页，正在重试";
 	}
 	NSURL *again = error.userInfo[NSURLErrorFailingURLErrorKey] ?: self.link;
 	NSUInteger load = self.loads;
@@ -546,12 +669,16 @@ void acctsSigninLoad(void *window, const char *link) {
 	});
 }
 
-void acctsSigninSay(void *window, const char *title, const char *detail, const char *bar, const char *show, double share, int urgent, AcctsHole hole) {
+void acctsSigninSay(void *window, AcctsSays says) {
 	AcctsSignin *s = (__bridge AcctsSignin *)window;
-	NSString *first = @(title), *second = @(detail), *third = @(bar), *what = @(show);
+	NSString *title = @(says.title), *detail = @(says.detail), *time = @(says.time), *strip = @(says.strip), *what = @(says.show);
+	double fill = says.fill;
+	NSRect part = NSMakeRect(says.hole.x, says.hole.y, says.hole.w, says.hole.h), hole = NSMakeRect(says.hole.left, says.hole.top, says.hole.w, says.hole.h);
+	NSSize size = NSMakeSize(says.hole.width, says.hole.height);
+	BOOL counting = says.counting != 0, urgent = says.urgent != 0, alert = says.alert != 0;
 	dispatch_async(dispatch_get_main_queue(), ^{
 		if (s.window != nil) {
-			[s show:what title:first detail:second bar:third share:share urgent:urgent != 0 hole:hole];
+			[s show:what title:title detail:detail time:time strip:strip fill:fill counting:counting urgent:urgent alert:alert part:part hole:hole size:size];
 		}
 	});
 }

@@ -535,8 +535,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     }
     const email = list.length > 1 && s.id !== viewed && list.find((a) => a.id === s.id)?.email;
     return h('div', { class: 'xc-callout' + (s.ask ? ' xc-callout--warn' : ''), role: 'status', dataset: { part: 'signin', enter: '' } },
-      h('div', { class: 'xc-callout__head' }, s.ask ? null : spinner(), h('strong', null, s.step || '正在登录'), email ? h('small', null, email) : null),
-      s.note ? h('div', null, s.note) : null,
+      h('div', { class: 'xc-callout__head' }, s.ask ? null : spinner(), h('strong', null, s.phase === 'window' && !s.ask && !s.until ? '正在登录' : s.step || '正在登录'), email ? h('small', null, email) : null),
+      s.note && (s.ask || s.phase !== 'window') ? h('div', null, s.note) : null,
       s.phase === 'window' ? h('div', { class: 'xc-callout__end' }, act('显示登录窗口', 'show_card_signin', 'signin-show')) : null);
   }
 

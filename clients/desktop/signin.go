@@ -499,7 +499,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				leave()
 				events = nil
 				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "登录成功，正在保存"} })
-				c.drop()
+				c.finish()
 			case agent.SigninDone:
 				over = true
 				return fail("", nil)
@@ -516,6 +516,18 @@ var errSigninStopped = errors.New("已取消登录")
 func (c *signinController) note(text string) {
 	if c.log != nil {
 		c.log(text)
+	}
+}
+
+// finish lets the bar of the window arrive before it closes.
+func (c *signinController) finish() {
+	c.mu.Lock()
+	w := c.window
+	c.window = nil
+	c.mu.Unlock()
+	if w != nil {
+		w.say(signin.Status{Step: stepSignedIn})
+		time.AfterFunc(barTime+180*time.Millisecond, w.close)
 	}
 }
 
