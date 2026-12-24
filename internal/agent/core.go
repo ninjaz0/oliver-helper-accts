@@ -169,7 +169,7 @@ type Core struct {
 	address                *AddressQuality
 	pause                  *AddressPause
 	pauseOver              bool          // one has ended, and the login is not back yet
-	addressRead            time.Time     // of both, on the monotonic clock
+	addressRead            sentAt        // of both, including elapsed sleep
 	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool

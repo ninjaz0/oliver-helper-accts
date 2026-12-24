@@ -669,7 +669,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
 	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
 	c.cards.nudge()
-	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent.mono)
+	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
 		c.listServerTime, c.listSent = at, reqSent
@@ -1099,7 +1099,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 	if activeRef.Source == "cloud" {
 		c.pauseOver = false
 	}
-	pauseOver := c.pauseOver
+	pauseOver := c.pauseOver && c.addressFreshLocked()
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID

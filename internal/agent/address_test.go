@@ -68,8 +68,9 @@ func TestAddressQualityReachesTheView(t *testing.T) {
 	}
 	said = `"ip":{"place":"日本"},`
 	read()
+	c.connectionState = "online"
 	status = 401
-	if read(); shown() != "null" {
+	if !read() || shown() != "null" {
 		t.Fatal("kept after the sign-in ended")
 	}
 }
@@ -85,7 +86,7 @@ func TestAddressHiddenPauseStillProtectsSecrets(t *testing.T) {
 	defer ts.Close()
 	useGateway(t, c, ts.URL)
 	c.connectionState = "disconnected"
-	c.hearAddressLocked(nil, &AddressPause{Rule: "region", Text: "paused"}, c.NowMono())
+	c.hearAddressLocked(nil, &AddressPause{Rule: "region", Text: "paused"}, c.clock())
 	v := c.snapshot(nil).View
 	raw, _ := json.Marshal(v)
 	if v.Pause != nil || !strings.Contains(string(raw), `"secretsPaused":true`) {
@@ -102,7 +103,7 @@ func TestAddressPauseDropsLateSecret(t *testing.T) {
 	writeTestFile(t, filepath.Join(c.stateDir, "device-token"), "tok\n")
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c.mu.Lock()
-		c.hearAddressLocked(nil, &AddressPause{Rule: "region"}, c.NowMono())
+		c.hearAddressLocked(nil, &AddressPause{Rule: "region"}, c.clock())
 		c.mu.Unlock()
 		fmt.Fprint(w, `{"value":"fixture"}`)
 	}))
@@ -119,7 +120,7 @@ func TestAddressSnapshotDoesNotMixIdentities(t *testing.T) {
 	writeTestFile(t, filepath.Join(c.stateDir, "device-token"), "tok\n")
 	c.cfg.ServerURL = "https://example.test"
 	c.connectionState = "online"
-	c.hearAddressLocked(&AddressQuality{Place: "first"}, nil, c.NowMono())
+	c.hearAddressLocked(&AddressQuality{Place: "first"}, nil, c.clock())
 	s := c.snapshot(func([]string) store.AppInfo {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -127,11 +128,45 @@ func TestAddressSnapshotDoesNotMixIdentities(t *testing.T) {
 			c.identityGen++
 			c.cfg.DeviceID = "second"
 			c.forgetCardsLocked()
-			c.hearAddressLocked(&AddressQuality{Place: "second"}, &AddressPause{Rule: "region"}, c.NowMono())
+			c.hearAddressLocked(&AddressQuality{Place: "second"}, &AddressPause{Rule: "region"}, c.clock())
 		}
 		return store.AppInfo{}
 	})
 	if s.Config.DeviceID != "second" || s.View.Address == nil || s.View.Address.Place != "second" || s.View.Pause == nil {
 		t.Fatal("snapshot crossed an identity change")
+	}
+}
+
+func TestAddressExpiryAcrossSleep(t *testing.T) {
+	c, _ := newTestCore(t)
+	wall, mono := time.Now(), time.Now()
+	c.Now = func() time.Time { return wall }
+	c.NowMono = func() time.Time { return mono }
+	c.cfg.DeviceID = "dev"
+	c.cfg.ServerURL = "https://example.test"
+	writeTestFile(t, filepath.Join(c.stateDir, "device-token"), "tok\n")
+	c.connectionState = "online"
+	q, p := &AddressQuality{Place: "here"}, &AddressPause{Rule: "region"}
+	c.hearAddressLocked(q, p, c.clock())
+	wall = wall.Add(addressAge + time.Second)
+	if s := c.snapshot(nil); s.Address != nil || s.Pause != nil {
+		t.Error("retained a reading across sleep")
+	}
+	c.hearAddressLocked(q, nil, c.clock())
+	if c.snapshot(nil).PauseOver {
+		t.Error("an expired pause turned into a new recovery notice")
+	}
+	c.hearAddressLocked(q, p, c.clock())
+	c.hearAddressLocked(q, nil, c.clock())
+	if !c.snapshot(nil).PauseOver {
+		t.Fatal("missing a current recovery notice")
+	}
+	mono = mono.Add(addressAge + time.Second)
+	if c.snapshot(nil).PauseOver {
+		t.Error("recovery notice outlived its reading")
+	}
+	c.hearAddressLocked(nil, nil, c.clock())
+	if c.snapshot(nil).PauseOver {
+		t.Error("older server revived a recovery notice")
 	}
 }

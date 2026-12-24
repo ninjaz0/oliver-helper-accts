@@ -37,9 +37,15 @@ type AddressPause struct {
 	HeldAt      int64  `json:"heldAt,omitempty"`
 }
 
+// A monotonic clock can stop in sleep and the wall clock can be set back.
+func (c *Core) addressFreshLocked() bool {
+	at, now := c.addressRead, c.clock()
+	return !at.mono.IsZero() && max(now.mono.Sub(at.mono), now.wall.Sub(at.wall)) < addressAge
+}
+
 // pauseLocked is like addressLocked. Called with mu held.
 func (c *Core) pauseLocked() *AddressPause {
-	if c.pause == nil || c.addressRead.IsZero() || c.NowMono().Sub(c.addressRead) > addressAge {
+	if c.pause == nil || !c.addressFreshLocked() {
 		return nil
 	}
 	return c.pause
@@ -47,16 +53,15 @@ func (c *Core) pauseLocked() *AddressPause {
 
 // hearAddressLocked takes over what the server said, and reports whether that
 // shows. Called with mu held.
-func (c *Core) hearAddressLocked(q *AddressQuality, p *AddressPause, at time.Time) bool {
+func (c *Core) hearAddressLocked(q *AddressQuality, p *AddressPause, at sentAt) bool {
 	wasQ, wasP := c.addressLocked(), c.pauseLocked()
-	if c.pause != nil && p == nil {
-		c.pauseOver = true
-	} else if p != nil {
+	wasOver := c.pauseOver && c.addressFreshLocked()
+	if p != nil {
 		c.secretEpoch++
-		c.pauseOver = false
 	}
+	c.pauseOver = p == nil && q != nil && (wasP != nil || wasOver)
 	c.address, c.pause, c.addressRead = q, p, at
-	return !reflect.DeepEqual(wasQ, q) || !reflect.DeepEqual(wasP, p)
+	return wasOver != c.pauseOver || !reflect.DeepEqual(wasQ, q) || !reflect.DeepEqual(wasP, p)
 }
 
 // continueAddress tells the server that the user goes on with an address of a
@@ -82,7 +87,7 @@ func (c *Core) continueAddress(ctx context.Context, raw json.RawMessage) (any, e
 
 // addressLocked returns what is still worth showing. Called with mu held.
 func (c *Core) addressLocked() *AddressQuality {
-	if c.address == nil || c.addressRead.IsZero() || c.NowMono().Sub(c.addressRead) > addressAge {
+	if c.address == nil || !c.addressFreshLocked() {
 		return nil
 	}
 	return c.address
