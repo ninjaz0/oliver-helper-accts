@@ -523,16 +523,20 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) err
 		}
 		finish, err := c.enterDesktopLocked(context.Background(), "cleanup", interrupt)
 		if errors.Is(err, errDesktopBusy) {
+			c.desk.waitRelease = release
 			return c.saveLife()
 		}
 		if err != nil {
 			return err
 		}
 		defer finish()
-		if c.life.Op != op {
+		next := d.CurrentState()
+		if c.life.Op != op || c.invalidLife || next.GrantID != st.GrantID || next.AccountID != st.AccountID || next.Mode != st.Mode {
 			return context.Canceled
 		}
-		st = d.CurrentState()
+		st = next
+		// A pending return may have appeared while the desktop was closing.
+		release = release && c.releases(st, true)
 	}
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()
@@ -630,6 +634,11 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 		return unknown
 	}
 
+	// Only the primary home can hold a lease. After a confirmed revocation,
+	// let releaseHome preserve a stray copy without parking it as the original.
+	if p := c.life.PendingReturn; p != nil && p.ReceiptStatus == "revoked" && m.Mode == "lease" && h != d.Writer.PrimaryHome() {
+		return unknown
+	}
 	if progress.Phase == "clean" || progress.GrantID != "" && progress.GrantID != m.GrantID {
 		return unknown
 	}
@@ -700,7 +709,7 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 		}
 	} else {
 		toPark := auth
-		if !isProvenOwnedByGrant(m, auth, *st) && !(m.Mode == "share" && hasPlaceholder(auth)) {
+		if !isProvenOwnedByGrant(m, auth, *st) {
 			// The durable queue can be one rename ahead of the marker. Never
 			// use it to claim a different live login or replay an older version.
 			p := d.pendingUpload

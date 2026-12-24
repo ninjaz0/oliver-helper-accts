@@ -419,7 +419,7 @@ func (c *Core) setUpdateLock(raw json.RawMessage) (any, error) {
 		c.mu.Unlock()
 		c.updateLocked = true
 		if c.hostedLoginLeft(d) && c.mayTakeBack() {
-			err = c.cleanup(d, true)
+			err = c.cleanupFor(d, true, false)
 		}
 		c.lifeMu.Unlock()
 	default:

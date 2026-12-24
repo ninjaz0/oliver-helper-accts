@@ -122,7 +122,9 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	if !valid {
 		return nil, errors.New("请重新确认退出方式")
 	}
-	if (p.Choice == "stop_and_quit" || p.Choice == "return_first") && (p.ExpectedVersion == "" || p.ExpectedVersion != s.Version) {
+	// Leaving a failed cleanup behind is only a choice for the same session.
+	confirm := p.Choice == "stop_and_quit" || p.Choice == "return_first" || p.Choice == "quit" && p.AcceptPending
+	if confirm && (p.ExpectedVersion == "" || p.ExpectedVersion != s.Version) {
 		return nil, errors.New("账号状态已变化，请刷新后重新确认退出方式")
 	}
 	if b.updates.busyUpdating() {
