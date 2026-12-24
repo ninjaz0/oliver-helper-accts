@@ -1074,3 +1074,40 @@ func TestIPRulesCanRelaxOneRuleWithoutConfirmingAnother(t *testing.T) {
 	raw, _ := json.Marshal(r)
 	e.admin("PUT", "/api/admin/ip/rules", string(raw), 200)
 }
+
+func TestIPCachedScoreNeedsAvailableSourceAndQuota(t *testing.T) {
+	for name, disable := range map[string]func(*ipEnv){
+		"missing key": func(e *ipEnv) { e.src.off = true },
+		"local limit": func(e *ipEnv) { e.s.ip.cfg.Quota = 1 },
+		"refused key": func(e *ipEnv) {
+			e.src.err = cleanip.ErrKey
+			_, _ = e.s.lookUpIP(e.Context(), netip.MustParseAddr(ipUS2))
+		},
+		"provider limit": func(e *ipEnv) {
+			e.src.err = cleanip.ErrQuota
+			_, _ = e.s.lookUpIP(e.Context(), netip.MustParseAddr(ipUS2))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newIPEnv(t)
+			d := e.computer("one")
+			e.src.score[ipUS] = 15
+			e.rules(store.IPObserve, store.IPPause)
+			e.run(4 * time.Minute)
+			disable(e)
+			e.run(2 * time.Minute)
+			e.want(d, "")
+		})
+	}
+}
+
+func TestIPMissingKeyDoesNotSpendQuota(t *testing.T) {
+	e := newIPEnv(t)
+	e.src.off = true
+	_, err := e.s.lookUpIP(t.Context(), netip.MustParseAddr(ipUS))
+	used, readErr := e.es.Charged(t.Context())
+	e.must(readErr)
+	if !errors.Is(err, cleanip.ErrKey) || len(used) != 0 {
+		t.Fatalf("err=%v used=%d", err, len(used))
+	}
+}

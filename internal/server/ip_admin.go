@@ -248,16 +248,17 @@ func (s *Server) previewIP(ctx context.Context, rules store.IPRules) ([]ipComput
 	if err != nil {
 		return nil, err
 	}
-	_, computers := s.judgeIP(seen, now, rules)
+	j, computers := s.judgeIP(seen, now, rules)
+	blocked := s.ipBlocked(now)
 	for _, id := range slices.Sorted(maps.Keys(computers)) {
 		c := computers[id]
 		if !c.eligible() || c.OwnLogin || !c.Fresh || len(c.Holds) > 0 {
 			continue
 		}
-		if rules.Region == store.IPPause && c.Region.Now == ipwatch.Hit {
+		if rules.Region == store.IPPause && blocked[store.IPRegion] == "" && c.Region.Now == ipwatch.Hit {
 			c.Would = append(c.Would, store.IPRegion)
 		}
-		if rules.Score == store.IPPause && c.Score.Now == ipwatch.Hit && c.WaivedAt == 0 {
+		if rules.Score == store.IPPause && !j.scoreUnavailable && blocked[store.IPScore] == "" && c.Score.Now == ipwatch.Hit && c.WaivedAt == 0 {
 			c.Would = append(c.Would, store.IPScore)
 		}
 		if len(c.Would) > 0 {

@@ -292,7 +292,7 @@ func (s *Server) watchIP(ctx context.Context) error {
 		return err
 	}
 	for _, rule := range []string{store.IPRegion, store.IPScore} {
-		if blocked[rule] == "" {
+		if blocked[rule] == "" && !(rule == store.IPScore && j.scoreUnavailable) {
 			if err := s.store.JudgedIP(rule); err != nil {
 				return err
 			}
@@ -356,6 +356,7 @@ func (s *Server) judgeIP(seen ipSeen, now time.Time, rules store.IPRules) (ipJud
 	s.ip.mu.Lock()
 	defer s.ip.mu.Unlock()
 	j := ipJudge{Server: s, now: now, rules: rules, answers: seen.answers}
+	j.scoreUnavailable = !s.ip.canScore(now, len(seen.charged))
 	computers := make(map[string]*ipComputer, len(seen.devices))
 	for _, d := range seen.devices {
 		c := &ipComputer{IPDevice: d, Hosting: s.hub != nil && s.hub.IsOnline(d.ID), Holds: seen.holds[d.ID], Switches: s.ip.switches[d.ID]}
@@ -372,9 +373,16 @@ func (s *Server) judgeIP(seen ipSeen, now time.Time, rules store.IPRules) (ipJud
 // ipJudge applies the rules to one computer after another.
 type ipJudge struct {
 	*Server
-	now     time.Time
-	rules   store.IPRules
-	answers map[netip.Addr]egressstore.Lookup
+	now              time.Time
+	rules            store.IPRules
+	answers          map[netip.Addr]egressstore.Lookup
+	scoreUnavailable bool
+}
+
+// canScore is called with mu held. Even a recent cached answer cannot
+// justify a pause or a warranty decision if lookups are unavailable.
+func (i *ipServer) canScore(now time.Time, used int) bool {
+	return used < i.cfg.Quota && !now.Before(i.quotaOut) && i.lookupProblem == "" && i.cfg.Source != nil && i.cfg.Source.Ready()
 }
 
 // region is what the region rule makes of an address, and why it does not act
@@ -562,6 +570,9 @@ func (s *Server) applyIP(j ipJudge, computers map[string]*ipComputer, blocked ma
 				if free {
 					s.pushIP(id)
 				}
+				continue
+			}
+			if rule == store.IPScore && j.scoreUnavailable {
 				continue
 			}
 			ready := c.eligible() && j.rules.Stage(rule) != store.IPOff && c.ready(rule, t)
@@ -946,7 +957,7 @@ func (s *Server) nextIPLookup(ctx context.Context) {
 // lookUpIP asks about one address and keeps the answer.
 func (s *Server) lookUpIP(ctx context.Context, addr netip.Addr) (egressstore.Lookup, error) {
 	i := s.ip
-	if i.cfg.Source == nil {
+	if i.cfg.Source == nil || !i.cfg.Source.Ready() {
 		return egressstore.Lookup{}, cleanip.ErrKey
 	}
 	// Whether an attempt that fails counts is not known, so it does.
