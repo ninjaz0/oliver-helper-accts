@@ -189,3 +189,14 @@ func TestKeyFile(t *testing.T) {
 		t.Fatal("did not notice the key")
 	}
 }
+
+func TestCheckRejectsEchoedKey(t *testing.T) {
+	for _, echo := range []string{"cip_test", `cip\u005ftest`} {
+		c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, result(`{"ip":"8.8.8.8","grade":"`+echo+`"}`, "", false))
+		})
+		if l, err := c.Check(t.Context(), google); !errors.Is(err, ErrAnswer) || len(l.Raw) != 0 || l.Grade != "" {
+			t.Fatal("the response could expose the key")
+		}
+	}
+}
