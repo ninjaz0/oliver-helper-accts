@@ -45,9 +45,9 @@ export function orderActions(o) {
 const actionText = {
   answer: ['回复申请', '已回复', '只回复用户并结束这次售后申请，不更换账号，也不退款。补发或退款会自动结束申请。'],
   complete: ['标记完成', '已完成', '确认人工服务已经处理完毕。'],
-  cancel: ['取消并退款', '订单已取消，金额已退回', '付款金额按原来的余额类型全额退回。'],
+  cancel: ['取消并退款', '订单已取消，金额已退回余额', '付款金额全额退回用户余额。'],
   reissue: ['补发新卡', '已转入补发', '收回当前的卡，按剩余时间补发一张新卡。没有库存时排在队首。'],
-  refund: ['退款', '已退款', '按剩余时间比例退回余额，并收回当前的卡。'],
+  refund: ['退款', '已退回余额', '按剩余时间比例退回用户余额，并收回当前的卡。'],
 };
 const alertNames = {
   order_help: '用户申请售后', auto_reissue_limit: '自动补发已达上限', product_unlisted: '商品已下架',
@@ -153,11 +153,10 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
   const orderRow = o => `<tr data-key="${esc(o.id)}"><td><div class="cell-main">${esc(o.tenantName)}</div><div class="cell-sub">${esc([o.groupName, fmtDateTime(o.paidAt)].filter(Boolean).join('，'))}</div></td>
     <td>${esc(o.name)}${o.cardEmail ? `<div class="cell-sub">${esc(o.cardEmail)}</div>` : ''}</td>
     <td><span class="${['danger', 'warn'].includes(orderStatus(o)[1]) || o.help ? 'is-warn' : ''}">${esc(o.help ? '申请售后' : orderStatus(o)[0].replace(' · ', '，'))}</span><div class="cell-sub">${o.help ? esc(o.help) : o.endsAt ? esc(fmtDateTime(o.endsAt)) + ' 到期' : o.renewsAt ? esc(fmtDateTime(o.renewsAt)) + ' 换新账号' : ''}${o.autoReissues ? `，自动补发 ${o.autoReissues} 次` : ''}</div></td>
-    <td class="num">${yuan(o.cash + o.bonus)}${o.refundedCash + o.refundedBonus ? `<div class="cell-sub">已退 ${yuan(o.refundedCash + o.refundedBonus)}</div>` : ''}</td>${actions(button(`data-order="${esc(o.id)}"`, '处理', o.help ? 'btn--primary' : ''))}</tr>`;
+    <td class="num">${yuan(o.cash + o.bonus)}${o.refundedCash + o.refundedBonus ? `<div class="cell-sub">已退回余额 ${yuan(o.refundedCash + o.refundedBonus)}</div>` : ''}</td>${actions(button(`data-order="${esc(o.id)}"`, '处理', o.help ? 'btn--primary' : ''))}</tr>`;
   const topupRow = t => `<tr data-key="${esc(t.no)}"><td><div class="cell-main">${esc(t.tenantName)}</div><div class="cell-sub">${esc(fmtDateTime(t.createdAt))}</div></td><td class="num">${yuan(t.amount)}</td>
     <td>${esc((topupNames[t.status] || ['待核对'])[0])}${t.purchase ? `<div class="cell-sub">${esc(purchaseNote(t))}</div>` : ''}${t.problem ? `<div class="is-wrong">${esc(t.problem)}</div>` : ''}</td>
-    ${actions(t.status === 'refunding' ? button(`data-refund-result="${esc(t.no)}"`, '确认退款结果', 'btn--primary') : '', menu('topup-' + t.no, '更多操作', (t.status === 'paid' ? menuItem(`data-refund-topup="${esc(t.no)}"`, '原路退款', { icon: 'i-trash', danger: true }) : '') +
-      menuItem(`data-copy="${esc(t.no)}"`, '复制充值单号', { icon: 'i-copy' }) + (t.providerNo ? menuItem(`data-copy="${esc(t.providerNo)}"`, '复制支付单号', { icon: 'i-copy' }) : ''), { head: `充值单 ${esc(t.no)}<br>支付单 ${esc(t.providerNo || '还没有')}` }))}</tr>`;
+    ${actions(t.status === 'refunding' ? button(`data-refund-result="${esc(t.no)}"`, '确认退款结果', 'btn--primary') : '', menu('topup-' + t.no, '更多操作', menuItem(`data-copy="${esc(t.no)}"`, '复制充值单号', { icon: 'i-copy' }) + (t.providerNo ? menuItem(`data-copy="${esc(t.providerNo)}"`, '复制支付单号', { icon: 'i-copy' }) : ''), { head: `充值单 ${esc(t.no)}<br>支付单 ${esc(t.providerNo || '还没有')}` }))}</tr>`;
 
   const drawers = {
     overview({ overview: o }) {
@@ -274,7 +273,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       } });
       if (result === undefined) return;
       const text = typeof message === 'function' ? message(result) : message;
-      if (text) toast(text, result?.status === 'refunding' ? 'error' : 'success');
+      if (text) toast(text, 'success');
       load();
       changed();
       return result;
@@ -321,7 +320,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     if (!loading?.isConnected) return;
     const actions = orderActions(o), renewal = detail.refund?.parts.find(x => x.cancelled);
     openModal('订单 · ' + o.name, `<dl class="shop-sum"><div><dt>订单号</dt><dd class="mono">${esc(o.id)}</dd></div><div><dt>用户</dt><dd>${esc(o.tenantName)}</dd></div><div><dt>状态</dt><dd>${badge(orderStatus(o))}</dd></div>
-        <div><dt>实付</dt><dd>${yuan(o.cash)} 充值余额 + ${yuan(o.bonus)} 返利余额</dd></div>${detail.refund ? `<div><dt>现在退款</dt><dd>${yuan(detail.refund.cash)} + ${yuan(detail.refund.bonus)}</dd></div>` : ''}
+        <div><dt>实付</dt><dd>${yuan(o.cash)} 充值余额 + ${yuan(o.bonus)} 返利余额</dd></div>${detail.refund ? `<div><dt>现在退款，退回余额</dt><dd>${yuan(detail.refund.cash)} + ${yuan(detail.refund.bonus)}</dd></div>` : ''}
         ${o.cardEmail ? `<div><dt>账号</dt><dd>${esc(o.cardEmail)}</dd></div>` : ''}${o.endsAt ? `<div><dt>到期</dt><dd>${esc(fmtDateTime(o.endsAt))}</dd></div>` : ''}
         ${o.parentId ? `<div><dt>续费自</dt><dd class="mono">${esc(o.parentId)}</dd></div>` : ''}${o.renewalId ? `<div><dt>续费单</dt><dd class="mono">${esc(o.renewalId)}</dd></div>` : ''}</dl>
       <h3 class="field__label">处理记录</h3><ul class="shop-events">${detail.events.map(e => `<li><span class="num muted">${esc(fmtDateTime(e.at))}</span> ${esc(e.status === 'queued' ? '等待交付' : orderStatus({ ...o, status: e.status, reissue: false })[0])}
@@ -441,13 +440,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     else if (set.deleteGroup) {
       const g = find('groups', 'id', set.deleteGroup);
       edit('删除价格组', `<p>删除「${esc(g.name)}」。${g.members} 名成员之后按普通价购买，已有订单不变。</p>`, { confirm: '删除', danger: true, message: '价格组已删除', send: () => api.shopChange('DELETE', '/groups/' + encodeURIComponent(g.id)) });
-    } else if (set.refundTopup) {
-      const t = find('topups', 'no', set.refundTopup);
-      edit('原路退款 · ' + yuan(t.amount), `<p>${esc(t.tenantName)} 在 ${esc(fmtDateTime(t.createdAt))} 充值的金额全额退回支付宝，这笔金额须仍在充值余额中。</p>${field('r-reason', '原因', input('r-reason', '', 'maxlength="200"'))}`, {
-        confirm: '退款', danger: true, message: r => r.status === 'refunded' ? '已退款' : '退款结果不明确，金额已冻结，请到支付后台核对',
-        build(form) { const reason = value(form, 'r-reason').trim(); if (!reason) throw new Error('请填写原因'); return { reason }; },
-        send: body => api.shopChange('POST', `/topups/${encodeURIComponent(t.no)}/refund`, body),
-      });
+    // Money goes back to the balance only. This settles what older versions began.
     } else if (set.refundResult) {
       const t = find('topups', 'no', set.refundResult);
       edit('确认退款结果', `<p>请先在支付后台核对充值单 <span class="mono">${esc(t.no)}</span>（${esc(t.tenantName)}，${yuan(t.amount)}）。</p>

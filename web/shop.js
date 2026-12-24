@@ -114,7 +114,7 @@ function billRow({ key, at, name, about = '', note = '', tone = '', amount, move
 
 export function orderCard(o, canRenew, now) {
   const refunded = o.refundedCash + o.refundedBonus, [note, tone] = orderNote(o, now);
-  const about = [esc(o.cardEmail || ''), refunded && `已退 ${yuan(refunded)}`, o.helpReply && `管理员回复：${esc(o.helpReply)}`].filter(Boolean).join('<br>');
+  const about = [esc(o.cardEmail || ''), refunded && `已退回余额 ${yuan(refunded)}`, o.helpReply && `管理员回复：${esc(o.helpReply)}`].filter(Boolean).join('<br>');
   const cancel = o.status === 'queued' ? `<button type="button" class="btn btn--sm" data-cancel-order="${esc(o.id)}">取消并退款</button>` : '';
   const renew = canRenew ? `<button type="button" class="btn btn--sm${tone && !o.help ? ' btn--primary' : ''}" data-renew="${esc(o.id)}">续费</button>` : '';
   const times = [`${fmtDateTime(o.paidAt)} 付款`, o.startedAt && `${fmtDateTime(o.startedAt)} 开始`, o.endsAt && `${fmtDateTime(o.endsAt)} 到期`, o.renewsAt && `${fmtDateTime(o.renewsAt)} 换新账号`].filter(Boolean);
@@ -524,7 +524,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   }
 
   function cancelOrder(o) {
-    open('取消订单', `<form id="cancel-form"><p>取消「${esc(o.name)}」，${yuan(o.cash + o.bonus)} 按原来的余额类型全额退回。</p></form>`,
+    open('取消订单', `<form id="cancel-form"><p>取消「${esc(o.name)}」，${yuan(o.cash + o.bonus)} 全额退回余额。</p></form>`,
       '<button type="button" class="btn" data-modal-cancel>返回</button><button type="submit" form="cancel-form" class="btn btn--danger">取消订单</button>');
     const form = document.querySelector('#cancel-form');
     if (form) form.onsubmit = async (event) => {
@@ -534,7 +534,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         const latest = list.orders.find(x => x.id === o.id);
         return { adopted: !!latest, committed: latest?.status === 'cancelled' };
       } });
-      if (result?.ok) toast('订单已取消，金额已退回', 'success');
+      if (result?.ok) toast('订单已取消，金额已退回余额', 'success');
       if (result?.ok || result?.error?.status === 409) views[view]();
     };
   }
