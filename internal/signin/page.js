@@ -59,7 +59,16 @@
   // The page may have changed since it was described: compare before acting.
   const done = (ok, why) => JSON.stringify({ ok, why: ok ? '' : why });
   if (location.origin !== cmd.origin) return done(false, 'origin');
+  // Codes can have a box for each digit.
+  const boxes = (i) => fields[i].maxLength === 1 ? fields.slice(i).filter((e) => e.maxLength === 1) : [fields[i]];
   if (cmd.do === 'click') {
+    // A key that somebody has pressed can have changed what was filled in.
+    if (cmd.holds) {
+      const { i, type, name, value } = cmd.holds;
+      if (!fields[i] || fields[i].type !== type || clean(fields[i].name, 40) !== name) return done(false, 'changed');
+      const plain = (s) => type === 'password' ? s : s.replace(/[\s-]/g, '').toLowerCase();
+      if (plain(boxes(i).map((e) => e.value).join('')) !== plain(value)) return done(false, 'typed');
+    }
     const e = buttons[cmd.i];
     if (!e || button(e, cmd.i).text !== cmd.text) return done(false, 'changed');
     if (button(e, cmd.i).disabled) return done(false, 'disabled');
@@ -77,8 +86,8 @@
       e.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: v }));
       e.dispatchEvent(new Event('change', { bubbles: true }));
     };
-    const boxes = fields.slice(cmd.i).filter((e) => e.maxLength === 1);
-    if (at.maxLength === 1 && boxes.length >= cmd.value.length) Array.from(cmd.value).forEach((c, n) => put(boxes[n], c));
+    const parts = boxes(cmd.i);
+    if (at.maxLength === 1 && parts.length >= cmd.value.length) Array.from(cmd.value).forEach((c, n) => put(parts[n], c));
     else put(at, cmd.value);
     return done(at.value.length > 0, 'empty');
   }

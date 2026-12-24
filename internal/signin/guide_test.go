@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -84,10 +85,16 @@ func startChromium(t *testing.T) *chromium {
 					ID     int
 					Result json.RawMessage
 				}
-				if wsjson.Read(context.Background(), conn, &m) != nil {
+				err := wsjson.Read(context.Background(), conn, &m)
+				c.mu.Lock()
+				if err != nil { // nobody will get an answer any more
+					for _, ch := range c.wait {
+						close(ch)
+					}
+					c.wait = nil
+					c.mu.Unlock()
 					return
 				}
-				c.mu.Lock()
 				if ch := c.wait[m.ID]; ch != nil {
 					ch <- m.Result
 					delete(c.wait, m.ID)
@@ -104,6 +111,10 @@ func startChromium(t *testing.T) *chromium {
 
 func (c *chromium) call(ctx context.Context, session, method string, params, out any) error {
 	c.mu.Lock()
+	if c.wait == nil {
+		c.mu.Unlock()
+		return errors.New("the browser is gone")
+	}
 	c.n++
 	id, ch := c.n, make(chan json.RawMessage, 1)
 	c.wait[id] = ch
@@ -111,7 +122,10 @@ func (c *chromium) call(ctx context.Context, session, method string, params, out
 	if session != "" {
 		msg["sessionId"] = session
 	}
-	err := wsjson.Write(ctx, c.conn, msg)
+	// All tabs share the connection, and it ends with a write that is given up.
+	write, done := context.WithTimeout(context.Background(), 10*time.Second)
+	err := wsjson.Write(write, c.conn, msg)
+	done()
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -119,7 +133,10 @@ func (c *chromium) call(ctx context.Context, session, method string, params, out
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case raw := <-ch:
+	case raw, ok := <-ch:
+		if !ok {
+			return errors.New("the browser is gone")
+		}
 		if out == nil || len(raw) == 0 {
 			return nil
 		}
@@ -135,6 +152,8 @@ type tab struct {
 func (c *chromium) open(t *testing.T, link string) *tab {
 	t.Helper()
 	w := &tab{c: c}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
 	var own struct{ BrowserContextID, TargetID, SessionID string }
 	// A context of its own has its own cookies, like a private window.
 	for _, step := range []struct {
@@ -145,7 +164,7 @@ func (c *chromium) open(t *testing.T, link string) *tab {
 		{"Target.createTarget", func() any { return map[string]any{"url": link, "browserContextId": own.BrowserContextID} }},
 		{"Target.attachToTarget", func() any { return map[string]any{"targetId": own.TargetID, "flatten": true} }},
 	} {
-		if err := c.call(t.Context(), "", step.method, step.params(), &own); err != nil {
+		if err := c.call(ctx, "", step.method, step.params(), &own); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -259,6 +278,7 @@ func TestGuideInARealBrowser(t *testing.T) {
 		"notice":                          {false, []string{StepCode, StepNext, StepConsent}, "mail"},
 		"error-once,en":                   {false, []string{StepCode, StepNext, StepConsent}, "mail"},
 		"dead":                            {false, []string{"正在重新打开登录页", StepEmail, StepConsent}, "mail"},
+		"keys":                            {false, []string{StepPassword, StepCode, StepConsent}, "mail"},
 		"slow":                            {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
 		"mailbox,refuse-password":         {true, []string{StepPassword, StepUseMail, StepMail, StepCode, StepConsent}, ""},
 		"mailbox,no-password":             {true, []string{StepEmail, StepMail, StepCode, StepConsent}, "password"},
@@ -375,6 +395,7 @@ type screen struct {
 	said   Status
 	shows  []Status
 	acts   []string
+	no     string // why the page does not do what it is told
 	opened int
 	secret func(field string) (string, time.Duration, error)
 	mail   func(MailAsk) (string, time.Duration, error)
@@ -402,6 +423,9 @@ func (w *screen) Eval(_ context.Context, script string) (string, string, error) 
 	cmd := script[strings.LastIndex(script, "(")+1 : len(script)-1]
 	var in struct{ Do, Name, Text, Value string }
 	if json.Unmarshal([]byte(cmd), &in) == nil && in.Do != "look" {
+		if w.no != "" {
+			return `{"ok":false,"why":"` + w.no + `"}`, w.page.origin(), nil
+		}
 		w.acts = append(w.acts, in.Do+" "+in.Name+in.Text)
 		return `{"ok":true}`, w.page.origin(), nil
 	}
@@ -624,13 +648,20 @@ func TestACheckNeverBlamesThePassword(t *testing.T) {
 	}
 	// Before it has passed, nothing is sent.
 	w = newScreen(t)
-	if err := w.pass(beside(filled(passwordPage()), true), 30*time.Second); err != nil || len(w.acts) != 0 {
+	if err := w.pass(beside(filled(passwordPage()), true), 30*time.Second); err != nil || !slices.Equal(w.acts, []string{"fill current-password"}) {
 		t.Fatal(err, w.acts)
 	}
 	// One that never shows a box may wait for just that.
 	w = newScreen(t)
-	if err := w.pass(beside(filled(passwordPage()), false), 12*time.Second); err != nil || len(w.acts) != 1 {
+	p = beside(filled(passwordPage()), false)
+	if err := w.pass(p, 12*time.Second); err != nil || !slices.Equal(w.acts, []string{"fill current-password", "click 继续"}) {
 		t.Fatal(err, w.acts)
+	}
+	// Then the answer may be about the check, even if that has passed since.
+	p.Alerts = []string{"验证失败"}
+	p.Check, p.Open = false, false
+	if err := w.pass(p, 3*time.Second); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -764,5 +795,277 @@ func TestWrongPasswordWithoutAMailbox(t *testing.T) {
 		if refused := errors.As(err, &no) && no.Fault == FaultPassword; refused == mailbox || w.g.flow.PasswordRefused != mailbox {
 			t.Fatal(mailbox, err, w.acts)
 		}
+	}
+}
+
+// What page.js makes of a page, in a real browser.
+func TestLookingAtAPage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	t.Parallel()
+	c := startChromium(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><body>" + r.URL.Query().Get("body")))
+	}))
+	t.Cleanup(srv.Close)
+	guide := func(body string) *Guide {
+		g := &Guide{Window: c.open(t, srv.URL+"/?body="+url.QueryEscape(body)), Rules: RulesOr(nil).On(srv.URL)}
+		for range 50 {
+			if p, err := g.look(t.Context()); err == nil && p.State == "complete" {
+				return g
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatal("the page does not load")
+		return nil
+	}
+	check := func(style, answer string) string {
+		return `<form><input type=password name=p></form><div style="overflow:hidden;` + style + `"><input type=hidden name=cf-turnstile-response value="` + answer + `"></div>`
+	}
+	for body, want := range map[string][2]bool{ // open, box
+		check("height:65px;width:300px", ""):     {true, true},
+		check("height:0;width:300px", ""):        {true, false},
+		check("height:65px;width:20px", ""):      {true, false},
+		check("display:none", ""):                {true, false},
+		check("height:65px;width:300px", "done"): {false, false},
+		"<p>nothing</p>":                         {false, false},
+	} {
+		if p, err := guide(body).look(t.Context()); err != nil || p.Open != want[0] || p.Box != want[1] {
+			t.Errorf("%s: %v open %v box %v", body, err, p.Open, p.Box)
+		}
+	}
+
+	// A key that was pressed after a value was filled in.
+	digits := strings.Repeat(`<input name=d maxlength=1>`, 6)
+	for body, value := range map[string]string{`<input type=password name=d>`: "se cret-1", `<input name=d>`: "123456", digits: "123456"} {
+		g := guide("<form onsubmit='return false'>" + body + "<button>Go</button></form>")
+		p, err := g.look(t.Context())
+		if err != nil || len(p.Buttons) != 1 {
+			t.Fatal(err, p)
+		}
+		at := map[string]any{"origin": p.origin(), "i": 0, "type": p.Fields[0].Type, "name": "d", "value": value, "do": "fill"}
+		if ok, why := g.act(t.Context(), at); !ok {
+			t.Fatal(body, why)
+		}
+		click := map[string]any{"do": "click", "origin": p.origin(), "i": 0, "text": "Go", "holds": at}
+		if ok, why := g.act(t.Context(), click); !ok {
+			t.Error(body, why)
+		}
+		if _, _, err = g.Window.Eval(t.Context(), `(() => { const e = Array.from(document.querySelectorAll('input')).at(-1); e.value += '7'; return ''; })()`); err != nil {
+			t.Fatal(err)
+		}
+		if ok, why := g.act(t.Context(), click); ok || why != "typed" {
+			t.Error(body, "sends what somebody has typed", ok, why)
+		}
+	}
+}
+
+// Somebody presses a key while the page is covered.
+func TestKeysUnderTheCover(t *testing.T) {
+	w := newScreen(t)
+	w.stays(passwordPage(), 1300*time.Millisecond, ShowCover)
+	at := filled(passwordPage())
+	w.no = "typed"
+	w.stays(at, 1300*time.Millisecond, ShowCover)
+	w.no, w.acts = "", nil
+	w.stays(at, 3*time.Second, ShowCover)
+	if !slices.Equal(w.acts, []string{"fill current-password", "click 继续"}) || w.g.flow.fills["password"] != 1 {
+		t.Fatal(w.acts, w.g.flow.fills)
+	}
+
+	// A page that changes the value itself does not keep it covered for good.
+	w = newScreen(t)
+	w.no = ""
+	for range 60 {
+		w.no = ""
+		if w.g.flow.typed != "" && !w.g.flow.stale {
+			w.no = "typed"
+		}
+		if err := w.pass(at, lookEvery); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w.said.Show != ShowPage {
+		t.Fatal(w.said)
+	}
+
+	// Codes are used once, but this one was not used.
+	w = newScreen(t)
+	w.g.Mail, w.g.flow.Mail = true, true
+	code := "222222"
+	w.mail = func(MailAsk) (string, time.Duration, error) { c := code; code = ""; return c, time.Minute, nil }
+	w.stays(mailPage(), 1900*time.Millisecond, ShowCover)
+	w.no = "typed"
+	w.stays(filled(mailPage()), 1300*time.Millisecond, ShowCover)
+	w.no, w.acts = "", nil
+	w.stays(filled(mailPage()), 3*time.Second, ShowCover)
+	if !slices.Equal(w.acts, []string{"fill code", "click 继续"}) {
+		t.Fatal(w.acts)
+	}
+}
+
+// The cover does not hide that nothing happens.
+func TestNothingComesOfIt(t *testing.T) {
+	// The page does not take the code.
+	w := newScreen(t)
+	w.g.Mail, w.g.flow.Mail = true, true
+	w.mail = func(MailAsk) (string, time.Duration, error) { return "222222", 10 * time.Minute, nil }
+	w.no = "disabled"
+	w.within(mailPage(), 35*time.Second, ShowPage)
+
+	// This computer does not accept what OpenAI sends the browser back with.
+	w = newScreen(t)
+	back := Page{URL: "http://localhost:1455/auth/callback", State: "complete", Text: "State mismatch", Born: 7}
+	w.stays(back, 25*time.Second, ShowCover)
+	if w.said.Step != StepFinish {
+		t.Fatal(w.said)
+	}
+	w.within(back, 10*time.Second, ShowError)
+	w.g.Retry()
+	w.stays(back, 10*time.Second, ShowCover)
+	if w.opened != 1 {
+		t.Fatal(w.opened)
+	}
+
+	// Without the login data, a check that wants a click still shows.
+	w = newScreen(t)
+	w.secret = func(string) (string, time.Duration, error) { return "", 0, errors.New("服务器没有回应") }
+	w.within(passwordPage(), 40*time.Second, ShowError)
+	w.within(beside(passwordPage(), true), 9*time.Second, ShowCheck)
+
+	// Nobody takes away a page that somebody is looking at.
+	w = newScreen(t)
+	busy := passwordPage()
+	busy.Busy = true
+	w.within(busy, 35*time.Second, ShowPage)
+	w.stays(busy, 100*time.Second, ShowPage)
+	w = newScreen(t)
+	w.within(checkPage(), 10*time.Second, ShowCheck)
+	w.broken = true
+	w.stays(checkPage(), 40*time.Second, ShowCheck)
+	if w.opened != 0 {
+		t.Fatal(w.opened)
+	}
+}
+
+// The window goes on showing the old page until the new one is there, however
+// often somebody starts again.
+func TestTheOldPageStaysOver(t *testing.T) {
+	w := newScreen(t)
+	w.g.Leaving = 1
+	w.g.Mail, w.g.flow.Mail = true, true
+	w.mail = func(MailAsk) (string, time.Duration, error) { return "222222", time.Minute, nil }
+	old := mailPage()
+	old.Born = 1
+	w.stays(old, 5*time.Second, ShowCover)
+	for range 2 {
+		w.g.Retry()
+		w.stays(old, 5*time.Second, ShowCover)
+	}
+	if len(w.acts) != 0 || w.g.Showing() != 1 {
+		t.Fatal(w.acts, w.g.Showing())
+	}
+	next := emailPage()
+	next.Born = 2
+	w.stays(next, 3*time.Second, ShowCover)
+	if len(w.acts) == 0 || w.g.Showing() != 2 {
+		t.Fatal(w.acts, w.g.Showing())
+	}
+}
+
+// Another mail makes the codes of older ones useless, also one that somebody is
+// just entering.
+func TestAnotherMailOnlyWhenACodeWasTooOld(t *testing.T) {
+	w := newScreen(t)
+	w.g.Mail, w.g.flow.Mail = true, true
+	code := ""
+	w.mail = func(MailAsk) (string, time.Duration, error) { c := code; code = ""; return c, 10 * time.Minute, nil }
+	late := filled(mailPage())
+	late.Alerts = []string{"验证码已过期"}
+	count := func(act string) (n int) {
+		for _, a := range w.acts {
+			if a == act {
+				n++
+			}
+		}
+		return n
+	}
+	w.stays(late, 2*time.Minute, ShowCover)
+	if len(w.acts) != 0 {
+		t.Fatal("before any code", w.acts)
+	}
+	for n := 1; n <= 2; n++ {
+		code = "222222"
+		p := late // sent, and the page still says the old thing
+		if n == 1 {
+			p = filled(mailPage())
+		}
+		w.stays(p, 8*time.Second, ShowCover)
+		if count("click 继续") != n || count("click 重新发送电子邮件") != n-1 {
+			t.Fatal(n, w.acts)
+		}
+		busy := late
+		busy.Busy = true
+		w.stays(busy, 2*time.Second, ShowCover)
+		w.stays(late, 90*time.Second, ShowCover)
+		if count("click 重新发送电子邮件") != n {
+			t.Fatal(n, w.acts)
+		}
+	}
+	// The third code is the last one, also after a new beginning.
+	w.g.restart("", "")
+	p := mailPage()
+	p.Born = 5
+	code = "333333"
+	for n := count("fill code"); count("fill code") == n; {
+		w.stays(p, lookEvery, ShowCover)
+	}
+	p = filled(p)
+	w.stays(p, 3*time.Second, ShowCover)
+	p.Alerts = []string{"代码不正确"}
+	var no *Refused
+	if err := w.pass(p, 5*time.Second); !errors.As(err, &no) || no.Fault != FaultMail || count("click 继续") != mailTries {
+		t.Fatal(err, w.acts)
+	}
+}
+
+// How often a mail is asked for has a limit of its own.
+func TestNotTooManyMails(t *testing.T) {
+	f := NewFlow(RulesOr(nil))
+	f.Mail = true
+	late := filled(mailPage())
+	late.Alerts = []string{"验证码已过期"}
+	now, n := time.Unix(1000, 0), 0
+	for range 20 {
+		now = now.Add(time.Second)
+		f.mailOut, f.fills["mail"] = true, 0
+		if a := f.Next(late, now); a.Step == StepResend {
+			f.Did(a, now)
+			n++
+		}
+	}
+	if n != maxResends {
+		t.Fatal(n)
+	}
+}
+
+// While it waits for a mail, the page can show a check. And the server can say
+// that the time is over, whatever the clock of this computer shows.
+func TestWaitingForAMailEndsEarly(t *testing.T) {
+	w := newScreen(t)
+	w.g.Mail, w.g.flow.Mail = true, true
+	left := 10 * time.Minute
+	w.mail = func(MailAsk) (string, time.Duration, error) { return "", left, nil }
+	w.stays(mailPage(), 20*time.Second, ShowCover)
+	w.within(beside(mailPage(), true), 9*time.Second, ShowCheck)
+	w.within(mailPage(), 2*time.Second, ShowCover)
+	left = 0 // no answer yet
+	w.stays(mailPage(), 20*time.Second, ShowCover)
+	left = -time.Millisecond
+	var no *Refused
+	if err := w.pass(mailPage(), 5*time.Second); !errors.As(err, &no) || no.Fault != FaultMail {
+		t.Fatal(err)
 	}
 }

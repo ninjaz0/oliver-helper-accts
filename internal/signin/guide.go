@@ -1,6 +1,7 @@
 package signin
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -76,7 +77,8 @@ type Guide struct {
 	// how long it is valid.
 	Secret func(ctx context.Context, field string) (value string, valid time.Duration, err error)
 	// MailCode gets a code that OpenAI sent by email, empty until it has arrived,
-	// and how much longer to wait for it, if whoever has it says so.
+	// and how much longer to wait for it, if whoever has it says so. Less than
+	// nothing means that the time is over.
 	MailCode func(ctx context.Context, ask MailAsk) (code string, left time.Duration, err error)
 	Say      func(Status)
 	// Again opens the sign-in from the start when a page does not move.
@@ -96,7 +98,9 @@ type Guide struct {
 	born     float64
 	known    time.Time // the latest page that the rules had an answer for
 	moved    time.Time // the latest progress that was seen
+	arrived  time.Time // since when the browser is back at this computer
 	usedCode string
+	typed    string    // what was filled in last
 	noSecret time.Time // since when the server gives nothing
 	wait     time.Time // no other secret before this
 	onlyMail time.Time
@@ -134,6 +138,7 @@ const (
 	silentLimit = 20 * time.Second // without a page that says anything
 	// Whatever is wrong with a page, somebody has to see it after this.
 	stillLimit  = 30 * time.Second
+	finishWait  = 30 * time.Second // for the sign-in after OpenAI has agreed
 	mailEvery   = 3 * time.Second
 	mailLimit   = 2 * time.Minute // unless the server says how long
 	onlyMailFor = 8 * time.Second // the way back to the password may show late
@@ -193,10 +198,10 @@ func (g *Guide) show(s Status) {
 // somebody, and to a page that does not move, whatever else goes on.
 func (g *Guide) refresh() {
 	s, now := g.want, g.now()
-	if s.Show == ShowCover {
+	if s.Show == ShowCover || s.Show == ShowError {
 		if c, due := g.checkDue(now); due {
 			s, g.checked = c, true
-		} else if now.Sub(g.moved) > stillLimit {
+		} else if s.Show == ShowCover && now.Sub(g.moved) > stillLimit {
 			s = Status{Step: stalledStep, Note: "请看看这一页，按提示继续", Ask: true, Show: ShowPage}
 		}
 	}
@@ -286,10 +291,17 @@ func (g *Guide) turn(ctx context.Context) error {
 		g.path, g.moved = p.path(), now
 	}
 	if finishing(p) {
-		g.moved = now
-		g.say(StepFinish, "")
+		if g.arrived.IsZero() {
+			g.arrived = now
+		}
+		if g.moved = now; now.Sub(g.arrived) > finishWait {
+			g.fail("OpenAI 已经同意，但登录没有完成，请重试。")
+		} else {
+			g.say(StepFinish, "")
+		}
 		return nil
 	}
+	g.arrived = time.Time{}
 	a := Action{Step: StepWait}
 	if p.State != "loading" || g.flow.human(&p) {
 		a = g.flow.Next(p, now)
@@ -332,7 +344,8 @@ func (g *Guide) turn(ctx context.Context) error {
 		g.log(a.Step, p.path(), describe(p))
 		g.fail(a.Note)
 	case StepManual:
-		if a.Stuck && g.restart(a.Note, p.path()) {
+		// Somebody may be at work on a page that shows.
+		if a.Stuck && g.said.Show != ShowPage && g.restart(a.Note, p.path()) {
 			return nil
 		}
 		g.log(a.Step, p.path(), a.Note+" "+describe(p))
@@ -355,10 +368,23 @@ func (g *Guide) turn(ctx context.Context) error {
 	case "click":
 		g.log(a.Step, p.path(), "")
 		g.say(a.Step, "")
-		if g.act(ctx, map[string]any{"do": "click", "origin": p.origin(), "i": a.Button.I, "text": a.Button.Text}) {
+		cmd := map[string]any{"do": "click", "origin": p.origin(), "i": a.Button.I, "text": a.Button.Text}
+		if a.Secret != "" {
+			cmd["holds"] = map[string]any{"i": a.Field.I, "type": a.Field.Type, "name": a.Field.Name, "value": g.typed}
+		}
+		switch ok, why := g.act(ctx, cmd); {
+		case ok:
 			g.did(a)
 			if a.Step == StepResend {
 				g.another()
+			}
+		case why == "typed":
+			g.flow.Retype()
+			switch a.Secret { // it was not used after all
+			case "code":
+				g.usedCode = ""
+			case "mail":
+				g.mail = g.typed
 			}
 		}
 	case "fill":
@@ -368,8 +394,9 @@ func (g *Guide) turn(ctx context.Context) error {
 		}
 		g.log(a.Step, p.path(), "")
 		g.say(a.Step, "")
-		if g.act(ctx, map[string]any{"do": "fill", "origin": p.origin(), "i": a.Field.I, "type": a.Field.Type, "name": a.Field.Name, "value": value}) {
+		if ok, _ := g.act(ctx, map[string]any{"do": "fill", "origin": p.origin(), "i": a.Field.I, "type": a.Field.Type, "name": a.Field.Name, "value": value}); ok {
 			g.did(a)
+			g.typed = value
 			switch a.Secret {
 			case "code":
 				g.usedCode = value
@@ -409,10 +436,10 @@ func (g *Guide) restart(why, path string) bool {
 	old, now := g.flow, g.now()
 	g.flow = NewFlow(g.Rules)
 	g.flow.Mail, g.flow.Mailbox, g.flow.PasswordRefused = old.Mail, old.Mailbox, old.PasswordRefused
-	g.flow.fills["password"], g.flow.clicks[StepCode] = old.fills["password"], old.clicks[StepCode]
+	g.flow.fills["password"], g.flow.codesRefused = old.fills["password"], old.codesRefused
 	g.flow.fills["mail"], g.flow.resends = old.fills["mail"], old.resends
 	// The old page can go on showing for a while. Nothing of it counts any more.
-	g.Leaving, g.path = g.born, ""
+	g.Leaving, g.path, g.arrived = g.Showing(), "", time.Time{}
 	g.known, g.moved, g.onlyMail, g.wait, g.noSecret = now, now, time.Time{}, time.Time{}, time.Time{}
 	g.check, g.boxless, g.box, g.asks = time.Time{}, time.Time{}, false, false
 	g.mail, g.mailLeft = "", g.mailSeen
@@ -465,10 +492,10 @@ func (g *Guide) value(ctx context.Context, a Action, now time.Time) (string, err
 // mailed waits for a code as long as the server says. Neither a code that was
 // refused nor another mail starts the time again.
 func (g *Guide) mailed(ctx context.Context, now time.Time) (string, error) {
-	g.moved = now
 	if g.mail != "" {
-		return g.mail, nil
+		return g.mail, nil // no progress, if the page does not take it
 	}
+	g.moved = now
 	if g.mailUntil.IsZero() {
 		g.mailUntil = now.Add(mailLimit)
 	}
@@ -492,6 +519,9 @@ func (g *Guide) mailed(ctx context.Context, now time.Time) (string, error) {
 		}
 		if g.mail = code; code != "" {
 			return code, nil
+		}
+		if left < 0 {
+			return "", &Refused{FaultMail, "还没收到验证码"}
 		}
 	} else if g.want.Step != StepMailWait {
 		note = ""
@@ -517,10 +547,13 @@ func (g *Guide) look(ctx context.Context) (Page, error) {
 	return p, nil
 }
 
-func (g *Guide) act(ctx context.Context, cmd map[string]any) bool {
+func (g *Guide) act(ctx context.Context, cmd map[string]any) (ok bool, why string) {
 	text, _, err := g.eval(ctx, cmd)
-	var r struct{ OK bool }
-	return err == nil && json.Unmarshal([]byte(text), &r) == nil && r.OK
+	var r struct {
+		OK  bool
+		Why string
+	}
+	return err == nil && json.Unmarshal([]byte(text), &r) == nil && r.OK, r.Why
 }
 
 func (g *Guide) eval(ctx context.Context, cmd map[string]any) (string, string, error) {
@@ -539,7 +572,7 @@ func (g *Guide) eval(ctx context.Context, cmd map[string]any) (string, string, e
 
 // Showing is the Born of the page that was seen last, see Leaving. Only for after
 // Run has returned.
-func (g *Guide) Showing() float64 { return g.born }
+func (g *Guide) Showing() float64 { return cmp.Or(g.born, g.Leaving) }
 
 // finishing: OpenAI has agreed and sent the browser back to this computer.
 func finishing(p Page) bool {

@@ -149,7 +149,28 @@ func TestRefusedValues(t *testing.T) {
 	p = codePage()
 	p.Alerts = []string{"代码不正确"}
 	w.form(p, StepCode, "code") // once more with the next code
+	// That the page still says it is no answer to the new one, until it has worked
+	// on that.
+	w.want(p, StepWait, "", "")
+	p.Busy = true
+	w.want(p, StepWait, "", "")
+	p.Busy = false
 	if a := w.want(p, StepFailed, "", ""); a.Fault != FaultCode {
+		t.Fatalf("%+v", a)
+	}
+
+	// What stands there from the start is not about the password.
+	w = newWalk(t)
+	p = passwordPage()
+	p.Alerts = []string{"我们更新了使用条款"}
+	w.form(p, StepPassword, "password")
+	w.want(p, StepWait, "", "")
+	p.Busy = true
+	w.want(p, StepWait, "", "")
+	p.Busy = false
+	w.want(p, StepWait, "", "")
+	p.Alerts = append(p.Alerts, "密码不正确")
+	if a := w.want(p, StepFailed, "", ""); a.Fault != FaultPassword {
 		t.Fatalf("%+v", a)
 	}
 
@@ -434,4 +455,17 @@ func TestNoticesAreClickedAway(t *testing.T) {
 		}
 	}
 	t.Fatal("presses for ever")
+}
+
+// Only what was filled in from here is sent.
+func TestSomebodyElseHasFilledItIn(t *testing.T) {
+	w := newWalk(t)
+	p := passwordPage()
+	p.Fields[0].Filled = true
+	w.want(p, StepPassword, "fill", "password")
+	w.want(p, StepPassword, "click", "继续")
+	p.Born = 2 // the same page anew
+	w.f.Next(p, w.now)
+	w.now = w.now.Add(stuckAfter)
+	w.want(p, StepPassword, "fill", "password")
 }

@@ -11,10 +11,10 @@ const app = document.getElementById('app'), T = (zh, e) => en ? e : zh;
 let values = {}, alertText = '', live = false;
 const el = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) k.startsWith('on') ? e.addEventListener(k.slice(2), v) : v !== false && e.setAttribute(k, v === true ? '' : v); e.append(...kids); return e; };
 const send = async (kind, value) => (await fetch('/mock/step', { method: 'POST', body: JSON.stringify({ kind, value }) })).json();
-let turn = 0;
+let turn = 0, keyed = false; // somebody presses a key once
 const slow = async () => { if (!has('slow')) return true; const mine = ++turn; app.querySelectorAll('input,button').forEach((e) => { e.disabled = true; }); await new Promise((ok) => setTimeout(ok, 4000)); return mine === turn; };
 const go = (path) => { history.pushState({}, '', path); values = {}; alertText = ''; app.replaceChildren(el('p', {}, '…')); setTimeout(draw, 350); };
-const field = (name, attrs) => el('input', { name, ...attrs, oninput: (e) => { values[name] = e.target.value; app.querySelectorAll('button[type=submit]').forEach((b) => { b.disabled = has('disabled') && !values[name]; }); } });
+const field = (name, attrs) => el('input', { name, ...attrs, oninput: (e) => { values[name] = e.target.value; if (has('keys') && name === 'password' && !keyed) { keyed = true; setTimeout(() => { values[name] = e.target.value += 'x'; }, 300); } app.querySelectorAll('button[type=submit]').forEach((b) => { b.disabled = has('disabled') && !values[name]; }); } });
 function form(kind, input, next, wrong) {
   return el('form', { onsubmit: async (e) => {
     e.preventDefault();
