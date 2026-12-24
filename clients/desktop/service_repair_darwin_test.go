@@ -78,7 +78,7 @@ func repairHost(t *testing.T, state string) (*macHost, *macService) {
 	old := serviceTries
 	serviceTries = []time.Duration{2 * time.Second, 2500 * time.Millisecond, 3 * time.Second}
 	t.Cleanup(func() { serviceTries = old })
-	m := &macService{t: t, dir: t.TempDir()}
+	m := &macService{t: t, dir: stateDir(t)}
 	m.state = state
 	h := testHost(m.dir, m)
 	h.rt.Build = 701

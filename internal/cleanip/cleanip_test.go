@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -173,8 +174,11 @@ func TestCheckRefusals(t *testing.T) {
 
 func TestKeyFile(t *testing.T) {
 	if New(filepath.Join(t.TempDir(), "missing")).Ready() || New(keyFile(t, "", 0o600)).Ready() || New(keyFile(t, "two words", 0o600)).Ready() ||
-		New(keyFile(t, "cip_x", 0o640)).Ready() || New(keyFile(t, "cip_x", 0o604)).Ready() || New(t.TempDir()).Ready() {
+		New(t.TempDir()).Ready() {
 		t.Fatal("accepted an unusable key file")
+	}
+	if runtime.GOOS != "windows" && (New(keyFile(t, "cip_x", 0o640)).Ready() || New(keyFile(t, "cip_x", 0o604)).Ready()) {
+		t.Fatal("accepted a key that others can read")
 	}
 	// It may be put there while the server runs.
 	p := filepath.Join(t.TempDir(), "key")
