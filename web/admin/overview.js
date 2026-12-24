@@ -98,14 +98,14 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
     const task = requests.next('overview');
     readAt = Date.now();
     const jobs = { shop: api.shopAdmin('', task), help: Promise.all(['active', 'aftersale'].map(s => api.shopAdmin(`/orders?limit=100&status=${s}`, task))), topups: api.shopAdmin('/topups?limit=50&attention=1', task),
-      swaps: api.listSwapRequests({ status: 'pending', limit: 50 }, task), alerts: api.alerts(task), errors: api.errorLogs('error-logs/summary') };
+      swaps: api.listSwapRequests({ status: 'pending', limit: 50 }, task), alerts: api.alerts(task) };
     const names = Object.keys(jobs), answers = await Promise.allSettled(Object.values(jobs));
     if (!requests.isCurrent(task)) return;
     const got = Object.fromEntries(names.map((name, i) => [name, answers[i].status === 'fulfilled' ? answers[i].value : undefined]));
     const failed = answers.find(a => a.status === 'rejected' && a.reason?.status !== 404 && a.reason?.status !== 401)?.reason?.message || '';
     const help = got.help?.every(page => Array.isArray(page?.orders)) ? got.help.flatMap(p => p.orders).filter(o => o.help) : null;
     more = { loaded: true, failed, shop: got.shop ?? more.shop, help: help ?? more.help, topups: got.topups?.topups ?? more.topups, swaps: got.swaps?.items ?? more.swaps,
-      alerts: got.alerts?.alerts?.filter(a => !a.seen).length ?? more.alerts, errors: got.errors ? (got.errors.newReports || 0) + (got.errors.openServerErrors || 0) : more.errors };
+      alerts: got.alerts?.alerts?.filter(a => !a.seen).length ?? more.alerts, errors: more.errors };
     draw();
     // Only order dialogs reconcile here. A silent error can leave old orders on screen.
     return !!help;
@@ -113,6 +113,7 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
   return {
     /** Called with every snapshot. shows: whether this is the page on screen. */
     render(shows) { shown = shows; codes.start(); draw(); if (Date.now() - readAt > (shows ? 30000 : 120000)) load(); },
+    setErrors(n) { if (more.errors !== n) { more.errors = n; draw(); } },
     reload: load,
     order: id => more.help?.find(o => o.id === id),
     codes,

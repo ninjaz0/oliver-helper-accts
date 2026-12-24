@@ -14,6 +14,7 @@ import { createIPAdmin } from './ip.js';
 import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin } from './exclusive.js';
 import { accountDetail, accountItems, accountList, accountStates, chooseAccounts } from './accounts.js';
+import { reportReads } from './report-reads.js';
 import { createOverview } from './overview.js';
 import { gather, names, plainDetail, sourceName, targetName, withRaw } from './words.js';
 import { menu, menuItem, menuTrigger, startMenus } from '../menu.js';
@@ -609,6 +610,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   egress.refresh();
   ip.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
+  if (state.tab === 'errors') $('#error-list')?.resetOrder();
   overview.reload();
   if (state.tab === 'updates') clientUpdates.reload();
   const { adopted } = await refreshState(false);
@@ -635,6 +637,8 @@ const AUDIT_ACTIONS = {
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
   'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置', 'shop.auto_reissue': '自动补发开关',
   'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
+  'client_report.create': '提交反馈', 'client_report.update': '更新反馈', 'client_report.delete': '删除反馈',
+  'server_error.resolve': '解决服务端错误', 'server_error.reopen': '撤回已解决', 'server_error.delete': '删除服务端错误',
   'invite.create': '新建邀请码', 'invite.update': '修改邀请码',
   'price_group.add': '新建价格组', 'price_group.update': '修改价格组', 'price_group.delete': '删除价格组', 'price_group.members': '调整价格组成员', 'price_group.keep_old': '现有用户保留原价',
 };
@@ -921,7 +925,8 @@ function drawPage() {
   const family = families[navTab(state.tab)];
   $('#sub-nav').hidden = !family;
   morph($('#sub-nav'), (family || []).map(([id, name]) => `<button type="button" class="segmented__item${id === state.tab ? ' is-active' : ''}" data-key="${id}" data-tab="${id}" ${id === state.tab ? 'aria-current="page"' : ''}>${name}</button>`).join(''));
-  $('#sub-nav .is-active')?.scrollIntoView?.({ block: 'nearest', inline: 'center' });
+  // A poll must not bring the top rows into view and mark them read.
+  if (!$('#error-list')) $('#sub-nav .is-active')?.scrollIntoView?.({ block: 'nearest', inline: 'center' });
 
   const ws = $('#workspace');
   if (state.tab !== 'usage') abortUsage();
@@ -3350,25 +3355,35 @@ $('#workspace').addEventListener('click', async (e) => {
 
 // --- Platform error inbox ---
 const reportNames = { manual: '反馈', crash: '崩溃', error: '错误' };
-const reportStates = { new: '新', triaged: '处理中', resolved: '已解决', ignored: '已忽略' };
-const serverState = r => r.resolvedAt ? '已处理' : r.reopened ? '复发' : '未处理';
+const reportStates = { new: '新', triaged: '已看', resolved: '已解决', ignored: '已忽略' };
+const resolved = r => r.status === 'resolved' || !!r.resolvedAt;
+const resolveLabel = r => resolved(r) ? '撤回解决' : '标为已解决';
+const serverState = r => resolved(r) ? '已解决' : r.seen ? '已看' : r.reopened ? '复发' : '新';
+function setResolution(path, r, patch) {
+  if (r.id) return api.errorLogs(path, 'PATCH', patch || { expectedVersion: r.version, status: resolved(r) ? 'triaged' : 'resolved' });
+  const action = resolved(r) ? 'reopen' : 'resolve';
+  return api.errorLogs(`${path}/${action}?expectedVersion=${encodeURIComponent(r.version)}`, 'POST', {});
+}
 function options(labels, selected) {
   return Object.entries(labels).map(([v, label]) => `<option value="${v}" ${v === selected ? 'selected' : ''}>${label}</option>`).join('');
 }
+let summaryRequest = 0;
 async function refreshErrorSummary() {
-  const current = state.snap;
+  const request = ++summaryRequest, current = state.snap;
   try {
-    const { newReports, openServerErrors } = await api.errorLogs('error-logs/summary');
-    if (current !== state.snap || state.snap?.role !== 'platform') return;
+    const { newReports, openReports, newServerErrors, openServerErrors } = await api.errorLogs('error-logs/summary');
+    if (request !== summaryRequest || current !== state.snap || current?.role !== 'platform') return;
+    const unread = newReports + (newServerErrors ?? openServerErrors);
     const badge = $('#nav-error-count');
-    badge.textContent = newReports + openServerErrors;
-    badge.hidden = !(newReports + openServerErrors);
+    badge.textContent = unread;
+    badge.hidden = !unread;
+    overview.setErrors(unread);
     if ($('#report-count')) {
-      $('#report-count').textContent = newReports;
+      $('#report-count').textContent = openReports ?? newReports;
       $('#server-count').textContent = openServerErrors;
     }
   } catch (err) {
-    if (state.tab === 'errors') toast(err.message, 'error');
+    if (request === summaryRequest && state.tab === 'errors') toast(err.message, 'error');
   }
 }
 
@@ -3377,11 +3392,11 @@ function errorTime(t) {
   return `<span class="num muted" title="${fmtDateTime(iso)}">${fmtRelative(iso)}</span>`;
 }
 function renderErrors() {
-  if ($('#error-list')) { $('#error-list').refresh(); return; }
+  if ($('#error-list')) { $('#error-list').poll(); return; }
   $('#workspace').innerHTML = `<div class="panel"><div class="panel__head"><div class="toolbar toolbar--filters">
     <div class="segmented" id="error-tabs">
-      <button class="segmented__item is-active">客户端上报 (<span id="report-count">…</span>)</button>
-      <button class="segmented__item">服务端错误 (<span id="server-count">…</span>)</button>
+      <button class="segmented__item is-active">客户端上报 · <span id="report-count">…</span> 未解决</button>
+      <button class="segmented__item">服务端错误 · <span id="server-count">…</span> 未解决</button>
     </div>
     ${tenantFilter('report-tenant', draft('reports', { offset: 0 }).tenantId)}
     <input type="search" class="input input--search" id="error-search" placeholder="搜索反馈和错误…">
@@ -3392,7 +3407,21 @@ function renderErrors() {
   const tabs = [...$('#error-tabs').children];
   const tenant = $('#report-tenant');
   const view = draft('inbox', { tab: 0 });
-  let client, filters, timer, shown;
+  const generation = workspaceGeneration;
+  const reads = reportReads(slot, modal, () => {
+    if (generation === workspaceGeneration) refreshErrorSummary();
+  });
+  let client, filters, timer;
+  // Hold the order across pages, not the data. A poll still gets current
+  // versions, while our own reads and edits cannot move a row past the pager.
+  let order, revision = 0;
+  function resetOrder() {
+    historyRequests.abort();
+    revision++;
+    order = null;
+    if (filter.value === 'new') filters.offset = 0;
+    waitFor(slot);
+  }
   function selectTab(i) {
     clearTimeout(timer);
     detailRequests.abort();
@@ -3400,11 +3429,11 @@ function renderErrors() {
     tabs.forEach((b, j) => b.classList.toggle('is-active', i === j));
     client = i === 0;
     filters = draft(client ? 'reports' : 'server', { offset: 0 });
-    filter.innerHTML = options(client ? { '':'全部状态', ...reportStates } : { all:'全部状态', open:'未处理', resolved:'已处理' }, filters.status);
+    filter.innerHTML = options(client ? { '':'全部状态', ...reportStates } : { all:'全部状态', open:'未解决', new:'新', triaged:'已看', resolved:'已解决' }, filters.status);
     kind.hidden = tenant.hidden = !client;
     kind.value = filters.kind || '';
     search.value = filters.q || '';
-    waitFor(slot);
+    resetOrder();
     load();
   }
   async function load() {
@@ -3412,53 +3441,99 @@ function renderErrors() {
     const task = historyRequests.next(client ? 'reports' : 'server');
     const path = client ? 'client-reports' : 'server-errors';
     try {
-      const page = client ? await api.listReports(pageQuery(filters), task) :
-        await api.errorLogs(path + '?' + new URLSearchParams({ q: search.value.trim(), state: filter.value, limit: 100 }));
+      const ids = client && order ? order.slice(filters.offset, filters.offset + pageSize) : null;
+      const page = client ? await api.listReports(ids
+        ? { ids: ids.join(','), limit: pageSize }
+        : { ...pageQuery(filters), openFirst: true }, task) :
+        await api.errorLogs(path + '?' + new URLSearchParams({ q: search.value.trim(), state: order ? 'all' : filter.value }));
       if (!historyRequests.isCurrent(task) || !slot.isConnected) return;
-      if (client && filters.offset && filters.offset >= page.total) {
-        filters.offset = Math.max(0, Math.ceil(page.total / pageSize) - 1) * pageSize;
+      // A rollback mid-visit can leave us talking to a server that ignores ids.
+      if (ids && (page.total > ids.length || page.items.some(r => !ids.includes(r.id)))) {
+        order = null;
         return load();
       }
-      const rows = client ? page.items : page;
-      const columns = client ? ['编号','类型','标题','用户 / 设备','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
-      const table = rows.length ? `<div class="table-wrap" data-key="${path}"><table><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}</tr></thead><tbody>${rows.map(r => {
+      const total = order?.length ?? page.total;
+      if (client && filters.offset && filters.offset >= total) {
+        filters.offset = Math.max(0, Math.ceil(total / pageSize) - 1) * pageSize;
+        return load();
+      }
+      const items = client ? page.items : page;
+      const byID = new Map(items.map(r => [r.id || r.fingerprint, r]));
+      const rows = order ? (ids || order).map(id => byID.get(id)).filter(Boolean) : items;
+      // Only the server-error list is unpaged. Older report lists need offsets.
+      const fullOrder = !client ? [...byID.keys()] :
+        Array.isArray(page.order) && page.order.length === page.total ? page.order : null;
+      if (!order && rows.length && (filter.value === 'new' || total > pageSize)) order = fullOrder;
+      const people = names(state.snap);
+      const columns = client ? ['类型','标题','用户 / 电脑','版本 / 系统','状态','时间'] : ['级别','组件','消息','次数','首次出现','最近出现','状态'];
+      const table = rows.length ? labelled(`<div class="table-wrap" data-key="${path}"><table class="list-table"><thead><tr>${columns.map(c => `<th>${c}</th>`).join('')}<th><span class="sr-only">操作</span></th></tr></thead><tbody>${rows.map(r => {
         const id = r.id || r.fingerprint;
         const title = r.title || r.description || r.message || '无标题';
         const type = client ? reportNames[r.kind] : r.level === 'panic' ? '崩溃' : '错误';
         const color = client ? {manual:'brand',error:'warn',crash:'danger'}[r.kind] : r.level === 'panic' ? 'danger' : 'warn';
-        const badge = `<span class="badge badge--${color}">${type}</span>`;
-        return `<tr tabindex="0" data-key="${esc(id)}" data-error="${esc(id)}">
-          ${client ? `<td class="mono">${esc(id)}</td><td>${badge}</td>` : `<td>${badge}</td><td>${esc(r.component)}</td>`}
-          <td><div class="cell-main error-title" title="${esc(title)}">${esc(title)}</div>${client && r.count > 1 ? ' ×' + r.count : ''}</td>
-          ${client ? `<td>${r.verified ? esc(r.tenantId + ' / ' + r.deviceId) : '<span class="badge badge--neutral">未验证</span>'}</td>
-            <td>${esc(r.appVersion)} / ${esc(r.os)}</td><td>${reportStates[r.status]}</td><td>${errorTime(r.createdAt)}</td>` :
-          `<td>${r.count}</td><td>${errorTime(r.firstSeen)}</td><td>${errorTime(r.lastSeen)}</td><td>${serverState(r)}</td>`}</tr>`;
-      }).join('')}</tbody></table></div>` : '<div class="empty"><div class="empty__title">暂无记录</div></div>';
+        const fresh = reads.isNew(r);
+        const status = fresh ? (r.reopened ? '复发' : '新') : client ? reportStates[r.status] : serverState(r);
+        const mark = fresh ? `<strong class="error-new">${status}</strong>` : status;
+        return `<tr tabindex="0" data-key="${esc(id)}" data-error="${esc(id)}" class="error-row${resolved(r) ? ' is-resolved' : ''}">
+          <td><span class="badge badge--${color}">${type}</span></td>
+          ${client ? '' : `<td>${esc(r.component)}</td>`}
+          <td><div class="cell-main error-title" title="${esc(title)}">${esc(title)}${client && r.count > 1 ? ' ×' + r.count : ''}</div></td>
+          ${client ? `<td class="error-owner">${r.verified ? esc((people.get(r.tenantId) || '未知用户') + ' / ' + (people.get(r.deviceId) || '未知电脑')) : '<span class="badge badge--neutral">未验证</span>'}</td>
+            <td>${esc(r.appVersion)} / ${esc(r.os)}</td><td>${mark}</td><td>${errorTime(r.createdAt)}</td>` :
+          `<td>${r.count}</td><td>${errorTime(r.firstSeen)}</td><td>${errorTime(r.lastSeen)}</td><td>${mark}</td>`}
+          <td><div class="row-actions"><button class="btn btn--sm" data-resolve="${esc(id)}">${resolveLabel(r)}</button></div></td></tr>`;
+      }).join('')}</tbody></table></div>`) : '<div class="empty"><div class="empty__title">暂无记录</div></div>';
       arrived(slot);
-      shown = path;
-      preserveView(() => morph(slot, table + (client ? pager(page.total, filters.offset) : '')));
-      slot.onclick = e => {
-        if (client && movePage(e, filters, load)) return;
+      preserveView(() => morph(slot, table + (client ? pager(total, filters.offset) : '')));
+      reads.observe(byID, task.signal);
+      slot.refresh = (retain) => {
+        if (retain && !order) order = fullOrder;
+        return load();
+      };
+      slot.onclick = async e => {
+        if (client && movePage(e, filters, () => { revision++; waitFor(slot); return load(); })) return;
         const id = e.target.closest('[data-error]')?.dataset.error;
-        if (id) openError(path + '/' + encodeURIComponent(id), client, slot);
+        const row = byID.get(id);
+        if (!row) return;
+        const button = e.target.closest('[data-resolve]');
+        const item = path + '/' + encodeURIComponent(id);
+        const current = revision;
+        if (button) button.disabled = true;
+        await reads.beforeEdit(row);
+        if (current !== revision || !slot.isConnected || slot.inert || generation !== workspaceGeneration) {
+          if (button) button.disabled = false;
+          return;
+        }
+        if (!button) return openError(item, !!row.id, slot);
+        let saved = false;
+        try {
+          await setResolution(item, row);
+          saved = true;
+        } catch (err) {
+          if (slot.isConnected) toast(err.message, 'error');
+        } finally {
+          if (button.isConnected) button.disabled = false;
+          if (slot.isConnected && current === revision) slot.refresh(saved);
+          if (generation === workspaceGeneration) refreshErrorSummary();
+        }
       };
       slot.onkeydown = e => { if (e.key === 'Enter' && e.target.dataset.error) e.target.click(); };
     } catch (err) {
       if (historyRequests.isCurrent(task) && slot.isConnected) {
-        arrived(slot);
-        if (shown !== path) slot.replaceChildren(); // rows of the other tab
+        waitFor(slot);
         toast(err.message, 'error');
         return false;
       }
     }
   }
-  slot.refresh = load;
+  slot.resetOrder = resetOrder;
+  slot.poll = load;
   tabs.forEach((b,i) => { b.onclick = () => selectTab(i); });
   function changed(e) {
     if (e.isComposing) return;
     clearTimeout(timer);
-    historyRequests.abort();
     detailRequests.abort();
+    resetOrder();
     Object.assign(filters, { offset: 0, q: search.value, status: filter.value,
       kind: client ? kind.value : '', tenantId: client ? tenant.value : '' });
     timer = setTimeout(load, e.target === search ? 250 : 0);
@@ -3507,7 +3582,8 @@ async function openError(path, client, slot) {
     openModal(client ? r.id : '服务端错误 · ' + r.component, `<div class="form-stack">${details}</div>`,
       `<button class="btn btn--danger" id="error-delete">删除</button>
        ${client ? `<a class="btn" href="/api/${path}/download" download>下载 JSON</a>` : ''}
-       ${client || !r.resolvedAt ? `<button class="btn btn--primary" id="error-save">${client ? '保存' : '标记已处理'}</button>` : ''}`);
+       ${client ? `<button class="btn" id="error-toggle">${resolveLabel(r)}</button>` : ''}
+       <button class="btn btn--primary" id="error-save">${client ? '保存' : resolveLabel(r)}</button>`);
     modal.classList.add('error-detail');
     for (const b of modal.querySelectorAll('[data-copy]')) {
       b.onclick = () => copyFrom(b, $('#' + b.dataset.copy).textContent);
@@ -3520,8 +3596,9 @@ async function openError(path, client, slot) {
     function showVersion(conflict) {
       const el = $('#report-version');
       el.classList.toggle('form-error', conflict);
-      el.textContent = '服务端版本 ' + base.version + (conflict
-        ? ' 已变化。本地草稿已保留，请对照后再保存。\n远端状态 ' + reportStates[base.status] + '\n远端备注 ' + (base.adminNote || '空') : '');
+      el.hidden = !conflict;
+      el.textContent = conflict
+        ? '记录已变化。本地草稿已保留，请对照后再保存。\n远端状态 ' + reportStates[base.status] + '\n远端备注 ' + (base.adminNote || '空') : '';
     }
     if (client) {
       const remember = () => {
@@ -3532,14 +3609,15 @@ async function openError(path, client, slot) {
       $('#report-note').oninput = $('#report-status').onchange = remember;
       showVersion(!!local && local.expectedVersion !== base.version);
     }
-    const del = $('#error-delete'), save = $('#error-save');
+    const del = $('#error-delete'), save = $('#error-save'), toggle = $('#error-toggle');
     const back = document.createElement('button');
     back.className = 'btn';
     back.textContent = '返回详情';
     modalFoot.append(back);
     function deleting(active) {
       back.hidden = !active;
-      if (save) save.hidden = active;
+      save.hidden = active;
+      if (toggle) toggle.hidden = active;
       del.textContent = active ? '确认永久删除' : '删除';
       modalBody.inert = active;
       dialogs.announce(active ? '删除后无法恢复，确定继续吗？' : '');
@@ -3559,17 +3637,17 @@ async function openError(path, client, slot) {
       const patch = client && !remove && reportChanges(base, values());
       if (patch && Object.keys(patch).length === 1) return dialogs.announce('没有待保存的更改');
       const result = await dialogs.runPending(async () => {
-        if (!remove) return client ? api.errorLogs(path, 'PATCH', patch) : api.errorLogs(path + '/resolve', 'POST', {});
-        return api.errorLogs(client ? `${path}?expectedVersion=${base.version}` : path, 'DELETE');
+        if (!remove) return setResolution(path, base, patch);
+        return api.errorLogs(`${path}?expectedVersion=${encodeURIComponent(base.version)}`, 'DELETE');
       });
       if (result?.ok) {
         drafts.delete(draftKey);
-        if (slot.isConnected) slot.refresh();
+        if (slot.isConnected) slot.refresh(!remove && (!client || patch.status === 'resolved' || resolved(base)));
         refreshErrorSummary();
       } else if (result?.error?.status === 409 && client) {
         const request = dialogs.nextTask();
         del.disabled = true;
-        save.disabled = true;
+        save.disabled = toggle.disabled = true;
         try {
           const latest = await api.errorLogs(path);
           dialogs.update(request, () => {
@@ -3579,7 +3657,8 @@ async function openError(path, client, slot) {
             base = latest;
             $('#report-note').oninput();
             showVersion(true);
-            del.disabled = save.disabled = false;
+            toggle.textContent = resolveLabel(base);
+            del.disabled = save.disabled = toggle.disabled = false;
           });
         } catch {
           dialogs.announce('无法读取最新版本，草稿已保留，请重新打开详情。', request);
@@ -3591,7 +3670,12 @@ async function openError(path, client, slot) {
       deleting(false);
       change(true);
     };
-    if (save) save.onclick = () => change(false);
+    if (toggle) toggle.onclick = () => {
+      $('#report-status').value = resolved(base) ? 'triaged' : 'resolved';
+      $('#report-status').onchange();
+      change(false);
+    };
+    save.onclick = () => change(false);
   } catch (err) {
     if (detailRequests.isCurrent(task)) toast(err.message, 'error');
   }

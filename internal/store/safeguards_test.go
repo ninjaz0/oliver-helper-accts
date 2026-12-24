@@ -186,11 +186,11 @@ func TestScopedHistoryAndVersionedReport(t *testing.T) {
 			}
 		}
 	}
-	reports, total, err := f.st.ReportsPage(ReportFilter{Tenant: tenant, Limit: 1}, 1)
-	if err != nil || total != 2 || len(reports) != 1 || reports[0].Count != 2 {
-		t.Fatal(reports, total, err)
+	page, err := f.st.ReportsPage(ReportFilter{Tenant: tenant, Limit: 1}, 1)
+	if err != nil || page.Total != 2 || len(page.Items) != 1 || page.Items[0].Count != 2 {
+		t.Fatal(page, err)
 	}
-	r := reports[0]
+	r := page.Items[0]
 	note := "saved"
 	if err = f.st.ChangeReportVersioned("platform", "client_report.update", r.ID, nil, &note, r.Version); err != nil {
 		t.Fatal(err)
