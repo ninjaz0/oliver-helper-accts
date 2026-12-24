@@ -1865,6 +1865,7 @@ export function pageQuery(filters) {
   return { q: q.trim(), tenantId, status, kind, limit: pageSize, offset };
 }
 function pager(total, offset) {
+  if (!offset && total <= pageSize) return `<div class="pager"><span role="status">共 ${total} 条</span></div>`;
   return `<div class="pager"><span role="status">共 ${total} 条 · 第 ${1 + Math.floor(offset / pageSize)} 页</span>
     <button class="btn btn--sm" data-page="-1" ${offset ? '' : 'disabled'}>上一页</button>
     <button class="btn btn--sm" data-page="1" ${offset + pageSize >= total ? 'disabled' : ''}>下一页</button></div>`;
@@ -3313,8 +3314,8 @@ function renderErrors() {
     </div>
     ${tenantFilter('report-tenant', draft('reports', { offset: 0 }).tenantId)}
     <input type="search" class="input input--search" id="error-search" placeholder="搜索反馈和错误…">
-    <select class="input" aria-label="状态" id="error-filter"></select>
-    <select class="input" aria-label="类型" id="error-kind">${options({'':'全部类型', ...reportNames})}</select>
+    <select class="select" aria-label="状态" id="error-filter"></select>
+    <select class="select" aria-label="类型" id="error-kind">${options({'':'全部类型', ...reportNames})}</select>
     </div></div><div id="error-list"></div></div>`;
   const slot = $('#error-list'), search = $('#error-search'), filter = $('#error-filter'), kind = $('#error-kind');
   const tabs = [...$('#error-tabs').children];
@@ -3421,8 +3422,8 @@ async function openError(path, client, slot) {
     const stack = block('崩溃栈', p.crash?.stack || r.stack, 'error-stack');
     const logs = block('客户端日志', p.logs, 'error-logs', `<select id="log-level" aria-label="日志级别">${options({'':'全部级别', ERROR:'错误', WARN:'警告', INFO:'信息'})}</select>`);
     const json = value => value && JSON.stringify(value, null, 2);
-    const details = client ? `<div class="toolbar">${reportNames[r.kind]} · 服务端接收 ${errorTime(r.createdAt)} · 客户端报告发生时间 ${esc(occurredText(p.occurredAt))}
-      <select class="input" aria-label="处理状态" id="report-status">${options(reportStates,local?.status ?? r.status)}</select></div>
+    const details = client ? `<div class="toolbar"><span>${reportNames[r.kind]} · 服务端接收 ${errorTime(r.createdAt)} · 客户端报告发生时间 ${esc(occurredText(p.occurredAt))}</span>
+      <select class="select" aria-label="处理状态" id="report-status">${options(reportStates,local?.status ?? r.status)}</select></div>
       <strong>${esc(r.title)}</strong><pre>${esc(r.description || '未填写描述')}</pre>
       <div>联系方式　${esc(r.contact || '未填写')}</div>
       <div>环境　${esc([r.appVersion,r.os,r.arch,r.tenantId || '未验证',r.deviceId,d.connection,d.lifecycle?.intent,d.authMode].filter(Boolean).join(' / '))}</div>
