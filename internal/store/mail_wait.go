@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
 )
 
 // Who waited for a code that OpenAI sent by email is noted until the account is
@@ -97,4 +99,30 @@ func (s *Store) MailsMissed() ([]MailMissed, error) {
 	}
 	slices.SortFunc(out, func(a, b MailMissed) int { return strings.Compare(b.At, a.At) })
 	return out, rows.Err()
+}
+
+// addMailSourcesTx names the channel of each card for the administrator.
+func (s *Store) addMailSourcesTx(tx *sql.Tx, cards []ExclusiveCard) error {
+	rows, err := tx.Query(`SELECT id,email,enc_profile FROM exclusive_accounts WHERE has_inbox=0`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	kinds := map[string]string{}
+	for rows.Next() {
+		var id, email string
+		var sealed []byte
+		if err = rows.Scan(&id, &email, &sealed); err != nil {
+			return err
+		}
+		if p, err := s.vault.OpenExclusiveProfile(id, email, sealed); err == nil {
+			kinds[id], _ = mailSource(p)
+		}
+	}
+	for i := range cards {
+		if cards[i].MailSource = kinds[cards[i].ID]; cards[i].HasInbox {
+			cards[i].MailSource = inbox.Link
+		}
+	}
+	return rows.Err()
 }

@@ -256,9 +256,11 @@ func exclusiveProfileAAD(id, email string) []byte {
 
 // ExclusiveProfile is what an administrator enters to sign in to a card. The
 // inbox link is optional and shows the latest mail of the account's address.
+// Other ways to its mail are in Source and SourceURL, which older servers ignore.
 type ExclusiveProfile struct {
 	Password, TOTPSecret string
 	Inbox                string `json:",omitempty"`
+	Source, SourceURL    string `json:",omitempty"`
 }
 
 func (ExclusiveProfile) String() string   { return "[REDACTED ExclusiveProfile]" }

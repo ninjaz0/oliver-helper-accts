@@ -91,12 +91,14 @@ func (s *Store) ExclusiveSecret(tenant, device, id, field string) (ExclusiveSecr
 	return out, nil
 }
 
-// MailSource is where a code sent to a card's address can come from: the link to
-// its mailbox, or somebody who is told who needs it. It must not reach a device.
+// MailSource is where a code sent to a card's address can come from: a channel,
+// see internal/inbox, and otherwise somebody who is told who needs it. It must
+// not reach a device.
 type MailSource struct {
-	Card, Address, Link string
-	Tenant, Customer    string
-	Order               string // the order that could get another card
+	Card, Address    string
+	Kind, URL        string
+	Tenant, Customer string
+	Order            string // the order that could get another card
 }
 
 func (MailSource) String() string   { return "[REDACTED MailSource]" }
@@ -122,7 +124,7 @@ func (s *Store) ExclusiveInbox(tenant, device, id string) (out MailSource, err e
 		return out, err
 	}
 	profile, err := s.vault.OpenExclusiveProfile(id, a.Email, sealed)
-	out.Link = profile.Inbox
+	out.Kind, out.URL = mailSource(profile)
 	return out, err
 }
 

@@ -77,10 +77,17 @@ func (s *signinFlows) saw(device, id string, m inbox.Mail) {
 	}
 }
 
-func (s *Server) readInbox(ctx context.Context, link, address string) (inbox.Mail, error) {
+// readsMail reports whether the server gets the codes of a channel by itself.
+func readsMail(kind string) bool {
+	c, _ := inbox.ChannelOf(kind)
+	return c.Read != nil
+}
+
+func (s *Server) readInbox(ctx context.Context, kind, address, email string) (inbox.Mail, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	return inbox.Read(ctx, s.inbox, link, address)
+	c, _ := inbox.ChannelOf(kind)
+	return c.Read(ctx, s.inbox, address, email)
 }
 
 func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
@@ -102,13 +109,13 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := signinFlow{id: start.Flow, card: body.ID, device: d.Name, start: s.store.Now()}
-	if start.Inbox != "" {
+	if readsMail(start.Source) {
 		// Without the latest mail, only its time tells an old code from a new one.
-		f.seen, _ = s.readInbox(r.Context(), start.Inbox, start.Email)
+		f.seen, _ = s.readInbox(r.Context(), start.Source, start.SourceURL, start.Email)
 	}
 	s.signins.set(d.ID, f)
 	// Codes that no mailbox gives come from the administrator.
-	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": start.Inbox != ""}
+	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": readsMail(start.Source)}
 	if start.Rules != "" {
 		reply["rules"] = start.Rules
 	}

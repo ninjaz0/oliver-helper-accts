@@ -231,8 +231,9 @@ func (DeviceLoginInput) GoString() string { return "[REDACTED DeviceLoginInput]"
 
 // StartDeviceLogin authorizes a sign-in on a computer and says what it needs.
 type DeviceLoginStart struct {
-	Flow                      string
-	Email, Plan, Inbox, Rules string
+	Flow               string
+	Email, Plan, Rules string
+	Source, SourceURL  string // where its mail can be read
 }
 
 func (DeviceLoginStart) String() string   { return "[REDACTED DeviceLoginStart]" }
@@ -270,7 +271,8 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 		return out, err
 	}
 	now := s.Now().Unix()
-	out.Flow, out.Email, out.Plan, out.Inbox = NewID("sgn"), a.Email, a.PlanType, p.Inbox
+	out.Flow, out.Email, out.Plan = NewID("sgn"), a.Email, a.PlanType
+	out.Source, out.SourceURL = mailSource(p)
 	// A computer has one sign-in to a card at a time.
 	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=? OR card_id=? AND device_id=?`, now-signinLife, card, device); err != nil {
 		return out, err
@@ -753,7 +755,10 @@ type ExclusiveEdit struct {
 	TOTPSecret string `json:"totpSecret"`
 	// InboxURL replaces the link, nil keeps it and "" removes it.
 	InboxURL *string `json:"inboxUrl"`
-	Plan     string  `json:"plan"`
+	// MailSource changes the channel. InboxURL is then the address for it, which
+	// can be left out to keep the one it has.
+	MailSource string `json:"mailSource"`
+	Plan       string `json:"plan"`
 }
 
 func (ExclusiveEdit) String() string   { return "[REDACTED ExclusiveEdit]" }
@@ -804,12 +809,20 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 			changed = append(changed, "两步验证密钥")
 		}
 	}
-	if in.InboxURL != nil {
-		if p.Inbox, err = cleanInbox(*in.InboxURL); err != nil {
+	if in.InboxURL != nil || in.MailSource != "" {
+		kind, address := in.MailSource, ""
+		if in.InboxURL != nil {
+			address = *in.InboxURL
+		}
+		if was, at := mailSource(old); kind == was && strings.TrimSpace(address) == "" {
+			address = at
+		}
+		if kind, address, err = cleanMailSource(kind, address); err != nil {
 			return err
 		}
-		if p.Inbox != old.Inbox {
-			changed = append(changed, "取信链接")
+		setMailSource(&p, kind, address)
+		if p.Inbox != old.Inbox || p.Source != old.Source || p.SourceURL != old.SourceURL {
+			changed = append(changed, "取码渠道")
 		}
 	}
 	plan := a.PlanType

@@ -3045,6 +3045,8 @@ $('#workspace').addEventListener('click', async (e) => {
     if (found) shopAdmin.order(found);
     return;
   }
+  const copyMail = e.target.closest('[data-copy-mail]');
+  if (copyMail) { copyFrom(copyMail, copyMail.dataset.copyMail); return; }
   const swapCode = e.target.closest('[data-mail-swap]');
   if (swapCode) {
     const key = swapCode.dataset.mailSwap, m = overview.waits(key);

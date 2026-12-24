@@ -12,6 +12,7 @@ export function timeLeft(until, now) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
+const safeSite = site => /^https:\/\//.test(site || '');
 const swap = (m, key) => m.orderId ? `<button type="button" class="btn btn--ghost" data-mail-swap="${esc(key)}">换一个账号</button>` : '';
 
 /** The computer matters only if two of them wait for the same address. */
@@ -19,7 +20,7 @@ export function mailRow(m, now, list = []) {
   const twice = list.some(o => o.flow !== m.flow && o.email === m.email);
   const why = m.passwordRefused ? '密码没有被接受' : m.wrong ? '验证码不对，请用最新一封' : m.resent ? '已重新发送，请用最新一封' : '';
   return `<form class="todo todo--code" data-key="mail:${esc(m.flow)}" data-mail-code="${esc(m.flow)}"><div><div class="row-title">${esc(m.customer || '用户')}在等邮箱验证码</div>
-      <div class="row-note">${esc(m.email)}${twice ? `，${esc(m.device)}` : ''}</div><div class="row-note">还剩 <span class="num${m.until - now < URGENT ? ' is-warn' : ''}" data-mail-until="${m.until}">${timeLeft(m.until, now)}</span></div>${why ? `<div class="row-note is-warn">${why}</div>` : ''}</div>
+      <div class="row-note">${esc(m.email)}${twice ? `，${esc(m.device)}` : ''}</div><div class="row-note">还剩 <span class="num${m.until - now < URGENT ? ' is-warn' : ''}" data-mail-until="${m.until}">${timeLeft(m.until, now)}</span></div>${why ? `<div class="row-note is-warn">${why}</div>` : ''}${safeSite(m.site) ? `<div class="todo__site"><a class="btn btn--sm" href="${esc(m.site)}" target="_blank" rel="noopener noreferrer">打开取件网站</a><button type="button" class="btn btn--sm" data-copy-mail="${esc(m.email)}">复制邮箱</button></div>` : ''}</div>
     <div class="todo__code">${swap(m, m.flow)}<input class="input num" name="code" inputmode="numeric" autocomplete="off" maxlength="9" required aria-label="${esc(m.customer || '用户')}的邮箱验证码" placeholder="6 位验证码"><button class="btn btn--primary">提交</button></div></form>`;
 }
 

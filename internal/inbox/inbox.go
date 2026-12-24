@@ -69,7 +69,7 @@ func (m Mail) Since(before Mail, start time.Time) bool {
 func CheckURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || len(raw) > 2048 {
-		return "", errors.New("取信链接应该是 https:// 开头的完整地址")
+		return "", errors.New("地址应该以 https:// 开头，并且是完整的")
 	}
 	return u.String(), nil
 }

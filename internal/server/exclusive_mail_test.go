@@ -419,3 +419,19 @@ func TestRefusedPasswordIsReported(t *testing.T) {
 		t.Fatal(card.Fault, err)
 	}
 }
+
+// A website for the codes is for the administrator to open. The server leaves it
+// alone, and no computer hears of it.
+func TestWebsiteForTheCodes(t *testing.T) {
+	f := newMailFixture(t, false)
+	const site = "https://codes.example.test/"
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "site", "inboxUrl": site}, 200)
+	f.start()
+	if strings.Contains(f.reply, "codes.example") || !strings.Contains(f.reply, `"mailbox":false`) {
+		t.Fatal(f.reply)
+	}
+	f.ask()
+	if list, _ := f.waits(""); strings.Contains(f.reply, "codes.example") || len(list) != 1 || list[0].Site != site {
+		t.Fatal(f.reply, list)
+	}
+}

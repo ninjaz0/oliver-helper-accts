@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
@@ -213,6 +214,7 @@ type mailWaiting struct {
 	Customer        string `json:"customer"`
 	Email           string `json:"email"`
 	Device          string `json:"device"`
+	Site            string `json:"site,omitempty"`    // to look for the code at
 	OrderID         string `json:"orderId,omitempty"` // it can get another account
 	Until           int64  `json:"until"`             // by the server's clock, in milliseconds
 	Wrong           bool   `json:"wrong,omitempty"`
@@ -228,7 +230,11 @@ func (s *signinFlows) waits(now time.Time) (list []mailWaiting, news <-chan stru
 	list = []mailWaiting{}
 	for _, f := range s.open {
 		if m := f.mail; m.seen && m.code == "" && f.waiting(now) {
-			list = append(list, mailWaiting{Flow: f.id, CardID: f.card, Customer: f.owner.Customer, Email: f.owner.Address, Device: f.device, OrderID: f.owner.Order,
+			site := ""
+			if f.owner.Kind == inbox.Site {
+				site = f.owner.URL
+			}
+			list = append(list, mailWaiting{Site: site, Flow: f.id, CardID: f.card, Customer: f.owner.Customer, Email: f.owner.Address, Device: f.device, OrderID: f.owner.Order,
 				Until: m.until.UnixMilli(), Wrong: m.wrong, Resent: m.resent, PasswordRefused: m.refused})
 		}
 	}
@@ -278,8 +284,8 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 	}
 	out, entered := mailAnswer{Value: f.mail.code}, f.mail.code != ""
 	reading := false
-	if !entered && box.Link != "" {
-		m, err := s.readInbox(r.Context(), box.Link, box.Address)
+	if !entered && readsMail(box.Kind) {
+		m, err := s.readInbox(r.Context(), box.Kind, box.URL, box.Address)
 		if err == nil && m.Since(f.seen, f.start) {
 			s.signins.saw(d.ID, flow, m)
 			out.Value = m.Code()

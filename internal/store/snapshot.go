@@ -245,6 +245,9 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 		if err = addLoginsTx(tx, snap.ExclusiveAccounts, now); err != nil {
 			return snap, err
 		}
+		if err = s.addMailSourcesTx(tx, snap.ExclusiveAccounts); err != nil {
+			return snap, err
+		}
 		if err = tx.QueryRow(`SELECT ` + clientLoginModeSQL).Scan(&snap.ClientLogin); err != nil {
 			return snap, err
 		}

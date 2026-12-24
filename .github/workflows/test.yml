@@ -40,7 +40,7 @@ jobs:
           go build -modfile "$env:RUNNER_TEMP\mod\go.mod" -tags 'practice production' -o "$env:RUNNER_TEMP\practice.exe" .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $failed = $false
-          foreach ($scene in 'password-first', 'human,self', 'notice,split', 'error-once,en', 'dead', 'mailbox,refuse-password') {
+          foreach ($scene in 'password-first', 'human,self', 'notice,split', 'error-once,en', 'dead', 'mailbox,refuse-password', 'late-box,self', 'mailbox,no-password,await') {
             Write-Host "== $scene"
             $shots = Join-Path "$env:RUNNER_TEMP\signin-window" ($scene -replace ',', '-')
             New-Item -ItemType Directory -Force $shots | Out-Null

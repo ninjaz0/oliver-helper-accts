@@ -107,3 +107,11 @@ test('two computers at one account are told apart, and who got no code stays on 
   assert.deepEqual(todos(state, { codes: [wait] }, clock).map(t => t.key), ['mail:sgn_1']);
   assert.match(overviewHTML({ ...state, mailMissed: [{ ...missed, orderId: '' }] }, { loaded: true }, clock), /data-account-show="exclusive:e"/);
 });
+
+test('a website for the codes opens without anything about the account', () => {
+  const wait = { flow: 'sgn_1', cardId: 'e', customer: '小林', email: 'a@example.test', until: now + 105000 };
+  const page = site => overviewHTML(snap, { codes: [{ ...wait, site }], loaded: true }, clock);
+  assert.match(page('https://codes.example.test/?a=1&b=2'), /href="https:\/\/codes.example.test\/\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer"/);
+  assert.match(page('https://codes.example.test/'), /data-copy-mail="a@example.test"/);
+  for (const bad of ['', undefined, 'javascript:alert(1)', 'http://codes.example.test']) assert.doesNotMatch(page(bad), /打开取件网站/);
+});

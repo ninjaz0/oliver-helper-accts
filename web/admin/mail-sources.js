@@ -1,0 +1,35 @@
+// Where the codes come from that OpenAI sends to an account's address. The names
+// are those of internal/inbox/channel.go.
+import { esc } from '../format.js';
+
+export const mailSources = [
+  { id: 'link', name: '取信链接', address: '取信链接', secret: true }, // it shows every mail
+  { id: 'site', name: '取件网站', address: '网站地址' },
+  { id: 'manual', name: '管理员填写' },
+];
+const known = id => mailSources.find(s => s.id === id);
+
+export const sourceOptions = chosen => mailSources.map(s => `<option value="${s.id}" ${s.id === chosen ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+
+/** Why an address does not do for a channel. had: it has one already. */
+export function sourceError(id, address, had = false) {
+  const s = known(id);
+  if (!s?.address) return '';
+  if (!address) return had ? '' : `请填写${s.address}。`;
+  return /^https:\/\/\S+$/.test(address) ? '' : `${s.address}应该是 https:// 开头的完整地址。`;
+}
+
+/** Shows the field for the address that belongs to the chosen channel. */
+export function bindSource(select, field) {
+  const label = field.querySelector('label'), input = field.querySelector('input');
+  const sync = () => {
+    const s = known(select.value);
+    field.hidden = !s?.address;
+    if (!s?.address) return;
+    label.textContent = s.address;
+    input.type = s.secret ? 'password' : 'url';
+  };
+  select.addEventListener('change', sync);
+  sync();
+  return sync;
+}
