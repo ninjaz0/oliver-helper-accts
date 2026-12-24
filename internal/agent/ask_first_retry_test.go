@@ -142,3 +142,53 @@ func TestRetriesGoOnAfterCheck(t *testing.T) {
 		}
 	})
 }
+
+// Taking the login back lets go of the lock while it waits for ChatGPT, or for
+// an earlier change of it. The stream that comes back in this moment has to wait
+// as well: if it gave up, somebody would have to start hosting by hand.
+func TestStreamWaitsWhileTheLoginGoes(t *testing.T) {
+	c, _ := managedShare(t, "")
+	app := desktopForTest(c)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.runCtx = ctx
+	d := c.daemon
+	d.ServerURL = "http://127.0.0.1:1"
+	var attempts atomic.Int32
+	d.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return nil, errors.New("offline")
+	})}
+	c.AskFirst = 300 * time.Millisecond
+	now := c.clock()
+	c.confirm = &confirmation{grantID: "g", mode: "share", sent: now, last: now, deadlineWall: now.wall, deadlineMono: now.mono}
+	ended := make(chan error, 1)
+	c.desk.io.Lock() // an earlier change of ChatGPT is not over
+	go func() { ended <- c.runV2(ctx, d, "", c.life.Epoch) }()
+	go c.deadlineLoop(ctx)
+	lifeWait(t, func() bool {
+		c.lifeMu.Lock()
+		defer c.lifeMu.Unlock()
+		return c.life.Op != nil
+	})
+	select {
+	case err := <-ended:
+		c.desk.io.Unlock()
+		t.Fatal("gave up while the login was taken back:", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+	c.desk.io.Unlock()
+	lifeWait(t, func() bool { return !app.running.Load() })
+	// ChatGPT waits ten seconds for the account to return. It must not take longer
+	// until the next attempts because the login took a while to go.
+	before := attempts.Load()
+	time.Sleep(5 * time.Second)
+	if n := attempts.Load() - before; n < 2 {
+		t.Fatalf("%d attempts in five seconds", n)
+	}
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if c.life.TargetGrant == nil || c.life.Op != nil {
+		t.Fatal("does not go on with the same grant")
+	}
+}

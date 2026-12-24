@@ -341,7 +341,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		s := &v2Stream{core: c, d: d, epoch: epoch}
 		c.lifeMu.Lock()
 		if !s.current(ctx) {
-			if c.life.Epoch == epoch && c.life.Op != nil && (c.desk.phase == "cleanup" || c.desk.phase == "waiting_cleanup") {
+			if c.life.Epoch == epoch && c.life.Op != nil && (c.cleaning > 0 || c.desk.phase == "cleanup" || c.desk.phase == "waiting_cleanup") {
 				waiting := c.desk.phase == "waiting_cleanup"
 				c.lifeMu.Unlock()
 				if waiting {
@@ -349,6 +349,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				}
 				select {
 				case <-time.After(100 * time.Millisecond):
+					backoff = time.Second / 2 // This is no attempt, the next one comes soon.
 					continue
 				case <-ctx.Done():
 					return ctx.Err()

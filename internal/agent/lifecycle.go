@@ -468,7 +468,9 @@ func (c *Core) cleanupFor(d *Daemon, ended, release bool) error {
 	c.confirm, c.asking = nil, nil
 	c.desk.hold = (c.desk.follow || !ended && c.life.TargetGrant != nil) && c.life.PendingReturn == nil && c.life.Intent != "stopped" && !c.handoff.Load() &&
 		(c.HostMode != "session" || c.parent.Load())
+	c.cleaning++
 	err := c.restoreHomes(d, false, ended, release)
+	c.cleaning--
 	c.desk.hold = false
 	if c.life.Op == nil {
 		c.desk.waitConfirm = nil

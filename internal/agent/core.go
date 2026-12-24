@@ -108,6 +108,7 @@ type Core struct {
 	invalidLife, upgradeRequired bool
 	confirm                      *confirmation
 	asking                       *asking // see ask_first.go
+	cleaning                     int     // cleanups under way, which let go of lifeMu now and then
 	parent                       atomic.Bool
 	viewers                      atomic.Int32
 	locks                        homeLocks
