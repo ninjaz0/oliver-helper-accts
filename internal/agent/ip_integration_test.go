@@ -167,6 +167,22 @@ func (p *ipTrial) until(t *testing.T, what, disk string, limit time.Duration) {
 	t.Logf("%s: %s after %.1fs", what, disk, time.Since(from).Seconds())
 }
 
+// says waits until the window shows a status and a notice.
+func (p *ipTrial) says(t *testing.T, status, notice string) agent.DesktopNotice {
+	t.Helper()
+	for until := time.Now().Add(25 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		v := p.core.Snapshot().View
+		for _, n := range v.Notices {
+			if v.StatusText == status && n.Text == notice {
+				return n
+			}
+		}
+		if time.Now().After(until) {
+			t.Fatalf("the window says %q %+v", v.StatusText, v.Notices)
+		}
+	}
+}
+
 func (p *ipTrial) stays(t *testing.T, what, disk string, d time.Duration) {
 	t.Helper()
 	for from := time.Now(); time.Since(from) < d; time.Sleep(50 * time.Millisecond) {
@@ -224,6 +240,7 @@ func (p *ipTrial) pausedByAddress(t *testing.T) {
 	p.entry.source.Store(badExit)
 	p.waitHold(t, true)
 	p.until(t, "paused", "own", 60*time.Second)
+	p.says(t, "已暂停", "当前 IP 在中国大陆。换到支持的地区后自动恢复。")
 	if g, err := p.db.GetActiveGrantForDevice(p.device()); err != nil || g == nil {
 		t.Fatal("the grant is gone", err)
 	}
@@ -300,6 +317,15 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.waitHold(t, false)
 			// A running task may not be interrupted: this waits for the user.
 			p.stays(t, "ChatGPT still open", "own", 5*time.Second)
+			if n := p.says(t, "待退出", "IP 已合格。ChatGPT 未退出，请先处理它的提示。"); n.ActionLabel != "恢复" || n.Action != "retry_desktop" || !p.core.Snapshot().View.PauseOver {
+				t.Fatalf("%+v", n)
+			}
+			p.call(t, "retry_desktop", "")
+			p.until(t, "the button", "hosted", 30*time.Second)
+			// And without the button, by closing it.
+			p.pausedByAddress(t)
+			p.entry.source.Store(goodExit)
+			p.waitHold(t, false)
 			p.app.running.Store(false)
 			p.until(t, "ChatGPT was closed", "hosted", 30*time.Second)
 		}},

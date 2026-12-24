@@ -735,6 +735,14 @@ export function lifecycleTexts(lc) {
   return s;
 }
 
+/** How clean the address of this computer is, where and of what kind. */
+export function addressRow(a) {
+  if (!a || (a.score == null && !a.place)) return null;
+  return h('div', { class: 'xc-term xc-ip' + (a.low ? ' is-low' : '') }, icon('globe'),
+    h('div', { class: 'xc-term__text' }, h('strong', null, 'IP 纯净度'), h('small', null, [a.place, a.type].filter(Boolean).join(' · '))),
+    a.score == null ? null : h('span', { class: 'xc-ip__score num' }, h('b', null, String(a.score)), a.grade ? h('span', null, a.grade) : null));
+}
+
 /** The long-offline hint placed under the account that needs returning (§5.2 row). */
 export function acctHint(text) {
   return h('div', { class: 'acct-hint', role: 'note' }, icon('alert-triangle', 'icon--12'), h('span', null, text));
@@ -1225,6 +1233,30 @@ export function identityKey(snap) {
 export function createSession(render) {
   let requestSeq = 0, sessionEpoch = 0, hostRevision = 0, desktopSeq = 0;
   let healthSeq = 0, updateSeq = 0, bgSeq = 0, signinSeq = 0, retry, failures = 0;
+  // An unchanged reading need not cause a push. Ask the local helper again
+  // before expiry, but never let a failed read or cached copy extend it.
+  let addressTimer, addressCheck;
+  function expireAddress() {
+    const v = s.view;
+    if (!s.snap?.addressUntil) return;
+    const view = { ...v, address: undefined, pause: undefined, pauseOver: false,
+      notices: v.notices?.filter(n => n.id !== 'ip_pause' && !(v.pauseOver && n.id === 'desktop_transition')) };
+    if (v.pause && v.statusText === '已暂停' && conflictsResolved(v)) {
+      view.statusText = '连接中';
+      view.pillTone = 'busy';
+    }
+    if (viewClock.has(v)) viewClock.set(view, viewClock.get(v));
+    s.snap = { ...s.snap, addressUntil: 0, address: undefined, pause: undefined, pauseOver: false, view };
+  }
+  function watchAddress() {
+    clearTimeout(addressTimer);
+    clearTimeout(addressCheck);
+    if (!s.snap?.addressUntil) return;
+    const left = s.snap.addressUntil - Date.now();
+    if (left <= 0) return expireAddress();
+    if (left > 5000) addressCheck = setTimeout(() => { if (s.visible) s.refresh(); }, left - 5000);
+    addressTimer = setTimeout(() => { expireAddress(); render(); }, left);
+  }
   function retryLater() {
     clearTimeout(retry);
     if (s.visible && failures < 3) retry = setTimeout(() => s.refresh(), 1000 * 2 ** failures++);
@@ -1247,6 +1279,7 @@ export function createSession(render) {
       s.readError = '';
       failures = 0;
     }
+    watchAddress();
     render();
     if (snap.exit && !snap.stale && !snap.busy && !snap.enrolled) s.onLogout?.(snap.exit);
     return true;
@@ -1327,7 +1360,7 @@ export function createSession(render) {
   }
   onWindow('ui:hidden', () => { s.visible = false; invalidate(); });
   onWindow('ui:reset', invalidate);
-  onWindow('ui:shown', () => { s.visible = true; });
+  onWindow('ui:shown', () => { s.visible = true; watchAddress(); });
   const clipboardWarning = () => s.onWarning?.('剪贴板被占用，请稍后手动清空');
   on('core:push', msg => {
     switch (msg?.event) {

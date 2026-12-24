@@ -1068,7 +1068,7 @@ func TestAddressesStayWithAdministrators(t *testing.T) {
 		t.Fatal(q)
 	}
 	p := state["ipPaused"].(map[string]any)[d.id].(map[string]any)
-	if p["text"] != "当前 IP 评分 41，低于 60。换个 IP后自动恢复" && p["text"] != "当前 IP 评分 41，低于 60。换 IP 后自动恢复" || p["restart"] != true || p["canContinue"] != true ||
+	if p["text"] != "停用时 IP 评分 41，低于 60。换个 IP后自动恢复" && p["text"] != "停用时 IP 评分 41，低于 60。换 IP 后自动恢复" || p["restart"] != true || p["canContinue"] != true ||
 		p["title"] != "IP 评分 41，低于 60" || p["notice"] != "继续使用后，如果账号被封，不补发、不退款。" {
 		t.Fatal(p)
 	}
@@ -1185,10 +1185,18 @@ func TestLoginWaitsForAGoodAddress(t *testing.T) {
 	if len(d.send) != 0 {
 		t.Fatal("released too early")
 	}
+	// It would look like a connection that takes for ever.
+	e.run(10 * time.Second)
+	if p, _ := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any); p["text"] != "当前 IP 在中国大陆。换到支持的地区后自动恢复" || p["canContinue"] == true {
+		t.Fatal(p)
+	}
 	d.ip = ipUS
 	e.run(5 * time.Second)
 	if len(d.send) == 0 {
 		t.Fatal("not released with a good address")
+	}
+	if _, ok := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any); ok && !e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("still shown as held back")
 	}
 	d.ip = ipCN
 	e.run(5 * time.Second)
@@ -1216,6 +1224,52 @@ func TestLoginDoesNotWaitForAMissingSample(t *testing.T) {
 	e.s.ip.mu.Unlock()
 	if e.s.holdBackIP(d.id, d.conn) {
 		t.Fatal("waits although nothing comes")
+	}
+}
+
+// Unreadable rules pause nobody, but the pauses that there are stay in force.
+// Their users must still be able to open the portal and read why.
+func TestPausesAreShownWithoutRules(t *testing.T) {
+	e := newIPEnv(t)
+	d, free := e.computer("one"), e.computer("two")
+	d.ip, free.ip = ipUS, "8.8.4.4"
+	e.src.score = map[string]int{ipUS: 41, "8.8.4.4": 90}
+	e.rules(store.IPPause, store.IPPause)
+	e.run(6 * time.Minute)
+	e.want(d, "score")
+	db, err := sql.Open("sqlite", e.main+"?_pragma=busy_timeout(5000)")
+	e.must(err)
+	defer db.Close()
+	// A readable number in an invalid rule is not a valid threshold.
+	for _, raw := range []string{"{", `{"line":99,"region":"invalid","score":"pause"}`} {
+		_, err = db.Exec(`UPDATE meta SET value=? WHERE key='ip_rules'`, raw)
+		e.must(err)
+		if _, err := e.st.IPRules(); err == nil {
+			t.Fatal("the rules are readable")
+		}
+		const text = "停用时 IP 评分 41。换 IP 后自动恢复"
+		p := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any)
+		if p["text"] != text || p["canContinue"] == true {
+			t.Fatal(p)
+		}
+		if e.user(free, "GET", "/api/state", "", 200)["ipPaused"] != nil {
+			t.Fatal("paused without a rule")
+		}
+		for _, c := range []struct {
+			d      *ipDev
+			paused bool
+		}{{d, true}, {free, false}} {
+			dev := store.Device{ID: c.d.id, TenantID: c.d.tenant}
+			resp := map[string]any{}
+			e.must(e.s.addAgentIP(resp, httptest.NewRequest("GET", "/agent/v1/state", nil), dev))
+			if v, paused := resp["ipPause"].(ipPauseView); paused != c.paused || paused && v.Text != text || resp["ip"] != nil {
+				t.Fatal(resp)
+			}
+			w := httptest.NewRecorder()
+			if e.s.refuseIP(w, httptest.NewRequest("GET", "/", nil), dev) != c.paused || c.paused && !strings.Contains(w.Body.String(), "当前 IP 评分过低，换 IP 后再试") {
+				t.Fatal(w.Code, w.Body)
+			}
+		}
 	}
 }
 

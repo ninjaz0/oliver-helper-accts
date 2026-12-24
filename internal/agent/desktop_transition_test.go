@@ -807,7 +807,7 @@ func TestRenewalMovesTheDeadlineOfAWaitingCleanup(t *testing.T) {
 				t.Fatal("a list may only move the deadline", c.confirm, c.desk.phase)
 			}
 			ended := func(d time.Duration) bool {
-				return c.grantEndedLocked(c.desk.waitConfirm, sentAt{now.Add(d), now.Add(d)})
+				return c.deadlineLocked(c.desk.waitConfirm, sentAt{now.Add(d), now.Add(d)}).interrupt
 			}
 			if tc.end == none {
 				if ended(1000 * time.Hour) {
@@ -855,7 +855,7 @@ func TestNewerTermByServerTime(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ended := func(sec float64) bool { return c.grantEndedLocked(a, sentAt{at(sec), at(sec)}) }
+		ended := func(sec float64) bool { return c.deadlineLocked(a, sentAt{at(sec), at(sec)}).interrupt }
 		if ended(tc.end-4) || !ended(tc.end+4) {
 			t.Error(tc.name, "does not end at", tc.end)
 		}

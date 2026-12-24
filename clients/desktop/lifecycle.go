@@ -269,7 +269,7 @@ var errUpgradeHelper = errors.New("当前后台版本不支持此操作，请升
 
 func requiresCapability(m string) bool {
 	switch m {
-	case "stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match":
+	case "ip_continue", "stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match", "login_at_server", "logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match":
 		return true
 	}
 	return false

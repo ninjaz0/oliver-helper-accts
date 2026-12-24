@@ -550,7 +550,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 		if h.service.status() == "enabled" || m == "disconnect" {
 			return nil, agent.ErrCoreNotReady
 		}
-		if h.service.status() == "requiresApproval" && m != "set_hosting_intent" && m != "retry_pending_return" && m != "retry_desktop" && m != "resolve_conflict" && m != "stop_hosting" && m != "exclusive_secret" && m != "refresh_exclusive" {
+		if h.service.status() == "requiresApproval" && m != "set_hosting_intent" && m != "retry_pending_return" && m != "retry_desktop" && m != "resolve_conflict" && m != "stop_hosting" && m != "exclusive_secret" && m != "refresh_exclusive" && m != "ip_continue" {
 			return nil, errors.New("请在系统设置中允许后台运行")
 		}
 		if err := h.startSession(ctx); err != nil {

@@ -819,6 +819,21 @@ func (s *Server) waitsForIP(device string, b ipBack) bool {
 	return reported && d.Local == "clean" && c.Fresh && c.Region.Now == ipwatch.Hit
 }
 
+// heldBackIP lists the computers that are connected and get no login because of
+// where they are, like pauses. They are none: nothing has to end for them.
+func (s *Server) heldBackIP() []store.IPHold {
+	i := s.ip
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	var out []store.IPHold
+	for id, b := range i.back {
+		if c := i.now[id]; c != nil && c.Region.Now == ipwatch.Hit && len(c.Holds) == 0 && time.Since(b.since) >= ipHoldBackWait {
+			out = append(out, store.IPHold{DeviceID: id, TenantID: c.TenantID, Rule: store.IPRegion, Country: c.ISO, Place: ipCustomerLabel(c.Place.Place.Country), HeldAt: b.since.Unix()})
+		}
+	}
+	return out
+}
+
 // lookAtIP judges one computer right now.
 func (s *Server) lookAtIP(ctx context.Context, d store.IPDevice, rules store.IPRules, now time.Time) (*ipComputer, error) {
 	c := &ipComputer{IPDevice: d}
@@ -884,10 +899,10 @@ func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device
 	}
 	rules, err := s.store.IPRules()
 	if err != nil {
-		writeStoreErr(w, err)
-		return true
+		log.Printf("读取 IP 规则失败，只看已有的停用: %s", oauth.SanitizeError(err))
+		rules = store.IPRules{} // Decoding may have filled in a line before validation failed.
 	}
-	if len(held) == 0 && rules.Region == store.IPPause && s.egress.collecting() && s.ipBlocked(s.store.Now())[store.IPRegion] == "" {
+	if err == nil && len(held) == 0 && rules.Region == store.IPPause && s.egress.collecting() && s.ipBlocked(s.store.Now())[store.IPRegion] == "" {
 		// Not paused, because nothing was in use. It must not start here.
 		if info, err := s.store.IPDevice(r.Context(), d.ID); err == nil && !info.OwnLogin && info.Local != "installed" {
 			passes, err := s.store.IPPasses()

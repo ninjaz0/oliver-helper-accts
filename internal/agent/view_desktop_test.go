@@ -434,6 +434,13 @@ func TestV2NotHostingView(t *testing.T) {
 	if v := BuildSnapshotView(s, now); v.StatusText != "已暂清" || !slices.Equal(noticeIDs(v.Notices), []string{"offline_wiped"}) {
 		t.Errorf("offline wiped: %q %v", v.StatusText, noticeIDs(v.Notices))
 	}
+	// Without a sign-in nothing comes back by itself.
+	for state, want := range map[string]string{"revoked": "已失效", "login_required": "已失效", "cert_expired": "凭证过期"} {
+		s = LocalSnapshot{Enrolled: true, ConnectionState: state, OfflineWiped: true, Pause: &AddressPause{Text: "x"}, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2}}
+		if v := BuildSnapshotView(s, now); v.StatusText != want || !slices.Equal(noticeIDs(v.Notices), []string{state}) {
+			t.Errorf("%s after a pause: %q %v", state, v.StatusText, noticeIDs(v.Notices))
+		}
+	}
 	s = LocalSnapshot{Enrolled: true, ConnectionState: "disconnected", PersonalSwitch: true, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2}}
 	if v := BuildSnapshotView(s, now); v.StatusText != "已暂停" || !slices.Equal(noticeIDs(v.Notices), []string{"personal_switch"}) {
 		t.Errorf("personal switch: %q %v", v.StatusText, noticeIDs(v.Notices))
