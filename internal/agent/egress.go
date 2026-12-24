@@ -671,7 +671,9 @@ func (r *egressRun) send(ctx context.Context, entry egress.Entry, seq int64) egr
 	// Not through http.Client: no redirects, no cookies.
 	res, err := tr.RoundTrip(req)
 	if err != nil {
-		return egressReply{err: err}
+		// At the end of its time the connection is closed. Which of the two the
+		// transport notices first is chance, the reason is the same.
+		return egressReply{err: errors.Join(err, ctx.Err())}
 	}
 	defer res.Body.Close()
 	got := egressReply{status: res.StatusCode, retry: retryAfter(res.Header)}
