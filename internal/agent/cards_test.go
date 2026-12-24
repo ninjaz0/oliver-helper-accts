@@ -35,7 +35,7 @@ type fakeOpenAI struct {
 	used    map[string]int // percent of the 5 hour limit, by address
 	valid   time.Duration  // of new access tokens
 	reads   map[string]int
-	renewed int
+	renewed atomic.Int32
 	now     func() time.Time
 	down    atomic.Bool
 }
@@ -64,7 +64,7 @@ func newFakeOpenAI(t *testing.T, now func() time.Time) *fakeOpenAI {
 				return
 			}
 			delete(f.logins, old)
-			f.renewed++
+			f.renewed.Add(1)
 			b := f.issue(l)
 			json.NewEncoder(w).Encode(map[string]any{"access_token": b.AccessToken, "refresh_token": b.RefreshToken, "id_token": b.IDToken, "expires_in": 3600})
 		case "/oauth/revoke":
@@ -362,8 +362,8 @@ func TestOwnLoginFromTheClickToTheEnd(t *testing.T) {
 		own, err := g.db.OwnLogins(id)
 		return err == nil && len(own) == 1 && own[0].Version == 2
 	})
-	if g.openai.renewed != 1 || g.openai.open() != 1 {
-		t.Fatal("renewed", g.openai.renewed, "times")
+	if g.openai.renewed.Load() != 1 || g.openai.open() != 1 {
+		t.Fatal("renewed", g.openai.renewed.Load(), "times")
 	}
 
 	// The end of the service takes everything back. See waitAck.
@@ -435,8 +435,8 @@ func TestOwnLoginRenewedByTheServer(t *testing.T) {
 	g.must(g.sched.RenewOwnLogin(t.Context(), id, own[0].ID, "platform"))
 	g.cut.Store(false)
 	g.until("not back", func() bool { v, _ := g.file(id); return v == 2 && g.installed("one") })
-	if g.openai.renewed != 1 || g.openai.open() != 1 {
-		t.Fatal("used up a refresh token", g.openai.renewed, g.openai.open())
+	if g.openai.renewed.Load() != 1 || g.openai.open() != 1 {
+		t.Fatal("used up a refresh token", g.openai.renewed.Load(), g.openai.open())
 	}
 }
 
@@ -713,7 +713,7 @@ func TestOwnLoginRestsWhilePaused(t *testing.T) {
 	}
 	// Days go by: the login is due for a renewal, and its quota for a reading.
 	version, _ := g.file(id)
-	renewed, read := g.openai.renewed, g.openai.count("one@example.test")
+	renewed, read := g.openai.renewed.Load(), g.openai.count("one@example.test")
 	g.skew.Store(int64(236 * time.Hour))
 	g.offset.Store(int64(236 * time.Hour))
 	for range 20 {
@@ -723,8 +723,8 @@ func TestOwnLoginRestsWhilePaused(t *testing.T) {
 	if _, err := g.core.Call(g.ctx, "refresh_exclusive", json.RawMessage(`{"id":"`+id+`"}`)); err == nil || !strings.Contains(err.Error(), "评分 41") {
 		t.Fatal("a click reads the quota", err)
 	}
-	if now, _ := g.file(id); now != version || g.openai.renewed != renewed || g.openai.count("one@example.test") != read || g.openai.open() != 1 {
-		t.Fatal("the login was used", now, version, g.openai.renewed, g.openai.count("one@example.test"), g.openai.open())
+	if now, _ := g.file(id); now != version || g.openai.renewed.Load() != renewed || g.openai.count("one@example.test") != read || g.openai.open() != 1 {
+		t.Fatal("the login was used", now, version, g.openai.renewed.Load(), g.openai.count("one@example.test"), g.openai.open())
 	}
 	// The user goes on. What was on the screen is what counts.
 	if _, err := g.core.Call(g.ctx, "ip_continue", json.RawMessage(`{"cardId":"`+id+`","heldAt":1}`)); err == nil {
@@ -733,9 +733,12 @@ func TestOwnLoginRestsWhilePaused(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"cardId": id, "heldAt": v.Pause.HeldAt})
 	_, err = g.core.Call(g.ctx, "ip_continue", raw)
 	g.must(err)
-	slow("the account is not back", func() bool { return g.installed("one") })
-	if g.core.Snapshot().View.Pause != nil || g.openai.renewed != renewed+1 || g.openai.open() != 1 {
-		t.Fatal("not as before", g.core.Snapshot().View.Pause, g.openai.renewed)
+	// Installation can finish first: the old login still has four hours left.
+	slow("the account is not back and renewed", func() bool {
+		return g.installed("one") && g.openai.renewed.Load() > renewed
+	})
+	if g.core.Snapshot().View.Pause != nil || g.openai.renewed.Load() != renewed+1 || g.openai.open() != 1 {
+		t.Fatal("not as before", g.core.Snapshot().View.Pause, g.openai.renewed.Load())
 	}
 }
 
