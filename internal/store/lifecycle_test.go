@@ -1,6 +1,9 @@
 package store
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -183,5 +186,46 @@ func TestGrantListReadsClockWithDatabaseHeld(t *testing.T) {
 	}
 	if !held {
 		t.Fatal("list timestamp predates the database snapshot")
+	}
+}
+
+// A used-up budget is an answer. A budget that cannot be read is none, and must
+// not look like the end of a grant.
+func TestContactTellsRefusalsFromFailures(t *testing.T) {
+	for _, no := range []error{ErrNotFound, ErrConflict, ErrForbidden, ErrInvalid, ErrGenerationConflict, ErrPoolBudget, ErrAccountBudget, ErrBudgetData, ErrBudgetDevice, ErrIPPaused} {
+		if !IsRefusal(fmt.Errorf("while checking: %w", no)) {
+			t.Error("a failure:", no)
+		}
+	}
+	for _, failure := range []error{nil, sql.ErrNoRows, sql.ErrConnDone, context.Canceled, errors.New("disk I/O error")} {
+		if IsRefusal(failure) {
+			t.Error("a refusal:", failure)
+		}
+	}
+
+	f := newPoolFixture(t)
+	account := f.account("budget", "share")
+	pool := f.pool("budget", account)
+	tenant := f.tenant("budget", TenantPoolInput{PoolID: pool})
+	device := f.device(tenant)
+	g, _, err := f.st.CreateShareGrantTerm(account, device, "", GrantTerm{Minutes: 60}, "platform")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beat := func() (Verdict, error) {
+		return f.st.CheckContact(device, Contact{Type: "heartbeat", GrantID: g.ID, AccountID: account, Seq: g.DeviceSeq})
+	}
+	if v, err := beat(); err != nil || v.Decision != "active" {
+		t.Fatal(v, err)
+	}
+	insertBudgetRule(t, f.st, tenant, "account", account, 1, 1)
+	if v, err := beat(); err != nil || v.Decision != "none" {
+		t.Fatal("a used-up budget", v, err)
+	}
+	if _, err := f.st.db.Exec(`ALTER TABLE budget_rules RENAME TO budget_rules_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := beat(); err == nil || IsRefusal(err) {
+		t.Fatal("a budget that cannot be read", v, err)
 	}
 }

@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"os"
@@ -497,5 +498,32 @@ func TestSameLoginIsNotWrittenAgain(t *testing.T) {
 	after, _ := os.Stat(d.path)
 	if !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
 		t.Fatal("wrote the login file again")
+	}
+}
+
+// The database of the server fails while the computer moves on to another card.
+// The old card is over then, but ChatGPT still restarts only once.
+func TestServerFailureDuringAChangeOfCards(t *testing.T) {
+	d := newDesk(t, kindServer, false)
+	second := d.addCard(t, "second", 5)
+	db, err := sql.Open("sqlite", filepath.Join(d.data, "gateway.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TRIGGER fail_contact BEFORE UPDATE OF last_seen_at ON devices BEGIN SELECT RAISE(ABORT, 'disk failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.db.SetExclusiveCurrent(d.tenant, d.device, second, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	d.until("the failure was not met", func() bool { return d.core.Snapshot().ConnectionState != "online" })
+	if _, err := db.Exec("DROP TRIGGER fail_contact"); err != nil {
+		t.Fatal(err)
+	}
+	d.until("the other card is not in use", func() bool { return d.core.Snapshot().Grant.AccountID == second })
+	d.hosts()
+	if d.app.quits.Load() != 1 || d.app.opened() != "hosted" {
+		t.Fatalf("closed %d times, opened with: %s", d.app.quits.Load(), d.app.opened())
 	}
 }
