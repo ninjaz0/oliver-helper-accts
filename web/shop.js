@@ -100,6 +100,7 @@ const month = iso => { const d = new Date(iso); return { key: `${d.getFullYear()
 /** What an order is about now, and how urgent that is. */
 export function orderNote(o, now = Date.now()) {
   const [label] = orderStatus(o);
+  if (o.excluded) return ['被封，不在质保内', 'warn'];
   if (o.help) return ['售后处理中', 'warn'];
   if (o.pending) return [o.renewsAt ? `${day(o.renewsAt)}换新账号` : label, ''];
   if (o.status === 'active' && o.renewalId) return ['已续费', ''];
@@ -121,7 +122,7 @@ export function orderCard(o, canRenew, now) {
   const renew = canRenew ? `<button type="button" class="btn btn--sm${tone && !o.help ? ' btn--primary' : ''}" data-renew="${esc(o.id)}">续费</button>` : '';
   const times = [`${fmtDateTime(o.paidAt)} 付款`, o.startedAt && `${fmtDateTime(o.startedAt)} 开始`, o.endsAt && `${fmtDateTime(o.endsAt)} 到期`, o.renewsAt && `${fmtDateTime(o.renewsAt)} 换新账号`].filter(Boolean);
   return billRow({ key: o.id, at: o.paidAt, name: o.name, about, note, tone, amount: -(o.cash + o.bonus), action: cancel || renew, head: times.map(esc).join('<br>'),
-    more: (forCard(o) && !o.help && (o.status === 'active' || o.status === 'aftersale') ? menuItem(`data-help="${esc(o.id)}"`, '申请售后', { icon: 'i-help' }) : '') + menuItem(`data-copy="${esc(o.id)}"`, '复制订单号', { icon: 'i-copy' }) });
+    more: (forCard(o) && !o.help && !o.excluded && (o.status === 'active' || o.status === 'aftersale') ? menuItem(`data-help="${esc(o.id)}"`, '申请售后', { icon: 'i-help' }) : '') + menuItem(`data-copy="${esc(o.id)}"`, '复制订单号', { icon: 'i-copy' }) });
 }
 
 /** Rows under the month they belong to. sums is false where older rows are missing. */

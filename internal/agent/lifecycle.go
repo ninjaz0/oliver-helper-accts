@@ -431,7 +431,11 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 // cleanup is resumable even if the previous process never ran a shutdown
 // handler. Pin expected originals before consuming any backup or marker.
 // ended means that the hosted login is over or the user explicitly asked for it.
-func (c *Core) cleanup(d *Daemon, ended bool) error {
+func (c *Core) cleanup(d *Daemon, ended bool) error { return c.cleanupFor(d, ended, ended) }
+
+// cleanupFor lets a caller that goes on to host insist on files as they were
+// left, see releases.
+func (c *Core) cleanupFor(d *Daemon, ended, release bool) error {
 	c.freezeUsage()
 	// Asking the app to quit releases lifeMu. An answer that arrives then can
 	// still bring the deadline of a deferred cleanup forward.
@@ -441,7 +445,7 @@ func (c *Core) cleanup(d *Daemon, ended bool) error {
 		c.desk.waitConfirm = c.confirm
 	}
 	c.confirm = nil
-	err := c.restoreHomes(d, false, ended)
+	err := c.restoreHomes(d, false, ended, release)
 	if c.life.Op == nil {
 		c.desk.waitConfirm = nil
 	}
@@ -450,7 +454,7 @@ func (c *Core) cleanup(d *Daemon, ended bool) error {
 
 // restoreHomes is also used within a confirmed identity change. In that case
 // the caller already owns the desktop transition and the new confirmation.
-func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
+func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt, release bool) error {
 	if c.invalidLife {
 		return errors.New(badState)
 	}
@@ -460,6 +464,12 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 		return err
 	}
 	op := c.life.Op
+	release = c.releases(st, release)
+	if release {
+		for _, h := range homes {
+			delete(c.life.Conflicts, h)
+		}
+	}
 	leaseHome := ""
 	changing, keeping, quit := map[string]bool{}, map[string]bool{}, false
 	keeps := func(h string, m *ManagedMarker) bool {
@@ -469,13 +479,29 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 	for _, h := range homes {
 		m, err := ReadMarker(h)
 		if err != nil {
+			if release {
+				probe := st
+				if c.recoverHome(h, d, &probe, c.life.Op.Homes[h], true) != nil {
+					touches, _ := c.releaseHome(h, d, st, true)
+					quit = quit || touches
+				}
+			}
 			continue
 		}
 		if _, blocked := c.life.Conflicts[h]; !blocked {
 			// Verify ownership and backups before disturbing any app. Repeat
 			// the check after quit, including any last-minute lease rotation.
 			probe := st
-			if err := c.recoverHome(h, d, &probe, c.life.Op.Homes[h], true); err != nil {
+			err := c.recoverHome(h, d, &probe, c.life.Op.Homes[h], true)
+			if err != nil && release {
+				var touches bool
+				if touches, err = c.releaseHome(h, d, st, true); err == nil {
+					changing[h] = true
+					quit = quit || touches
+					continue
+				}
+			}
+			if err != nil {
 				c.conflict(h, err.Error())
 			} else {
 				changing[h] = true
@@ -497,16 +523,20 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 		}
 		finish, err := c.enterDesktopLocked(context.Background(), "cleanup", interrupt)
 		if errors.Is(err, errDesktopBusy) {
+			c.desk.waitRelease = release
 			return c.saveLife()
 		}
 		if err != nil {
 			return err
 		}
 		defer finish()
-		if c.life.Op != op {
+		next := d.CurrentState()
+		if c.life.Op != op || c.invalidLife || next.GrantID != st.GrantID || next.AccountID != st.AccountID || next.Mode != st.Mode {
 			return context.Canceled
 		}
-		st = d.CurrentState()
+		st = next
+		// A pending return may have appeared while the desktop was closing.
+		release = release && c.releases(st, true)
 	}
 	codexWriteMu.Lock()
 	defer codexWriteMu.Unlock()
@@ -523,6 +553,15 @@ func (c *Core) restoreHomes(d *Daemon, desktopHeld, interrupt bool) error {
 			continue
 		}
 		err := c.recoverHome(h, d, &st, progress, false)
+		if err != nil && release {
+			var touches bool
+			if touches, err = c.releaseHome(h, d, st, true); touches && !quit {
+				err = errors.New(changedLogin) // ChatGPT was not asked to close for that
+			}
+			if err == nil {
+				_, err = c.releaseHome(h, d, st, false)
+			}
+		}
 		if err != nil {
 			c.conflict(h, err.Error())
 		} else {
@@ -595,6 +634,11 @@ func (c *Core) recoverHome(h string, d *Daemon, st *LocalState, progress HomeOpS
 		return unknown
 	}
 
+	// Only the primary home can hold a lease. After a confirmed revocation,
+	// let releaseHome preserve a stray copy without parking it as the original.
+	if p := c.life.PendingReturn; p != nil && p.ReceiptStatus == "revoked" && m.Mode == "lease" && h != d.Writer.PrimaryHome() {
+		return unknown
+	}
 	if progress.Phase == "clean" || progress.GrantID != "" && progress.GrantID != m.GrantID {
 		return unknown
 	}

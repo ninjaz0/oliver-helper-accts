@@ -50,6 +50,8 @@ type Config struct {
 	UsageEnabled *bool
 	// Egress is exit address observation (nil = not part of this deployment).
 	Egress *EgressConfig
+	// IP are the rules about exit addresses (nil = defaults, no lookups).
+	IP *IPConfig
 	// UsageFailed reports that the usage store exists but could not be opened.
 	UsageFailed bool
 	// Payments is the top-up channel (nil = users cannot top up themselves).
@@ -96,6 +98,7 @@ type Server struct {
 	radarMu             sync.Mutex
 	radarAttempt        time.Time
 	egress              *egressServer
+	ip                  *ipServer
 	puzzles             *puzzles
 	pay                 PaymentChannel
 	shopWake            chan struct{}
@@ -134,6 +137,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageLimits:    newUsageLimiter(),
 		budgetWake:     make(chan struct{}, 1),
 		egress:         newEgressServer(cfg.Egress),
+		ip:             newIPServer(cfg.IP),
 		puzzles:        newPuzzles(),
 		pay:            cfg.Payments,
 		shopWake:       make(chan struct{}, 1),
@@ -329,6 +333,8 @@ func (s *Server) Handler() http.Handler {
 
 	// The desktop clients, with the login of their device.
 	s.registerAgentRoutes(mux)
+
+	s.registerIPRoutes(mux)
 
 	// Exit address reports arrive here on the names of their entries.
 	s.registerEgressRoutes(mux)
@@ -553,12 +559,26 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	// Platform snapshots stay unscoped; tenantId only names the admin's own account.
 	snap.TenantID, snap.TenantName = a.identity()
 	snap.AccountLoginFlows = a.role == "platform"
+	var paused map[string]ipPauseView
+	attention := 0
+	if a.role != "platform" {
+		if paused, err = s.ipPausesOf(r.Context(), a.tenantID); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	} else {
+		attention = s.ip.attention()
+	}
 	writeJSON(w, http.StatusOK, struct {
 		store.DashboardSnapshot
 		SelfTenantID  string `json:"selfTenantId"`
 		Actor         string `json:"actor"`
 		LoginInstance string `json:"loginInstance"`
-	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32]})
+		// IPPaused are the computers that may not use an account now, by id.
+		IPPaused map[string]ipPauseView `json:"ipPaused,omitempty"`
+		// IPAttention is how many computers are paused or wait for a yes.
+		IPAttention int `json:"ipAttention,omitempty"`
+	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused, attention})
 }
 
 // --- Account Onboarding ---

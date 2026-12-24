@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -14,15 +15,18 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/cleanip"
 	"github.com/ninjaz0/oliver-helper-accts/internal/egress"
 	"github.com/ninjaz0/oliver-helper-accts/internal/egressstore"
 	"github.com/ninjaz0/oliver-helper-accts/internal/geoip"
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
+	"github.com/ninjaz0/oliver-helper-accts/internal/ipwatch"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/scheduler"
 	"github.com/ninjaz0/oliver-helper-accts/internal/server"
@@ -206,6 +210,37 @@ func openEgressStore(dataDir string, collect bool, cfg egressstore.Config) *egre
 	return es
 }
 
+// ipOptions reads the rules' settings from the environment, see docs/ip-quality.
+// An earlier server ignores them.
+func ipOptions(getenv func(string) string, dataDir string) (*server.IPConfig, error) {
+	cfg := &server.IPConfig{Timing: ipwatch.Default}
+	for name, dest := range map[string]*time.Duration{"ACCTS_IP_REGION_AFTER": &cfg.Timing.Region, "ACCTS_IP_SCORE_AFTER": &cfg.Timing.Score, "ACCTS_IP_RESUME_AFTER": &cfg.Timing.Resume} {
+		raw := strings.TrimSpace(getenv(name))
+		if raw == "" {
+			continue
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 30*time.Second || d > time.Hour {
+			return nil, fmt.Errorf("%s 须为 30s 到 1h，例如 2m", name)
+		}
+		*dest = d
+	}
+	if raw := strings.TrimSpace(getenv("ACCTS_CLEANIP_LIMIT")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return nil, errors.New("ACCTS_CLEANIP_LIMIT 须为正整数")
+		}
+		cfg.Quota = n
+	}
+	// The file may be put there later. Until then only the region rule works.
+	source := cleanip.New(cmp.Or(strings.TrimSpace(getenv("ACCTS_CLEANIP_KEY_FILE")), filepath.Join(dataDir, "cleanip.key")))
+	if !source.Ready() {
+		log.Print("没有可用的 CleanIP 密钥文件，暂不查询 IP 评分，地区规则照常")
+	}
+	cfg.Source = source
+	return cfg, nil
+}
+
 func quotaSampleFrom(accountID string, sampledAt int64, q store.QuotaSnapshot) usagestore.QuotaSample {
 	sample := usagestore.QuotaSample{AccountID: accountID, SampledAt: sampledAt, PlanType: q.SamplePlanType, ExtraCredits: q.HasCredits || q.Unlimited}
 	window := func(percent float64, seconds int64, resetAt string) (*float64, *int64, *int64) {
@@ -354,6 +389,10 @@ func run() error {
 		return nil
 	}
 
+	ipCfg, err := ipOptions(os.Getenv, *dataDir)
+	if err != nil {
+		return err
+	}
 	egressCfg, err := egressOpts.parse(strings.TrimSpace(os.Getenv("ACCTS_PUBLIC_URL")))
 	if err != nil {
 		return err
@@ -476,6 +515,7 @@ func run() error {
 		Vault:        v,
 		UsageEnabled: &usageEnabled,
 		Egress:       egressCfg,
+		IP:           ipCfg,
 		UsageFailed:  usageFailed,
 	})
 	if !usageEnabled {
@@ -511,6 +551,8 @@ func run() error {
 	coordWG.Go(func() { srv.RunBudgets(ctx) })
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { srv.RunEgress(ctx) })
+	coordWG.Go(func() { srv.RunIPWatch(ctx) })
+	coordWG.Go(func() { srv.RunIPRelease(ctx) })
 	coordWG.Go(func() { srv.RunShop(ctx) })
 	coordWG.Go(func() { srv.RunClientUpdates(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })

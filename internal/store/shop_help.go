@@ -29,6 +29,9 @@ func (s *Store) RequestHelp(id, tenant, text string) error {
 		if !o.takesCard() || o.Status != OrderAftersale && (o.Status != OrderActive || o.ends <= now) {
 			return conflict("not_delivered", "只有使用中的独享订单可以申请售后")
 		}
+		if o.Excluded {
+			return conflict("not_covered", "账号被封，不在质保内")
+		}
 		if o.Help != "" {
 			return conflict("help_open", "售后申请已提交，请等待管理员处理")
 		}
