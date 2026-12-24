@@ -26,6 +26,7 @@ type signinCore struct {
 
 	visits bool     // on a website
 	visit  []string // what the shell said about that
+	until  time.Time
 	cards  store.ExclusiveState
 	hold   chan struct{} // no answer before this is closed
 }
@@ -55,7 +56,10 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 		}
 		if p.Field == "mail" && c.visits {
 			c.visit = append(c.visit, p.Visit)
-			return store.ExclusiveSecret{ExpiresInMs: 600000, Visit: p.Visit == "able"}, nil
+			if c.until.IsZero() {
+				c.until = time.Now().Add(10 * time.Minute)
+			}
+			return store.ExclusiveSecret{ExpiresInMs: time.Until(c.until).Milliseconds(), Visit: p.Visit == "able"}, nil
 		}
 		if p.Field == "mail" {
 			return store.ExclusiveSecret{ExpiresInMs: 700}, nil // and then its time is over
@@ -688,6 +692,18 @@ func TestSigninWithoutTheWebsite(t *testing.T) {
 	if again {
 		t.Fatal("tries a website that does not work once more")
 	}
+}
+
+// Once the second window is gone, nobody is asked to click in it any more.
+func TestSigninForgetsTheCheckOfTheWebsite(t *testing.T) {
+	f, site := visitFixture(t, `{"state":"complete","check":{"hole":{"x":9,"y":9,"w":300,"h":65},"whole":true}}`)
+	f.eventually("no check", func() bool { return f.current().Show == signin.ShowHole })
+	site.happen <- signinClosed
+	f.eventually("the window stays", func() bool { return site.count(&site.closed) == 1 })
+	f.eventually("still wants a click", func() bool {
+		s := f.current()
+		return s.Phase == "window" && s.Step == signin.StepMailWait && !s.Ask && s.Until > 0
+	})
 }
 
 // Cancelling in the second window ends all of it.
