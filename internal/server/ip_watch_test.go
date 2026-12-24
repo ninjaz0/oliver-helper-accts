@@ -1066,10 +1066,18 @@ func TestLoginWaitsForAGoodAddress(t *testing.T) {
 	if len(d.send) != 0 {
 		t.Fatal("released too early")
 	}
+	// It would look like a connection that takes for ever.
+	e.run(10 * time.Second)
+	if p, _ := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any)[d.id].(map[string]any); p["text"] != "当前 IP 在中国大陆。换到支持的地区后自动恢复" || p["canContinue"] == true {
+		t.Fatal(p)
+	}
 	d.ip = ipUS
 	e.run(5 * time.Second)
 	if len(d.send) == 0 {
 		t.Fatal("not released with a good address")
+	}
+	if _, ok := e.user(d, "GET", "/api/state", "", 200)["ipPaused"].(map[string]any); ok && !e.s.holdBackIP(d.id, d.conn) {
+		t.Fatal("still shown as held back")
 	}
 	d.ip = ipCN
 	e.run(5 * time.Second)

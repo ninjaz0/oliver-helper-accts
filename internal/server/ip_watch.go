@@ -819,6 +819,21 @@ func (s *Server) waitsForIP(device string, b ipBack) bool {
 	return reported && d.Local == "clean" && c.Fresh && c.Region.Now == ipwatch.Hit
 }
 
+// heldBackIP lists the computers that are connected and get no login because of
+// where they are, like pauses. They are none: nothing has to end for them.
+func (s *Server) heldBackIP() []store.IPHold {
+	i := s.ip
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	var out []store.IPHold
+	for id, b := range i.back {
+		if c := i.now[id]; c != nil && c.Region.Now == ipwatch.Hit && len(c.Holds) == 0 && time.Since(b.since) >= ipHoldBackWait {
+			out = append(out, store.IPHold{DeviceID: id, TenantID: c.TenantID, Rule: store.IPRegion, Country: c.ISO, Place: ipCustomerLabel(c.Place.Place.Country), HeldAt: b.since.Unix()})
+		}
+	}
+	return out
+}
+
 // lookAtIP judges one computer right now.
 func (s *Server) lookAtIP(ctx context.Context, d store.IPDevice, rules store.IPRules, now time.Time) (*ipComputer, error) {
 	c := &ipComputer{IPDevice: d}

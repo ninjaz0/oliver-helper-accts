@@ -43,6 +43,7 @@ type RemoteDeviceState struct {
 	ServerTime     string                  `json:"serverTime"`
 	ClientUpdate   *UpdatePolicy           `json:"clientUpdate"`
 	Address        *AddressQuality         `json:"ip"`
+	Pause          *AddressPause           `json:"ipPause"`
 	RemoteDeviceProfile
 	RemoteSwapState
 }

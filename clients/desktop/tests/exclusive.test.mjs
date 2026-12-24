@@ -662,3 +662,36 @@ test('the address of the computer is under the account, as far as it is known', 
   assert.match(classes(true), /xc-ip is-low/);
   assert.doesNotMatch(classes(false), /is-low/);
 });
+
+test('a paused card shows no secrets, and only a low score has a way on', async () => {
+  const pause = { rule: 'score', text: '当前 IP 评分 41，低于 60。换 IP 后自动恢复', canContinue: true, title: 'IP 评分 41，低于 60', notice: '继续使用后，如果账号被封，不补发、不退款。', cardId: 'a', heldAt: 7 };
+  const body = document.body = new Element('body');
+  Element.prototype.focus = () => {};
+  const m = mount({ exclusiveAccounts: [plus(), pro()], pause });
+  await settle();
+  for (const gone of ['密码', '两步码', '剩余额度', '一键上号']) assert.ok(!m.text().includes(gone), gone);
+  assert.match(m.text(), /服务有效期.*继续使用/);
+  assert.ok(!calls.some(([name]) => name === 'exclusive_secret'), 'no code is fetched');
+  const dialog = () => body.children.at(-1).children[0];
+  const press = label => dialog().all().find(n => n.tag === 'button' && n.text === label).click({ stopPropagation() {} });
+
+  await m.click('xc:go-on');
+  assert.match(dialog().text, /IP 评分 41，低于 60继续使用后，如果账号被封，不补发、不退款。仍要继续换 IP/);
+  press('换 IP');
+  assert.ok(!calls.some(([name]) => name === 'ip_continue'));
+
+  // Another pause since then: the question on the screen is not about it.
+  await m.click('xc:go-on');
+  const shown = body.children.length;
+  m.view = { ...m.view, pause: { ...pause, heldAt: 8 } };
+  m.draw();
+  assert.ok(!body.children.at(-1).names.has('is-open'), 'the old question is gone');
+  await m.click('xc:go-on');
+  assert.equal(body.children.length, shown + 1);
+  press('仍要继续');
+  await settle();
+  assert.deepEqual(calls.filter(([name]) => name === 'ip_continue'), [['ip_continue', { cardId: 'a', heldAt: 8 }]]);
+
+  assert.ok(!mount({ exclusiveAccounts: [plus()], pause: { rule: 'region', text: 'x' } }).text().includes('继续使用'));
+  assert.ok(!mount({ exclusiveAccounts: [plus()], pause: { ...pause, cardId: 'b' } }).text().includes('继续使用'), 'the question is about another account');
+});

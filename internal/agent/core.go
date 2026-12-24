@@ -50,7 +50,7 @@ var CoreMethods = []string{
 	"pull_now",
 	"switch_account",
 	"remove_personal_slot",
-	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive",
+	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive", "ip_continue",
 	"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel",
 	"voluntary_return",
 	"restore_personal",
@@ -166,7 +166,9 @@ type Core struct {
 	exclusive              *store.ExclusiveState
 	cardsAsked             time.Time // when the state above was requested, zero if it does not count any more
 	address                *AddressQuality
-	addressRead            time.Time     // on the monotonic clock
+	pause                  *AddressPause
+	pauseOver              bool          // one has ended, and the login is not back yet
+	addressRead            time.Time     // of both, on the monotonic clock
 	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool

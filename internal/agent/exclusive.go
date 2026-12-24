@@ -72,6 +72,10 @@ func (r *refusal) final() bool {
 // exclusiveRequest sends one request about the user's cards and decodes a
 // successful reply into out. Errors are ready to show.
 func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, out any) error {
+	return c.deviceRequest(ctx, verb, "exclusive/"+path, body, out)
+}
+
+func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out any) error {
 	c.mu.Lock()
 	if !c.isEnrolledLocked() {
 		c.mu.Unlock()
@@ -85,7 +89,7 @@ func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, ou
 	}
 	defer hc.CloseIdleConnections()
 	data, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, verb, strings.TrimRight(srv, "/")+"/agent/v1/exclusive/"+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, verb, strings.TrimRight(srv, "/")+"/agent/v1/"+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}

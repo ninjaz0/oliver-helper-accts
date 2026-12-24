@@ -159,6 +159,9 @@ type LocalSnapshot struct {
 	ClientUpdate *UpdatePolicy `json:"clientUpdate,omitempty"`
 	// Address is nil while nothing recent is known.
 	Address *AddressQuality `json:"address,omitempty"`
+	Pause   *AddressPause   `json:"pause,omitempty"`
+	// PauseOver: the login may come back and has not yet.
+	PauseOver bool `json:"pauseOver,omitempty"`
 	// UpdateLocked: the shell has ended hosting until the update.
 	UpdateLocked bool `json:"updateLocked,omitempty"`
 }
@@ -666,8 +669,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
 	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
 	c.cards.nudge()
-	addressChanged := !reflect.DeepEqual(c.addressLocked(), remote.Address)
-	c.address, c.addressRead = remote.Address, reqSent.mono
+	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent.mono)
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
 		c.listServerTime, c.listSent = at, reqSent
@@ -1078,7 +1080,11 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
-	exclusive, address := c.exclusive, c.addressLocked()
+	exclusive, address, pause := c.exclusive, c.addressLocked(), c.pauseLocked()
+	if activeRef.Source == "cloud" {
+		c.pauseOver = false
+	}
+	pauseOver := c.pauseOver
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
@@ -1115,6 +1121,8 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		PendingSwap:      swapState.PendingSwap,
 		ClientUpdate:     clientUpdate,
 		Address:          address,
+		Pause:            pause,
+		PauseOver:        pauseOver,
 		UpdateLocked:     updateLocked,
 	}
 	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)
@@ -1174,7 +1182,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		return c.hello(raw)
 	case "get_snapshot":
 		return c.snapshotWithInventory(desktopRunningForWindow), nil
-	case "exclusive_secret", "refresh_exclusive":
+	case "exclusive_secret", "refresh_exclusive", "ip_continue":
 		// These change nothing on this computer, so they neither queue behind
 		// an account switch nor wait for a conflict to be resolved.
 		c.lifeMu.Lock()
@@ -1185,6 +1193,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		if method == "exclusive_secret" {
 			return c.exclusiveSecret(ctx, raw)
+		}
+		if method == "ip_continue" {
+			return c.continueAddress(ctx, raw)
 		}
 		return c.refreshExclusive(ctx, raw)
 

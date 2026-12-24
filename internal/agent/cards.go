@@ -44,9 +44,13 @@ const (
 // announce tells the server what this program can do. Every request for the
 // state needs it: without it the server takes the program for an older one.
 func announce(r *http.Request) {
+	// ip-pause: while this computer is paused for its address, it leaves its own
+	// logins alone and keeps them.
+	can := "ip-pause"
 	if signsInHere {
-		r.Header.Set("X-ACCTS-Features", "client-login")
+		can = "client-login," + can
 	}
+	r.Header.Set("X-ACCTS-Features", can)
 	announceBuild(r)
 }
 
@@ -176,12 +180,13 @@ type cardView struct {
 	state   *store.ExclusiveState // nil if its user has none
 	wanted  []string
 	hosting bool
+	paused  *AddressPause // the logins must not be used from here now
 }
 
 func (c *Core) cardView() (cardView, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online"}
+	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online", paused: c.pauseLocked()}
 	age := c.Now().Sub(v.asked)
 	return v, c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
 }
@@ -193,11 +198,11 @@ func (c *Core) serverClock() time.Time {
 	return time.Now().Add(c.serverSkew)
 }
 
-// forgetCardsLocked drops what the server said about the cards and the address. Called with mu
-// held.
+// forgetCardsLocked drops what the server said about the cards and the address.
+// Called with mu held.
 func (c *Core) forgetCardsLocked() {
 	c.exclusive, c.quotaWanted, c.cardsAsked = nil, nil, time.Time{}
-	c.address = nil
+	c.address, c.pause, c.pauseOver = nil, nil, false
 }
 
 func (v cardView) card(id string) *store.ExclusiveCard {
@@ -258,7 +263,7 @@ func (k *cardKeeper) pass(ctx context.Context) {
 			_ = k.change(l, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
 		case card.LoginVersion > l.Version:
 			_ = k.change(l, func(l cardLogin) error { return k.fetch(ctx, l.CardID, l.Version) })
-		case l.expires().Sub(k.c.Now()) < cardRenewLead:
+		case v.paused == nil && l.expires().Sub(k.c.Now()) < cardRenewLead:
 			_, _ = k.renew(ctx, l)
 		}
 	}
@@ -270,7 +275,9 @@ func (k *cardKeeper) pass(ctx context.Context) {
 			_ = k.change(cardLogin{CardID: a.ID}, func(l cardLogin) error { return k.fetch(ctx, a.ID, 0) })
 		}
 	}
-	k.readQuotas(ctx, v)
+	if v.paused == nil {
+		k.readQuotas(ctx, v)
+	}
 }
 
 // change runs do for a login, unless it is not the same any more once the work
@@ -372,7 +379,7 @@ func (k *cardKeeper) renew(ctx context.Context, l cardLogin) (cardLogin, error) 
 	err := k.change(l, func(l cardLogin) error {
 		// The computer may have slept for days since somebody decided this. The
 		// administrator can have renewed the login meanwhile.
-		if _, heard := k.c.cardView(); !heard || l.Owed != "" || k.paused(l.CardID) {
+		if v, heard := k.c.cardView(); !heard || v.paused != nil || l.Owed != "" || k.paused(l.CardID) {
 			return errCardTokens
 		}
 		return k.renewNow(ctx, l)
@@ -548,6 +555,9 @@ func (k *cardKeeper) refresh(ctx context.Context, id string) (bool, error) {
 	l, ok := k.files.get(id)
 	if !ok || l.Owed != "" {
 		return false, nil
+	}
+	if v, _ := k.c.cardView(); v.paused != nil {
+		return true, errors.New(v.paused.Text)
 	}
 	if !k.due(id, cardQuotaClick, cardQuotaClick) {
 		return true, nil

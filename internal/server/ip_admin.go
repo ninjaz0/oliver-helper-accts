@@ -542,9 +542,10 @@ func ipPauseOf(holds []store.IPHold, line int, card, os string) ipPauseView {
 // ipPausesOf returns the paused computers of a user, without any address.
 func (s *Server) ipPausesOf(ctx context.Context, tenant string) (map[string]ipPauseView, error) {
 	holds, err := s.store.IPHolds()
-	if err != nil || len(holds) == 0 {
+	if err != nil {
 		return nil, err
 	}
+	holds = append(holds, s.heldBackIP()...)
 	by := map[string][]store.IPHold{}
 	for _, h := range holds {
 		if h.TenantID == tenant {
@@ -604,8 +605,14 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 		resp["ip"] = v
 	}
 	held, err := s.store.IPHoldsOf(dev.ID)
-	if err != nil || len(held) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(held) == 0 {
+		held = slices.DeleteFunc(s.heldBackIP(), func(h store.IPHold) bool { return h.DeviceID != dev.ID })
+	}
+	if len(held) == 0 {
+		return nil
 	}
 	d, err := s.store.IPDevice(r.Context(), dev.ID)
 	if err != nil {

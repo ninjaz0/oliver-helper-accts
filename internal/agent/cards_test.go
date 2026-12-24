@@ -672,6 +672,73 @@ func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
 	}
 }
 
+// While the computer is paused for its address, OpenAI must not see its logins
+// from there. They are kept, and go on when the address is good again.
+func TestOwnLoginRestsWhilePaused(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 28)
+	rules, err := g.db.IPRules()
+	g.must(err)
+	rules.Score = store.IPPause
+	rules, _, err = g.db.SetIPRules(rules, nil, "platform")
+	g.must(err)
+	g.run(t)
+	g.ctx = t.Context()
+	g.login()
+	g.signIn(id, "one")
+	g.host(id)
+	g.until("not installed", func() bool { return g.installed("one") && g.openai.count("one@example.test") > 0 })
+	g.waitAck(t, id)
+
+	device := g.core.Snapshot().Config.DeviceID
+	pause := store.IPPauseRequest{DeviceID: device, TenantID: g.tenant, Rule: store.IPScore, Score: 41, Mark: "m", Version: rules.Version, Limit: -1}
+	if got, err := g.db.PauseIP(pause); err != nil || got != store.IPPaused {
+		t.Fatal("a client that can rest is not paused", got, err)
+	}
+	slow := func(what string, ok func() bool) {
+		t.Helper()
+		for until := time.Now().Add(45 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(until) {
+				s := g.core.Snapshot()
+				t.Fatalf("%s: status=%s notices=%+v", what, s.View.StatusText, s.View.Notices)
+			}
+		}
+	}
+	slow("the own login of the user is not back", func() bool { data, _ := os.ReadFile(g.path); return string(data) == g.personal })
+	slow("the pause does not show", func() bool { return g.core.Snapshot().View.StatusText == "已暂停" })
+	v := g.core.Snapshot().View
+	if v.Pause == nil || !v.Pause.CanContinue || v.Pause.CardID != id || v.PillTone != "warn" || v.ExclusiveSwitching || len(v.PrimaryActions) != 0 ||
+		len(v.Notices) != 1 || v.Notices[0].Text != "当前 IP 评分 41，低于 60。换 IP 后自动恢复。" {
+		t.Fatalf("%+v %+v", v.Pause, v)
+	}
+	// Days go by: the login is due for a renewal, and its quota for a reading.
+	version, _ := g.file(id)
+	renewed, read := g.openai.renewed, g.openai.count("one@example.test")
+	g.skew.Store(int64(236 * time.Hour))
+	g.offset.Store(int64(236 * time.Hour))
+	for range 20 {
+		g.core.TriggerGrantsRefresh()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := g.core.Call(g.ctx, "refresh_exclusive", json.RawMessage(`{"id":"`+id+`"}`)); err == nil || !strings.Contains(err.Error(), "评分 41") {
+		t.Fatal("a click reads the quota", err)
+	}
+	if now, _ := g.file(id); now != version || g.openai.renewed != renewed || g.openai.count("one@example.test") != read || g.openai.open() != 1 {
+		t.Fatal("the login was used", now, version, g.openai.renewed, g.openai.count("one@example.test"), g.openai.open())
+	}
+	// The user goes on. What was on the screen is what counts.
+	if _, err := g.core.Call(g.ctx, "ip_continue", json.RawMessage(`{"cardId":"`+id+`","heldAt":1}`)); err == nil {
+		t.Fatal("went on with an outdated question")
+	}
+	raw, _ := json.Marshal(map[string]any{"cardId": id, "heldAt": v.Pause.HeldAt})
+	_, err = g.core.Call(g.ctx, "ip_continue", raw)
+	g.must(err)
+	slow("the account is not back", func() bool { return g.installed("one") })
+	if g.core.Snapshot().View.Pause != nil || g.openai.renewed != renewed+1 || g.openai.open() != 1 {
+		t.Fatal("not as before", g.core.Snapshot().View.Pause, g.openai.renewed)
+	}
+}
+
 func TestOnlyDesktopsSignIn(t *testing.T) {
 	g, ids := newExclusiveGateway(t, "first")
 	if _, err := g.core.Call(g.ctx, "exclusive_login_start", json.RawMessage(`{"id":"`+ids[0]+`"}`)); err == nil {
