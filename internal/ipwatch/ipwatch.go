@@ -80,7 +80,7 @@ func Region(listed func(string) bool, local, other string) Kind {
 	switch {
 	case local == "":
 		return Unsure
-	case other != "" && listed(other) != listed(local):
+	case other != "" && other != local:
 		return Unsure
 	case listed(local):
 		return Hit

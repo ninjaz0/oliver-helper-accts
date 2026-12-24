@@ -132,7 +132,23 @@ func (c *Client) Check(ctx context.Context, addr netip.Addr) (egressstore.Lookup
 	if err != nil {
 		return egressstore.Lookup{}, err
 	}
-	return read(r, addr)
+	l, err := read(r, addr)
+	if err != nil {
+		return egressstore.Lookup{}, err
+	}
+	// Raw answers are visible to administrators. Reject an echoed key even
+	// in unknown fields or escaped JSON strings before storing any part.
+	decoder := json.NewDecoder(bytes.NewReader(l.Raw))
+	decoder.UseNumber()
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return l, nil
+		}
+		if value, ok := token.(string); err != nil || ok && strings.Contains(value, key) {
+			return egressstore.Lookup{}, ErrAnswer
+		}
+	}
 }
 
 func (c *Client) begin(ctx context.Context, key string) error {
@@ -173,8 +189,8 @@ func (c *Client) call(ctx context.Context, key, method string, params any) (repl
 	}
 	res, err := c.HTTP.Do(req)
 	if err != nil {
-		// The text of the error has the address of the service, never the key.
-		return out, fmt.Errorf("CleanIP 连接失败: %w", err)
+		// Transport errors can include arbitrary response text.
+		return out, errors.New("CleanIP 连接失败")
 	}
 	defer res.Body.Close()
 	if id := res.Header.Get("Mcp-Session-Id"); id != "" {
@@ -194,7 +210,7 @@ func (c *Client) call(ctx context.Context, key, method string, params any) (repl
 	}
 	answer, err := message(res)
 	if err != nil {
-		return out, err
+		return out, ErrAnswer
 	}
 	if res.StatusCode/100 != 2 && !json.Valid(answer) {
 		return out, fmt.Errorf("CleanIP 返回 HTTP %d", res.StatusCode)

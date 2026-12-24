@@ -385,6 +385,9 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
  VALUES(?,?,?,?,?,'active',?,?,?,?,?,?,?,?)`, id, card, device, tenant, in.Version, sealed, fp, in.AccountID, in.UserID, in.ATExpiresAt, now, now, now); err != nil {
 		return err
 	}
+	if err := protectOwnLoginTx(tx, device, now); err != nil {
+		return err
+	}
 	note := ""
 	if in.PasswordRefused {
 		note = "OpenAI 没有接受密码，这次用邮箱验证码登录"

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -195,13 +196,16 @@ func (s *Server) handleIPRules(w http.ResponseWriter, r *http.Request, a authCtx
 		writeJSON(w, http.StatusOK, map[string]any{"computers": list})
 		return
 	}
+	want := make([]string, 0, len(list))
 	for _, c := range list {
-		if !slices.Contains(in.Confirm, c.ID) {
-			if s.recordIPList(w, r, a) {
-				writeJSON(w, http.StatusConflict, map[string]any{"error": "会停用的电脑有变化，请重新确认", "code": "ip_list_changed", "computers": list})
-			}
-			return
+		want = append(want, c.ID)
+	}
+	slices.Sort(in.Confirm)
+	if !slices.Equal(in.Confirm, want) {
+		if s.recordIPList(w, r, a) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "会停用的电脑有变化，请重新确认", "code": "ip_list_changed", "computers": list})
 		}
+		return
 	}
 	rules, free, err := s.store.SetIPRules(in.IPRules, in.Confirm, a.actor())
 	if err != nil {
@@ -228,6 +232,16 @@ func (s *Server) previewIP(ctx context.Context, rules store.IPRules) ([]ipComput
 	if rules.Region != store.IPPause && rules.Score != store.IPPause || !s.egress.collecting() {
 		return out, nil
 	}
+	// Relaxing a rule must not depend on a fresh preview of the other one.
+	was, err := s.store.IPRules()
+	if err != nil {
+		return nil, err
+	}
+	newRegions := rules.Region == store.IPPause && (was.Region != store.IPPause || slices.ContainsFunc(rules.Countries, func(iso string) bool { return !was.Listed(iso) }))
+	newScores := rules.Score == store.IPPause && (was.Score != store.IPPause || rules.Line > was.Line)
+	if !newRegions && !newScores {
+		return out, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, egressReadDeadline)
 	defer cancel()
 	now := s.store.Now()
@@ -235,16 +249,17 @@ func (s *Server) previewIP(ctx context.Context, rules store.IPRules) ([]ipComput
 	if err != nil {
 		return nil, err
 	}
-	_, computers := s.judgeIP(seen, now, rules)
+	j, computers := s.judgeIP(seen, now, rules)
+	blocked := s.ipBlocked(now)
 	for _, id := range slices.Sorted(maps.Keys(computers)) {
 		c := computers[id]
 		if !c.eligible() || c.OwnLogin || !c.Fresh || len(c.Holds) > 0 {
 			continue
 		}
-		if rules.Region == store.IPPause && c.Region.Now == ipwatch.Hit {
+		if rules.Region == store.IPPause && blocked[store.IPRegion] == "" && c.Region.Now == ipwatch.Hit {
 			c.Would = append(c.Would, store.IPRegion)
 		}
-		if rules.Score == store.IPPause && c.Score.Now == ipwatch.Hit && c.WaivedAt == 0 {
+		if rules.Score == store.IPPause && !j.scoreUnavailable && blocked[store.IPScore] == "" && c.Score.Now == ipwatch.Hit && c.WaivedAt == 0 {
 			c.Would = append(c.Would, store.IPScore)
 		}
 		if len(c.Would) > 0 {
@@ -557,6 +572,16 @@ func (s *Server) ipPausesOf(ctx context.Context, tenant string) (map[string]ipPa
 	return out, nil
 }
 
+// Lookup labels are external text. Ignore any field containing an address.
+var ipAddressLabel = regexp.MustCompile(`([0-9]{1,3}\.){3}[0-9]{1,3}|:`)
+
+func ipCustomerLabel(value string) string {
+	if ipAddressLabel.MatchString(value) {
+		return ""
+	}
+	return value
+}
+
 // addAgentIP tells a client about its address. Clients that know nothing of
 // this leave it alone.
 func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Device) error {
@@ -571,9 +596,9 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 		return err
 	}
 	if c != nil && c.Fresh {
-		v := map[string]any{"place": ipPlaceText(c)}
+		v := map[string]any{"place": ipCustomerLabel(ipPlaceText(c))}
 		if l := c.Lookup; l != nil {
-			v["score"], v["grade"], v["type"] = l.Score, l.Grade, ipTypeName(l.Type)
+			v["score"], v["grade"], v["type"] = l.Score, ipCustomerLabel(l.Grade), ipCustomerLabel(ipTypeName(l.Type))
 			v["low"] = l.Score != nil && *l.Score < rules.Line
 		}
 		resp["ip"] = v

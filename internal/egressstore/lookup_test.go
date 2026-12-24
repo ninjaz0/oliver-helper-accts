@@ -228,3 +228,27 @@ func TestExistingDatabaseGetsTheTables(t *testing.T) {
 	f.count("PRAGMA user_version", 1)
 	f.count("SELECT count(*) FROM span", 1)
 }
+
+func TestIPQuotaConcurrentCharges(t *testing.T) {
+	f := newIPFixture(t)
+	const limit = 5
+	for _, unique := range []int{1, 20} {
+		done := make(chan error, 40)
+		for i := range 40 {
+			go func() {
+				addr := netip.MustParseAddr(fmt.Sprintf("8.8.8.%d", i%unique))
+				ok, err := f.s.Charge(t.Context(), addr, limit)
+				if err == nil && !ok && unique == 1 {
+					err = fmt.Errorf("repeated address refused")
+				}
+				done <- err
+			}()
+		}
+		for range 40 {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}
+		f.count("SELECT count(*) FROM ip_quota", min(limit, unique))
+	}
+}

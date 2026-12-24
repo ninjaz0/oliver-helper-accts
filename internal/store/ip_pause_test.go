@@ -293,7 +293,7 @@ func TestEveryWayBack(t *testing.T) {
 	t.Run("nobody could judge", func(t *testing.T) {
 		f, _, d, d2 := setup(t)
 		f.now = f.now.Add(40 * time.Minute)
-		exclusiveOK(t, f.st.JudgedIP(IPScore))
+		exclusiveOK(t, f.st.JudgedIP(d2, IPScore))
 		f.now = f.now.Add(20*time.Minute - time.Second)
 		if free, err := f.st.ResumeUnjudgedIP(); err != nil || len(free) != 0 {
 			t.Fatal(free, err)
@@ -457,5 +457,50 @@ func TestIPTablesInAnExistingDatabase(t *testing.T) {
 			t.Fatal(version, tenants, found)
 		}
 		exclusiveOK(t, s.Close())
+	}
+}
+
+func TestIPOwnLoginBecomesActiveDuringPause(t *testing.T) {
+	for _, downgrade := range []bool{false, true} {
+		f, u, d, o := ipShop(t)
+		if downgrade {
+			exclusiveOK(t, f.st.SetIPClient(d, true))
+		}
+		f.signsIn(ClientLoginOn)
+		exclusiveOK(t, f.st.SetDeviceFeatures(u, d, true))
+		flow := f.attempt(d, o.CardID)
+		if f.pause(u, d, IPRegion) != IPPaused {
+			t.Fatal("expected a pause")
+		}
+		exclusiveOK(t, f.st.SaveDeviceLogin(u, d, o.CardID, flow, f.login(o.CardID, "own", 1)))
+		if downgrade {
+			if len(f.ipHeld(d)) != 1 {
+				t.Fatal("a capable client should retain its pause")
+			}
+			exclusiveOK(t, f.st.SetIPClient(d, false))
+		}
+		if len(f.ipHeld(d)) != 0 {
+			t.Errorf("unsupported client with own login still paused, downgrade=%t", downgrade)
+		}
+		if state, _, sealed := f.loginRow(o.CardID, d); state != "active" || !sealed {
+			t.Fatal("own login changed")
+		}
+	}
+}
+
+func TestIPPausesCountEpisodesAcrossRules(t *testing.T) {
+	f, u, d, _ := ipShop(t)
+	for n := 1; n <= 3; n++ {
+		f.pause(u, d, IPRegion)
+		f.pause(u, d, IPScore)
+		counts, err := f.st.IPPausesToday()
+		exclusiveOK(t, err)
+		if counts[d] != n {
+			t.Fatalf("pause %d with two causes counted %d times", n, counts[d])
+		}
+		_, err = f.st.ResumeIP(d, IPScore, "ok")
+		exclusiveOK(t, err)
+		_, err = f.st.ResumeIP(d, IPRegion, "ok")
+		exclusiveOK(t, err)
 	}
 }

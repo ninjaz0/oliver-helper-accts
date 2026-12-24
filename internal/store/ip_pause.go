@@ -469,10 +469,10 @@ func (s *Store) ResumeUnjudgedIP() ([]string, error) {
 	return s.resumeIP("无法判断", "scheduler", `WHERE checked_at<=?`, s.now().Unix()-IPUnjudged)
 }
 
-// JudgedIP notes that the pauses of a rule could be judged just now.
-func (s *Store) JudgedIP(rule string) error {
+// JudgedIP notes that one pause could be judged just now.
+func (s *Store) JudgedIP(device, rule string) error {
 	now := s.now().Unix()
-	_, err := s.db.Exec(`UPDATE ip_holds SET checked_at=? WHERE rule=? AND checked_at<?`, now, rule, now-30)
+	_, err := s.db.Exec(`UPDATE ip_holds SET checked_at=? WHERE device_id=? AND rule=? AND checked_at<?`, now, device, rule, now-30)
 	return err
 }
 
@@ -710,12 +710,28 @@ func (s *Store) SetIPClient(device string, capable bool) error {
 	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM ip_clients WHERE device_id=?)`, device).Scan(&known); err != nil || known == capable {
 		return err
 	}
-	var err error
 	if capable {
-		_, err = s.db.Exec(`INSERT INTO ip_clients(device_id,at) SELECT id,? FROM devices WHERE id=? ON CONFLICT(device_id) DO NOTHING`, s.now().Unix(), device)
-	} else {
-		_, err = s.db.Exec(`DELETE FROM ip_clients WHERE device_id=?`, device)
+		_, err := s.db.Exec(`INSERT INTO ip_clients(device_id,at) SELECT id,? FROM devices WHERE id=? ON CONFLICT(device_id) DO NOTHING`, s.now().Unix(), device)
+		return err
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM ip_clients WHERE device_id=?`, device); err != nil {
+		return err
+	}
+	if err := protectOwnLoginTx(tx, device, s.now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Either a sign-in or a change of client can make an existing hold unsafe.
+func protectOwnLoginTx(tx *sql.Tx, device string, now int64) error {
+	_, err := resumeIPTx(tx, now, "客户端不支持暂停自己的登录", "system",
+		`WHERE device_id=?1 AND EXISTS(SELECT 1 FROM devices d WHERE d.id=?1 AND `+ipOwnLoginSQL+`)`, device)
 	return err
 }
 
@@ -769,7 +785,12 @@ func (s *Store) OpenIPHits() (map[[2]string]bool, error) {
 
 // IPPausesToday counts how often each computer was paused within a day.
 func (s *Store) IPPausesToday() (map[string]int, error) {
-	rows, err := s.db.Query(`SELECT device_id,count(*) FROM ip_changes WHERE kind='pause' AND at>? GROUP BY device_id`, s.now().Unix()-ipDay)
+	// A second reason while the other rule is holding the same device is
+	// still the same pause. IDs order events even within one second.
+	rows, err := s.db.Query(`SELECT c.device_id,count(*) FROM ip_changes c WHERE c.kind='pause' AND c.at>?
+ AND COALESCE((SELECT p.kind FROM ip_changes p WHERE p.device_id=c.device_id AND p.rule<>c.rule
+ AND p.kind IN ('pause','resume') AND p.id<c.id ORDER BY p.id DESC LIMIT 1),'')<>'pause'
+ GROUP BY c.device_id`, s.now().Unix()-ipDay)
 	if err != nil {
 		return nil, err
 	}
@@ -834,4 +855,26 @@ func (s *Store) RecordIPBans() error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// IPGeoSince remembers the first observation of this file across restarts.
+func (s *Store) IPGeoSince(version string) (time.Time, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer tx.Rollback()
+	var at int64
+	err = tx.QueryRow(`SELECT value FROM meta WHERE key='ip_geo_since' AND (SELECT value FROM meta WHERE key='ip_geo_version')=?`, version).Scan(&at)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return time.UnixMilli(at), err
+	}
+	now := s.now()
+	if err := setMetaTx(tx, "ip_geo_version", version); err != nil {
+		return time.Time{}, err
+	}
+	if err := setMetaTx(tx, "ip_geo_since", fmt.Sprint(now.UnixMilli())); err != nil {
+		return time.Time{}, err
+	}
+	return now, tx.Commit()
 }
