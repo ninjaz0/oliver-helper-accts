@@ -94,3 +94,27 @@ func TestWaitingDoesNotSpin(t *testing.T) {
 		t.Fatal(n, "rounds within two seconds")
 	}
 }
+
+// Several users that come to one address at the same time mean that the entry
+// is wrong. Then a score pauses nobody, and does not refuse a sign-in either.
+func TestCrowdAtTheSigninAndTheLogin(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	e.src.score = map[string]int{ipUS: 90, ipUS2: 41}
+	e.rules(store.IPOff, store.IPPause)
+	devs := []*ipDev{e.computer("a"), e.computer("b"), e.computer("c")}
+	e.run(3 * time.Minute)
+	for _, d := range devs {
+		d.ip = ipUS2
+	}
+	e.run(15 * time.Second)
+	d := devs[0]
+	if got, _ := e.asksToSignIn(d, d.card); got != "" {
+		t.Error("refused a sign-in", got)
+	}
+	e.must(e.st.RecordClientPresence(d.id, "clean"))
+	if e.s.holdBackIP(d.id, d.conn) {
+		t.Error("held a login back")
+	}
+	e.want(d, "")
+}

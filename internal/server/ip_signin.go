@@ -106,9 +106,7 @@ func (s *Server) judgeSignin(ctx context.Context, d store.Device, card string) (
 	}
 	i := s.ip
 	i.mu.Lock()
-	if known := i.now[d.ID]; known != nil && known.Unsure == "crowd" && known.Addr == c.Addr {
-		c.Region.Now = ipwatch.Unsure
-	}
+	i.doubt(c)
 	i.mu.Unlock()
 	if !c.Fresh {
 		return nil, 0, true, nil

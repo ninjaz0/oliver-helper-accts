@@ -134,6 +134,7 @@ type ipComputer struct {
 	Moved    bool      // another country within two hours
 	Shares   []string  // names of other users with the same address
 	Silent   bool      // hosting, but no samples
+	crowded  bool      // several users came to the address at the same time
 	useFrom  time.Time // uninterrupted evidence for this card after the choice
 }
 
@@ -533,11 +534,25 @@ func (j ipJudge) crowds(computers map[string]*ipComputer, reports map[string]egr
 			}
 		}
 		slices.Sort(c.Shares)
-		if len(g.arrived) >= ipCrowd && c.Region.Now == ipwatch.Hit {
+		if c.crowded = len(g.arrived) >= ipCrowd; !c.crowded {
+			continue
+		}
+		if c.Region.Now == ipwatch.Hit {
 			c.Region.Now, c.Unsure = ipwatch.Unsure, "crowd"
 		}
-		if len(g.arrived) >= ipCrowd && c.Score.Now == ipwatch.Hit {
+		if c.Score.Now == ipwatch.Hit {
 			c.Score.Now = ipwatch.Unsure
+		}
+	}
+}
+
+// doubt keeps both rules from acting on a crowded address. A look at a single
+// computer cannot tell, so the latest round does. Called with mu held.
+func (i *ipServer) doubt(c *ipComputer) {
+	for _, other := range i.now {
+		if other.crowded && other.Addr == c.Addr {
+			c.Region.Now, c.Score.Now = ipwatch.Unsure, ipwatch.Unsure
+			return
 		}
 	}
 }
@@ -852,9 +867,7 @@ func (s *Server) waitsForIP(device string, b ipBack) bool {
 		return false
 	}
 	s.ip.mu.Lock()
-	if known := s.ip.now[device]; known != nil && known.Unsure == "crowd" && known.Addr == c.Addr {
-		c.Region.Now = ipwatch.Unsure
-	}
+	s.ip.doubt(c)
 	s.ip.mu.Unlock()
 	// What the client says about the login may be from before this connection.
 	waited := time.Since(b.since)
