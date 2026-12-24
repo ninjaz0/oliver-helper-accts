@@ -157,6 +157,8 @@ type LocalSnapshot struct {
 	// ClientUpdate is what the server wants this computer to run, nil if it has
 	// not said anything.
 	ClientUpdate *UpdatePolicy `json:"clientUpdate,omitempty"`
+	// Address is nil while nothing recent is known.
+	Address *AddressQuality `json:"address,omitempty"`
 	// UpdateLocked: the shell has ended hosting until the update.
 	UpdateLocked bool `json:"updateLocked,omitempty"`
 }
@@ -449,7 +451,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			waitingCleanup := c.desk.phase == "waiting_cleanup" && c.life.TargetGrant != nil
 			c.lifeMu.Unlock()
 			c.mu.Lock()
-			if waitingCleanup || c.connectionState == "online" && (retry || c.exclusive != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
+			if waitingCleanup || c.connectionState == "online" && (retry || c.exclusive != nil || c.address != nil || len(c.budgets) != 0 || len(c.budgetCleanup) != 0) {
 				c.triggerGrantsRefresh()
 			}
 			c.mu.Unlock()
@@ -664,6 +666,8 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState)
 	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, reqSent.wall
 	c.cards.nudge()
+	addressChanged := !reflect.DeepEqual(c.addressLocked(), remote.Address)
+	c.address, c.addressRead = remote.Address, reqSent.mono
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
 		c.listServerTime, c.listSent = at, reqSent
@@ -687,7 +691,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			log.Printf("保存本地配置失败: %s", localError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged, grantRead{grantsListed, gen, reqSeq}, nil
+	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged || addressChanged, grantRead{grantsListed, gen, reqSeq}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
@@ -1074,7 +1078,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
-	exclusive := c.exclusive
+	exclusive, address := c.exclusive, c.addressLocked()
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
@@ -1110,6 +1114,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 		CanRequestSwap:   swapState.CanRequestSwap,
 		PendingSwap:      swapState.PendingSwap,
 		ClientUpdate:     clientUpdate,
+		Address:          address,
 		UpdateLocked:     updateLocked,
 	}
 	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)

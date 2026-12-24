@@ -1,7 +1,7 @@
 // exclusive.js — the account card of an exclusive user (docs/exclusive/prototype.html).
 // Shared by the popover and the settings window; each window owns one instance.
 import {
-  refresh as renew, h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow,
+  refresh as renew, h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow, addressRow,
 } from './ui.js';
 
 const PASSWORD_MS = 15000; // a revealed password hides itself
@@ -603,6 +603,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
           h('small', { class: 'num' }, card.endsAt ? dateText(card.endsAt, true) + (card.renewed ? ' 换新账号' : ' 到期') : '已暂停计时，登录成功后继续')),
         h('span', { class: 'xc-term__left num' }, card.endsAt ? termLeft(card.endsAt, now) : '')),
+      addressRow(v.address),
       login(card, now),
     ].filter(Boolean);
     queueMicrotask(startTick);

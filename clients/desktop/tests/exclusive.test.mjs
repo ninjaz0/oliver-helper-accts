@@ -651,3 +651,14 @@ test('a push revoking a card masks both fields before releasing a pressed button
   m.card.checkAccess({ exclusiveAccounts: [] });
   assert.doesNotMatch(m.text(), /pw-a|761 983/);
 });
+
+test('the address of the computer is under the account, as far as it is known', () => {
+  const text = address => mount({ exclusiveAccounts: [plus()], address }).text();
+  assert.match(text({ place: '日本 东京', type: '住宅', score: 83, grade: 'A' }), /服务有效期.*IP 纯净度日本 东京 · 住宅83A/);
+  assert.match(text({ place: '日本 东京' }), /IP 纯净度日本 东京/);
+  assert.match(text({ score: 0, low: true }), /IP 纯净度0/);
+  assert.doesNotMatch(text(undefined), /IP 纯净度/);
+  const classes = low => mount({ exclusiveAccounts: [plus()], address: { score: 41, low } }).nodes().map(n => n.className).join(' ');
+  assert.match(classes(true), /xc-ip is-low/);
+  assert.doesNotMatch(classes(false), /is-low/);
+});

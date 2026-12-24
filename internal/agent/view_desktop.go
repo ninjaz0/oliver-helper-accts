@@ -134,6 +134,7 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 	v.HeaderTitle, v.HeaderSubtitle = "Oliver ACCTS", ""
 	if s.Enrolled {
 		v.HeaderTitle, v.HeaderSubtitle = v.DeviceDisplayName, strings.TrimSpace(s.Config.TenantName)
+		v.Address = s.Address
 	}
 	v.Lifecycle = lifecycleView(s)
 	v.Budgets = budgetViews(s)

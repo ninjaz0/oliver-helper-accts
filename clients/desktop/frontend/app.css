@@ -707,6 +707,11 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .xc-term__text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .xc-term strong, .xc-term__left { font-weight: var(--fw-semibold); }
 .xc-term__left { flex: none; }
+.xc-ip__score { flex: none; display: flex; align-items: baseline; gap: 5px; }
+.xc-ip__score b { font-size: 18px; line-height: 24px; font-weight: var(--fw-semibold); letter-spacing: -.01em; }
+.xc-ip__score span { font-weight: var(--fw-medium); color: var(--ink-2); }
+.xc-ip.is-low b { color: var(--warn-ink); }
+.acct-list + .xc-ip, .list-empty + .xc-ip { margin-top: 10px; }
 .xc-status { margin-top: 6px; text-align: center; color: var(--ink-2); font-size: var(--fs-caption); line-height: 16px; overflow-wrap: anywhere; }
 .xc-empty { width: 32px; height: 32px; color: var(--ink-3); }
 

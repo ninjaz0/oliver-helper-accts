@@ -164,7 +164,9 @@ type Core struct {
 	budgetStateFresh       bool
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
-	cardsAsked             time.Time     // when the state above was requested, zero if it does not count any more
+	cardsAsked             time.Time // when the state above was requested, zero if it does not count any more
+	address                *AddressQuality
+	addressRead            time.Time     // on the monotonic clock
 	quotaWanted            []string      // cards whose quota the administrator is waiting for
 	serverSkew             time.Duration // server minus local clock, from the last state read
 	serverSkewKnown        bool

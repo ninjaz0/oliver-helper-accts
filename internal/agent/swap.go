@@ -42,6 +42,7 @@ type RemoteDeviceState struct {
 	BudgetCleanup  []budgetCleanup         `json:"budgetCleanup"`
 	ServerTime     string                  `json:"serverTime"`
 	ClientUpdate   *UpdatePolicy           `json:"clientUpdate"`
+	Address        *AddressQuality         `json:"ip"`
 	RemoteDeviceProfile
 	RemoteSwapState
 }

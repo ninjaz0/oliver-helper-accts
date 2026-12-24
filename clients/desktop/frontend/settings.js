@@ -625,7 +625,7 @@ const privacySection = section('用量统计与隐私', null, h('div', { class: 
   legacyRow,
   usageNote,
   settingRow({ title: '出口 IP 观测',
-    desc: '登录期间记录公网 IP，保留 180 天' })));
+    desc: '登录期间记录公网 IP，并向 CleanIP 查询评分，保留 180 天' })));
 
 pages.general.append(slots.general,
   section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', desc: themeHint, end: themeSeg }))),

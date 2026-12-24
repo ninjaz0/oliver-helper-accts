@@ -47,6 +47,9 @@ type SnapshotView struct {
 	AccountCard    AccountCardView `json:"accountCard"`
 	ExpiryReminder string          `json:"expiryReminder"`
 
+	// Address is shown to everybody who is signed in.
+	Address *AddressQuality `json:"address,omitempty"`
+
 	// The cloud rows are the start controls when a choice is required.
 	ChooseHostingAccount bool `json:"chooseHostingAccount,omitempty"`
 	// This device ignores the selected card until the user starts hosting

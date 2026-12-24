@@ -193,10 +193,11 @@ func (c *Core) serverClock() time.Time {
 	return time.Now().Add(c.serverSkew)
 }
 
-// forgetCardsLocked drops what the server said about the cards. Called with mu
+// forgetCardsLocked drops what the server said about the cards and the address. Called with mu
 // held.
 func (c *Core) forgetCardsLocked() {
 	c.exclusive, c.quotaWanted, c.cardsAsked = nil, nil, time.Time{}
+	c.address = nil
 }
 
 func (v cardView) card(id string) *store.ExclusiveCard {
