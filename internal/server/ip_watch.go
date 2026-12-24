@@ -1220,17 +1220,18 @@ func (s *Server) lookUpIPWithin(ctx context.Context, addr netip.Addr, limit int)
 	var later *cleanip.RetryError
 	first := i.lookupProblem == ""
 	i.lookupProblem = "CleanIP 查询失败"
-	switch {
-	case errors.Is(err, cleanip.ErrQuota):
-		i.lookupProblem, i.quotaOut = "CleanIP 额度已用完", now.Add(ipQuotaRest)
-	case errors.As(err, &later):
+	if errors.As(err, &later) {
 		i.nextLookup = now.Add(later.After)
-	default:
-		if errors.Is(err, cleanip.ErrKey) {
-			i.lookupProblem = "CleanIP 不接受这个密钥"
-		}
+	} else {
 		i.nextLookup = now.Add([]time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute}[min(i.lookupFails, 2)])
 		i.lookupFails++
+	}
+	switch {
+	case errors.Is(err, cleanip.ErrQuota):
+		// Known addresses may be asked about again, but not without a break.
+		i.lookupProblem, i.quotaOut = "CleanIP 额度已用完", now.Add(ipQuotaRest)
+	case errors.Is(err, cleanip.ErrKey):
+		i.lookupProblem = "CleanIP 不接受这个密钥"
 	}
 	if first {
 		log.Printf("IP 评分查询失败: %s", oauth.SanitizeError(err))

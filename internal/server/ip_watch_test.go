@@ -956,6 +956,39 @@ func TestLookupsKeepWithinTheQuota(t *testing.T) {
 	}
 }
 
+// The service says that the quota is used up, also for an address that has been
+// paid for. That is asked again after one, five and thirty minutes.
+func TestUsedUpQuotaIsNotAskedAllTheTime(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	e.computer("one")
+	e.src.err = cleanip.ErrQuota
+	e.rules(store.IPObserve, store.IPPause)
+	var asked []time.Time
+	for len(asked) < 5 {
+		e.run(5 * time.Second)
+		if len(e.src.calls) > len(asked) {
+			asked = append(asked, e.now())
+		}
+		if e.now().Sub(append(asked, e.now())[0]) > 2*time.Hour {
+			t.Fatal("does not ask again", asked)
+		}
+	}
+	for n, want := range []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+		if got := asked[n+1].Sub(asked[n]); got < want || got > want+10*time.Second {
+			t.Fatal("asked again after", got, "instead of", want)
+		}
+	}
+	if got := e.s.ip.lookupState(e.now()); got != "CleanIP 额度已用完" {
+		t.Fatal(got)
+	}
+	e.src.err, e.src.score = nil, map[string]int{ipUS: 80}
+	e.run(61 * time.Minute)
+	if c := e.seen(e.devs["one"]); e.s.ip.lookupState(e.now()) != "" || c.Lookup == nil || c.Asking {
+		t.Fatal("does not recover", e.s.ip.lookupState(e.now()))
+	}
+}
+
 func TestPassingAddressesAreNotLookedUp(t *testing.T) {
 	t.Parallel()
 	e := newIPEnv(t)
