@@ -15,7 +15,7 @@ import { createExclusiveAdmin } from './exclusive.js';
 import { accountDetail, accountItems, accountList, accountStates, chooseAccounts } from './accounts.js';
 import { createOverview } from './overview.js';
 import { gather, names, plainDetail, sourceName, targetName, withRaw } from './words.js';
-import { menu, menuItem, startMenus } from '../menu.js';
+import { menu, menuItem, menuTrigger, startMenus } from '../menu.js';
 import { createAccountLogin } from './account-login.js';
 import { usageBatchOutcome } from './flows.js';
 import {
@@ -154,7 +154,7 @@ function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, ac
   modal.classList.remove('error-detail');
   setModalLocked(locked);
   const task = dialogs.open({ title, bodyHTML, footHTML,
-    trigger: trigger && (() => trigger.isConnected ? trigger : findControl(key)),
+    trigger: trigger && (() => menuTrigger(trigger.isConnected ? trigger : findControl(key))),
     onClose() {
       modalBody.inert = false;
       delete modal.dataset.accountId;
@@ -285,6 +285,7 @@ const exclusive = createExclusiveAdmin({
   toast, refreshState, openLogin,
   redraw() {
     if ($('#account-list')) preserveView(() => renderAccountManagement(state.snap));
+    else if (state.tab === 'overview') overview.render(true);
   },
   showList() {
     state.tab = 'exclusive';
@@ -296,7 +297,7 @@ const exclusive = createExclusiveAdmin({
   },
 });
 const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: () => state.snap, openModal, closeModal, dialogs, toast, changed: () => overview.reload() });
-const overview = createOverview({ workspace: () => $('#workspace'), snapshot: () => state.snap, clock, onTitle(title, about, done) {
+const overview = createOverview({ checks: exclusive.checks, workspace: () => $('#workspace'), snapshot: () => state.snap, clock, onTitle(title, about, done) {
   if (state.tab !== 'overview') return;
   $('#page-title').textContent = title;
   $('#page-about').textContent = about;
@@ -724,10 +725,12 @@ function findControl(key) {
 // so that the new button stays busy and cannot send a second request.
 const pendingRows = new Map();
 export function markPendingRows() {
-  for (const [key, pending] of pendingRows) {
-    const btn = findControl(key);
-    if (btn && !btn.disabled) {
-      pending.button = btn;
+  if (!pendingRows.size) return;
+  // A single action can appear in the list and twice in its detail pane.
+  for (const btn of $('#workspace').querySelectorAll('button')) {
+    const pending = pendingRows.get(controlKey(btn));
+    if (pending && !btn.disabled) {
+      pending.buttons.add(btn);
       setBusy(btn, true, pending.label);
     }
   }
@@ -736,9 +739,10 @@ export async function runRow(btn, label, name, operation, { refreshOnError = fal
   const key = controlKey(btn);
   if (pendingRows.has(key)) return;
   const generation = workspaceGeneration;
-  const pending = { button: btn, label };
+  const pending = { buttons: new Set([btn]), label };
   pendingRows.set(key, pending);
   setBusy(btn, true, label);
+  markPendingRows();
   let refresh = true;
   try {
     const { message, tone = 'success' } = await operation();
@@ -751,8 +755,7 @@ export async function runRow(btn, label, name, operation, { refreshOnError = fal
   } finally {
     if (generation === workspaceGeneration) {
       pendingRows.delete(key);
-      setBusy(btn, false);
-      if (pending.button !== btn) setBusy(pending.button, false);
+      for (const button of pending.buttons) setBusy(button, false);
     }
   }
   if (refresh) await refreshState(true);
@@ -1045,8 +1048,16 @@ function closeDetail() {
   [...document.querySelectorAll('[data-account-open]')].find(el => el.dataset.accountOpen === key)?.focus({ preventScroll: true });
 }
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || e.defaultPrevented || modal.open || wideDetail.matches || !state.accountKey || !$('#account-list')) return;
-  closeDetail();
+  if (e.defaultPrevented || modal.open || wideDetail.matches || !state.accountKey || !$('#account-list')) return;
+  if (e.key === 'Escape') { closeDetail(); return; }
+  // When the pane fills the screen, the list behind it is out of sight.
+  const pane = $('#account-detail');
+  if (e.key !== 'Tab' || !pane.contains(e.target) || pane.offsetWidth < document.documentElement.clientWidth) return;
+  const items = [...pane.querySelectorAll('button:enabled, summary')].filter(el => el.getClientRects().length);
+  if (items.length && (e.target === items.at(e.shiftKey ? 0 : -1) || (e.shiftKey && e.target.id === 'detail-title'))) {
+    e.preventDefault();
+    items.at(e.shiftKey ? -1 : 0).focus();
+  }
 });
 
 export function matchesSearch(query, fields) {

@@ -369,3 +369,23 @@ if (process.env.ACCTS_PLAYWRIGHT) test('admin console handles page races, expiry
     await page.close();
   }
 });
+
+test('a row and its detail share busy state, including replacement controls', async () => {
+  const ws = get('#workspace'), original = ws.querySelectorAll;
+  const button = id => Object.assign(new Element(), { dataset: { accRefresh: id }, textContent: '续期', disabled: false });
+  const first = button('a'), detail = button('a'), other = button('b'), next = button('a');
+  const gate = Promise.withResolvers();
+  ws.querySelectorAll = () => [first, detail, other];
+  const done = runRow(detail, '处理中', 'a', () => gate.promise);
+  try {
+    assert.deepEqual([first.disabled, detail.disabled, other.disabled], [true, true, false]);
+    ws.querySelectorAll = () => [first, next, other];
+    markPendingRows();
+    assert.equal(next.disabled, true);
+  } finally {
+    gate.reject({ status: 401 });
+    await done;
+    ws.querySelectorAll = original;
+  }
+  assert.deepEqual([first.disabled, detail.disabled, next.disabled], [false, false, false]);
+});

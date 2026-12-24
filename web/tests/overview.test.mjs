@@ -44,3 +44,10 @@ test('the log speaks plainly and keeps what is stored', () => {
   const e = { kind: 'error', detail: 'x', at: at(0) };
   assert.deepEqual(gather([{ ...e, accountLabel: 'A' }, { ...e, accountLabel: 'B' }, { ...e, accountLabel: 'C', at: at(-1) }]).map(g => g.who), [['A', 'B'], ['C']]);
 });
+
+test('a quota check in progress cannot be started again from overview', () => {
+  const unread = { ...card, status: 'assigned', serverLogin: true, quotaError: 'offline' };
+  const state = { ...snap, summary: {}, exclusiveAccounts: [unread] };
+  assert.equal(todos(state, {}, clock)[0].label, '重试');
+  assert.equal(todos(state, { checks: new Map([[card.id, true]]) }, clock)[0].attrs, 'disabled');
+});

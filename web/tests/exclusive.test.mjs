@@ -447,3 +447,24 @@ test('one list holds sold and pooled accounts, trouble first, and can be narrowe
   assert.match(accountDetail({ ...by.p1, raw: { ...pool, mode: 'leased' } }, { clock: now }), /data-acc-lost="p1"/);
   assert.match(accountDetail(by.p2, { clock: now }), /btn--primary[^>]*data-acc-reauth="p2"/);
 });
+
+test('a lone pool window stays in its own column, including a weekly primary', () => {
+  for (const seconds of [18000, 604800]) {
+    const quota = { hasPrimaryWindow: true, primaryUsedPercent: 25, primaryWindowSeconds: seconds, primaryResetAt: later };
+    const items = accountItems({ accounts: [{ id: 'p', label: '测试', quota }] }, { clock: now });
+    const cells = accountList(items).split('<td');
+    assert.match(cells[seconds === 18000 ? 4 : 5], /75%/);
+    assert.doesNotMatch(cells[seconds === 18000 ? 5 : 4], /75%/);
+  }
+});
+
+test('checking a card suspends assignment and editing in both the list and detail', () => {
+  const checks = new Map([[card.id, true]]);
+  const [item] = accountItems({ exclusiveAccounts: [{ ...card, serverLogin: true }] }, { clock: now, checks });
+  const page = accountList([item]) + accountDetail(item, { clock: now, checks });
+  const held = page.match(/<button[^>]*data-exclusive="(?:assign|manage)"[^>]*>/g);
+  assert.equal(held.length, 4);
+  assert.ok(held.every(tag => / disabled>$/.test(tag)));
+  assert.match(page, /读取中/);
+  assert.match(page, /data-acc-del=/);
+});

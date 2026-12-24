@@ -16,6 +16,12 @@ export function menu(key, label, items, { icon = 'i-more', cls = 'icon-btn', hea
 export const menuItem = (attrs, text, { icon = '', danger = false } = {}) =>
   `<button type="button" role="menuitem" class="menu__item${danger ? ' menu__item--danger' : ''}" ${attrs}>${icon ? `<svg class="icon" aria-hidden="true"><use href="#${icon}"></use></svg>` : ''}<span>${text}</span></button>`;
 
+// A dialog closes after the popover. Return focus to a visible button.
+export function menuTrigger(control) {
+  const id = control?.closest?.('.menu[popover]')?.id;
+  return id ? document.querySelector(`[popovertarget="${CSS.escape(id)}"]`) : control;
+}
+
 const items = el => [...el.querySelectorAll('.menu__item')].filter(item => !item.disabled && !item.hidden);
 const openMenu = () => document.querySelector('.menu:popover-open');
 

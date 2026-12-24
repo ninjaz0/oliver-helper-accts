@@ -15,7 +15,7 @@ export function todos(snap, more = {}, clock = Date) {
   const now = typeof clock === 'number' ? clock : clock.now(), list = [], shop = more.shop?.overview;
   const add = (key, title, about, attrs, label) => list.push({ key, title, about, attrs, label });
   if (shop?.mismatches?.length) add('mismatch', `${shop.mismatches.length} 个用户的余额和流水对不上`, '先暂停商店再核对', 'data-goto-tab="shop"', '查看');
-  const wrong = accountItems(snap, { clock }).filter(i => i.wrong);
+  const wrong = accountItems(snap, { clock, checks: more.checks }).filter(i => i.wrong);
   const account = i => add(i.key, i.kind === 'exclusive' && i.who ? `${i.who}的账号${i.wrong}` : `账号${i.wrong}`, `${i.email}${i.kind === 'pool' ? '，' + i.who : ''}`, i.action ? i.action[0] : `data-account-show="${esc(i.key)}"`, i.action ? i.action[1] : '查看');
   // Whoever has paid and cannot work comes first.
   const stuck = i => i.kind === 'exclusive' && i.raw.tenantId && i.wrong !== '读不到额度';
@@ -74,12 +74,13 @@ export function overviewHTML(snap, more, clock) {
 }
 
 /** Reads what the snapshot does not have. Old answers stay until new ones are here. */
-export function createOverview({ workspace, snapshot, clock, onCount, onTitle }) {
+export function createOverview({ workspace, snapshot, clock, checks, onCount, onTitle }) {
   const requests = createLatestRequest();
   let more = {}, readAt = 0, shown = false;
   const draw = () => {
     const snap = snapshot();
     if (!snap) return;
+    more.checks = checks;
     const n = todos(snap, more, clock).length, today = new Date(clock.now());
     onCount(n);
     if (!shown) return;

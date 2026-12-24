@@ -12,6 +12,7 @@ const at = clock => typeof clock === 'number' ? clock : clock.now();
 const statusWords = { pending: '待授权', needs_relogin: '登录失效', renewing: '正在恢复登录', ready: '可分配', assigned: '已分配', expired: '已到期', unverified: '未登录过', fault: '登录异常' };
 export const exclusiveStatusLabel = status => statusWords[status] || '待核对';
 const button = (attrs, text, cls = '') => `<button type="button" class="btn ${cls}" ${attrs}>${text}</button>`;
+const off = held => held ? ' disabled' : '';
 const act = (name, id) => `data-exclusive="${name}" data-id="${esc(id)}"`;
 
 function sold(a, ctx) {
@@ -24,7 +25,7 @@ function sold(a, ctx) {
     : a.status === 'fault' ? [act('manage', a.id), '修改资料'] : wrong && readable ? [act('check', a.id), '重试'] : null;
   return { key: 'exclusive:' + a.id, id: a.id, kind: 'exclusive', raw: a, email: a.email, note: '', plan: exclusivePlan(a), wrong, action,
     state: a.status, group: a.status === 'ready' ? 'ready' : a.status === 'assigned' ? 'assigned' : a.status,
-    who: a.tenantId ? user?.name || user?.username || '已分配' : '', assign: !!a.canAssign && a.status !== 'expired',
+    who: a.tenantId ? user?.name || user?.username || '已分配' : '', assign: !!a.canAssign && a.status !== 'expired', checking: ctx.checks.has(a.id),
     windows: ['assigned', 'ready'].includes(a.status) ? cardWindows(a, ctx.clock) : [], quiet: ['assigned', 'ready'].includes(a.status) ? '' : exclusiveStatusLabel(a.status),
     term: a.status === 'expired' ? '已到期' : a.endsAt ? '剩 ' + left(a.endsAt, ctx.clock) : a.tenantId ? '已暂停计时' : `交付后 ${a.serviceDays} 天`, soon: a.status !== 'expired' && urgent(a.endsAt, ctx.clock),
     ends: Date.parse(a.endsAt) || Infinity, created: a.createdAt || '', using, readable,
@@ -62,10 +63,15 @@ export function chooseAccounts(items, { scope = 'all', filter = 'all', search = 
 function row(i, chosen) {
   const middle = i.wrong ? `<td colspan="2"><div class="acc-wrong"><span class="is-wrong">${esc(i.wrong)}</span>${i.action ? button(i.action[0], i.action[1], 'btn--sm') : ''}</div></td>`
     : i.quiet || !i.windows.length ? `<td colspan="2"><div class="acc-wrong"><span>${esc(i.quiet || '还没有读数')}</span>${i.action ? button(i.action[0], i.action[1], 'btn--sm') : ''}</div></td>`
-      : `<td>${i.windows.length > 1 ? small(i.windows[0]) : ''}</td><td>${small(i.windows.at(-1))}</td>`;
+      : i.windows.some(w => !['5 小时', '本周'].includes(w.name))
+        ? `<td colspan="2">${i.windows.map(small).join('')}</td>`
+        : ['5 小时', '本周'].map(name => {
+          const window = i.windows.find(w => w.name === name);
+          return `<td>${window ? small(window) : ''}</td>`;
+        }).join('');
   return `<tr data-key="${esc(i.key)}" data-account-row="${esc(i.id)}" class="acc-row${chosen ? ' is-chosen' : ''}">
     <td><button type="button" class="acc-open" data-account-open="${esc(i.key)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(i.email)}</span></button>${i.note ? `<span class="acc-note">${esc(i.note)}</span>` : ''}</td>
-    <td class="acc-plan">${esc(i.plan)}</td><td class="acc-who">${i.who ? esc(i.who) : i.assign ? button(act('assign', i.id), '分配', 'btn--sm') : '—'}</td>
+    <td class="acc-plan">${esc(i.plan)}</td><td class="acc-who">${i.who ? esc(i.who) : i.assign ? button(act('assign', i.id) + off(i.checking), '分配', 'btn--sm') : '—'}</td>
     ${middle}<td class="acc-term${i.soon ? ' is-warn' : ''}">${esc(i.term)}</td></tr>`;
 }
 
@@ -83,7 +89,7 @@ const reading = (i, updated, now) => i.windows.length ? `<div class="detail__win
 
 function soldDetail(i, { clock, busy }) {
   const a = i.raw, own = openLogins(a), lost = own.filter(l => l.state === 'broken').length, now = at(clock), over = a.status === 'expired';
-  const main = i.action && (i.wrong || a.status === 'pending') ? button(i.action[0], i.action[1], 'btn--primary btn--block') : i.assign && !busy ? button(act('assign', a.id), '分配', 'btn--primary btn--block') : '';
+  const main = i.action && (i.wrong || a.status === 'pending') ? button(i.action[0], i.action[1], 'btn--primary btn--block') : i.assign ? button(act('assign', a.id) + off(busy), '分配', 'btn--primary btn--block') : '';
   const note = a.loginNote || (i.wrong === '读不到额度' ? a.quotaError : '');
   return `${i.wrong || a.status === 'pending' ? `<div class="detail__wrong"><strong><span class="dot ${i.wrong ? 'dot--revoked' : 'dot--offline'}"></span>${esc(i.wrong || i.quiet)}</strong>${note ? `<p>${esc(note)}</p>` : ''}${main}</div>` : main ? `<div class="detail__main">${main}</div>` : ''}
     ${i.wrong ? '' : reading(i, a.quotaUpdatedAt, now)}${!i.wrong && a.quotaError ? `<p class="is-warn">${esc(a.quotaError)}</p>` : ''}${!i.wrong && a.loginNote && a.status !== 'pending' ? `<p class="row-note">${esc(a.loginNote)}</p>` : ''}
@@ -91,9 +97,9 @@ function soldDetail(i, { clock, busy }) {
       ${fact('用户', a.tenantId ? esc(i.who) : '还没分配', a.tenantId ? `data-tenant-edit="${esc(a.tenantId)}"` : '')}
       ${fact('有效期', a.endsAt ? `${esc(fmtDay(a.endsAt, now))}，${over ? '已到期' : '剩 ' + left(a.endsAt, clock)}` : esc(i.term))}
       ${fact('正在使用', i.using ? `${i.using} 台电脑` : '没有电脑')}
-      ${fact('登录的电脑', `${own.length} 台${lost ? `，${lost} 台要重新登录` : ''}`, over ? '' : act('manage', a.id))}
+      ${fact('登录的电脑', `${own.length} 台${lost ? `，${lost} 台要重新登录` : ''}`, over ? '' : act('manage', a.id) + off(busy))}
       ${fact('添加', esc(fmtDateTime(a.createdAt)))}</div>
-    <div class="detail__ops">${over ? '' : op('i-key', act('manage', a.id), '资料与登录')}${!over && a.status !== 'pending' && i.readable ? op('i-refresh', `${act('check', a.id)} ${busy ? 'disabled' : ''}`, busy ? '读取中…' : '刷新额度') : ''}
+    <div class="detail__ops">${over ? '' : op('i-key', act('manage', a.id) + off(busy), '资料与登录')}${!over && a.status !== 'pending' && i.readable ? op('i-refresh', act('check', a.id) + off(busy), busy ? '读取中…' : '刷新额度') : ''}
       ${op('i-log', `data-account-log="${esc(a.id)}"`, '记录')}${op('i-trash', `data-acc-del="${esc(a.id)}"`, '删除', true)}</div>`;
 }
 

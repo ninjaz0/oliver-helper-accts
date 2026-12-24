@@ -121,6 +121,7 @@
 .product { display: flex; flex-direction: column; min-width: 0; min-height: clamp(380px, 39vw, 680px); padding: clamp(24px, 3.2vw, 60px); border-radius: var(--radius-xl); background: var(--surface-1); box-shadow: var(--ring-card); --btn: var(--surface-2); --btn-ring: none; }
 .product--pro { background: var(--panel-blue); box-shadow: none; --btn: var(--surface-1); }
 .product__top { display: flex; justify-content: space-between; gap: 16px; min-height: 28px; font-size: clamp(1rem, .85rem + .45vw, 1.375rem); color: var(--ink-secondary); }
+.product__line, .product__name, .shop-what strong { overflow-wrap: anywhere; }
 .product__stock { flex: none; font-size: var(--text-base); white-space: nowrap; }
 .product__stock .dot { margin-right: 9px; }
 .product__name { margin: .02em 0 0 -.05em; font-size: clamp(4.5rem, 11.6vw, 13rem); line-height: 1.12; letter-spacing: -.055em; }
@@ -129,7 +130,7 @@
 .product__foot .btn { min-width: 150px; }
 .product__give { color: var(--ink-secondary); }
 .product__special { font-weight: 600; color: var(--accent-ink); }
-.product__price { display: flex; align-items: baseline; gap: 12px; font-size: var(--text-lg); color: var(--ink-secondary); }
+.product__price { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; font-size: var(--text-lg); color: var(--ink-secondary); }
 .product__price strong { font-size: clamp(2.5rem, 4.4vw, 5rem); line-height: 1.2; font-weight: 600; letter-spacing: -.035em; color: var(--ink); }
 .product--small { min-height: 0; }
 .product--small .product__name { margin: 0; font-size: var(--title-2); line-height: 1.4; letter-spacing: -.015em; }

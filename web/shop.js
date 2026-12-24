@@ -63,17 +63,17 @@ const price = cents => yuan(cents).replace(/\.00$/, '');
 /** What the page itself knows about a product. The rest is up to its description. */
 const facts = p => [['有效期', p.days ? `${p.days} 天` : '—'], ['交付', p.effect === 'manual' ? '管理员处理' : p.stock > 0 ? '立即交付' : p.allowQueue ? '补货后交付' : '暂时无货']];
 /** A line like "代码审查：不限" belongs into the comparison, other lines are text. */
-export function describe(text = '') {
+export function describe(text = '', compareRows = true) {
   const lines = String(text || '').split('\n').map(line => line.trim()).filter(Boolean), rows = [], rest = [];
   for (const line of lines) {
     const m = /^([^：:]{1,12})[：:](?!\/\/)\s*(\S.{0,39})$/.exec(line);
-    if (m) rows.push([m[1].trim(), m[2].trim()]); else rest.push(line);
+    if (compareRows && m) rows.push([m[1].trim(), m[2].trim()]); else rest.push(line);
   }
   return { rows, line: rest[0] || '', more: rest.slice(1).join('\n') };
 }
 
-export function productCard(p, shop, orders) {
-  const [stock, can] = availability(p, orders), big = p.effect === 'exclusive', text = describe(p.description);
+export function productCard(p, shop, orders, compared = false) {
+  const [stock, can] = availability(p, orders), big = p.effect === 'exclusive', text = describe(p.description, compared);
   return `<article class="product${p.plan === 'pro' ? ' product--pro' : ''}${big ? '' : ' product--small'}" data-key="${esc(p.id)}">
     <div class="product__top"><span class="product__line">${esc(text.line)}</span>
       ${big && (p.stock > 0 || !p.allowQueue) ? `<span class="product__stock"><span class="dot ${p.stock > 0 ? 'dot--online' : 'dot--offline'}"></span>${p.stock > 0 ? '有货' : '暂时无货'}</span>` : ''}</div>
@@ -211,17 +211,17 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   // date in place. Prices and balances are checked by the server on every order.
   async function load(name, read, draw) {
     const task = requests.next(name);
+    // A direct payment may be the first visit, before any wallet is cached.
+    const offer = () => name === 'wallet' && watching && newest?.t.no === watching.no
+      ? paymentSlot(newest.t) : '';
     if (root.dataset.view !== name) {
       const cached = seen.get(name);
       if (cached) {
         ({ shop, orders, orderNext, bills } = cached);
         root.dataset.view = name;
       } else delete root.dataset.view;
-      root.innerHTML = cached?.html || '<section class="wrap empty is-late" role="status">载入中…</section>';
-      if (name === 'wallet') {
-        const no = $('[data-check-topup]')?.dataset.checkTopup;
-        if (no && !watching) watching = { no };
-      }
+      root.innerHTML = cached?.html || offer() + '<section class="wrap empty is-late" role="status">载入中…</section>';
+      if (name === 'wallet' && cached && !watching && bills.open) watch(bills.open);
     }
     try {
       const data = await read(task);
@@ -229,29 +229,35 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     } catch (err) {
       if (!requests.isCurrent(task) || err.status === 401) return;
       if (root.dataset.view === name) { toast(err.message, 'error'); return; }
-      root.innerHTML = `<section class="wrap empty" role="alert"><p>${esc(err.message)}</p><button type="button" class="btn" data-reload>重试</button></section>`;
+      root.innerHTML = offer() + `<section class="wrap empty" role="alert"><p>${esc(err.message)}</p><button type="button" class="btn" data-reload>重试</button></section>`;
     }
   }
 
-  const paused = () => shop.paused ? '<div class="wrap"><div class="banner banner--info" role="status">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '';
+  const paused = () => shop.unavailable
+    ? `<section class="wrap empty" role="alert"><p>${esc(shop.unavailable.message)}</p><button type="button" class="btn" data-reload>重试</button></section>`
+    : shop.paused ? '<div class="wrap"><div class="banner banner--info" role="status">商店维护中，暂时不能下单和充值，已有服务不受影响。</div></div>' : '';
 
   // The account that ends first, and one press to go on with it.
-  function renewLine() {
-    const products = shop.products.filter(p => p.effect === 'exclusive_renew');
+  function renewLine(products) {
     const list = renewable(orders).filter(o => products.some(p => p.plan === o.plan));
     if (!list.length) return '';
     const o = list[0], product = products.find(p => p.plan === o.plan), days = Math.floor((Date.parse(o.endsAt) - now()) / 86400000);
+    const other = list.find(x => x.plan !== o.plan) || list[1];
     return `<div class="renew-line" data-key="renew"><strong>${esc(o.cardEmail || o.name)}</strong><span class="${days < 3 ? 'is-warn' : 'row-note'}">${days >= 1 ? `还剩 ${days} 天` : '今天到期'}</span>
       <button type="button" class="btn ${days < 3 ? 'btn--primary' : ''}" data-renew="${esc(o.id)}" ${shop.paused ? 'disabled' : ''}>续费 ${price(product.price)}</button>
-      ${list.length > 1 ? `<button type="button" class="link-btn" data-buy="${esc((products.find(p => list.slice(1).some(x => x.plan === p.plan)) || product).id)}" ${shop.paused ? 'disabled' : ''}><span>续费其他账号</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>` : ''}</div>`;
+      ${other ? `<button type="button" class="link-btn" data-renew="${esc(other.id)}" ${shop.paused ? 'disabled' : ''}><span>续费其他账号</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>` : ''}</div>`;
   }
 
   const views = {
     shop: wanted => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
       shop = data; orders = list;
       onMoney(shop.wallet);
-      const own = shop.products.filter(p => p.effect === 'exclusive'), other = shop.products.filter(p => p.effect === 'manual');
-      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${renewLine()}${own.length || other.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders)).join('')}</div>` : ''}
+      const own = shop.products.filter(p => p.effect === 'exclusive');
+      const renewals = shop.products.filter(p => p.effect === 'exclusive_renew' && availability(p, orders)[1]);
+      // The shortcuts cover the first product of each plan. Keep alternate offers for sale.
+      const other = shop.products.filter(p => p.effect === 'manual' ||
+        (renewals.includes(p) && p !== renewals.find(r => r.plan === p.plan)));
+      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${renewLine(renewals)}${own.length || other.length || renewals.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
         ${other.length ? `<div class="products products--small">${other.map(p => productCard(p, shop, orders)).join('')}</div>` : ''}${compare(own)}`
         : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>'}</div>`);
       // Only this read may open the requested purchase. A later refresh or
@@ -265,16 +271,36 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       }
       buy(product, parent);
     }),
-    wallet: wanted => load('wallet', task => Promise.all([api.wallet({}, task), api.shop(task),
-      // A payment is followed here, also while the orders cannot be read.
-      api.orders({ limit: 100 }, task).catch((err) => { if (err.status === 401) throw err; return null; })]), ([w, data, list]) => {
-      shop = data;
-      if (list) { orders = list.orders || []; orderNext = list.next || 0; }
-      bills = { partial: !list, topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
+    wallet: wanted => load('wallet', async task => {
+      // Start together, but a slow order history must not hold up a payment.
+      const history = {};
+      history.read = api.orders({ limit: 100 }, task).then(list => { history.list = list; },
+        err => { if (err.status !== 401) history.list = null; });
+      const [w, data] = await Promise.all([api.wallet({}, task), api.shop(task).catch(err => {
+        if (err.status === 401) throw err;
+        // Keep an existing draft, but wait for current limits before accepting it.
+        return { ...seen.get('wallet')?.shop, products: [], unavailable: err };
+      })]);
+      return { w, data, history, task };
+    }, ({ w, data, history, task }) => {
+      shop = { ...data, wallet: w.wallet };
+      if (!seen.has('wallet')) { orders = []; orderNext = 0; }
+      bills = { topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
+      const applyOrders = () => {
+        const { list } = history;
+        bills.partial = list === null;
+        bills.loading = list === undefined ? task : null;
+        if (list) { orders = list.orders || []; orderNext = list.next || 0; }
+      };
+      applyOrders();
+      if (bills.loading) history.read.then(() => {
+        if (!requests.isCurrent(task)) return;
+        applyOrders();
+        drawBills();
+      });
       onMoney(w.wallet);
       // The list holds the latest few, and may have been read before the payment was made.
       const current = w.topups.find(t => t.no === watching?.no) || (watching && newest?.t.no === watching.no ? newest.t : undefined);
-      if (current && settle(current)) return;
       const pending = t => t.status === 'pending' && Date.parse(t.expiresAt) > now();
       const open = current && (pending(current) || current.purchase?.status === 'waiting' && current.status === 'paid')
         ? current : w.topups.find(pending);
@@ -285,7 +311,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       bills.wallet = w.wallet;
       bills.open = open;
       drawBills();
-      if (wanted?.short && !data.paused) afterTopup = wanted;
+      // Settlement can start another read. Keep this complete snapshot if it fails.
+      if (current && settle(current)) return;
       if (wanted?.short && $('#topup-amount') && !$('#topup-amount').value) $('#topup-amount').value = (Math.max(wanted.short, data.topupMin) / 100).toFixed(2);
       if (wanted?.short || wanted?.topup) $('#topup-amount')?.focus();
       if (open) watch(open);
@@ -340,6 +367,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       more: ['order', 'order_refund', 'topup', 'topup_refund'].includes(e.kind) && e.ref ? menuItem(`data-copy="${esc(e.ref)}"`, '复制单号', { icon: 'i-copy' }) : '', head: `余额 ${yuan(e.cashAfter + e.bonusAfter)}` }) };
   }
 
+  const paymentSlot = t => `<div class="wrap" id="topup-status" aria-live="polite">${t ? waiting(t) : ''}</div>`;
   function drawBills() {
     const w = bills.wallet, { topups, entries, more } = bills;
     const rows = { all: () => entries.map(entryRow), orders: () => orders.map(orderRow), topups: () => topups.map(topupRow), rebates: () => entries.filter(e => e.kind.startsWith('rebate')).map(entryRow) }[kind]();
@@ -347,12 +375,12 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     const next = !rest ? '' : `<div class="shop-more"><button type="button" class="btn" ${kind === 'orders' ? 'data-more-orders' : `data-more-entries="${more}"`}>更早的记录</button></div>`;
     paint(`<div class="band" data-key="money"><div class="wrap lead lead--money"><div><div class="lead__label">余额</div><h1 class="lead__sum num">${yuan(w.cash + w.bonus)}</h1>${w.bonus ? `<div class="lead__note">其中返利 ${yuan(w.bonus)}</div>` : ''}</div>
         ${shop.canTopup ? `<form class="topup" id="topup-form" novalidate><div class="field"><label class="field__label" for="topup-amount">充值金额（元）</label>
-          <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${plainRange(shop)}" ${shop.paused ? 'disabled' : ''}></div>
-          <button type="submit" class="btn btn--primary btn--lg" ${shop.paused ? 'disabled' : ''}>支付宝充值</button><div class="form-error" id="topup-error" role="alert" hidden></div><p class="topup__note">余额不能提现</p></form>`
-          : '<p class="lead__note">在线充值还没开通，请联系管理员加款</p>'}</div>
-        <div class="wrap" id="topup-status" aria-live="polite">${bills.open ? waiting(bills.open) : ''}</div></div>
+          <input class="input num" id="topup-amount" inputmode="decimal" autocomplete="off" placeholder="${plainRange(shop)}" ${shop.paused || shop.unavailable ? 'disabled' : ''}></div>
+          <button type="submit" class="btn btn--primary btn--lg" ${shop.paused || shop.unavailable ? 'disabled' : ''}>支付宝充值</button><div class="form-error" id="topup-error" role="alert" hidden></div><p class="topup__note">余额不能提现</p></form>`
+          : shop.unavailable ? '' : '<p class="lead__note">在线充值还没开通，请联系管理员加款</p>'}</div>
+        ${paymentSlot(bills.open)}</div>
       ${paused()}<div class="wrap home home--bills"><div class="segmented" id="bill-kinds" role="group" aria-label="记录种类" data-key="kinds">${kinds.map(([id, name]) => `<button type="button" class="segmented__item${id === kind ? ' is-active' : ''}" aria-pressed="${id === kind}" data-key="${id}" data-bills="${id}">${name}</button>`).join('')}</div>
-      ${bills.partial ? '<div class="banner banner--warn" role="alert" data-key="partial"><div class="banner__body">订单暂时读不到<button type="button" class="btn btn--sm" data-reload>重试</button></div></div>' : ''}<div id="bill-list" data-key="list">${rows.length ? byMonth(rows, !rest) : `<div class="empty"><div class="empty__title">${{ orders: '还没有订单', topups: '还没有充值', rebates: '还没有返利' }[kind] || '还没有记录'}</div>${kind === 'orders' || kind === 'all' ? '<button type="button" class="btn" data-go="shop">去商店</button>' : ''}</div>`}${next}</div></div>`);
+      ${bills.partial ? '<div class="banner banner--warn" role="alert" data-key="partial"><div class="banner__body">订单暂时读不到<button type="button" class="btn btn--sm" data-reload>重试</button></div></div>' : ''}<div id="bill-list" data-key="list">${rows.length ? byMonth(rows, !rest) : kind === 'orders' && bills.loading ? '<div class="empty is-late" role="status">载入中…</div>' : `<div class="empty"><div class="empty__title">${{ orders: '还没有订单', topups: '还没有充值', rebates: '还没有返利' }[kind] || '还没有记录'}</div>${kind === 'orders' || kind === 'all' ? '<button type="button" class="btn" data-go="shop">去商店</button>' : ''}</div>`}${next}</div></div>`);
   }
   const plainRange = s => `${s.topupMin / 100} 至 ${s.topupMax / 100}`;
 
@@ -385,6 +413,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   function buy(p, parent = '') {
     if (shop.paused) return;
     if (!p) { toast('商品已下架', 'error'); return; }
+    if (p.effect === 'exclusive' && !availability(p)[1]) return;
     const choices = p.effect === 'exclusive_renew' ? renewable(orders, p.plan) : [];
     if (p.effect === 'exclusive_renew' && !choices.length) { toast('没有可续费的订单', 'error'); return; }
     const have = shop.wallet.cash + shop.wallet.bonus, short = p.price - have;
@@ -536,7 +565,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       if (page && !page.closed) page.location.replace(payUrl);
       if (prefer(topup, turn) && view === 'wallet') {
         if (form.isConnected) {
-          requests.abort(); // an earlier wallet read predates this payment
+          if (!requests.isCurrent(bills.loading)) requests.abort(); // an earlier wallet read predates this payment
           if (afterTopup) afterTopup.no = topup.no;
         }
         watch(topup);
@@ -570,7 +599,17 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     returning = false;
   }
 
+  function expire(t) {
+    stopWatching();
+    if (newest?.t.no === t.no) newest = null;
+    if (bills) bills.open = null;
+    seen.delete('wallet');
+    const slot = $('#topup-status');
+    if (slot) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
+  }
+
   function watch(t) {
+    if (t.status === 'pending' && Date.parse(t.expiresAt) <= now()) { expire(t); return; }
     if (watching && watching.no !== t.no) stopWatching();
     const active = watching ??= { no: t.no };
     if (newest?.t.no === t.no) newest.t = t;
@@ -583,14 +622,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       let latest;
       try { latest = await api.topup(t.no); } catch (err) { if (err.status === 401) return; }
       if (watching !== active || (latest && settle(latest))) return;
-      if (latest?.status === 'expired') {
-        stopWatching();
-        if (newest?.t.no === t.no) newest = null;
-        if (bills) bills.open = null;
-        seen.delete('wallet');
-        if (slot.isConnected) slot.innerHTML = '<div class="banner banner--info"><div class="banner__body">这笔充值已超时。如果已经付款，仍会自动到账，请稍后刷新。</div></div>';
-        return;
-      }
+      if (latest?.status === 'expired') { expire(latest); return; }
       if (latest?.status === 'paid') watch(latest); // the order is still being placed
       active.timer = setTimeout(poll, document.hidden ? 15000 : 3000);
     };
@@ -628,6 +660,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       return;
     }
     if (active !== watching || t.no !== active.no || settle(t)) return;
+    if (t.status === 'expired') { expire(t); return; }
     if (t.status === 'paid') watch(t);
     if (active.manual) toast(t.status === 'paid' ? '付款已到账，正在下单' : '还没有查到付款，请稍候再试', '');
     if (repeat && t.status === 'pending') {
@@ -711,11 +744,12 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     show(name, purchase) {
       // Orders are a part of the bills. Who asks for them has finished with a payment.
       if (name === 'orders') { name = 'wallet'; purchase = null; afterTopup = null; }
-      if (name !== 'wallet' || purchase) afterTopup = null;
+      // A cached top-up form can be submitted before the wallet read returns.
+      if (name !== 'wallet' || purchase) afterTopup = name === 'wallet' && purchase?.short ? { ...purchase } : null;
       if (purchase?.payment) prefer(purchase.payment, turns);
       const enters = view !== name || purchase?.payment;
       if (enters) stopWatching();
-      const mine = enters && name === 'wallet' && newest && Date.parse(newest.t.expiresAt) > now() ? newest.t : null;
+      const mine = enters && name === 'wallet' && newest && (newest.t.status === 'paid' || Date.parse(newest.t.expiresAt) > now()) ? newest.t : null;
       if (mine) watching = { no: mine.no };
       view = name;
       views[name](purchase);

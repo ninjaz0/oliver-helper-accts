@@ -11,7 +11,7 @@ import { buildActionConfirm, interpretDeliveryOutcome, rented, renderGrantTerm, 
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusiveWithChange } from './exclusive.js';
 import { accountAbout, chosenDevice, computers, exclusiveHome, hero, left, poolAccounts, poolsCard, poolWindows, tabs, weekHTML } from './home.js';
-import { startMenus } from './menu.js';
+import { menuTrigger, startMenus } from './menu.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
   esc, fmtDateTime, grantStatusMeta,
@@ -127,8 +127,7 @@ function startPortal() {
   };
   document.addEventListener('click', e => {
     const trigger = e.target.closest('[data-open-download]');
-    // The menu it may stand in closes, the button that opened that menu stays.
-    if (trigger) openDownloadModal(trigger.closest('.menu') ? $(`[popovertarget="${trigger.closest('.menu').id}"]`) : trigger);
+    if (trigger) openDownloadModal(trigger);
     const page = e.target.closest('button[data-view]')?.dataset.view;
     if (page) setPage(page);
   });
@@ -456,7 +455,7 @@ function resetScope() {
 // could not be read.
 async function manualRefresh() {
   loadMarket();
-  if (view !== 'service') shop.show(view);
+  if (!$('#portal-shop').hidden) shop.show(view);
   const s = state.scope;
   if (!s) { await poller.refresh(); return; }
   if (s.refreshing) return;
@@ -597,16 +596,18 @@ async function startCustomer(snap) {
 // What the first page needs from the shop: the balance, and which account can
 // be renewed or has an order to complain about.
 const marketReads = createLatestRequest();
+let balanceVersion = 0;
 async function loadMarket() {
   if (!state.snap || state.snap.role === 'platform') return;
-  const task = marketReads.next('market');
+  const task = marketReads.next('market'), previousBalance = balanceVersion;
   const market = await shop.market(task);
   if (!marketReads.isCurrent(task) || !market) return;
   state.market = market;
-  showBalance(market.shop.wallet);
+  if (balanceVersion === previousBalance) showBalance(market.shop.wallet);
   if (state.scope) drawContent(state.scope);
 }
 function showBalance(wallet) {
+  balanceVersion++;
   $('#site-money').hidden = !wallet;
   $('#site-balance').textContent = wallet ? yuan(wallet.cash + wallet.bonus) : '';
 }
@@ -829,7 +830,7 @@ function drawContent(s) {
     const saved = s.savedExclusive || ctx;
     const shown = exclusiveWithChange(saved.tenant, saved.devices, s.change);
     html = (uncertain ? '<div class="notice-line" role="status">账号临近到期，正在核对有效期。</div>' : '') +
-      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, week: week(s), extra: d => lastSwitch(d, s) });
+      exclusiveHome({ cards, clock, tenant: shown.tenant, busy: !!s.change, devices: shown.devices, deviceId: s.deviceId, market: state.market, customer: state.snap.role !== 'platform', week: week(s), extra: d => lastSwitch(d, s) });
   } else html = poolHome(ctx, s);
   replacePanel($('#portal-content'), html);
   $('#portal-content').setAttribute('aria-busy', String(!!s.change));
@@ -839,7 +840,7 @@ function drawContent(s) {
   if (submit && !modal.pending) submit.disabled = submit.dataset.conflict === 'true' || !ctx.accounts[0] || !!swapBlock(ctx.accounts[0]);
 }
 
-const week = s => s.reportError ? '' : `<section class="panel" data-key="week">${weekHTML(s.data, s.buckets || [], s.days, beijingDay(clock.now()))}</section>`;
+const week = s => `<section class="panel" data-key="week">${weekHTML(s.data, s.buckets || [], s.days, beijingDay(clock.now()))}</section>`;
 
 function lastSwitch(d, s) {
   const change = s.switches.get(d.id);
@@ -941,7 +942,7 @@ function openModal(title, bodyHTML, footHTML = '', trigger = document.activeElem
   const key = focusKey($('#portal-content'));
   $('#portal-modal').classList.toggle('modal--compact', !!options.compact);
   return modal.open({ title, bodyHTML, footHTML, trigger: () =>
-    trigger?.isConnected ? trigger : key ? $(key, $('#portal-content')) : null, ...options });
+    menuTrigger(trigger?.isConnected ? trigger : key ? $(key, $('#portal-content')) : null), ...options });
 }
 
 function formFoot(form, id) {
@@ -1323,7 +1324,6 @@ function loadUsage(s) {
   s.report.load(s, s.days, s.by, clock.now(), (data, buckets) => {
     s.reportAt = clock.now();
     s.loadingReport = false;
-    s.reportError = data.available === false;
     s.buckets = buckets;
     stale(false);
     if (data.available === false) {
@@ -1353,7 +1353,6 @@ function loadUsage(s) {
     drawBreakdown(s);
   }, err => {
     s.loadingReport = false;
-    s.reportError = true;
     stale(false);
     s.data = null;
     drawContent(s);
