@@ -1012,7 +1012,16 @@ func (c *Core) desktopSnapshot(running bool) LocalSnapshot {
 // Only the read-only cloud helper omits the inventory. Its caller merges the
 // result with the local inventory before publishing it to the UI.
 func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
+	for {
+		if s, ok := c.snapshotOnce(readApps); ok {
+			return s
+		}
+	}
+}
+
+func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapshot, bool) {
 	c.mu.Lock()
+	gen := c.identityGen
 	cfg := c.cfg
 	cfg.CodexHomes = slices.Clone(cfg.CodexHomes)
 	cfg.UsageDedicatedHomes = slices.Clone(cfg.UsageDedicatedHomes)
@@ -1079,6 +1088,12 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 
 	// A slow inventory probe must not republish a grant retired meanwhile.
 	c.mu.Lock()
+	// The app probe may span a logout or a new sign-in. Never pair the
+	// previous profile with the new device's cards or IP information.
+	if gen != c.identityGen {
+		c.mu.Unlock()
+		return LocalSnapshot{}, false
+	}
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
 	exclusive, address, pause := c.exclusive, c.addressLocked(), c.pauseLocked()
 	if activeRef.Source == "cloud" {
@@ -1154,7 +1169,7 @@ func (c *Core) snapshot(readApps func([]string) store.AppInfo) LocalSnapshot {
 	if skewKnown {
 		snap.View.ServerTime = time.Now().Add(skew).UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 	}
-	return snap
+	return snap, true
 }
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {

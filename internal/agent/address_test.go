@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 // What the server says about the address reaches the windows, for as long as it
@@ -108,5 +110,28 @@ func TestAddressPauseDropsLateSecret(t *testing.T) {
 	useGateway(t, c, ts.URL)
 	if value, err := c.exclusiveSecret(t.Context(), json.RawMessage(`{"id":"a","field":"password"}`)); err == nil || value != nil {
 		t.Fatal("late login detail reached the window")
+	}
+}
+
+func TestAddressSnapshotDoesNotMixIdentities(t *testing.T) {
+	c, _ := newTestCore(t)
+	c.cfg.DeviceID = "first"
+	writeTestFile(t, filepath.Join(c.stateDir, "device-token"), "tok\n")
+	c.cfg.ServerURL = "https://example.test"
+	c.connectionState = "online"
+	c.hearAddressLocked(&AddressQuality{Place: "first"}, nil, c.NowMono())
+	s := c.snapshot(func([]string) store.AppInfo {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.cfg.DeviceID == "first" {
+			c.identityGen++
+			c.cfg.DeviceID = "second"
+			c.forgetCardsLocked()
+			c.hearAddressLocked(&AddressQuality{Place: "second"}, &AddressPause{Rule: "region"}, c.NowMono())
+		}
+		return store.AppInfo{}
+	})
+	if s.Config.DeviceID != "second" || s.View.Address == nil || s.View.Address.Place != "second" || s.View.Pause == nil {
+		t.Fatal("snapshot crossed an identity change")
 	}
 }
