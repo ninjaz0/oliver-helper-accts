@@ -161,7 +161,7 @@ func (s *Server) handleIPOverview(w http.ResponseWriter, r *http.Request, a auth
 	i := s.ip
 	i.mu.Lock()
 	computers, resting := i.now, i.problems
-	out.Used, out.Lookups = i.used, i.lookupState()
+	out.Used, out.Lookups = i.used, i.lookupState(s.store.Now())
 	i.mu.Unlock()
 	if len(resting) > 0 {
 		out.Resting = resting

@@ -91,10 +91,10 @@ export function hero({ above = '', title, plan = '', note = '', windows = [], ac
 }
 
 /** Why a computer is paused, and what its user can do. name: when several could be meant. */
-export function pausedCard(id, p, name = '') {
+export function pausedCard(id, p, name = '', cardId = '') {
   return `<aside class="due due--paused" data-key="due"><h2 class="due__title">已暂停</h2>
     <p class="due__text">${name ? `${esc(name)}：` : ''}${esc(p.text)}${p.restart ? '，没恢复就关掉 ChatGPT 再打开' : ''}。</p>
-    ${p.canContinue ? `<button type="button" class="btn btn--lg btn--block" data-ip-continue="${esc(id)}">继续使用</button>` : ''}</aside>`;
+    ${p.canContinue && cardId && cardId === p.cardId && p.heldAt ? `<button type="button" class="btn btn--lg btn--block" data-ip-continue="${esc(id)}">继续使用</button>` : ''}</aside>`;
 }
 
 const helpButton = (order, cls) => order.excluded ? '' : order.help ? '<p class="due__text">售后处理中</p>'
@@ -202,7 +202,7 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
       : device.exclusiveAllExhausted && exclusiveExhausted(main, clock) ? '<span class="is-warn">额度用完了，其他账号也没有额度</span>'
         : exclusiveExhausted(main, clock) ? '<span class="is-warn">额度用完了</span>' : state.warn || /切换/.test(state.text) ? `<span class="${state.warn ? 'is-warn' : ''}">${esc(state.text)}</span>` : '';
     top = hero({ above, now, title: main.email, plan: exclusivePlan(main), note, windows: wrong && wrong !== '一直读不到额度' ? [] : cardWindows(main, clock),
-      actions: device ? '' : '<button type="button" class="btn" data-open-download>下载客户端</button>', side: device && paused?.[device.id] && !wrong ? pausedCard(device.id, paused[device.id]) : dueCard(main, market, clock) });
+      actions: device ? '' : '<button type="button" class="btn" data-open-download>下载客户端</button>', side: device && paused?.[device.id] && !wrong ? pausedCard(device.id, paused[device.id], '', busy ? '' : main.id) : dueCard(main, market, clock) });
   }
   const rest = ordered.filter(c => c !== main);
   const auto = cardsInService(cards, clock) > 1 ? `<label class="switch-row"><span>额度用完自动切换</span><input type="checkbox" role="switch" data-exclusive-auto-switch

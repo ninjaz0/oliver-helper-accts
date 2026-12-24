@@ -1463,3 +1463,203 @@ test('keyboard focus stays on the visible account at phone width and returns on 
   await page.keyboard.press('Escape');
   assert.equal(await row.evaluate(el => el === document.activeElement), true);
 });
+
+const ipComputer = { id: 'd', tenantId: 't', tenant: '测试', name: '电脑', ip: '192.0.2.1', country: 'CN', rules: ['region'], switches: 0 };
+async function openIP() {
+  page.setDefaultTimeout(4000);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const overview = { rules: { region: 'observe', score: 'observe', line: 60, countries: ['CN'], version: 1 },
+    computers: [ipComputer], used: 0, quota: 500 };
+  await page.route('https://motion.test/admin/', route => route.fulfill({ path: new URL('../admin/index.html', import.meta.url).pathname }));
+  await page.route('https://motion.test/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    const state = { role: 'platform', summary: {}, pools: [], devices: [], tenants: [{ id: 't', name: '测试' }],
+      accounts: [], grants: [], tokenEvents: [], auditLogs: [], swapRequests: [] };
+    return route.fulfill({ json: { ...(path.endsWith('/ip/overview') ? overview : state), serverTime: new Date().toISOString() } });
+  });
+  await page.goto('https://motion.test/admin/');
+  await page.locator('#sidebar-nav [data-tab=devices]').click();
+  await page.locator('#sub-nav [data-tab=egress]').click();
+  await page.locator('[data-ip-open]').waitFor();
+  if (process.env.IP_SHOT) await page.screenshot({ path: process.env.IP_SHOT });
+  return overview;
+}
+
+test('IP rules lock the whole preview, require a fresh click after 409 and block uncertain repeats', async () => {
+  await openIP();
+  const preview = Promise.withResolvers(), writes = [];
+  await page.route('**/ip/rules/preview', route => preview.promise.then(() => route.fulfill({ json: { computers: [ipComputer] } })));
+  await page.route('**/ip/rules', route => {
+    writes.push(route.request().postDataJSON().confirm);
+    if (writes.length === 1) return route.fulfill({ status: 409, json: { code: 'ip_list_changed', error: '重新确认',
+      computers: [{ ...ipComputer, id: 'other', name: '另一台' }] } });
+    return route.abort();
+  });
+  await page.locator('[data-ip-rules]').click();
+  await page.locator('[data-ip-stage=region][data-to=pause]').click();
+  await page.locator('#ip-save').click();
+  const locked = await page.locator('#ip-line, #modal-foot [data-modal-cancel]').evaluateAll(nodes => nodes.every(n => n.disabled || n.closest('[inert]')));
+  preview.resolve();
+  assert.ok(locked);
+  const ok = page.locator('#ip-sure');
+  await ok.waitFor();
+  await ok.evaluate(el => el.click());
+  assert.deepEqual(writes, []);
+  await ok.click();
+  await page.getByText('另一台').waitFor();
+  await ok.evaluate(el => el.click());
+  assert.deepEqual(writes, [['d']]);
+  await ok.click();
+  await page.locator('#modal[data-phase=uncertain]').waitFor();
+  assert.ok(await ok.isDisabled());
+  assert.deepEqual(writes, [['d'], ['other']]);
+});
+
+test('IP continuation follows the displayed card and retires a superseded pause after a lost reply', async () => {
+  const state = exclusiveCustomer();
+  const pause = { text: '评分低', title: '评分', notice: '确认', canContinue: true, cardId: 'b', heldAt: 17 };
+  state.ipPaused = { d: pause };
+  await openPortal(state);
+  const launch = page.locator('[data-ip-continue]');
+  assert.equal(await launch.count(), 0);
+  pause.cardId = 'a';
+  await page.locator('#btn-portal-refresh').click();
+  await launch.click();
+  const sent = [];
+  await page.route('**/api/ip/continue', route => {
+    sent.push(route.request().postDataJSON());
+    pause.heldAt++;
+    return route.abort();
+  });
+  await page.locator('#ip-go-on').click();
+  await page.locator('#portal-modal .modal__check').click();
+  await page.locator('#portal-modal').waitFor({ state: 'hidden' });
+  assert.deepEqual(sent, [{ deviceId: 'd', cardId: 'a', heldAt: 17 }]);
+  await launch.click();
+  pause.cardId = 'b';
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#portal-modal').waitFor({ state: 'hidden' });
+  assert.equal(sent.length, 1);
+});
+
+test('IP details discard old lookups on re-entry and clear the heading and report on logout', async () => {
+  await openIP();
+  const answer = { users: [], history: [], latest: { cleanip_score: 78, report_url: 'https://cleanip.io/report/192.0.2.1' } };
+  await page.route('**/ip/address?*', route => route.fulfill({ json: answer }));
+  const open = async () => {
+    await page.locator('[data-ip-address]').click();
+    await page.locator('#page-actions a').waitFor();
+  };
+  await open();
+  await page.evaluate(async () => {
+    const { api } = await import('/api.js');
+    api.ipLookup = () => new Promise(resolve => { window.done = resolve; });
+  });
+  await page.locator('[data-ip-lookup]').click();
+  await page.locator('#page-back').click();
+  await open();
+  await page.evaluate(() => window.done({ users: [], history: [], latest: { cleanip_score: 11 } }));
+  const latest = await page.locator('.ip-big').first().textContent();
+  await page.locator('#btn-logout').click();
+  await page.locator('#view-login').waitFor();
+  assert.equal(await page.locator('#view-app').evaluate(el => el.innerHTML.includes('192.0.2.1')), false);
+  assert.equal(await page.locator('#page-actions').innerHTML(), '');
+  assert.equal(latest, '78');
+});
+
+test('IP overview drops the selected detail on a refused refresh', async () => {
+  await openIP();
+  await page.route('**/ip/overview*', route => route.fulfill({ status: 403, json: { error: '不可用' } }));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForFunction(() => !document.querySelector('[data-ip-open]'));
+  assert.equal(await page.locator('#workspace').evaluate(el => el.innerHTML.includes('192.0.2.1')), false);
+});
+
+test('IP polling preserves an open menu, the focused row and a selected address across regrouping', async () => {
+  await openIP();
+  const result = await page.evaluate(async () => {
+    const { api } = await import('/api.js');
+    const overview = await api.ipOverview({});
+    const row = document.querySelector('[data-ip-open]');
+    const menu = document.querySelector('#ip-list [popover]');
+    const button = document.querySelector('#ip-list [popovertarget]');
+    const address = document.querySelector('#ip-list .ip-mono');
+    api.ipOverview = async () => ({ ...overview, computers: [{ ...overview.computers[0], rules: [], ip: '192.0.2.2' }] });
+    const poll = async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise(resolve => setTimeout(resolve, 25));
+    };
+    button.click();
+    await poll();
+    const open = menu.matches(':popover-open');
+    menu.hidePopover();
+    getSelection().selectAllChildren(address);
+    await poll();
+    const selected = getSelection().toString();
+    getSelection().removeAllRanges();
+    row.focus();
+    await poll();
+    const focused = document.activeElement.dataset.ipOpen === 'd';
+    return [open, focused, selected, document.querySelector('#ip-list .ip-mono').textContent];
+  });
+  assert.deepEqual(result, [true, true, '192.0.2.1', '192.0.2.2']);
+});
+
+test('IP detail keeps the keyboard on the phone screen until Escape', async () => {
+  await openIP();
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const row = page.locator('[data-ip-open]');
+  await row.press('Enter');
+  await page.locator('#ip-detail.is-open').waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await page.locator('#ip-detail').evaluate(el => el.contains(document.activeElement)), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await row.evaluate(el => el === document.activeElement), true);
+});
+
+test('IP detail moves focus off the covered row when the viewport narrows', async () => {
+  await openIP();
+  await page.locator('[data-ip-open]').press('Enter');
+  await page.setViewportSize({ width: 375, height: 640 });
+  await page.waitForFunction(() => document.activeElement.id === 'detail-title');
+});
+
+test('IP service failure dismisses an empty phone drawer and exposes the error', async () => {
+  const overview = await openIP();
+  await page.setViewportSize({ width: 375, height: 650 });
+  await page.locator('[data-ip-open]').press('Enter');
+  await page.locator('#ip-detail.is-open').waitFor();
+  await page.route('**/ip/overview*', route => route.fulfill({ json: { ...overview, computers: [], problem: '暂不可用' } }));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#ip-notes').getByText('暂不可用').waitFor();
+  assert.equal(await page.locator('#ip-detail.is-open').count(), 0);
+  assert.equal(await page.locator('#ip-detail').innerHTML(), '');
+});
+
+test('IP evidence stays in the order dialog and cover sends just one confirmed action', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const calls = [], flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    api.shopAdmin = async () => ({ events: [], exclusion: { device: '电脑 & 平板', waivedIp: '192.0.2.1', usedIp: '192.0.2.2',
+      closedAt: 5000, waivedAt: 100, usedFrom: 400, usedTo: 800, waivedScore: 36, usedScore: 40, notice: '确认' } });
+    api.shopChange = async (...args) => { calls.push(args); return { ok: true }; };
+    const admin = createShopAdmin({ workspace: () => root, dialogs: controller, toast() {}, snapshot: () => ({}),
+      openModal: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    admin.order({ id: 'order', effect: 'exclusive', status: 'active', name: 'Plus', tenantName: '测试', excluded: true, cash: 1, bonus: 0 });
+    await flush();
+    const evidence = document.querySelector('.shop-out').textContent;
+    document.querySelector('[data-order-action=cover]').click();
+    const before = [calls.length, document.body.textContent.includes('192.0.2.')];
+    const confirm = document.querySelector('[form=shop-edit]');
+    confirm.click();
+    confirm.click();
+    await flush();
+    return { evidence, before, calls };
+  });
+  assert.match(result.evidence, /电脑 & 平板.*192\.0\.2\.1.*192\.0\.2\.2/s);
+  assert.deepEqual(result.before, [0, false]);
+  assert.deepEqual(result.calls, [['POST', '/orders/order/cover', {}]]);
+});

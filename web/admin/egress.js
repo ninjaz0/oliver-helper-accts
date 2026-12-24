@@ -387,6 +387,11 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
   // Unchanged markup is left alone, so a selected address stays selected.
   function put(el, html) {
     if (!el || el.exitMarkup === html) return;
+    if (el.id === 'exit-pass' && more && el.querySelector('.menu:popover-open, [data-busy]')) return;
+    if (el.id === 'exit-rows' && model.history?.page) {
+      const selection = document.getSelection();
+      if (!selection.isCollapsed && el.contains(selection.anchorNode)) return;
+    }
     if (el.exitMarkup === undefined) el.innerHTML = html; else morph(el, html);
     el.exitMarkup = html;
   }
@@ -450,7 +455,7 @@ export function createEgressAdmin({ workspace, snapshot, refreshState }) {
     if (more && tenant) {
       const who = { id: 'user', tenantId: tenant.id, tenant: tenant.name };
       put($('#exit-pass'), more.pass ? unpass(who, 'btn') : passMenu(who, (snapshot().devices || []).filter(d => d.status === 'active').map(d => ({ tenantId: d.tenantId })), { cls: 'btn', at: 'page' }));
-    }
+    } else put($('#exit-pass'), '');
     paintRows(h);
     put($('#exit-foot'), credit(current?.geo));
   }

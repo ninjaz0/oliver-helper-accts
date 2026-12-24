@@ -109,10 +109,12 @@ test('the rules and those they would pause', () => {
 const clock = { now: () => now, inBand: () => false };
 const card = { id: 'c1', email: 'lin@example.com', planType: 'plus', status: 'assigned', endsAt: '2027-01-10T12:00:00Z', createdAt: at };
 const home = (extra = {}) => exclusiveHome({ cards: [card], clock, tenant: { maxDevices: 2 }, devices: [{ id: 'd1', name: 'PC', status: 'active', online: true, exclusiveCurrentId: 'c1' }], ...extra });
-const low = { rule: 'score', text: '当前 IP 评分 41，低于 60。换 IP 后自动恢复', canContinue: true };
+const low = { rule: 'score', text: '当前 IP 评分 41，低于 60。换 IP 后自动恢复', canContinue: true, cardId: 'c1', heldAt: 17 };
 
 test('a customer reads why a computer is paused, and only Windows needs a hand', () => {
   const mac = home({ paused: { d1: low } });
+  assert.doesNotMatch(home({ paused: { d1: { ...low, cardId: 'c2' } } }), /data-ip-continue/);
+  assert.doesNotMatch(home({ paused: { d1: low }, busy: true }), /data-ip-continue/);
   assert.match(mac, /已暂停.*当前 IP 评分 41，低于 60。换 IP 后自动恢复。<.*data-ip-continue="d1">继续使用/s);
   assert.doesNotMatch(mac, /关掉 ChatGPT|还剩 <span data-exclusive-expiry/);
   assert.match(pausedCard('d1', { ...low, restart: true }), /自动恢复，没恢复就关掉 ChatGPT 再打开。/);
@@ -134,4 +136,26 @@ test('an account that is not covered has no after-sales, and the console shows w
   const why = exclusionHTML({ device: 'PC', closedAt: now / 1000, waivedAt: now / 1000 - 9000, waivedIp: '8.8.8.8', waivedScore: 44, usedFrom: now / 1000 - 8000, usedTo: now / 1000 - 60, usedIp: '8.8.8.8', usedScore: 41, notice: 'IP 评分 44，低于 60。继续使用后，如果账号被封，不补发、不退款。' });
   assert.match(why, /被封，不在质保内.*确认继续使用.*PC.*44 分.*低分使用.*41 分.*当时的提示.*不补发、不退款/s);
   assert.equal(exclusionHTML(null), '');
+});
+
+test('a quota warning does not claim that score decisions have stopped', () => {
+  const warning = notesHTML(data([], rules('observe', 'pause'), { used: 400, lookups: 'CleanIP 额度快用完' }));
+  assert.match(warning, /额度快用完/);
+  assert.doesNotMatch(warning, /暂时不判断/);
+  assert.match(notesHTML(data([], rules(), { used: 500, lookups: 'CleanIP 额度已用完' })), /评分规则暂时不判断/);
+});
+
+test('address headings use only numeric percentages, as in the overview', () => {
+  const render = (score, ai, time = at) => addressHTML({ users: [], history: [], latest: {
+    cleanip_score: score, scenario_scores: { ai_subscription: ai }, data_as_of: time,
+  } });
+  const top = render('unavailable', 'unknown').split('ip-cols')[0];
+  assert.doesNotMatch(top, /unavailable|unknown/);
+  assert.match(render(0, 100), />0<.*>100</s);
+  assert.doesNotMatch(render(-1, 101, 1e20), /RangeError|>101<|>-1</);
+});
+
+test('a zero-score continuation survives the omitted zero in the changes response', () => {
+  const html = timelineHTML(page, { changes: [{ id: 7, kind: 'continue', at: now / 1000 }] });
+  assert.match(html, /评分 0，用户确认继续使用/);
 });

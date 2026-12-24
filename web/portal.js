@@ -325,6 +325,7 @@ async function boot() {
       const first = !state.snap;
       if (first) state.selectedTenantId = snap.tenantId || '';
       state.snap = snap;
+      if (state.samePause && !state.samePause()) modal.close();
       showView('app');
       render(true);
       if (first) startCustomer(snap);
@@ -1154,13 +1155,24 @@ function onAction(e) {
 // The user goes on with an address of a low score, and has read what that means.
 function goOn(deviceId, control) {
   const p = state.snap.ipPaused?.[deviceId];
-  if (!p?.canContinue) return;
-  openModal(p.title, `<p>${esc(p.notice)}</p>`, '<button type="button" class="btn" id="ip-go-on">仍要继续</button><button type="button" autofocus class="btn btn--primary" data-modal-cancel>换 IP</button>', control);
+  const samePause = () => {
+    const now = state.snap?.ipPaused?.[deviceId];
+    return now?.canContinue && now.cardId === p.cardId && now.heldAt === p.heldAt &&
+      now.title === p.title && now.notice === p.notice &&
+      state.snap.devices.some(d => d.id === deviceId && d.status === 'active' && d.exclusiveCurrentId === p.cardId);
+  };
+  if (!p?.canContinue || !samePause()) return;
+  const task = openModal(p.title, `<p>${esc(p.notice)}</p>`, '<button type="button" class="btn" id="ip-go-on">仍要继续</button><button type="button" autofocus class="btn btn--primary" data-modal-cancel>换 IP</button>', control,
+    { onClose: () => { delete state.samePause; } });
+  if (!task) return;
+  state.samePause = samePause;
   const ok = $('#ip-go-on');
   if (ok) ok.onclick = async () => {
+    if (!samePause()) { modal.close(task); return; }
     const result = await modal.runPending(() => api.ipContinue({ deviceId, cardId: p.cardId, heldAt: p.heldAt }), { verify: async () => {
       const { adopted } = await poller.refresh(true);
-      return { adopted, committed: !state.snap?.ipPaused?.[deviceId] };
+      // Only the same pause can be retried. Retire a superseded prompt silently.
+      return { adopted, committed: !samePause() };
     } });
     if (result?.ok) toast('正在恢复', 'success');
     if (result) poller.refresh(true);

@@ -1066,13 +1066,13 @@ func (s *Server) lookUpIPWithin(ctx context.Context, addr netip.Addr, limit int)
 }
 
 // problem says what an administrator should know about the lookups.
-func (i *ipServer) lookupState() string {
+func (i *ipServer) lookupState(now time.Time) string {
 	switch {
 	case i.cfg.Source == nil:
 		return "没有可用的 CleanIP 密钥"
 	case i.lookupProblem != "":
 		return i.lookupProblem
-	case i.used >= i.cfg.Quota:
+	case i.used >= i.cfg.Quota || now.Before(i.quotaOut):
 		return "CleanIP 额度已用完"
 	case i.used*100 >= i.cfg.Quota*80:
 		return "CleanIP 额度快用完"

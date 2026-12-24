@@ -192,6 +192,7 @@ function showView(name) {
 // The console is for platform sessions only; ordinary users belong on the portal.
 function leaveForPortal() {
   poller.stop();
+  resetWorkspace();
   window.location.replace('/');
 }
 
@@ -213,7 +214,7 @@ const poller = createStatePoller({
       leaveForPortal();
       return;
     }
-    if (state.snap?.role !== snap.role || state.snap?.tenantId !== snap.tenantId || state.snap?.selfTenantId !== snap.selfTenantId) {
+    if (state.snap?.role !== snap.role || state.snap?.tenantId !== snap.tenantId || state.snap?.selfTenantId !== snap.selfTenantId || state.snap?.loginInstance !== snap.loginInstance) {
       // Another tab changed the shared session. Discard stale forms and filters.
       resetWorkspace();
       showView('app');
@@ -310,12 +311,12 @@ const overview = createOverview({ checks: exclusive.checks, workspace: () => $('
 // A session opened with the management key has no two-step codes.
 setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, refreshState });
-const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, egress, onHead: pageHead, redraw: renderAll, openModal, closeModal, setModalLocked, runRow, toast });
+const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, egress, preserveView, onHead: pageHead, redraw: renderAll, openModal, closeModal, dialogs, runRow, toast });
 /** A page below another one has a title of its own and a way back. */
 function pageHead(title, back, { mono = false, actions = '' } = {}) {
   const button = $('#page-back'), slot = $('#page-actions');
-  if (back) $('#page-back-text').textContent = back;
-  if (title || back) $('#page-title').textContent = title;
+  if (back !== undefined || !title) $('#page-back-text').textContent = back || '';
+  if ((title || back) && $('#page-title').textContent !== title) $('#page-title').textContent = title;
   $('#page-title').classList.toggle('ip-mono', mono);
   button.hidden = !title;
   $('#btn-refresh').hidden = !!actions; // such a page has one of its own
@@ -352,6 +353,8 @@ function resetWorkspace() {
   $('#deletion-alert-text').textContent = '';
   budgets.reset();
   ip.reset();
+  pageHead();
+  $('#page-title').textContent = '';
   egress.reset();
   clientUpdates.close();
   shopAdmin.reset();
@@ -441,8 +444,14 @@ function returnToLogin() {
 }
 
 watchSessionChanges(returnToLogin);
-setUnauthorizedHandler(() => {
+setUnauthorizedHandler(status => {
   if (!$('#view-login').hidden) return;
+  if (status === 403) {
+    poller.stop();
+    resetWorkspace();
+    boot();
+    return;
+  }
   const expired = Boolean(state.snap);
   returnToLogin();
   if (expired) toast('会话已过期，请重新登录', 'error');
@@ -901,7 +910,7 @@ function drawPage() {
   };
   const [title, ctaLabel] = metaMap[state.tab] || metaMap.overview;
   if (state.tab !== 'overview') {
-    $('#page-title').textContent = title;
+    if (state.tab !== 'egress' || !$('#ip-address, #exit-rows')) $('#page-title').textContent = title;
     $('#page-about').textContent = '';
     $('#all-done').hidden = true;
   }

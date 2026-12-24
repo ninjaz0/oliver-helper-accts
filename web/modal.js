@@ -150,7 +150,7 @@ export function createModalController(els, opts = {}) {
     return true;
   }
 
-  async function runPending(fn, { payload, verify = opts.verify, message = '正在处理，请稍候…', token } = {}) {
+  async function runPending(fn, { payload, verify = opts.verify, message = '正在处理，请稍候…', token, keepOpen = false } = {}) {
     if (!current || locked() || (token != null && !isCurrent(token))) return;
     const captured = structuredClone(typeof payload === 'function' ? payload() : payload);
     const task = nextTask();
@@ -161,7 +161,7 @@ export function createModalController(els, opts = {}) {
       const result = await fn(captured, task);
       if (!isCurrent(task)) return;
       phase('ready', '');
-      close(task);
+      if (!keepOpen) close(task);
       return { ok: true, result };
     } catch (error) {
       if (!isCurrent(task)) return;
