@@ -260,11 +260,16 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       try { body = build(form); } catch (err) { error.textContent = err.message; error.hidden = false; return; }
       let result;
       const attempt = async () => { result = await send(body); };
-      await dialogs.runPending(attempt, repeatable ? { verify: async () => {
-        // The request carries its own number, so repeating it is safe.
-        try { await attempt(); return { adopted: true, committed: true }; } catch (err) {
-          return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
+      await dialogs.runPending(attempt, repeatable ? { verify: async task => {
+        // Repeat with the original number only until the adjustment is confirmed.
+        if (result === undefined) {
+          try { await attempt(); } catch (err) {
+            return { adopted: err.status >= 400 && err.status < 500 && err.status !== 408, committed: false };
+          }
         }
+        if (!dialogs.isCurrent(task) || !await load()) return;
+        if (dialogs.isCurrent(task)) changed();
+        return { adopted: true, committed: true };
       } } : { verify: async () => {
         // Only a list read after the request tells what became of it.
         const adopted = await ($('#shop-admin') ? load() : changed()) === true;

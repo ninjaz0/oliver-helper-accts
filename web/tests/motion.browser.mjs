@@ -339,6 +339,37 @@ test('a refund result whose answer got lost stays open until the payments were r
   assert.deepEqual(result, [0, true, ['/topups/b/refund-result'], [true, true, false], '列表已更新，请核对后再决定是否重试']);
 });
 
+test('a verified balance adjustment waits for the new list without sending another adjustment', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const lost = Object.assign(Error('offline'), { status: 0 }), keys = [];
+    let down = false, cash = 100;
+    api.shopAdmin = async () => {
+      if (down) throw lost;
+      return { users: [{ id: 'u', name: '甲', cash, bonus: 0 }], groups: [] };
+    };
+    api.shopChange = async (_, path, body) => {
+      keys.push(body.idem);
+      if (keys.length === 1) throw lost;
+      cash = 300;
+      return { cash, bonus: 0 };
+    };
+    const admin = createShopAdmin({ workspace: () => root, dialogs: controller, toast() {},
+      openModal: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    admin.open('users'); admin.show(); await flush();
+    root.querySelector('[data-adjust]').click();
+    document.querySelector('#a-cash').value = '2';
+    document.querySelector('#a-reason').value = '补款';
+    document.querySelector('#shop-edit').requestSubmit(); await flush();
+    down = true; await controller.reconcile();
+    const held = !!controller.instanceId;
+    down = false; await controller.reconcile();
+    return [held, !!controller.instanceId, keys.length, keys[0] === keys[1], root.querySelector('tbody .num').textContent];
+  });
+  assert.deepEqual(result, [true, false, 2, true, '¥3.00']);
+});
+
 test('checking an overview refund requires fresh orders even when a missing endpoint is silent', async () => {
   const result = await page.evaluate(async () => {
     const { createOverview } = await import('/admin/overview.js'), { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
