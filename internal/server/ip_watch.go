@@ -113,6 +113,8 @@ type ipComputer struct {
 	Seen     time.Time
 	Fresh    bool
 	Lookup   *egressstore.Lookup
+	Asking   bool // nothing is known about the address yet, but it will be looked up
+	Soon     bool // within seconds
 	ISO      string
 	Region   ipwatch.Verdict
 	Score    ipwatch.Verdict
@@ -937,14 +939,15 @@ func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device
 
 // ---------- lookups ----------
 
-// wanted lists the addresses to look up, the most urgent first.
+// wanted lists the addresses to look up, the most urgent first, and marks the
+// computers that wait for a first answer. Called with mu held.
 func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[string]*ipComputer, charged map[netip.Addr]bool) []ipWant {
 	if i.cfg.Source == nil {
 		return nil
 	}
 	best := map[netip.Addr]ipWant{}
 	for _, c := range computers {
-		if !c.Fresh || now.Sub(c.Since) < ipSettled {
+		if !c.Fresh {
 			continue
 		}
 		w := ipWant{addr: c.Addr, free: charged[c.Addr], rank: 9}
@@ -981,6 +984,12 @@ func (i *ipServer) wanted(now time.Time, rules store.IPRules, computers map[stri
 			w.limit -= i.cfg.Quota / 20 // ceil(95%)
 		}
 		if !w.free && len(charged) >= w.limit {
+			continue
+		}
+		used := now.Sub(c.Since)
+		c.Asking = c.Lookup == nil && i.canScore(now, len(charged))
+		c.Soon = c.Asking && used >= ipSettled-2*ipTick
+		if used < ipSettled {
 			continue
 		}
 		if was, ok := best[c.Addr]; ok {

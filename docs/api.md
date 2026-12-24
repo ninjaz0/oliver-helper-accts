@@ -808,8 +808,8 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/ip/continue` | 客户本人，`{deviceId, cardId, heldAt}`，取自 `ipPaused`。号池账号返回 403 `ip_shared`，地区停用返回 409 `ip_region`，卡或停用时间不符返回 409 `ip_changed`，找不到当前账号返回 404。停用已解除时重复确认不再记录 |
 | `POST /agent/v1/ip/continue` | 设备认证，`{cardId, heldAt}`，同上 |
 
-- `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt}`，不含地址。`restart` 只对 Windows 为真。客户还得到 `ipQuality`，以正在上报的设备编号为键，值为 `{place, score, grade, type, low}`，没有的项省略，不含地址。平台得到 `ipAttention`，是停用中和等确认的台数。
-- `/agent/v1/state`：多出 `ip`（`place`、`score`、`grade`、`type`、`low`）和 `ipPause`，结构同上。`ip` 里没有的项省略，地址超过 20 秒没有新的观测时整个 `ip` 不返回。还没上号、因为地区先不下发登录的电脑也有 `ipPause`（地区规则，没有 `canContinue`），`/api/state` 相同。0.7.0 和 0.7.1 忽略它们。客户端在 `X-Accts-Features` 里声明 `ip-pause`，表示停用时会保留并停止使用本机登录。
+- `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt}`，不含地址。`restart` 只对 Windows 为真。客户还得到 `ipQuality`，以正在上报的设备编号为键，值为 `{place, score, grade, type, low, asking, soon}`，没有的项省略，`asking` 表示评分还没查到、会查，`soon` 表示几秒内会有，不含地址。平台得到 `ipAttention`，是停用中和等确认的台数。
+- `/agent/v1/state`：多出 `ip`（`place`、`score`、`grade`、`type`、`low`、`asking`、`soon`）和 `ipPause`，结构同上。`ip` 里没有的项省略，地址超过 20 秒没有新的观测时整个 `ip` 不返回。还没上号、因为地区先不下发登录的电脑也有 `ipPause`（地区规则，没有 `canContinue`），`/api/state` 相同。0.7.0 和 0.7.1 忽略它们。客户端在 `X-Accts-Features` 里声明 `ip-pause`，表示停用时会保留并停止使用本机登录。
 - 停用期间，设备接口的选择账号、查看密码和验证码、开始本机登录返回 409 `ip_paused`。申请售后时，不在质保内的订单返回 409 `not_covered`。
 - `/api/admin/egress/history` 的地址记录多出 `country`（按当前地区库查得的国家代码）和 `lookup`（记录结束前最后一次评分，没有时取该地址最早一次评分）。`place` 仍为观测时保存的地区。
 

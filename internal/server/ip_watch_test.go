@@ -606,6 +606,7 @@ func TestStartIsNoWarning(t *testing.T) {
 	h.mu.Unlock()
 	resting := func() map[string]any {
 		t.Helper()
+		e.clock.Add(5000)
 		e.report(d)
 		e.look()
 		got, _ := e.admin("GET", "/api/admin/ip/overview", "", 200)["resting"].(map[string]any)
@@ -615,7 +616,6 @@ func TestStartIsNoWarning(t *testing.T) {
 		if got := resting(); got != nil || e.s.ipBlocked(e.now())[store.IPRegion] != why {
 			t.Fatal("warns right after the start, or judges without a check", got)
 		}
-		e.clock.Add(5000)
 	}
 	if got := resting(); got[store.IPRegion] != why || got[store.IPScore] != why {
 		t.Fatal("does not say that the check is missing", got)
@@ -1239,6 +1239,54 @@ func TestLoginWaitsForAGoodAddress(t *testing.T) {
 	if e.s.holdBackIP(d.id, d.conn) {
 		t.Fatal("held back in spite of a pass")
 	}
+}
+
+// The pages know from the start that a score will come, and when it is due.
+func TestScoreIsOnItsWay(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 71}
+	look := func() (row, portal map[string]any) {
+		t.Helper()
+		row = e.admin("GET", "/api/admin/ip/overview", "", 200)["computers"].([]any)[0].(map[string]any)
+		portal, _ = e.user(d, "GET", "/api/state", "", 200)["ipQuality"].(map[string]any)[d.id].(map[string]any)
+		return row, portal
+	}
+	waits := func(what string, asking, soon bool) {
+		t.Helper()
+		row, portal := look()
+		for _, v := range []map[string]any{row, portal} {
+			if (v["asking"] == true) != asking || (v["soon"] == true) != soon {
+				t.Fatal(what, row, portal)
+			}
+		}
+	}
+	e.run(10 * time.Second)
+	waits("a new address", true, false)
+	e.run(105 * time.Second)
+	waits("due", true, true)
+	if len(e.src.calls) != 0 {
+		t.Fatal("asked too early", e.src.calls)
+	}
+	e.run(20 * time.Second)
+	waits("answered", false, false)
+	if _, portal := look(); portal["score"] != 71.0 || len(e.src.calls) != 1 {
+		t.Fatal(portal, e.src.calls)
+	}
+	// Known to the service, but without a score: that is an answer as well.
+	d.ip = "8.8.4.4"
+	e.run(10 * time.Second)
+	waits("another address", true, false)
+	e.run(2 * time.Minute)
+	waits("no score", false, false)
+	// Nor does anything come while the service cannot be asked.
+	e.src.err = errors.New("down")
+	d.ip = "8.8.8.9"
+	e.run(10 * time.Second)
+	waits("a third address", true, false)
+	e.run(2 * time.Minute)
+	waits("a service that is down", false, false)
 }
 
 // Without a sample the login waits for seconds, not for ever.

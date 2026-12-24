@@ -314,6 +314,8 @@ async function boot() {
   poller?.stop();
   poller = createStatePoller({
     clock, canPoll: () => !document.hidden && !modal.pending,
+    // A score comes within seconds.
+    interval: () => Object.values(state.snap?.ipQuality || {}).some(q => q.soon) ? 2500 : 8000,
     onSnapshot(snap) {
       if (epoch !== state.epoch) return false;
       if (state.snap && (snap.role !== state.snap.role || snap.tenantId !== state.snap.tenantId ||

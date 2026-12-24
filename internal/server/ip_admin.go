@@ -77,7 +77,9 @@ type ipComputerView struct {
 	Seen     string           `json:"seen,omitempty"`
 	Fresh    bool             `json:"fresh,omitempty"`
 	Lookup   *ipLookupBrief   `json:"lookup,omitempty"`
+	Asking   bool             `json:"asking,omitempty"`
 	Nature   string           `json:"nature,omitempty"`
+	Soon     bool             `json:"soon,omitempty"`
 	Switches int              `json:"switches"`
 	// Rules are those that paused it, or would. Texts say so in words.
 	Rules []string     `json:"rules,omitempty"`
@@ -111,7 +113,7 @@ type ipOverview struct {
 
 func (s *Server) ipComputerView(c *ipComputer, rules store.IPRules) ipComputerView {
 	v := ipComputerView{ID: c.ID, TenantID: c.TenantID, Tenant: c.TenantName, Name: c.Name, OS: c.OS, Hosting: c.Hosting, Account: c.Account, EndsAt: store.FormatTime(c.EndsAt),
-		Country: c.ISO, Fresh: c.Fresh, Lookup: briefLookup(c.Lookup), Switches: c.Switches, Rules: c.Would, Limited: c.Limited, OwnLogin: c.OwnLogin,
+		Country: c.ISO, Fresh: c.Fresh, Lookup: briefLookup(c.Lookup), Asking: c.Asking, Soon: c.Soon, Switches: c.Switches, Rules: c.Would, Limited: c.Limited, OwnLogin: c.OwnLogin,
 		Waived: store.FormatTime(c.WaivedAt), Unsure: c.Unsure, Moved: c.Moved, Shares: c.Shares, Silent: c.Silent}
 	if c.Addr.IsValid() {
 		v.IP, v.Place, v.Since, v.Seen = c.Addr.String(), egressPlaceOf(c.Place.Place), egressTime(c.Since), egressTime(c.Seen)
@@ -605,10 +607,13 @@ type ipQuality struct {
 	Grade string `json:"grade,omitempty"`
 	Type  string `json:"type,omitempty"`
 	Low   bool   `json:"low,omitempty"`
+	// Asking: there is no score yet, but one will come. Soon: within seconds.
+	Asking bool `json:"asking,omitempty"`
+	Soon   bool `json:"soon,omitempty"`
 }
 
 func ipQualityOf(c *ipComputer, line int) ipQuality {
-	v := ipQuality{Place: ipCustomerLabel(ipPlaceText(c))}
+	v := ipQuality{Place: ipCustomerLabel(ipPlaceText(c)), Asking: c.Asking, Soon: c.Soon}
 	if l := c.Lookup; l != nil {
 		v.Score, v.Grade, v.Type = l.Score, ipCustomerLabel(l.Grade), ipCustomerLabel(ipTypeName(l.Type))
 		v.Low = l.Score != nil && *l.Score < line

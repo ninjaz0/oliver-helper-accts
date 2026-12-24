@@ -152,8 +152,8 @@ export function computerState(d, clock, paused) {
 
 /** The address a computer reports from: how clean it is, where and of what kind. */
 export function qualityLine(q) {
-  if (!q || q.score == null && !q.place) return '';
-  return `<div class="computer__ip"><span>IP 纯净度</span>${q.score == null ? '' : `<strong class="num${q.low ? ' is-warn' : ''}">${q.score}${q.grade ? `<small>${esc(q.grade)}</small>` : ''}</strong>`}<span class="row-note">${esc([q.place, q.type].filter(Boolean).join('，'))}</span></div>`;
+  if (!q || q.score == null && !q.place && !q.asking) return '';
+  return `<div class="computer__ip"><span>IP 纯净度</span>${q.score == null ? q.asking ? '<span class="waits"><span class="sr-only">查询中</span></span>' : '' : `<strong class="num${q.low ? ' is-warn' : ''}">${q.score}${q.grade ? `<small>${esc(q.grade)}</small>` : ''}</strong>`}<span class="row-note">${esc([q.place, q.type].filter(Boolean).join('，'))}</span></div>`;
 }
 
 /** detail(d): what the computer uses. Its rarer facts are in its menu. */
