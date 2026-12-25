@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/hub"
@@ -92,6 +93,13 @@ func signOutError(method string, err error) error {
 	return err
 }
 
+// desktopWaits reports that a change of the login waits for ChatGPT to quit.
+func (c *Core) desktopWaits() bool {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	return strings.HasPrefix(c.desk.phase, "waiting_")
+}
+
 func (c *Core) allowChange(method string) error {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
@@ -108,10 +116,11 @@ func (c *Core) allowChange(method string) error {
 	if len(c.life.Conflicts) > 0 && method != "logout" && method != "reset_identity" {
 		return errors.New(changedLogin)
 	}
-	if c.life.PendingReturn != nil {
+	busy := c.desk.phase != "" && c.desk.phase != "open_failed"
+	if c.life.PendingReturn != nil && !(busy && (method == "logout" || method == "reset_identity")) {
 		return errors.New(pendingHint)
 	}
-	if c.desk.phase != "" && c.desk.phase != "open_failed" {
+	if busy {
 		return errDesktopBusy
 	}
 	if method == "login" {

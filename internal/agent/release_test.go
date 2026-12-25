@@ -2,6 +2,7 @@ package agent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -344,20 +345,37 @@ func TestSignOutWhileTheLoginGoes(t *testing.T) {
 // ChatGPT does not want to quit. Whoever signs out has to do so again later, so
 // nothing may promise them otherwise.
 func TestSignOutWhileChatGPTStays(t *testing.T) {
-	d := newDesk(t, kindServer, false)
-	d.app.refuse.Store(true)
-	for _, way := range []string{"logout", "logout"} { // at first, and while the login waits
-		if _, err := d.core.Call(t.Context(), way, nil); err == nil || err.Error() != "请先退出 ChatGPT，再退出登录" {
-			t.Fatal(err)
-		}
-		d.until("no cleanup waits", func() bool { return d.core.Snapshot().Lifecycle.DesktopPhase == "waiting_cleanup" })
-	}
-	d.app.refuse.Store(false)
-	d.app.running.Store(false) // its user quits it
-	d.own()
-	d.until("still busy", func() bool { return d.core.Snapshot().Lifecycle.DesktopPhase == "" })
-	d.call(t, "logout", "")
-	if d.core.Snapshot().Enrolled {
-		t.Fatal("still signed in")
+	for _, way := range []string{"logout_if_match", "logout"} { // the window sends the first
+		t.Run(way, func(t *testing.T) {
+			d := newDesk(t, kindServer, false)
+			// The version changes with every state, and only a current one counts.
+			signOut := func() (err error) {
+				for range 50 {
+					params := `{"expectedVersion":"` + d.core.Snapshot().Version + `"}`
+					if _, err = d.core.Call(t.Context(), way, json.RawMessage(params)); err == nil || !strings.Contains(err.Error(), "状态已变化") {
+						return err
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				return err
+			}
+			d.app.refuse.Store(true)
+			for click := range 3 { // also while the login waits already
+				if err := signOut(); err == nil || err.Error() != "请先退出 ChatGPT，再退出登录" {
+					t.Fatal("click", click+1, err)
+				}
+				d.until("no cleanup waits", func() bool { return d.core.Snapshot().Lifecycle.DesktopPhase == "waiting_cleanup" })
+			}
+			d.app.refuse.Store(false)
+			d.app.running.Store(false) // its user quits it
+			d.own()
+			d.until("still busy", func() bool {
+				l := d.core.Snapshot().Lifecycle
+				return l.DesktopPhase == "" && l.PendingReturn == nil
+			})
+			if err := signOut(); err != nil || d.core.Snapshot().Enrolled {
+				t.Fatal("still signed in", err)
+			}
+		})
 	}
 }
