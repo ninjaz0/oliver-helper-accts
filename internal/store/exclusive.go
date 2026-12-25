@@ -248,9 +248,9 @@ type ExclusiveCard struct {
 	// also sets QuotaError, but nothing is wrong then. In a snapshot, checks
 	// must have gone on failing, see unreadable.
 	QuotaFailed bool `json:"quotaFailed,omitempty"`
-	// SigninLost: OpenAI has ended the last sign-in to a card that only its
-	// owner's computers sign in to. Without a new one nothing goes on. Not set
-	// if nobody has signed in yet, or if somebody has signed out.
+	// SigninLost: OpenAI has ended the last sign-in to a delivered card, that of
+	// a computer or that of the server. Without a new one nothing goes on. Not
+	// set if there never was one, or if somebody has signed out.
 	SigninLost bool   `json:"signinLost,omitempty"`
 	SampleID   string `json:"sampleId,omitempty"`
 	CanAssign  bool   `json:"canAssign,omitempty"`
@@ -356,16 +356,17 @@ COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_i
 EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id
  AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),
 EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id
- AND exclusive_logins.state='broken' AND ` + loginHolderSQL + `),service_started_at,` + cardRenewalSQL + `,
+ AND exclusive_logins.state='broken' AND ` + loginHolderSQL + `),
+EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id),service_started_at,` + cardRenewalSQL + `,
 COALESCE((SELECT max(o.seq) FROM shop_orders o WHERE o.card_id=exclusive_accounts.id AND o.card_id<>''),0)`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
 	var a ExclusiveCard
 	var created, ends, sampled, verified, faultAt int64
 	var raw string
-	var insider bool
+	var insider, signedIn bool // signedIn: on some computer of the owner, at any time
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.SigninLost, &a.startedAt, &a.Renewed, &a.orderSeq)
+		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.SigninLost, &signedIn, &a.startedAt, &a.Renewed, &a.orderSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -431,7 +432,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		a.Status = "ready"
 		a.CanAssign = true
 	}
-	a.SigninLost = a.SigninLost && a.Status == "assigned" && !a.computers && !a.serverReady()
+	a.SigninLost = (a.SigninLost || a.ServerLogin == "broken" && !signedIn) && a.Status == "assigned" && !a.computers && !a.serverReady()
 	a.judgeQuota()
 	a.CanDiscard = a.Generation == 0 && a.TenantID == ""
 	return a, nil
