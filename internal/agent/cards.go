@@ -279,7 +279,7 @@ func (k *cardKeeper) pass(ctx context.Context) {
 			// The view itself can be older than the file list.
 			_ = k.change(l, func(l cardLogin) error {
 				if current, fresh := k.c.cardView(); fresh && current.device == v.device {
-					k.drop(l.CardID)
+					k.end(ctx, []cardLogin{l}, true)
 				}
 				return nil
 			})
@@ -526,7 +526,9 @@ func (k *cardKeeper) renewNow(ctx context.Context, l cardLogin) error {
 	// Without the network it goes out later. With a full disk, the server's
 	// copy saves the login.
 	err = k.files.put(l)
-	_, _ = k.settle(rctx, l)
+	if answer, _ := k.settle(rctx, l); err != nil && !answer.OK {
+		k.revoke(ctx, l) // Neither this computer nor the server has it.
+	}
 	return err
 }
 
@@ -665,18 +667,28 @@ func (k *cardKeeper) refresh(ctx context.Context, id string) (bool, error) {
 	return true, k.readQuota(ctx, l)
 }
 
-// forget ends every login of this computer when its user signs out. If the
-// server does not know, nobody else would revoke them.
+// forget ends every login of this computer when its user signs out.
 func (k *cardKeeper) forget(ctx context.Context, told bool) {
 	k.cancelSignin()
 	k.work.Lock()
 	defer k.work.Unlock()
+	k.end(ctx, k.files.list(), told)
+}
+
+// end removes logins of a computer that is signed out. told says that the server
+// knows, then it revokes what it has. Nobody else would revoke the others: all
+// if it does not know, and those that it has not been told of yet. The files go
+// last, so that an interruption leaves something to go on with. Called with work
+// held.
+func (k *cardKeeper) end(ctx context.Context, list []cardLogin, told bool) {
 	var wg sync.WaitGroup
-	for _, l := range k.files.list() {
-		k.drop(l.CardID)
-		if !told {
+	for _, l := range list {
+		if l.Owed != owedEnd && (!told || l.Owed != "") {
 			wg.Go(func() { k.revoke(ctx, l) })
 		}
 	}
 	wg.Wait()
+	for _, l := range list {
+		k.drop(l.CardID)
+	}
 }

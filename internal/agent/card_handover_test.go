@@ -146,6 +146,8 @@ func TestRenewalUnderWay(t *testing.T) {
 		g.slow("the own login is not back", func(agent.LocalSnapshot) bool { return g.disk() == g.personal })
 		answer()
 		g.stays(g.personal, 2*time.Second)
+		// The server only knows the login before, which this one has replaced.
+		g.until("nobody revokes the renewed login", func() bool { return g.openai.open() == 0 })
 		g.login()
 		g.until("keeps the login of the revoked computer", func() bool { v, _ := g.file(g.id); return v == 0 })
 		g.signIn(g.id, "one")
@@ -440,6 +442,42 @@ func TestKeptRenewalGoesWithItsLogin(t *testing.T) {
 				// the computer fetches that right away.
 				return v == 0 || body != "" && v == 1
 			})
+		})
+	}
+}
+
+// The server revokes the logins that it knows of when their user signs out, or
+// the computer is revoked. It has never heard of this one.
+func TestUnreportedLoginIsRevoked(t *testing.T) {
+	for name, leave := range map[string]func(*restingGateway){
+		"signs out":              func(g *restingGateway) { g.call(g.t, "logout", "") },
+		"signs out, no contact":  func(g *restingGateway) { g.unplug(); g.call(g.t, "logout", "") },
+		"revoked by the console": func(g *restingGateway) { g.revokeDevice(true) },
+		"revoked, finds out":     func(g *restingGateway) { g.revokeDevice(false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRestingGateway(t)
+			f := func(w http.ResponseWriter, r *http.Request) bool {
+				if !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+					return false
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			g.instead.Store(&f)
+			answer := g.halfway()
+			answer()
+			g.until("not kept", func() bool { v, _ := g.file(g.id); return v == 2 })
+			if n := g.openai.open(); n != 1 {
+				t.Fatal("open", n)
+			}
+			leave(g)
+			g.slow("still open", func(agent.LocalSnapshot) bool {
+				g.core.TriggerGrantsRefresh()
+				v, _ := g.file(g.id)
+				return v == 0 && g.openai.open() == 0
+			})
+			g.until("the own login is not back", func() bool { return g.disk() == g.personal })
 		})
 	}
 }

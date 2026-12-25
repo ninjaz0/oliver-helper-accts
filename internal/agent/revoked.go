@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -177,9 +178,6 @@ func (k *cardKeeper) dropRevoked(ctx context.Context) {
 	if !current {
 		return
 	}
-	for _, l := range k.files.list() {
-		if l.DeviceID == device {
-			k.drop(l.CardID)
-		}
-	}
+	gone := slices.DeleteFunc(k.files.list(), func(l cardLogin) bool { return l.DeviceID != device })
+	k.end(ctx, gone, true)
 }
