@@ -50,9 +50,11 @@ type ShopReply struct {
 	Checking  bool `json:"checking,omitempty"`
 	Ended     bool `json:"ended,omitempty"`
 	TopupOnly bool `json:"topupOnly,omitempty"` // checking or ending a top-up, not a purchase
-	// Others: a top-up has ended, but an earlier one that was made here may have
-	// been paid. So nothing can be said about money.
+	// A top-up has ended, but an earlier one that was made here may have been paid,
+	// so nothing can be said about money. Again: it was for another code in the
+	// place of that one.
 	Others bool `json:"others,omitempty"`
+	Again  bool `json:"again,omitempty"`
 	// Confirmed: the password need not be entered for a purchase now.
 	Confirmed bool `json:"confirmed"`
 }
@@ -393,7 +395,7 @@ func (c *Core) settleShop(ctx context.Context, u shopUser) (*ShopReply, error) {
 		return nil, err
 	}
 	topup := got.Ended && ask.Buy == nil
-	return &ShopReply{Order: got.Order, Ended: got.Ended, TopupOnly: topup, Others: topup && (ask.Instead != "" || len(notes[u.key].Watch) > 0)}, nil
+	return &ShopReply{Order: got.Order, Ended: got.Ended, TopupOnly: topup, Others: topup && len(notes[u.key].Watch) > 0, Again: topup && ask.Instead != ""}, nil
 }
 
 // shopAnswered goes from waiting for an answer to watching the payment, if it
@@ -448,7 +450,7 @@ func (c *Core) shopBuy(ctx context.Context, u shopUser, raw json.RawMessage) (*S
 	ask := p.shopAsk
 	ask.Idem = newRequestID()
 	if err := c.changeShopNote(u.key, func(n *shopNote) { n.Ask = &ask }); err != nil {
-		return nil, fmt.Errorf("无法保存购买记录，没有付款: %w", err)
+		return nil, fmt.Errorf("无法保存购买记录: %w", err)
 	}
 	path, body := "/topups", any(ask)
 	if ask.Buy != nil {

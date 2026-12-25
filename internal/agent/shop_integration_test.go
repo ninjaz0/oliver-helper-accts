@@ -676,7 +676,7 @@ func TestShopShowsCode(t *testing.T) {
 	}
 	// Nothing was made here before: then it is known that nothing was paid.
 	g.during(func(w http.ResponseWriter, _ *http.Request, _ http.Handler) { cut(w) }, func() { g.topup(4000) })
-	if r := g.shop("shop_get", nil); !r.Ended || !r.TopupOnly || r.Others {
+	if r := g.shop("shop_get", nil); !r.Ended || !r.TopupOnly || r.Others || r.Again {
 		t.Fatalf("%+v", r)
 	}
 	ask := func(instead string) agent.ShopReply {
@@ -718,7 +718,7 @@ func TestShopShowsCode(t *testing.T) {
 			t.Fatalf("%+v", r)
 		}
 	})
-	if r := g.shop("shop_get", nil); !r.Ended || !r.TopupOnly || !r.Others {
+	if r := g.shop("shop_get", nil); !r.Ended || !r.TopupOnly || !r.Others || !r.Again {
 		t.Fatalf("%+v", r)
 	}
 

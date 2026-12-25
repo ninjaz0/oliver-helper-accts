@@ -115,7 +115,7 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     // page is being read again by now.
     // An earlier code may have been paid while its successor never got through.
     // Then nothing is known about money yet, and what is found is told as such.
-    if (r.ended && r.others) { /* not a word */ } else if (r.ended) notices.info(`上次${r.topupOnly ? '充值' : '购买'}没有完成，没有扣款`, { tone: 'info', wait: true });
+    if (r.ended && !r.again) notices.info(`上次${r.topupOnly ? '充值' : '购买'}没有完成${r.others ? '' : '，没有扣款'}`, { tone: 'info', wait: true });
     else if (r.order) notices.info(`已购买「${r.order.name}」`, { wait: true });
     if (mine !== turn) return null;
     loading = false;
@@ -154,10 +154,18 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     tries++;
     notices.onChange?.(); // what the last try has said goes at once
     // The core may still wait for the answer to a request whose window was closed.
+    const held = document.activeElement?.dataset?.fkey === key;
     const mine = tries, slow = setTimeout(() => { if (mine === tries && loading) { opening = key; draw(); } }, 300);
     const was = shop, fresh = await load();
     clearTimeout(slow);
-    if (opening && mine === tries) { opening = ''; draw(); }
+    if (opening && mine === tries) {
+      opening = '';
+      draw();
+      // While it waited it could not have the focus, and that comes back to it
+      // when the window closes.
+      const lost = !document.activeElement || document.activeElement === document.body;
+      if (held && lost) for (const part of [actions, root]) part.querySelector(`[data-fkey="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+    }
     if (fresh && !modal && shown() && !checking && !fresh.paused) next(fresh, was);
   }
 
@@ -334,7 +342,7 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
   async function send(ask, password, say, then, before) {
     // A code takes some seconds, so its window is there before it. The server looks
     // first whether the one before was paid.
-    if (ask.way) making(ask.amount);
+    if (ask.way) making(ask.amount, before?.no);
     if (before) ask = { ...ask, instead: before.no };
     const m = modal;
     // The core sends nothing new before it knows what came of the last request.
@@ -380,8 +388,8 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
 
   /** While the provider makes the code. The window can be closed: whatever is made
    * is found again by the same amount. */
-  function making(amount) {
-    const closeBtn = closing(), m = dialog('is-pay', [title('正在生成付款码'), h('div', { class: 'shop-amount num' }, yuan(amount)), noCode(spinner()), h('div', { class: 'modal__btns' }, closeBtn)]);
+  function making(amount, no) {
+    const closeBtn = closing(), m = dialog('is-pay', [title('正在生成付款码'), h('div', { class: 'shop-amount num' }, yuan(amount)), noCode(spinner()), h('div', { class: 'modal__btns' }, closeBtn)], { no });
     m.api.presses.opened();
     closeBtn.focus();
   }
@@ -406,7 +414,8 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     const until = Date.parse(p.expiresAt) + SETTLE_MS;
     const state = h('div', { class: 'shop-state', role: 'status' }), left = h('div', { class: 'shop-left num', role: 'timer' });
     const closeBtn = closing();
-    let timer, second, drawn, n = 0, asking = false, offline = note === OFFLINE;
+    let timer, second, drawn, n = 0, asking = false, offline = note === OFFLINE, answer = '';
+    if (offline) note = '';
     awaited = true;
     const m = dialog('is-pay', [], { no: p.no, end: () => { clearTimeout(timer); clearTimeout(second); window.removeEventListener('focus', check); } });
     const alive = () => modal === m;
@@ -414,9 +423,9 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     const openPage = async () => {
       try { await call('shop_pay_in_browser', { no: p.no }); } catch (e) { if (alive()) { note = e.message; say(); ask(false); } }
     };
-    // A reason stays until the next click or until something changes, and only
-    // that there is no network goes by itself.
-    const say = () => { state.textContent = offline && (!note || note === OFFLINE) ? OFFLINE : note === OFFLINE ? '' : note; };
+    // What a click has led to stays until the next one or until something changes.
+    // What a question has led to goes with the next answer.
+    const say = () => { state.textContent = note || answer || (offline ? OFFLINE : ''); };
 
     function show() {
       const at = drawn = phase();
@@ -452,9 +461,12 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
       if (r.payment?.no === p.no) {
         p = { ...r.payment, byCode };
         offline = false;
+        answer = '';
         if (p.status === 'paid') { arrived(p, then); return; }
-      } else if (r.error?.code) note = r.error.text;
-      else offline = true;
+      } else {
+        offline = !r.error?.code;
+        answer = offline ? '' : r.error.text;
+      }
       say();
       moved();
       if (waits()) timer = setTimeout(tick, POLL_MS);
