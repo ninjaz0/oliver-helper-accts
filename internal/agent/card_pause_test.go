@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
@@ -59,5 +60,34 @@ func TestOwnLoginLateRemovalLeavesNewSignInAlone(t *testing.T) {
 	err := k.change(old, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
 	if _, ok := k.files.get(next.CardID); !ok || err != errCardChanged {
 		t.Fatal("a stale removal retired the new sign-in")
+	}
+}
+
+// The list of accounts may be from before somebody signed in for a new one. It
+// says nothing about that login, which only this computer has.
+func TestSignInOutlivesAnOlderList(t *testing.T) {
+	for name, tc := range map[string]struct {
+		heard time.Duration // after OpenAI gave the login
+		kept  bool
+	}{"older list": {-time.Second, true}, "newer list": {time.Second, false}} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := newTestCore(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			configureLife(t, c, srv.URL)
+			c.OpenAI.ChatGPTBaseURL, c.OpenAI.AuthBaseURL = srv.URL, srv.URL
+			given := c.Now().Add(-10 * time.Second)
+			c.exclusive, c.cardsAsked = &store.ExclusiveState{}, given.Add(tc.heard)
+			if err := c.cards.files.put(cardLogin{DeviceID: c.cfg.DeviceID, CardID: "exc_one", Version: 1, Owed: owedSignIn, Flow: "flow", AgreedAt: given,
+				Tokens: CodexAuthTokens{AccessToken: "fixture", RefreshToken: "fixture"}}); err != nil {
+				t.Fatal(err)
+			}
+			c.cards.pass(t.Context())
+			if _, kept := c.cards.files.get("exc_one"); kept != tc.kept {
+				t.Fatal("kept:", kept)
+			}
+		})
 	}
 }

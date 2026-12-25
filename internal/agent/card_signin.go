@@ -50,8 +50,8 @@ type CardSignin struct {
 	NewID   string `json:"newId,omitempty"`
 	// Accepted: the server agrees, and what is left is to prepare OpenAI's page.
 	Accepted bool `json:"accepted,omitempty"`
-	// Agreed: OpenAI has, and this computer is getting the login. Codex does not
-	// say so, only this program itself.
+	// Agreed: OpenAI has, and this computer is getting the login. Not every
+	// version of Codex says so.
 	Agreed bool `json:"agreed,omitempty"`
 	// Kept: OpenAI has given the login, and the server hears of it later.
 	Kept bool `json:"kept,omitempty"`
@@ -283,7 +283,7 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 	device := k.c.cfg.DeviceID
 	k.c.mu.Unlock()
 	ui := oauth.ExtractUserInfo(b.IDToken, b.AccessToken)
-	l := cardLogin{CardID: s.CardID, DeviceID: device, Version: 1, Owed: owedSignIn, Flow: start.Flow, PasswordRefused: refused,
+	l := cardLogin{CardID: s.CardID, DeviceID: device, Version: 1, Owed: owedSignIn, Flow: start.Flow, PasswordRefused: refused, AgreedAt: k.c.Now(),
 		Tokens: CodexAuthTokens{IDToken: b.IDToken, AccessToken: b.AccessToken, RefreshToken: b.RefreshToken, AccountID: cmp.Or(ui.ChatGPTAccountID, b.ChatGPTAccountID)}}
 	if !strings.EqualFold(strings.TrimSpace(ui.Email), start.Email) {
 		k.revoke(ctx, l)

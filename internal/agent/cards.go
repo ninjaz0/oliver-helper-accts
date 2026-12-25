@@ -66,8 +66,8 @@ type cardLogin struct {
 	Owed            string `json:"owed,omitempty"`
 	PasswordRefused bool   `json:"passwordRefused,omitempty"`
 	Flow            string `json:"flow,omitempty"` // the server's name for the sign-in
-	// AgreedAt is when the server last accepted it. What the server said about
-	// the card before that is outdated.
+	// AgreedAt is when the server last accepted it, or at first when OpenAI gave
+	// it. What the server said about the card before that is outdated.
 	AgreedAt time.Time `json:"agreedAt"`
 }
 
@@ -288,7 +288,7 @@ func (k *cardKeeper) pass(ctx context.Context) {
 			// that waits for the administrator is listed without its login, but the
 			// server still takes the renewal.
 			_ = k.change(l, func(l cardLogin) error { k.discard(ctx, l); return nil })
-		case l.Owed == owedSignIn && card == nil:
+		case l.Owed == owedSignIn && !v.asked.Before(l.AgreedAt) && card == nil:
 			// The account is somebody else's by now, or gone. Only this computer knows
 			// of the login.
 			_ = k.change(l, func(l cardLogin) error { k.discard(ctx, l); return nil })
