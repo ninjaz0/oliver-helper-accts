@@ -461,12 +461,54 @@ func (s *Server) projectUsageRows(f usagestore.QueryFilter, raw []usagestore.Bre
 	return rows, nil
 }
 
+// What the console says about the usage of a computer.
+const (
+	usageOK     = "ok"     // everything is counted
+	usageIdle   = "idle"   // off, or without an account: there is nothing to count
+	usageMissed = "missed" // it has an account and part of its usage is not counted
+	usagePaused = "paused" // an administrator has turned counting off
+)
+
+// A collector is incomplete for a moment whenever hosting starts. It reports
+// every five minutes, so the next report has been here before this is over.
+const usageSettles = 6 * time.Minute
+
+// usageStatus judges the last report of a computer. Up to 0.7.2 a client also
+// says "partial" as it quits or gives its account back. That is no loss, so it
+// only counts for a computer that hosts right now. partialSince is when these
+// reports began. One that hosts without any report is not counted either.
+func usageStatus(r usagestore.DeviceStatusRow, hosting time.Duration, partialSince int64, now time.Time) string {
+	state := time.Duration(0)
+	if r.CollectionState != usage.StateActive {
+		// The store turns an old "active" into "partial".
+		from := partialSince
+		if from == 0 {
+			from = r.StatusReportedAt
+		}
+		state = now.Sub(time.Unix(from, 0))
+	}
+	switch {
+	case hosting == 0:
+		return usageIdle
+	case r.CollectionState == usage.StatePausedByServer:
+		return usagePaused
+	case r.DroppedOutbox > 0 || r.OversizeLines > 0 || r.UnknownFormat > 0:
+		return usageMissed
+	case min(hosting, state) >= usageSettles:
+		return usageMissed
+	}
+	return usageOK
+}
+
 type usageDeviceRow struct {
 	DeviceID          string `json:"deviceId"`
 	DeviceName        string `json:"deviceName"`
+	OS                string `json:"os"`
+	CreatedAt         string `json:"createdAt"`
 	TenantID          string `json:"tenantId"`
 	TenantName        string `json:"tenantName"`
-	Deleted           bool   `json:"deleted"`
+	Status            string `json:"status"`
+	Current           bool   `json:"current"` // the last report is recent
 	CollectionState   string `json:"collectionState"`
 	CollectorVersion  string `json:"collectorVersion"`
 	LastSyncAt        string `json:"lastSyncAt"`
@@ -502,8 +544,12 @@ func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a au
 		writeUsageErr(w, err)
 		return
 	}
-	// The ledger retains the last device report even after revocation.
 	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, nil)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	since, err := s.store.UsageIncompleteSince()
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -516,21 +562,21 @@ func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a au
 	for _, t := range snap.Tenants {
 		tenants[t.ID] = t.Name
 	}
+	now := s.usageNow()
 	for _, row := range raw {
+		// The ledger keeps the last report of a computer after its removal.
+		device, ok := devicesByID[row.DeviceID]
+		if !ok || device.TenantID != row.TenantID || device.Status != "active" {
+			continue
+		}
 		d := usageDeviceRow{
-			DeviceID: row.DeviceID, TenantID: row.TenantID,
+			DeviceID: row.DeviceID, DeviceName: device.Name, OS: device.OS, CreatedAt: device.CreatedAt, TenantID: row.TenantID,
+			Status:          usageStatus(row, s.hub.HostingFor(row.DeviceID), since[row.DeviceID], now),
+			Current:         now.Sub(time.Unix(row.StatusReportedAt, 0)) < 10*time.Minute,
 			CollectionState: row.CollectionState, CollectorVersion: row.CollectorVersion,
 			StatusReportedAt: formatUsageSec(row.StatusReportedAt), LastSyncAt: formatUsageSec(row.LastSyncAt), UpdatedAt: formatUsageSec(row.UpdatedAt),
 			CoveredSeconds24h: row.CoveredSeconds24h, GapNotManagedMin: row.GapNotManagedMin, GapAgentDownMin: row.GapAgentDownMin,
 			OversizeLines: row.OversizeLines, UnknownFormat: row.UnknownFormat, DroppedOutbox: row.DroppedOutbox,
-		}
-		if device, ok := devicesByID[row.DeviceID]; ok && device.TenantID == row.TenantID {
-			d.DeviceName = device.Name
-			if device.Status == "revoked" {
-				d.CollectionState = "revoked"
-			}
-		} else {
-			d.DeviceName, d.Deleted = "已删除设备 ("+shortUsageKey(row.DeviceID)+")", true
 		}
 		if name, ok := tenants[row.TenantID]; ok {
 			d.TenantName = name
