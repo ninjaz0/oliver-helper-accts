@@ -115,6 +115,52 @@ func (c *Core) askFirstAtStart(d *Daemon) bool {
 	return enrolled && c.HostMode != "session" && c.life.Intent == "auto" && c.life.TargetGrant.belongs(cfg) && c.askFirstLocked(d, nil)
 }
 
+// bootTime is when the computer was started, in Unix seconds.
+func (c *Core) bootTime() int64 { return c.Now().Add(-c.uptime()).Unix() }
+
+// sameSession reports that this program follows one that hosted for a session and
+// did not come to end it, on a computer that has been on ever since. If somebody
+// has set the clock meanwhile it does not look like that, and then nothing starts
+// by itself. Called with lifeMu held, before anything is saved.
+func (c *Core) sameSession() bool {
+	at := c.life.SessionBoot
+	return (c.HostMode == "embedded" || c.HostMode == "session") && c.life.Intent == "session" && at != 0 && max(at-c.bootTime(), c.bootTime()-at) <= 60
+}
+
+// lostParent notes that the shell of this session has gone without quitting. The
+// session ends all the same, but the next one goes on with its account.
+func (c *Core) lostParent() {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if c.leaving || c.handoff.Load() || c.life.Intent != "session" || c.life.TargetGrant == nil || c.confirm == nil && c.asking == nil || !c.permitted() {
+		return
+	}
+	c.life.SessionLost = true
+	_ = c.saveLife()
+}
+
+// askFirstInSession is askFirstAtStart after a crash in a session. An operation
+// that was not finished, like the end of the program, is no reason to go on. In a
+// process of its own the shell has yet to connect, see continueResumed. Called
+// with lifeMu held.
+func (c *Core) askFirstInSession(d *Daemon) bool {
+	st, l := d.CurrentState(), &c.life
+	if end, ok := ParseISO8601(st.EndsAt); ok && !c.Now().Before(end) {
+		return false
+	}
+	c.mu.Lock()
+	cfg, enrolled := c.cfg, c.isEnrolledLocked()
+	c.mu.Unlock()
+	if !enrolled || c.updateLocked || l.Op != nil || !l.TargetGrant.belongs(cfg) || !c.loginInPlaceLocked(d) || l.CheckSpent < 0 || l.CheckSpent >= askWakes*c.AskFirst {
+		return false
+	}
+	spent := l.CheckSpent
+	l.CheckSpent = askWakes * c.AskFirst // saved together with RecoveryCheck
+	c.beginAskingLocked(nil, spent)
+	c.resumed = true
+	return true
+}
+
 // advance charges the interval since the last tick, including a partial
 // interval when an update takes over. It reports whether the computer slept.
 func (a *asking) advance(now sentAt) bool {

@@ -48,6 +48,9 @@ func SaveWait(d time.Duration) (undo func()) {
 	return func() { saveWait = was }
 }
 
+// LoseSessionParent is what follows when the shell of a session has gone.
+func LoseSessionParent(c *Core) { c.lostParent(); c.parent.Store(false) }
+
 // ContinueResumed is what follows when the shell of a session has connected.
 func ContinueResumed(c *Core) { c.continueResumed() }
 

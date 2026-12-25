@@ -1584,6 +1584,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if err := c.finishDesktop(ctx); err != nil {
 			return nil, err
 		}
+		c.lifeMu.Lock()
+		c.leaving = true
+		c.lifeMu.Unlock()
 		snap := c.Snapshot()
 		c.emit("snapshot", snap)
 		return snap, nil

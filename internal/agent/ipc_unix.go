@@ -281,6 +281,7 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 	parent := false
 	defer func() {
 		if parent {
+			c.lostParent()
 			c.parent.Store(false)
 			c.mu.Lock()
 			c.cancelRun()

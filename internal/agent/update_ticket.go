@@ -337,8 +337,8 @@ func (c *Core) continueResumed() {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.lifeMu.Lock()
-	resumed := c.resumed && (c.confirm != nil || c.asking != nil) && c.permitted()
-	c.resumed = c.resumed && !resumed
+	resumed := (c.resumed && (c.confirm != nil || c.asking != nil) || c.sessionLost && c.life.TargetGrant != nil) && c.permitted()
+	c.resumed, c.sessionLost = c.resumed && !resumed, c.sessionLost && !resumed
 	c.lifeMu.Unlock()
 	if !resumed {
 		return
