@@ -131,6 +131,50 @@ func TestSigninSitsOutABlink(t *testing.T) {
 	why("")
 }
 
+// The server starts again in the middle of a sign-in. What it says about that goes
+// on, and it never says that nothing is wrong unless it knows.
+func TestSigninIsRememberedAfterARestart(t *testing.T) {
+	t.Parallel()
+	const bad = "当前 IP 在中国大陆，换到支持的地区后再试"
+	n := newNewcomer(t)
+	n.rules(store.IPPause, store.IPObserve)
+	says := func() any {
+		t.Helper()
+		got, told := n.want("state", nil, 200)["ipSignin"]
+		if m, _ := got.(map[string]any); m["text"] != nil {
+			return m["text"]
+		}
+		return told // that nothing is wrong
+	}
+	n.from(ipUS, 5*time.Second)
+	if got := says(); got != false {
+		t.Fatal("knows about a computer that does not sign in", got)
+	}
+	flow := n.start(200)["flow"]
+	if got := says(); got != true {
+		t.Fatal(got)
+	}
+	n.s.signins.end(func(string, signinFlow) bool { return true }) // all that it had in memory
+	n.from(ipCN, 35*time.Second)
+	if got := says(); got != bad {
+		t.Fatal("after a restart", got)
+	}
+	if out := n.secret(flow, "password", 409); out["code"] != "ip_paused" {
+		t.Fatal(out)
+	}
+	if got := says(); got != bad {
+		t.Fatal(got)
+	}
+	n.from(ipUS, 5*time.Second)
+	if got := says(); got != true {
+		t.Fatal("does not say that it is over", got)
+	}
+	n.clock.Add(ipSigninTold.Milliseconds())
+	if got := says(); got != false {
+		t.Fatal("still knows", got)
+	}
+}
+
 // The address may change at any moment while a request is judged. The sign-in
 // gets what it wants or is put off, but it never ends for that.
 func TestBlinkBeginsWhileItIsJudged(t *testing.T) {
@@ -235,7 +279,7 @@ func TestSigninQuestionReachesTheClient(t *testing.T) {
 	}
 	p = check(n.start(409)["ipPause"].(map[string]any), 50)
 	answer(p, 200)
-	if state := n.want("state", nil, 200)["ipSignin"].(map[string]any); len(state) != 0 {
+	if state := n.want("state", nil, 200)["ipSignin"]; state != nil {
 		t.Fatal("still asks", state)
 	}
 	n.start(200)

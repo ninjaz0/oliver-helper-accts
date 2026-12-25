@@ -69,14 +69,6 @@ func (s *signinFlows) set(device string, f signinFlow) {
 	s.changedLocked()
 }
 
-// latest reports whether a computer has begun to sign in lately.
-func (s *signinFlows) latest(device string, now time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.open[device]
-	return ok && now.Sub(f.start) < signinTTL
-}
-
 func (s *signinFlows) saw(device, id string, m inbox.Mail) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

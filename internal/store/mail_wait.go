@@ -37,6 +37,13 @@ type MailMissed struct {
 	At       string `json:"at"`
 }
 
+// SigninSince reports whether a computer has begun to sign in after that. It
+// knows so after a restart as well.
+func (s *Store) SigninSince(device string, at time.Time) (yes bool, err error) {
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_signins WHERE device_id=? AND began_at>?)`, device, at.Unix()).Scan(&yes)
+	return yes, err
+}
+
 // SigninBegan says when a sign-in of a computer began, while its result counts.
 func (s *Store) SigninBegan(device, card, flow string) (time.Time, error) {
 	var at int64

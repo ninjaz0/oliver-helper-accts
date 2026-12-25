@@ -830,7 +830,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 - `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt, line}`，不含地址。`line` 是 `notice` 写的分数线。`restart` 只对 Windows 为真。`signin` 为真表示电脑没有停用，只是登录 `cardId` 之前被拒绝，设备接口放在 `ipSignin`。客户还得到 `ipQuality`，以正在上报的设备编号为键，值为 `{place, score, grade, type, low, asking, soon}`，没有的项省略，`asking` 表示评分还没查到、会查，`soon` 表示几秒内会有，不含地址。平台得到 `ipAttention`，是停用中和等确认的台数。
 - `/agent/v1/state`：多出 `ip`（`place`、`score`、`grade`、`type`、`low`、`asking`、`soon`）和 `ipPause`，结构同上。`ip` 里没有的项省略，地址超过 20 秒没有新的观测时整个 `ip` 不返回。还没上号、因为地区先不下发登录的电脑也有 `ipPause`（地区规则，没有 `canContinue`），`/api/state` 相同。0.7.0 和 0.7.1 忽略它们。客户端在 `X-Accts-Features` 里声明 `ip-pause`，表示停用时会保留并停止使用本机登录。
-- `/agent/v1/state` 的 `ipSignin`（0.7.3 起）：电脑没有停用，但现在登录会被拒绝的原因，结构同 `ipPause`。只在这台电脑 20 分钟内开始过登录，或评分的提问还在时才有内容，否则是 `{}`。没有这一项说明服务器是旧版。0.7.2 忽略它。
+- `/agent/v1/state` 的 `ipSignin`（0.7.3 起）：电脑没有停用，但现在登录会被拒绝的原因，结构同 `ipPause`。这台电脑 40 分钟内开始过登录，或评分的提问还在时才有这一项，现在可以登录时是 `{}`，服务器重启后照样知道。没有这一项表示不知道，或服务器是旧版，客户端不能因此去掉已显示的原因。0.7.2 忽略它。
 - 停用期间，设备接口的选择账号、查看密码和验证码、开始本机登录返回 409 `ip_paused`。没有停用时，开始本机登录也会先等地区和评分的结果，最多 5 秒，不合格同样返回 409 `ip_paused`。0.7.3 起，`ip_paused` 的响应多出 `ipPause`，结构同 `ipSignin`。登录途中（带 `flow`）取资料时，地区刚变得不支持的 30 秒内返回 409 `ip_wait`，客户端隔几秒再取，地区恢复后照常返回。申请售后时，不在质保内的订单返回 409 `not_covered`。
 - `/api/admin/egress/history` 的地址记录多出 `country`（按当前地区库查得的国家代码）和 `lookup`（记录结束前最后一次评分，没有时取该地址最早一次评分）。`place` 仍为观测时保存的地区。
 
