@@ -6,6 +6,7 @@ package codexlogin
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -54,9 +55,8 @@ type Command func(ctx context.Context, name string, args ...string) *exec.Cmd
 type Attempt struct {
 	Link string
 	Wait func(context.Context) (vault.TokenBundle, error)
-	// Agreed is closed once OpenAI has agreed and the login is on its way. It is
-	// nil with Codex, which gets the answer itself and says nothing before it has
-	// the login or has failed to get it.
+	// Agreed is closed once OpenAI has agreed and the login is on its way. Another
+	// version of Codex may not say so. Then nothing is known until Wait returns.
 	Agreed <-chan struct{}
 	End    func()
 }
@@ -232,6 +232,28 @@ func search(dir, exe string) (out []string) {
 	return out
 }
 
+// listener waits for one line of Codex's log. It keeps nothing of the rest.
+type listener struct {
+	tail  []byte
+	found chan struct{}
+	done  bool
+}
+
+const codexAgreed = "starting oauth token exchange"
+
+func (l *listener) Write(p []byte) (int, error) {
+	if !l.done {
+		l.tail = append(l.tail, p...)
+		if l.done = bytes.Contains(l.tail, []byte(codexAgreed)); l.done {
+			close(l.found)
+			l.tail = nil
+		} else {
+			l.tail = l.tail[max(0, len(l.tail)-len(codexAgreed)):]
+		}
+	}
+	return len(p), nil
+}
+
 type message struct {
 	ID     *int            `json:"id"`
 	Method string          `json:"method"`
@@ -268,7 +290,10 @@ func withCodex(ctx context.Context, command Command, path string) (_ *Attempt, e
 		return nil, err
 	}
 	cmd := command(run, path, "app-server")
-	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home)
+	// Codex gets OpenAI's answer itself, and only its log says when.
+	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home, "RUST_LOG=codex_login::server=info", "NO_COLOR=1")
+	heard := &listener{found: make(chan struct{})}
+	cmd.Stderr = heard
 	cmd.WaitDelay = 2 * time.Second
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -352,7 +377,7 @@ func withCodex(ctx context.Context, command Command, path string) (_ *Attempt, e
 	if json.Unmarshal(raw, &start) != nil || !strings.HasPrefix(start.AuthURL, "https://") {
 		return nil, errors.New("Codex 没有返回登录链接")
 	}
-	return &Attempt{Link: start.AuthURL, End: end, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
+	return &Attempt{Link: start.AuthURL, End: end, Agreed: heard.found, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
 		for {
 			select {
 			case <-ctx.Done():
