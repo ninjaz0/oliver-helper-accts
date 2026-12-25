@@ -218,6 +218,8 @@ type Store struct {
 	// own login.
 	OnExclusiveWanted func(device, card string, itself bool)
 	exclusiveMu       sync.Mutex
+	failedMu          sync.Mutex
+	failed            map[string]failedChecks // by card
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.

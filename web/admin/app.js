@@ -1195,7 +1195,7 @@ function renderUsage(snap) {
               <select class="select" id="usage-tenant" aria-label="按用户筛选"></select>
               <select class="select" id="usage-account" aria-label="按账号筛选"></select>
               <span class="usage-chips" id="usage-chips"></span>
-              <label class="checkbox-row"><input type="checkbox" id="usage-est"><span>显示旧版 Codex 估算</span></label>
+              <label class="checkbox-row"><input type="checkbox" role="switch" id="usage-est"><span>显示旧版 Codex 估算</span></label>
               <span class="usage-est-note" id="usage-est-note" hidden></span>
               <span class="usage-filters__spacer"></span>
               <span class="usage-updated" id="usage-updated"></span>
@@ -2309,13 +2309,13 @@ function openTenantModal(existing = null) {
         </div>
         <div class="field">
           <label class="checkbox-row">
-            <input type="checkbox" id="tf-admin" ${self ? 'disabled' : ''} ${existing?.isAdmin ? 'checked' : ''}>
+            <input type="checkbox" role="switch" id="tf-admin" ${self ? 'disabled' : ''} ${existing?.isAdmin ? 'checked' : ''}>
             <span>同时具备平台管理员权限</span>
           </label>
         </div>
         <div class="field">
           <label class="checkbox-row">
-            <input type="checkbox" id="tf-insider" ${existing?.insider ? 'checked' : ''}>
+            <input type="checkbox" role="switch" id="tf-insider" ${existing?.insider ? 'checked' : ''}>
             <span>内测用户</span>
           </label>
         </div>
@@ -2331,7 +2331,7 @@ function openTenantModal(existing = null) {
           </div>
           <details class="tenant-advanced" ${mode === 'single' ? 'open' : ''}>
             <summary>高级</summary>
-            <label class="checkbox-row"><input type="checkbox" id="tf-fixed">固定单账号（旧模式）</label>
+            <label class="checkbox-row"><input type="checkbox" role="switch" id="tf-fixed">固定单账号（旧模式）</label>
             <span class="field__hint">同一账号可能被多人同时使用，建议改用个人独享</span>
           </details>
         </div>
@@ -2363,7 +2363,7 @@ function openTenantModal(existing = null) {
               ${SWAP_TRIGGERS.map(([k, lbl]) => `<label class="checkbox-row"><input type="checkbox" name="swapTriggers" value="${k}" ${triggers.has(k) ? 'checked' : ''}><span>${lbl}</span></label>`).join('')}
             </div>
           </div>
-          <label class="checkbox-row"><input type="checkbox" id="tf-silent" ${existing?.swapSilentAuto ? 'checked' : ''}><span>后台检出异常时静默自动换号</span></label>
+          <label class="checkbox-row"><input type="checkbox" role="switch" id="tf-silent" ${existing?.swapSilentAuto ? 'checked' : ''}><span>后台检出异常时静默自动换号</span></label>
           <div class="field">
             <label class="field__label" for="tf-swap-limit">24 小时内自动换号上限（0 为不限）</label>
             <input id="tf-swap-limit" class="input num" type="number" min="0" value="${esc(existing?.swapDailyLimit ?? 3)}">
@@ -2615,7 +2615,7 @@ function openPoolModal(existing = null) {
           <label class="field__label" for="pf-desc">备注（可选）</label>
           <input id="pf-desc" class="input" value="${esc(existing ? existing.description : '')}">
         </div>
-        <label class="checkbox-row"><input type="checkbox" id="pf-show-users" ${existing && existing.showActiveUsers ? 'checked' : ''}><span>向用户门户展示并发使用人数</span></label>
+        <label class="checkbox-row"><input type="checkbox" role="switch" id="pf-show-users" ${existing && existing.showActiveUsers ? 'checked' : ''}><span>向用户门户展示并发使用人数</span></label>
         <div class="field">
           <span class="field__label">包含账号</span>
           ${accounts.length === 0
@@ -3586,7 +3586,7 @@ async function openError(path, client, slot) {
     const block = (title, value, id, filter = '') => value ? `<details><summary>${title}</summary>
       ${filter} <button class="btn" data-copy="${id}">复制</button><pre id="${id}" class="mono">${esc(value)}</pre></details>` : '';
     const stack = block('崩溃栈', p.crash?.stack || r.stack, 'error-stack');
-    const logs = block('客户端日志', p.logs, 'error-logs', `<select id="log-level" aria-label="日志级别">${options({'':'全部级别', ERROR:'错误', WARN:'警告', INFO:'信息'})}</select>`);
+    const logs = block('客户端日志', p.logs, 'error-logs', `<select class="select select--sm" id="log-level" aria-label="日志级别">${options({'':'全部级别', ERROR:'错误', WARN:'警告', INFO:'信息'})}</select>`);
     const json = value => value && JSON.stringify(value, null, 2);
     const details = client ? `<div class="toolbar"><span>${reportNames[r.kind]} · 服务端接收 ${errorTime(r.createdAt)} · 客户端报告发生时间 ${esc(occurredText(p.occurredAt))}</span>
       <select class="select" aria-label="处理状态" id="report-status">${options(reportStates,local?.status ?? r.status)}</select></div>

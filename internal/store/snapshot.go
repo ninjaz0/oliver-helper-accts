@@ -303,6 +303,7 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 	byOwner := map[string][]*ExclusiveCard{}
 	for i := range snap.ExclusiveAccounts {
 		a := &snap.ExclusiveAccounts[i]
+		a.QuotaFailed = a.QuotaFailed && s.unreadable(a, now)
 		if a.TenantID != "" {
 			byOwner[a.TenantID] = append(byOwner[a.TenantID], a)
 		}

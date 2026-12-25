@@ -178,6 +178,8 @@ func TestLastReadingOutlivesItsWindows(t *testing.T) {
 	}
 	_, err = s.db.Exec(`UPDATE exclusive_accounts SET quota_error='no answer',sample_id='' WHERE id=?`, id)
 	exclusiveOK(t, err)
+	lost := loadExclusiveTest(t, s, id)
+	s.noteFailure(&lost, failedServer, true)
 	if c := card(); !c.QuotaFailed || len(c.LastQuota) != 2 {
 		t.Fatal(c)
 	}
@@ -317,4 +319,299 @@ func TestDeviceQuotaHistoryUsesCommittedTime(t *testing.T) {
 	if told.At != stored {
 		t.Fatalf("history time %d differs from stored time %d", told.At, stored)
 	}
+}
+
+// A card is only called unreadable while somebody tries to read it and goes on
+// failing. The last check of a computer that was switched off proves nothing.
+func TestSwitchedOffComputerIsNoFailure(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d := f.laptop(u)
+	id := f.unseen("own", "plus")
+	exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
+	_, err := s.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(1000*time.Hour), id)
+	exclusiveOK(t, err)
+	f.signIn(u, d, id, "own")
+	q := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 30, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800, SecondaryUsedPercent: 5}
+	read := func(problem string) {
+		t.Helper()
+		_, err := s.SaveDeviceQuota(u, d, id, "plus", q, problem)
+		exclusiveOK(t, err)
+	}
+	// The console and the owner's page say the same, and both keep the numbers.
+	failed := func(want bool, why string) {
+		t.Helper()
+		for _, snap := range []DashboardSnapshot{mustSnap(t, s, "platform", ""), mustSnap(t, s, "tenant", u)} {
+			c := snap.ExclusiveAccounts[0]
+			if c.QuotaFailed != want || len(c.LastQuota) != 2 || c.LastQuota[0].Remaining != 70 {
+				t.Fatalf("%s: failed %v, last %v", why, c.QuotaFailed, c.LastQuota)
+			}
+		}
+	}
+	keepFailing := func(d time.Duration) {
+		t.Helper()
+		for end := f.now.Add(d); f.now.Before(end); f.now = f.now.Add(2 * time.Minute) {
+			read("no answer")
+		}
+	}
+	read("")
+	f.now = f.now.Add(10 * time.Minute)
+	read("no answer")
+	failed(false, "one failure")
+	for range 3 { // off for the night
+		f.now = f.now.Add(4 * time.Hour)
+		failed(false, "switched off right after a failure")
+	}
+	// In the morning the first checks fail until the network is there.
+	keepFailing(6 * time.Minute)
+	failed(false, "just switched on")
+	keepFailing(50 * time.Minute)
+	failed(false, "not yet an hour")
+	keepFailing(10 * time.Minute)
+	failed(true, "on, and nothing but failures for an hour")
+	f.now = f.now.Add(11 * time.Minute)
+	failed(false, "switched off again")
+	keepFailing(70 * time.Minute)
+	failed(true, "on and failing again")
+	read("")
+	failed(false, "it works")
+
+	// After a restart nothing is known, and it takes another hour.
+	keepFailing(70 * time.Minute)
+	s.failed = nil
+	failed(false, "restarted")
+	keepFailing(70 * time.Minute)
+	failed(true, "an hour after the restart")
+}
+
+// The server is always on, so its failures count as before. That has nothing to
+// do with the computers of the owner.
+func TestServerFailuresCountAtOnce(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "owner")
+	id := f.assign(u, "served", "plus")
+	fail := func() {
+		t.Helper()
+		_, err := s.SaveExclusiveQuota(loadExclusiveTest(t, s, id), "plus", QuotaSnapshot{}, "no answer", false)
+		exclusiveOK(t, err)
+	}
+	failed := func() bool { return mustSnap(t, s, "platform", "").ExclusiveAccounts[0].QuotaFailed }
+	if failed() {
+		t.Fatal("nothing has failed")
+	}
+	f.now = f.now.Add(10 * time.Minute)
+	fail()
+	if !failed() {
+		t.Fatal("not told")
+	}
+	f.now = f.now.Add(15 * time.Minute) // its longest wait
+	if !failed() {
+		t.Fatal("forgotten between two checks")
+	}
+	fail()
+	f.sample(id, 1, 2)
+	if failed() {
+		t.Fatal("it works again")
+	}
+}
+
+// ownReader is a card that its owner's computer reads.
+type ownReader struct {
+	*poolFixture
+	user, device, card string
+}
+
+func newOwnReader(t *testing.T) *ownReader {
+	t.Helper()
+	f := newPoolFixture(t)
+	f.signsIn(ClientLoginOn)
+	r := &ownReader{poolFixture: f, user: exclusiveUser(t, f.st, "owner")}
+	r.device, r.card = f.laptop(r.user), f.unseen("own", "plus")
+	exclusiveOK(t, f.st.AssignExclusive(r.card, r.user, "platform"))
+	_, err := f.st.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(1000*time.Hour), r.card)
+	exclusiveOK(t, err)
+	f.signIn(r.user, r.device, r.card, "own")
+	return r
+}
+
+// both returns the card as the console and as its owner see it.
+func (r *ownReader) both() (cards [2]ExclusiveCard) {
+	r.t.Helper()
+	cards[0] = mustSnap(r.t, r.st, "platform", "").ExclusiveAccounts[0]
+	cards[1] = mustSnap(r.t, r.st, "tenant", r.user).ExclusiveAccounts[0]
+	return cards
+}
+
+func (r *ownReader) failed(want bool, why string) {
+	r.t.Helper()
+	for _, c := range r.both() {
+		if c.QuotaFailed != want {
+			r.t.Fatal(why, c.QuotaFailed)
+		}
+	}
+}
+
+func (r *ownReader) read(q QuotaSnapshot, problem string, every, total time.Duration) {
+	r.t.Helper()
+	for end := r.now.Add(total); r.now.Before(end); r.now = r.now.Add(every) {
+		_, err := r.st.SaveDeviceQuota(r.user, r.device, r.card, "plus", q, problem)
+		exclusiveOK(r.t, err)
+	}
+}
+
+// OpenAI answers, but a limit is missing. The computer takes that for a success
+// and asks again as usual, which is not often.
+func TestIncompleteAnswersAreFailures(t *testing.T) {
+	half := QuotaSnapshot{HasSecondaryWindow: true, SecondaryWindowSeconds: 604800, SecondaryUsedPercent: 5}
+	for _, every := range []time.Duration{10*time.Minute + 20*time.Second, 31 * time.Minute} {
+		r := newOwnReader(t)
+		r.read(half, "", every, 30*time.Minute)
+		r.failed(false, "not yet an hour")
+		r.read(half, "", every, time.Hour)
+		r.failed(true, "an hour of them")
+		r.now = r.now.Add(time.Hour)
+		r.failed(false, "switched off")
+	}
+}
+
+// The order of checks in memory is that of the database.
+func TestOwnQuotaWaitsForOtherChecks(t *testing.T) {
+	r := newOwnReader(t)
+	own, err := r.st.OwnLogins(r.card)
+	exclusiveOK(t, err)
+	r.st.exclusiveMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- r.st.SaveOwnQuota(own[0], QuotaSnapshot{}, "no answer") }()
+	select {
+	case <-done:
+		r.st.exclusiveMu.Unlock()
+		t.Fatal("did not wait")
+	case <-time.After(100 * time.Millisecond):
+	}
+	r.st.exclusiveMu.Unlock()
+	exclusiveOK(t, <-done)
+}
+
+func TestFailuresBelongToOneOwnerAndSignIn(t *testing.T) {
+	r := newOwnReader(t)
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 70*time.Minute)
+	r.failed(true, "failing")
+	r.signIn(r.user, r.device, r.card, "again")
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 6*time.Minute)
+	r.failed(false, "just signed in again")
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 70*time.Minute)
+	r.failed(true, "failing with the new sign-in")
+	// Delivered anew, to the same user even.
+	_, err := r.st.db.Exec("UPDATE exclusive_accounts SET service_started_at=? WHERE id=?", r.unix(0), r.card)
+	exclusiveOK(t, err)
+	r.failed(false, "of the delivery before")
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 6*time.Minute)
+	r.failed(false, "just delivered")
+}
+
+func TestFailuresAndTheClock(t *testing.T) {
+	r := newOwnReader(t)
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 70*time.Minute)
+	r.failed(true, "failing")
+	r.now = r.now.Add(-3 * time.Hour) // it was wrong
+	r.failed(false, "before the first failure")
+	card := loadExclusiveTest(t, r.st, r.card)
+	for i := range 36 {
+		if got := r.st.unreadable(&card, r.unix(0)); got != (i >= 30) {
+			t.Fatal("by the right clock", i, got)
+		}
+		r.st.noteFailure(&card, failedKnown, false)
+		r.now = r.now.Add(2 * time.Minute)
+	}
+
+	// Nothing is kept of cards that nobody reads any more.
+	for i := range 50 {
+		r.st.noteFailure(&ExclusiveCard{ID: fmt.Sprint("gone", i)}, failedKnown, false)
+	}
+	r.now = r.now.Add(time.Hour)
+	r.st.noteFailure(&ExclusiveCard{ID: "next"}, failedKnown, false)
+	if n := len(r.st.failed); n != 1 {
+		t.Fatal("kept", n)
+	}
+}
+
+// OpenAI ends the only sign-in. The computer stops reading, so that is what has
+// to be said, and not only until its last failure is forgotten.
+func TestLostSignInIsTold(t *testing.T) {
+	r := newOwnReader(t)
+	s := r.st
+	lost := func(want bool, why string) {
+		t.Helper()
+		for _, c := range r.both() {
+			if c.SigninLost != want || c.Status != "assigned" {
+				t.Fatal(why, c.SigninLost, c.Status)
+			}
+		}
+	}
+	lost(false, "signed in")
+	exclusiveOK(t, s.LoseDeviceLogin(r.user, r.device, r.card, 1))
+	lost(true, "refused")
+	r.now = r.now.Add(48 * time.Hour)
+	lost(true, "two days later")
+
+	other := r.laptop(r.user)
+	lost(true, "another computer that has never signed in")
+	r.signIn(r.user, other, r.card, "other")
+	lost(false, "another computer goes on")
+	exclusiveOK(t, s.LoseDeviceLogin(r.user, other, r.card, 1))
+	lost(true, "both are refused")
+	r.signIn(r.user, r.device, r.card, "again")
+	lost(false, "signed in again")
+
+	// Whoever leaves on purpose knows it.
+	_, err := s.db.Exec("UPDATE exclusive_logins SET state='ended',enc_tokens=NULL WHERE card_id=?", r.card)
+	exclusiveOK(t, err)
+	lost(false, "signed out")
+	never := r.unseen("never", "plus")
+	exclusiveOK(t, s.AssignExclusive(never, r.user, "platform"))
+	for _, c := range mustSnap(t, s, "platform", "").ExclusiveAccounts {
+		if c.SigninLost {
+			t.Fatal("never signed in to", c.ID)
+		}
+	}
+}
+
+// The same for the server's own login. Its owner could sign in on a computer,
+// so the card stays delivered, and nobody reads it any more.
+func TestLostServerLoginIsTold(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d := f.laptop(u)
+	id := f.assign(u, "served", "plus")
+	_, err := s.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(1000*time.Hour), id)
+	exclusiveOK(t, err)
+	lost := func(want bool, why string) {
+		t.Helper()
+		for _, c := range []ExclusiveCard{mustSnap(t, s, "platform", "").ExclusiveAccounts[0], mustSnap(t, s, "tenant", u).ExclusiveAccounts[0]} {
+			if c.SigninLost != want || c.Status != "assigned" {
+				t.Fatal(why, c.SigninLost, c.Status)
+			}
+		}
+	}
+	lost(false, "the server reads it")
+	_, err = s.SaveExclusiveQuota(loadExclusiveTest(t, s, id), "plus", QuotaSnapshot{}, "refused", true)
+	exclusiveOK(t, err)
+	lost(true, "refused")
+	s.failed = nil // a restart
+	f.now = f.now.Add(61 * time.Minute)
+	lost(true, "an hour later")
+	// The page of the owner has to name the card: the computer has lost it.
+	if c := mustSnap(t, s, "tenant", u).Devices[0]; c.ExclusiveCurrentID != "" || !slices.Contains(c.ExclusiveNeedsLogin, id) {
+		t.Fatal(c.ExclusiveCurrentID, c.ExclusiveNeedsLogin)
+	}
+	f.signIn(u, d, id, "own")
+	lost(false, "its owner has signed in, the server's login does not matter")
+	_, err = s.db.Exec("UPDATE exclusive_logins SET state='ended',enc_tokens=NULL WHERE card_id=?", id)
+	exclusiveOK(t, err)
+	lost(false, "and has signed out")
 }
