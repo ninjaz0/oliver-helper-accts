@@ -31,7 +31,8 @@ const (
 )
 
 // monoSleeps: the clock that Go calls monotonic goes on during sleep. Then a
-// program that was held up looks like a computer that has slept.
+// program that was held up looks like a computer that has slept, unless Core.awake
+// tells.
 var monoSleeps = runtime.GOOS == "windows"
 
 // asking is a login that stays in place without a confirmation until the server
@@ -42,6 +43,8 @@ type asking struct {
 	// How long the computer was awake meanwhile: since it last slept, and in all.
 	awake, total time.Duration
 	tries        int
+	up           func() time.Duration // Core.awake
+	upSeen       time.Duration
 }
 
 // askFirstLocked begins to ask if the login that is in place may still be good.
@@ -71,7 +74,7 @@ func (c *Core) beginAskingLocked(prev *confirmation, spent time.Duration) {
 	now := c.clock()
 	c.freezeUsage()
 	c.confirm = nil
-	c.asking = &asking{prev: prev, seen: now, total: spent}
+	c.asking = &asking{prev: prev, seen: now, total: spent, up: c.awake, upSeen: c.awake()}
 	c.logHosting("登录暂时保留，先向服务器核对")
 }
 
@@ -121,8 +124,17 @@ func (a *asking) advance(now sentAt) bool {
 		return false
 	}
 	slept := wall-step > askSlept
-	if monoSleeps && wall > askSlept {
-		slept, step = true, askSlept
+	if monoSleeps {
+		// Where the time awake is not known, or went on in modern standby, it may
+		// be sleep or not: then a part of it counts.
+		up := a.up()
+		if wall > askSlept {
+			slept, step = true, askSlept
+			if awake := up - a.upSeen; a.upSeen > 0 && awake >= 0 {
+				step = min(awake, askSlept)
+			}
+		}
+		a.upSeen = up
 	}
 	a.seen, a.awake, a.total = now, a.awake+step, a.total+step
 	if slept {

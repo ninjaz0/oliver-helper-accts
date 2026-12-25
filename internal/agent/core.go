@@ -145,6 +145,7 @@ type Core struct {
 	updateLockEnds time.Time     // unless the shell renews it, guarded by lifeMu
 	clientUpdate   *UpdatePolicy // guarded by mu
 	uptime         func() time.Duration
+	awake          func() time.Duration // like uptime, without sleep; always 0 where it is not needed or known
 
 	// opMu serializes all state-changing calls across concurrent UI clients.
 	opMu sync.Mutex
@@ -237,6 +238,7 @@ func loadCore(stateDir string, explicitHomes []string) *Core {
 		Steady:                steadyClock(time.Now, steadyUptime),
 		AskFirst:              askFirst,
 		uptime:                computerUptime,
+		awake:                 awakeUptime,
 		stateDir:              stateDir,
 		tokenPath:             filepath.Join(stateDir, "device-token"),
 		personalStash:         NewPersonalStash(stateDir),

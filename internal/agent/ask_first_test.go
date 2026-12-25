@@ -77,8 +77,8 @@ type desk struct {
 	openai  string
 }
 
-// askFirst is how long these computers ask, instead of ten seconds.
-var askFirst = 2 * time.Second
+// awakeClock is the one that does not count sleep, see night.
+var awakeClock = func() time.Duration { return 0 }
 
 func (d *desk) prepare(c *agent.Core) {
 	c.DesktopRunning = d.app.running.Load
@@ -90,7 +90,8 @@ func (d *desk) prepare(c *agent.Core) {
 	uptime := func() time.Duration { return time.Hour + time.Since(testsBegan) + time.Duration(d.slept.Load()) }
 	c.Steady = agent.SteadyClock(c.Now, uptime)
 	agent.Uptime(c, uptime)
-	c.AskFirst = askFirst
+	c.AskFirst = 2 * time.Second
+	agent.AwakeClock(c, awakeClock)
 	if d.openai != "" {
 		c.OpenAI.AuthBaseURL, c.OpenAI.ChatGPTBaseURL = d.openai, d.openai
 	}
@@ -254,16 +255,16 @@ func TestSleepLeavesChatGPTAlone(t *testing.T) {
 	})
 }
 
-// A night is one with the clock of Windows or of the others. On Windows a program
-// cannot tell sleep from being held up, so every sleep costs two seconds of the
-// time to ask. That goes with the real ten seconds only, not with fewer.
-func night(t *testing.T, windows bool) {
-	was := askFirst
-	if windows {
-		askFirst = 10 * time.Second
-	}
+// night chooses the clock of Windows or of the others for a computer that is
+// about to start. tells: Windows says how long the computer was awake. It does not
+// if that goes on in modern standby.
+func night(t *testing.T, windows, tells bool) {
 	undo := agent.MonoSleeps(windows)
-	t.Cleanup(func() { undo(); askFirst = was }) // after the computer has ended
+	awakeClock = func() time.Duration { return 0 }
+	if tells {
+		awakeClock = func() time.Duration { return time.Hour + time.Since(testsBegan) }
+	}
+	t.Cleanup(func() { undo(); awakeClock = func() time.Duration { return 0 } }) // after the computer has ended
 }
 
 // With its lid closed a Mac wakes up by itself every quarter of an hour, for a few
@@ -271,7 +272,7 @@ func night(t *testing.T, windows bool) {
 // login is taken back during the night.
 func TestShortWakesDuringANightLeaveChatGPTAlone(t *testing.T) {
 	everywhere(t, []string{kindServer, kindRental}, func(t *testing.T, kind string, windows bool) {
-		night(t, windows)
+		night(t, windows, true)
 		d := newDesk(t, kind, windows)
 		d.answer(noServer)
 		for range 14 {
@@ -292,8 +293,7 @@ func TestShortWakesDuringANightLeaveChatGPTAlone(t *testing.T) {
 // If there are too many of these moments for Windows, the login waits for ChatGPT
 // to quit. Nobody closes that, and hosting goes on by itself afterwards.
 func TestTooManyWakesLeaveChatGPTOpenOnWindows(t *testing.T) {
-	night(t, true)
-	askFirst = 2 * time.Second
+	night(t, true, false)
 	d := newDesk(t, kindServer, true)
 	d.answer(noServer)
 	waits := func() bool { return d.core.Snapshot().Lifecycle.DesktopPhase == "waiting_cleanup" }
