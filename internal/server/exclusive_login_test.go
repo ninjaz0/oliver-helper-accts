@@ -396,3 +396,24 @@ func TestLastWordOnASignInHasACode(t *testing.T) {
 		t.Fatal("the service has ended", r)
 	}
 }
+
+// A computer without a network reports days later that the plan is another one.
+// That still settles the account, and nobody has to sign in once more for it.
+func TestLateLoginWithAnotherPlan(t *testing.T) {
+	f := newLoginFixture(t)
+	if err := f.store.SetClientLogin(store.ClientLoginOn, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	id := f.sell("plus")
+	f.only()
+	flow := f.agentCall("exclusive/login/start", map[string]any{"id": id}, 200)["flow"]
+	late := time.Now().Add(9 * 24 * time.Hour)
+	f.store.SetClock(func() time.Time { return late })
+	r := f.agentCall("exclusive/login/result", map[string]any{"id": id, "flow": flow, "version": 1, "accessToken": f.token("free", 20*24*time.Hour), "refreshToken": "device-rt-1"}, 200)
+	if r["ok"] != false || r["fault"] != "plan" || r["outcome"] == "" {
+		t.Fatal(r)
+	}
+	if card, err := f.store.Exclusive(id); err != nil || card.Fault != "plan" {
+		t.Fatalf("%+v %v", card, err)
+	}
+}

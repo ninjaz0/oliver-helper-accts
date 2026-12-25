@@ -155,6 +155,9 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 	if !ok || !s.admit(w, "登录过于频繁，请过几分钟再试", usageQuota{"exclusive-result:" + d.ID, 20, 10 * time.Minute}) {
 		return
 	}
+	fail := func() (store.FaultOutcome, error) {
+		return s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
+	}
 	if body.Fault == "" {
 		in := body.input()
 		in.PasswordRefused = body.PasswordRefused
@@ -169,6 +172,9 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body.Fault = signin.FaultPlan
+		fail = func() (store.FaultOutcome, error) {
+			return s.store.RefusePlan(d.TenantID, d.ID, body.ID, body.Flow)
+		}
 	}
 	if body.Fault == signin.FaultMail && body.PasswordRefused {
 		// The code was only the way around it. But a computer that may not use an
@@ -178,9 +184,9 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			body.Fault = signin.FaultPassword
 		}
 	}
-	out, err := s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
+	out, err := fail()
 	if err != nil {
-		writeStoreErr(w, err)
+		writeSigninErr(w, err)
 		return
 	}
 	s.signins.end(func(device string, f signinFlow) bool { return device == d.ID && f.id == body.Flow })

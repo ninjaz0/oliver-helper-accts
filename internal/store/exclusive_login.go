@@ -311,11 +311,7 @@ func (s *Store) signinCardTx(tx *sql.Tx, tenant, device, card string) (Exclusive
 
 // endSigninTx takes the result of a sign-in, once. A refusal says nothing any
 // more once the card has worked since the beginning.
-func (s *Store) endSigninTx(tx *sql.Tx, tenant, device, card, flow string, refused bool) (a ExclusiveCard, err error) {
-	life := int64(signinKept)
-	if refused {
-		life = signinLife
-	}
+func (s *Store) endSigninTx(tx *sql.Tx, tenant, device, card, flow string, life int64, refused bool) (a ExclusiveCard, err error) {
 	var turn, current int64
 	err = tx.QueryRow(`DELETE FROM exclusive_signins WHERE flow=? AND card_id=? AND device_id=? AND began_at>?
  RETURNING turn,COALESCE((SELECT signin_turn FROM exclusive_accounts x WHERE x.id=card_id),-1)`, flow, card, device, s.Now().Unix()-life).Scan(&turn, &current)
@@ -373,7 +369,7 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE card_id=? AND device_id=? AND state='active' AND rt_fingerprint=?)`, card, device, s.rtFingerprint(in.Bundle)).Scan(&saved); err != nil || saved {
 		return err
 	}
-	a, err := s.endSigninTx(tx, tenant, device, card, flow, false)
+	a, err := s.endSigninTx(tx, tenant, device, card, flow, signinKept, false)
 	if err != nil {
 		return err
 	}
@@ -625,6 +621,16 @@ var lostFaults = map[string]bool{"blocked": true, "missing": true, "plan": true}
 // unless the switch replaces it, see loseOrderTx. flow names the sign-in, see
 // StartDeviceLogin.
 func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (FaultOutcome, error) {
+	return s.failDeviceLogin(tenant, device, card, flow, fault, signinLife)
+}
+
+// RefusePlan does the same after SaveDeviceLogin found that a login is not for
+// what was sold. The login can come as late as any other.
+func (s *Store) RefusePlan(tenant, device, card, flow string) (FaultOutcome, error) {
+	return s.failDeviceLogin(tenant, device, card, flow, "plan", signinKept)
+}
+
+func (s *Store) failDeviceLogin(tenant, device, card, flow, fault string, life int64) (FaultOutcome, error) {
 	note, known := faultNotes[fault]
 	if !known {
 		return FaultOutcome{}, fmt.Errorf("%w: 不认识的失败原因", ErrInvalid)
@@ -637,7 +643,7 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 	}
 	defer s.rollbackTx(tx)
 	now, actor := s.Now().Unix(), DeviceOwner(device)
-	a, err := s.endSigninTx(tx, tenant, device, card, flow, true)
+	a, err := s.endSigninTx(tx, tenant, device, card, flow, life, true)
 	if err != nil {
 		return FaultOutcome{}, err
 	}
