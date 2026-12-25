@@ -163,6 +163,7 @@ func TestWaitsForTheLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { f.Close() }() // whichever it is by then
 	ended := make(chan error, 1)
 	go func() {
 		_, err := b.install(t.Context(), b.archive)
@@ -184,7 +185,6 @@ func TestWaitsForTheLock(t *testing.T) {
 	if f, _, err = tryLock(filepath.Join(b.root(), "install.lock")); err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	if _, err := b.install(ctx, b.archive); !errors.Is(err, context.DeadlineExceeded) {

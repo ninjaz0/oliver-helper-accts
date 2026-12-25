@@ -222,7 +222,7 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 	defer func() { unlock() }()
 	defer func() {
 		if err != nil {
-			c.undo(j, unlock)
+			c.undo(j, unlock, patience)
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			}
@@ -273,18 +273,18 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 		if err := c.before("aside"); err != nil {
 			return Found{}, err
 		}
-		if err := move(p, j.saved(p)); err != nil {
+		if err := move(patience, p, j.saved(p)); err != nil {
 			return Found{}, err
 		}
 	}
-	if err := move(j.Staging, j.Release); err != nil {
+	if err := move(patience, j.Staging, j.Release); err != nil {
 		return Found{}, err
 	}
 	for _, l := range j.Links {
 		if err := c.before("link"); err != nil {
 			return Found{}, err
 		}
-		if err := move(j.spare(l.Path), l.Path); err != nil {
+		if err := move(patience, j.spare(l.Path), l.Path); err != nil {
 			return Found{}, err
 		}
 	}
@@ -299,14 +299,14 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 		if err := errors.Join(j.spareFile(j.History, text), c.write(j)); err != nil {
 			return Found{}, err
 		}
-		if err := move(j.spare(j.History), j.History); err != nil {
+		if err := move(patience, j.spare(j.History), j.History); err != nil {
 			return Found{}, err
 		}
 	}
 	if err := c.before("marker"); err != nil {
 		return Found{}, err
 	}
-	if err := move(j.spare(j.Marker), j.Marker); err != nil {
+	if err := move(patience, j.spare(j.Marker), j.Marker); err != nil {
 		return Found{}, err
 	}
 	if err := c.before("path"); err != nil {
@@ -543,14 +543,16 @@ func renameFolder(from, to string) error {
 
 // patiently tries again while something still has the new files open, which on
 // Windows is usually the search for viruses.
-func patiently(do func() error) (err error) {
-	for try := 0; try < 20; try++ {
+func patiently(patience time.Duration, do func() error) (err error) {
+	for end := time.Now().Add(patience); ; {
 		if err = do(); err == nil || runtime.GOOS != "windows" || errors.Is(err, os.ErrNotExist) || errors.Is(err, errTaken) {
 			return err
 		}
-		time.Sleep(500 * time.Millisecond)
+		if time.Now().After(end) {
+			return err
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
-	return err
 }
 
 // codexVersion starts the program once. It must not write into the real folder of

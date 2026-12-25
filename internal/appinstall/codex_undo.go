@@ -47,6 +47,8 @@ type journal struct {
 const (
 	markFile = ".accts-install"
 	lockWait = 2 * time.Minute
+	patience = 10 * time.Second // for new files
+	brief    = 2 * time.Second  // for old ones, with somebody waiting
 )
 
 var (
@@ -174,8 +176,8 @@ func leadsTo(p, target string) bool {
 	return err == nil && sameTarget(plainTarget(to), target)
 }
 
-func move(from, to string) error {
-	return patiently(func() error { return renameFolder(from, to) })
+func move(patience time.Duration, from, to string) error {
+	return patiently(patience, func() error { return renameFolder(from, to) })
 }
 
 func writeSynced(p string, text []byte, mode os.FileMode) error {
@@ -261,7 +263,7 @@ func (c *codexPlacer) tidy(ctx context.Context, wait time.Duration) error {
 				_ = j.note(c.lockFile(), c.lockFile())
 			}
 		}
-		c.undo(&j, unlock)
+		c.undo(&j, unlock, brief)
 		unlock()
 	}
 	if occupied(c.journal()) {
@@ -302,14 +304,14 @@ func (j *journal) made(p string) bool {
 
 // undo leaves everything as it was, see the rule above. The journal goes last, so
 // that the next start tries again if something could not be removed.
-func (c *codexPlacer) undo(j *journal, unlock func()) {
+func (c *codexPlacer) undo(j *journal, unlock func(), patience time.Duration) {
 	var failed error
 	keep := func(err error) {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			failed = errors.Join(failed, err)
 		}
 	}
-	remove := func(p string) { keep(patiently(func() error { return os.RemoveAll(p) })) }
+	remove := func(p string) { keep(patiently(patience, func() error { return os.RemoveAll(p) })) }
 	names, marked := j.names(), j.marked(j.Release)
 	others := occupied(j.Release) && !marked && !j.untouched(j.Release)
 	for _, p := range names {
@@ -323,11 +325,11 @@ func (c *codexPlacer) undo(j *journal, unlock func()) {
 		slices.Reverse(names)
 		for _, p := range names {
 			if j.made(p) {
-				keep(patiently(func() error { return os.Remove(p) }))
+				keep(patiently(patience, func() error { return os.Remove(p) }))
 			}
 		}
 		if marked { // Half of it would no longer have the mark, but this name does.
-			keep(move(j.Release, j.Staging))
+			keep(move(patience, j.Release, j.Staging))
 		}
 	case marked:
 		keep(os.Remove(filepath.Join(j.Release, markFile)))
@@ -338,12 +340,12 @@ func (c *codexPlacer) undo(j *journal, unlock func()) {
 	}
 	for _, p := range j.Aside {
 		if (p == j.Release || !others) && occupied(j.saved(p)) && !occupied(p) {
-			keep(move(j.saved(p), p))
+			keep(move(patience, j.saved(p), p))
 		}
 	}
-	unlock()
+	unlock() // Windows does not remove it before that.
 	if j.made(c.lockFile()) {
-		keep(os.Remove(c.lockFile()))
+		_ = os.Remove(c.lockFile()) // If the other installer has it now, it is welcome to it.
 	}
 	for i := len(j.Dirs) - 1; i >= 0; i-- {
 		_ = os.Remove(j.Dirs[i]) // only if it is empty

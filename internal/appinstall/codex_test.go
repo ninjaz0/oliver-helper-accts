@@ -123,6 +123,10 @@ func (b *bench) tree() (list []string) {
 			list = append(list, name+"/")
 			return nil
 		}
+		if d.Name() == "install.lock" { // Windows lets nobody read it while it is locked.
+			list = append(list, name)
+			return nil
+		}
 		raw, err := os.ReadFile(p)
 		list = append(list, name+" = "+string(raw))
 		return err
