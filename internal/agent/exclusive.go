@@ -102,6 +102,17 @@ func (r *refusal) endsLogin() bool {
 	return false
 }
 
+// endsSignin reports that our server does not take what somebody has signed in
+// to, now or later. A gateway or a proxy on the way refuses as well, but in words
+// of its own. That must not cost a login that OpenAI has just given.
+func (r *refusal) endsSignin() bool {
+	switch r.code {
+	case "flow_missing", "client_login_off", "client_update", "signin_refused":
+		return true
+	}
+	return r.endsLogin()
+}
+
 // exclusiveRequest sends one request about the user's cards and decodes a
 // successful reply into out. Errors are ready to show.
 func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, out any) error {

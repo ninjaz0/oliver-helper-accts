@@ -626,7 +626,37 @@ func TestReportsOutOfOrder(t *testing.T) {
 		wantCode(t, err, "flow_missing")
 		again = w.attempt(w.a, w.card)
 		w.now = w.now.Add(2 * time.Hour)
-		wantCode(t, w.st.SaveDeviceLogin(w.u, w.a, w.card, again, w.login(w.card, "late", 1)), "flow_missing")
+		_, err = w.st.FailDeviceLogin(w.u, w.a, w.card, again, "password")
+		wantCode(t, err, "flow_missing")
+	})
+	// OpenAI has given the login away. The computer was without a network since.
+	t.Run("a late login", func(t *testing.T) {
+		w := begin(t)
+		late := w.attempt(w.a, w.card)
+		w.now = w.now.Add(9 * 24 * time.Hour)
+		w.begin(w.u, w.b, w.card) // which clears old ones away
+		exclusiveOK(t, w.st.SaveDeviceLogin(w.u, w.a, w.card, late, w.login(w.card, "late", 1)))
+		if own, err := w.st.OwnLogins(w.card); err != nil || len(own) != 2 {
+			t.Fatal(own, err)
+		}
+		// The administrator has ended the login of this computer. One that it has not
+		// reported yet must not bring that back.
+		pending, other := w.attempt(w.a, w.card), w.attempt(w.b, w.card)
+		own, err := w.st.OwnLogins(w.card)
+		exclusiveOK(t, err)
+		for _, l := range own {
+			if l.DeviceID == w.a {
+				exclusiveOK(t, w.st.EndDeviceLogin(w.card, l.ID, "platform"))
+			}
+		}
+		wantCode(t, w.st.SaveDeviceLogin(w.u, w.a, w.card, pending, w.login(w.card, "back", 1)), "flow_missing")
+		exclusiveOK(t, w.st.SaveDeviceLogin(w.u, w.b, w.card, other, w.login(w.card, "other", 1)))
+		// Not for ever.
+		old := w.attempt(w.a, w.card)
+		if _, err = w.st.db.Exec(`UPDATE exclusive_signins SET began_at=began_at-? WHERE flow=?`, signinKept+1, old); err != nil {
+			t.Fatal(err)
+		}
+		wantCode(t, w.st.SaveDeviceLogin(w.u, w.a, w.card, old, w.login(w.card, "old", 1)), "flow_missing")
 	})
 	t.Run("the server's login still works", func(t *testing.T) {
 		w := &world{shopFixture: newShop(t)}

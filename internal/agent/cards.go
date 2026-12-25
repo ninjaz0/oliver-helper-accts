@@ -288,6 +288,10 @@ func (k *cardKeeper) pass(ctx context.Context) {
 			// that waits for the administrator is listed without its login, but the
 			// server still takes the renewal.
 			_ = k.change(l, func(l cardLogin) error { k.discard(ctx, l); return nil })
+		case l.Owed == owedSignIn && card == nil:
+			// The account is somebody else's by now, or gone. Only this computer knows
+			// of the login.
+			_ = k.change(l, func(l cardLogin) error { k.discard(ctx, l); return nil })
 		case l.Owed != "" && k.refused(l.CardID):
 		case l.Owed != "":
 			_ = k.change(l, func(l cardLogin) error { _, err := k.settle(ctx, l); return err })
@@ -346,13 +350,26 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 	// The computer may have been off since it renewed the login. The server takes
 	// no access token that has ended, and its refusal would throw the login away.
 	// Only this computer has the refresh token, and that still works.
-	if l.Owed == owedRenewal && l.expires().Sub(k.c.serverClock()) < time.Minute {
+	ended := l.expires().Sub(k.c.serverClock()) < time.Minute
+	if v, _ := k.c.cardView(); l.Owed == owedSignIn && ended {
+		// Its answer to the sign-in got lost, and it has the login already.
+		if a := v.card(l.CardID); a != nil && a.Login == store.LoginDevice {
+			l.Owed = owedRenewal
+		}
+	}
+	if l.Owed == owedRenewal && ended {
 		v, heard := k.c.cardView()
 		if a := v.card(l.CardID); a != nil && a.Login == store.LoginDevice {
 			if !heard || v.paused != nil || k.paused(l.CardID) {
 				return out, errCardTokens
 			}
 			return out, k.renewNow(ctx, l)
+		}
+	}
+	if l.Owed == owedSignIn && ended {
+		var err error
+		if l, err = k.renewUnreported(ctx, l); err != nil {
+			return out, err
 		}
 	}
 	body := map[string]any{"id": l.CardID, "version": l.Version}
@@ -381,7 +398,7 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 		k.discard(ctx, l)
 	case errors.As(err, &no) && no.code == "login_outdated":
 		err = k.fetch(ctx, l.CardID, 0)
-	case errors.As(err, &no) && no.final() && (l.Owed != owedRenewal || no.endsLogin()):
+	case errors.As(err, &no) && no.final() && (l.Owed == owedEnd || l.Owed == owedRenewal && no.endsLogin() || l.Owed == owedSignIn && no.endsSignin()):
 		k.discard(ctx, l)
 	default:
 		if no != nil {

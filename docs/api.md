@@ -290,13 +290,13 @@
 | --- | --- |
 | `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）、`mailbox`（服务器能自动取码）和可选的 `rules`（页面规则）。 |
 | `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
-| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。同时带 `passwordRefused` 时按 `password` 处理。套餐不符时，成功的登录也按 `plan` 处理。 |
+| `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。同时带 `passwordRefused` 时按 `password` 处理。套餐不符时，成功的登录也按 `plan` 处理。登录成功的结果 30 天内都收，电脑可能一直没有网络；期间同一台电脑重新登录、管理员修改资料或撤销登录，就不再收。拒绝登录结果时一定带 `code`，不带的是网关或代理的回答。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
 | `/agent/v1/exclusive/login/lost` | 提交 `version`，报告 OpenAI 不再接受这份登录。 |
 | `/agent/v1/exclusive/quota` | 提交 `plan`、`quota`，读取失败时提交 `problem`。`readAt` 是开始读取的时间（服务器时钟，Unix 毫秒），比已知读数更早的会被忽略。套餐不符时服务器会自己核对一次。 |
 
-409 的 `code`：`wrong_account`（登录的不是这张卡）、`login_reused`（这份登录已在别处使用）、`login_ended`、`login_outdated`（服务器有更新的，先取回）、`card_fault`、`client_login_off`（不需要在电脑上登录）、`flow_missing`、`no_inbox`。
+409 的 `code`：`wrong_account`（登录的不是这张卡）、`login_reused`（这份登录已在别处使用）、`login_ended`、`login_outdated`（服务器有更新的，先取回）、`card_fault`、`client_login_off`（不需要在电脑上登录）、`flow_missing`、`no_inbox`。上报登录结果时还可能是 `client_update` 或 `signin_refused`（其他原因，状态码可能是 400、403、404 或 409）。
 
 流式消息里，`token_push` 带 `login: "device"` 时没有令牌，`generation` 是登录的版本。有效授权的确认带 `graceSeconds`，是断网后还能继续使用的秒数，没有或为 0 时是 120 秒。
 

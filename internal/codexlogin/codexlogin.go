@@ -54,7 +54,11 @@ type Command func(ctx context.Context, name string, args ...string) *exec.Cmd
 type Attempt struct {
 	Link string
 	Wait func(context.Context) (vault.TokenBundle, error)
-	End  func()
+	// Agreed is closed once OpenAI has agreed and the login is on its way. It is
+	// nil with Codex, which gets the answer itself and says nothing before it has
+	// the login or has failed to get it.
+	Agreed <-chan struct{}
+	End    func()
 }
 
 // Start prepares a sign-in.
@@ -88,7 +92,7 @@ func withoutCodex(oa *oauth.Client) (*Attempt, error) {
 		code string
 		err  error
 	}
-	got := make(chan answer, 1)
+	got, agreed := make(chan answer, 1), make(chan struct{})
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /auth/callback", func(w http.ResponseWriter, r *http.Request) {
 		q, a := r.URL.Query(), answer{}
@@ -127,7 +131,7 @@ func withoutCodex(oa *oauth.Client) (*Attempt, error) {
 		return nil, errors.New("本机 1455 端口被占用，请先关闭其他正在登录的 Codex 再重试")
 	}
 	return &Attempt{Link: ch.AuthorizeURL, End: func() { _ = srv.Close() },
-		Wait: func(ctx context.Context) (vault.TokenBundle, error) {
+		Agreed: agreed, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
 			var none vault.TokenBundle
 			select {
 			case <-ctx.Done():
@@ -136,7 +140,8 @@ func withoutCodex(oa *oauth.Client) (*Attempt, error) {
 				if a.err != nil {
 					return none, a.err
 				}
-				res, err := oa.ExchangeAuthCode(ctx, a.code, ch.CodeVerifier, ch.RedirectURI, "")
+				close(agreed)
+				res, err := exchange(ctx, oa, ch, a.code)
 				if err != nil {
 					return none, errors.New("换取登录失败：" + oauth.SanitizeError(err))
 				}
@@ -144,6 +149,27 @@ func withoutCodex(oa *oauth.Client) (*Attempt, error) {
 			}
 		}}, nil
 }
+
+// exchange turns OpenAI's agreement into the login. The network can be gone for a
+// moment just then, and nobody should have to sign in again for that.
+func exchange(ctx context.Context, oa *oauth.Client, ch *oauth.PKCEChallenge, code string) (res *oauth.AuthResult, err error) {
+	for try := range 4 {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(exchangeAgain):
+			}
+		}
+		var no *oauth.UpstreamError
+		if res, err = oa.ExchangeAuthCode(ctx, code, ch.CodeVerifier, ch.RedirectURI, ""); err == nil || errors.As(err, &no) && no.Status < 500 {
+			break
+		}
+	}
+	return res, err
+}
+
+var exchangeAgain = 3 * time.Second // a variable for tests
 
 // programs lists where Codex may be, the one of the ChatGPT app first.
 func programs(ctx context.Context, command Command) []string {

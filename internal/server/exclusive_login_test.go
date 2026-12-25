@@ -368,3 +368,31 @@ func TestSignInLimits(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 }
+
+// A computer keeps a login that it could not report, unless the server itself
+// refuses that. So every last word has a code.
+func TestLastWordOnASignInHasACode(t *testing.T) {
+	f := newLoginFixture(t)
+	if err := f.store.SetClientLogin(store.ClientLoginOn, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	id := f.sell("plus")
+	f.only()
+	flow := f.agentCall("exclusive/login/start", map[string]any{"id": id}, 200)["flow"]
+	login := func(id string, valid time.Duration) map[string]any {
+		return map[string]any{"id": id, "flow": flow, "version": 1, "accessToken": f.token("plus", valid), "refreshToken": "device-rt-1"}
+	}
+	if r := f.agentCall("exclusive/login/result", login(id, -time.Hour), 400); r["code"] != "signin_refused" || r["error"] == "" {
+		t.Fatal("tokens that have ended", r)
+	}
+	other := login(id, time.Hour)
+	other["flow"] = "sgn_other"
+	if r := f.agentCall("exclusive/login/result", other, 409); r["code"] != "flow_missing" {
+		t.Fatal(r)
+	}
+	later := time.Now().Add(29 * 24 * time.Hour)
+	f.store.SetClock(func() time.Time { return later })
+	if r := f.agentCall("exclusive/login/result", login(id, 40*24*time.Hour), 409); r["code"] != "signin_refused" {
+		t.Fatal("the service has ended", r)
+	}
+}

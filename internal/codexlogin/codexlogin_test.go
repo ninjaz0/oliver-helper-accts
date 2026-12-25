@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -124,7 +125,17 @@ func TestCodexThatDoesNotHelp(t *testing.T) {
 
 func TestSignInWithoutCodex(t *testing.T) {
 	var verifier string
+	var trouble atomic.Int32
 	openai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch n := trouble.Load(); n {
+		case 2:
+			trouble.Store(1)
+			panic(http.ErrAbortHandler)
+		case 1:
+			trouble.Store(0)
+			w.WriteHeader(503)
+			return
+		}
 		if r.URL.Path != "/oauth/token" || r.FormValue("code") != "good" {
 			w.WriteHeader(400)
 			return
@@ -160,10 +171,19 @@ func TestSignInWithoutCodex(t *testing.T) {
 	if answer("code=good&state="+url.QueryEscape(u.Query().Get("state"))) != 200 {
 		t.Fatal("refused its own answer")
 	}
+	select {
+	case <-a.Agreed:
+		t.Fatal("nobody has asked for the login yet")
+	default:
+	}
+	// OpenAI is out of reach just then.
+	exchangeAgain = time.Millisecond
+	trouble.Store(2)
 	b, err := a.Wait(t.Context())
-	if err != nil || b.RefreshToken != "rt" || verifier == "" {
+	if err != nil || b.RefreshToken != "rt" || verifier == "" || trouble.Load() != 0 {
 		t.Fatal(b, err)
 	}
+	<-a.Agreed
 	a.End()
 
 	if a, err = withoutCodex(oa); err != nil {

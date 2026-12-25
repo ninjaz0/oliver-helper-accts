@@ -48,6 +48,13 @@ type CardSignin struct {
 	Fault   string `json:"fault,omitempty"`
 	Outcome string `json:"outcome,omitempty"`
 	NewID   string `json:"newId,omitempty"`
+	// Accepted: the server agrees, and what is left is to prepare OpenAI's page.
+	Accepted bool `json:"accepted,omitempty"`
+	// Agreed: OpenAI has, and this computer is getting the login. Codex does not
+	// say so, only this program itself.
+	Agreed bool `json:"agreed,omitempty"`
+	// Kept: OpenAI has given the login, and the server hears of it later.
+	Kept bool `json:"kept,omitempty"`
 	// Paused is why this computer may not use an account now. The sign-in gets
 	// nothing more. One that OpenAI has agreed to is stored all the same.
 	Paused string `json:"paused,omitempty"`
@@ -221,6 +228,9 @@ func (s *cardSignin) refusedForAddress(err error) {
 // signIn waits until somebody has signed in on OpenAI's page, and stores what
 // comes of it.
 func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
+	if done, err := k.reportEarlier(ctx, s); done {
+		return err
+	}
 	var start struct {
 		Flow, Email, Rules string
 		Mail               bool
@@ -232,6 +242,9 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 	if err != nil {
 		return err
 	}
+	k.mu.Lock()
+	s.Accepted = true
+	k.mu.Unlock()
 	a, err := k.begin(ctx, k.c.OpenAI, newHiddenCommand)
 	if err != nil {
 		return err
@@ -243,6 +256,15 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 		s.Mailbox = start.Mail && (start.Mailbox == nil || *start.Mailbox)
 	}
 	k.mu.Unlock()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-a.Agreed:
+			k.mu.Lock()
+			s.Agreed = true
+			k.mu.Unlock()
+		}
+	}()
 	b, err := a.Wait(ctx)
 	if err != nil {
 		return err
@@ -250,6 +272,7 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 	k.mu.Lock()
 	if s.ended {
 		k.mu.Unlock()
+		k.revoke(ctx, cardLogin{Tokens: CodexAuthTokens{RefreshToken: b.RefreshToken}}) // nobody else will
 		return context.Canceled
 	}
 	s.Phase, s.Link = SigninSaving, ""
@@ -276,31 +299,93 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 		k.revoke(ctx, l)
 		return errors.New("登录成功了，但无法保存到本机，请检查磁盘空间后重试")
 	}
+	return k.report(ctx, s, l, 3)
+}
+
+// report tells the server about a login that somebody has signed in for. If it
+// does not hear that now, the login stays here and goes out later, see pass.
+// Called with work held.
+func (k *cardKeeper) report(ctx context.Context, s *cardSignin, l cardLogin, tries int) error {
 	var answer cardAnswer
-	for try := range 3 {
+	var err error
+	for try := range tries {
 		if try > 0 {
 			select {
 			case <-ctx.Done():
 			case <-time.After(2 * time.Second):
 			}
 		}
-		var no *refusal
-		if answer, err = k.settle(ctx, l); err == nil || errors.As(err, &no) && no.final() {
+		// It may have been renewed on the way.
+		if now, kept := k.files.get(l.CardID); !kept || now.Owed != owedSignIn {
+			break
+		} else if answer, err = k.settle(ctx, now); err == nil {
 			break
 		}
 	}
-	switch {
-	case err == nil && !answer.OK:
+	if now, kept := k.files.get(l.CardID); err == nil && kept && now.Owed == "" {
+		return nil
+	}
+	if err == nil && !answer.OK {
 		k.mu.Lock()
 		s.Fault, s.Outcome, s.NewID = answer.Fault, answer.Outcome, answer.NewID
 		k.mu.Unlock()
 		return errors.New(refusedAccount(answer))
-	case err != nil:
-		if _, kept := k.files.get(l.CardID); kept {
-			return errors.New("登录成功了，但暂时连不上服务器。联网后会自动完成，不用重新登录")
-		}
+	}
+	if now, kept := k.files.get(l.CardID); err != nil && kept && now.Owed == owedSignIn {
+		k.mu.Lock()
+		s.Kept = true
+		k.mu.Unlock()
+		return errors.New("登录成功了，但暂时连不上服务器。联网后会自动完成，不用重新登录")
 	}
 	return err
+}
+
+// reportEarlier finishes an earlier sign-in to the same card that the server has
+// not heard of. Nobody has to sign in again for that. done is false if there is
+// none, or if the server does not take it any more.
+func (k *cardKeeper) reportEarlier(ctx context.Context, s *cardSignin) (done bool, err error) {
+	k.c.mu.Lock()
+	device := k.c.cfg.DeviceID
+	k.c.mu.Unlock()
+	k.work.Lock()
+	defer k.work.Unlock()
+	l, ok := k.files.get(s.CardID)
+	if !ok || l.Owed != owedSignIn || l.DeviceID != device {
+		return false, nil
+	}
+	err = k.report(ctx, s, l, 1)
+	_, kept := k.files.get(s.CardID)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return kept || s.Fault != "", err
+}
+
+// renewUnreported gets new tokens for a login that the server has not heard of
+// for so long that its access token has ended. It stays one that is still to be
+// reported as a sign-in. Called with work held.
+func (k *cardKeeper) renewUnreported(ctx context.Context, l cardLogin) (cardLogin, error) {
+	if v, heard := k.c.cardView(); !heard || v.paused != nil || k.paused(l.CardID) {
+		return l, errCardTokens
+	}
+	// OpenAI replaces the refresh token. Leaving now would lose the new one.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+	defer cancel()
+	res, err := k.c.OpenAI.Refresh(rctx, l.Tokens.RefreshToken, "")
+	if errors.Is(err, oauth.ErrTerminalAuth) {
+		k.files.drop(l.CardID)
+		return l, errors.New("这次登录已经失效，请重新点「一键上号」")
+	}
+	if err != nil {
+		k.hold(l.CardID, cardRenewRetry)
+		return l, errCardTokens
+	}
+	l.Version++
+	l.Tokens.AccessToken, l.Tokens.RefreshToken = res.Bundle.AccessToken, res.Bundle.RefreshToken
+	if res.Bundle.IDToken != "" {
+		l.Tokens.IDToken = res.Bundle.IDToken
+	}
+	_ = k.files.put(l) // with a full disk, the server's copy saves the login
+	return l, nil
 }
 
 // refusedAccount explains what happens after OpenAI refused an account.

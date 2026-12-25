@@ -165,7 +165,7 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !errors.Is(err, store.ErrPlanMismatch) {
-			writeStoreErr(w, err)
+			writeSigninErr(w, err)
 			return
 		}
 		body.Fault = signin.FaultPlan
@@ -190,6 +190,18 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "fault": body.Fault, "outcome": out.Outcome, "newId": out.CardID})
+}
+
+// writeSigninErr gives every last word about a login a code. Without one the
+// computer takes the refusal for that of a gateway or a proxy, and keeps the
+// login to report it once more.
+func writeSigninErr(w http.ResponseWriter, err error) {
+	status, text := storeErrorResponse(err)
+	if store.DenialCode(err) == "" && status >= 400 && status < 500 {
+		writeCodedErr(w, status, "signin_refused", text, nil)
+		return
+	}
+	writeStoreErr(w, err)
 }
 
 // handleLoginTokens stores what a computer got when it renewed its login.
