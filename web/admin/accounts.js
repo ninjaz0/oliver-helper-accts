@@ -23,7 +23,7 @@ function sold(a, ctx) {
   const windows = ['assigned', 'ready'].includes(a.status) ? cardWindows(a, ctx.clock) : [];
   const readable = !!a.serverLogin || openLogins(a).length > 0;
   const action = ctx.checks.has(a.id) ? ['disabled', '读取中…'] : a.status === 'needs_relogin' ? [act('authorize', a.id), '重新授权'] : a.status === 'pending' ? [act('authorize', a.id), '继续授权']
-    : a.status === 'fault' ? [act('manage', a.id), '修改资料'] : a.signinLost ? a.serverLogin === 'broken' ? [act('authorize', a.id), '重新授权'] : [act('manage', a.id), '资料与登录'] : wrong && readable ? [act('check', a.id), '重试'] : null;
+    : a.status === 'fault' ? [act('manage', a.id), '修改资料'] : a.signinLost ? [act('manage', a.id), '资料与登录'] : wrong && readable ? [act('check', a.id), '重试'] : null;
   return { key: 'exclusive:' + a.id, id: a.id, kind: 'exclusive', raw: a, email: a.email, note: '', plan: exclusivePlan(a), wrong, action,
     state: a.status, group: a.status === 'ready' ? 'ready' : a.status === 'assigned' ? 'assigned' : a.status,
     who: a.tenantId ? user?.name || user?.username || '已分配' : '', assign: !!a.canAssign && a.status !== 'expired', checking: ctx.checks.has(a.id),

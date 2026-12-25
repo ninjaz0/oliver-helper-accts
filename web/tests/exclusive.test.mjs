@@ -444,7 +444,8 @@ test('whoever has trouble with an account can report it from the first page', ()
   assert.equal(item.wrong, '登录失效');
   assert.match(accountList([item]), /要处理 1[^]*登录失效[^]*data-exclusive="manage"[^>]*>资料与登录</);
   const [served] = accountItems({ exclusiveAccounts: [{ ...lost, status: 'assigned', canAssign: false, serverLogin: 'broken' }] }, { clock: now });
-  assert.match(accountList([served]), /登录失效[^]*data-exclusive="authorize"[^>]*>重新授权</);
+  assert.match(accountList([served]), /登录失效[^]*data-exclusive="manage"[^>]*>资料与登录</);
+  assert.doesNotMatch(accountList([served]), /authorize/, 'the server refuses that for a delivered account');
   const asked = { ...market, orders: [{ ...order, help: '登录不了' }] };
   assert.match(page({ status: 'fault' }, asked), /售后处理中/);
   assert.doesNotMatch(page({ status: 'fault' }, asked), /data-home-help/);
