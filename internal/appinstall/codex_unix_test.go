@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -260,19 +261,22 @@ func TestLikeTheInstaller(t *testing.T) {
 	if to, err := os.Readlink(filepath.Join(current, "codex")); err != nil || to != "bin/codex" {
 		t.Fatal(to, err)
 	}
-	args := []string{"-c", "%d %i %.9Z", current}
-	if runtime.GOOS == "darwin" {
-		args = []string{"-f", "%d %i %Fc", current}
+	history := read(t, filepath.Join(b.root(), "selection-history"))
+	if !regexp.MustCompile(`^1\.2\.3-here\n\n[0-9]+ [0-9]+ [0-9]+\.[0-9]{9}\n$`).MatchString(history) {
+		t.Fatalf("%q", history)
 	}
-	cmd := exec.Command("/usr/bin/stat", args...)
+	if runtime.GOOS != "darwin" {
+		return // Only the stat of a Mac matters. Others round the time, like the one of Ubuntu.
+	}
+	// The very command of the installer. It compares the text.
+	cmd := exec.Command("/usr/bin/stat", "-f", "%d %i %Fc", current)
 	cmd.Env = []string{"LC_ALL=C"}
 	id, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	history := filepath.Join(b.root(), "selection-history")
-	if got, want := read(t, history), "1.2.3-here\n\n"+string(id); got != want {
-		t.Fatalf("%q, not %q", got, want)
+	if want := "1.2.3-here\n\n" + string(id); history != want {
+		t.Fatalf("%q, not %q", history, want)
 	}
 }
 
