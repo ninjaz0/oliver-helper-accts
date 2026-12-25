@@ -398,42 +398,123 @@ func TestProgramEndsWhileAnUnreportedSignInIsRenewed(t *testing.T) {
 	})
 }
 
-// The disk does not take the renewed login. Then the server has it, or nobody.
+// The disk does not take the renewed login, so only the server can save it. As
+// long as nobody knows whether it has, this computer revokes nothing.
 func TestUnreportedSignInWithAFullDisk(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Getuid() == 0 {
 		t.Skip("nothing keeps this user from writing")
 	}
-	for name, refused := range map[string]bool{"the server takes it": false, "nor does the server take it": true} {
+	if testing.Short() {
+		t.Skip("takes half a minute")
+	}
+	begin := func(t *testing.T, result func(http.ResponseWriter, *http.Request) bool) (g *signinGateway, id string, answer func(), room func(bool)) {
+		g, id, answer = renewsUnreported(t)
+		f := func(w http.ResponseWriter, r *http.Request) bool {
+			return strings.HasSuffix(r.URL.Path, "/exclusive/login/result") && result(w, r)
+		}
+		g.instead.Store(&f)
+		dir := filepath.Join(g.dir, "logins")
+		room = func(yes bool) { _ = os.Chmod(dir, map[bool]os.FileMode{false: 0o500, true: 0o700}[yes]) }
+		t.Cleanup(func() { room(true) })
+		room(false)
+		return g, id, answer, room
+	}
+	server := func(g *signinGateway, id string) bool {
+		own, err := g.db.OwnLogins(id)
+		return err == nil && len(own) == 1 && own[0].Version == 2
+	}
+	t.Run("the server takes it", func(t *testing.T) {
+		g, id, answer, room := begin(t, func(http.ResponseWriter, *http.Request) bool { return false })
+		answer()
+		g.until("not reported", func() bool { return server(g, id) })
+		room(true)
+		g.finds("does not get it back", func() bool { v, _ := g.file(id); return v == 2 })
+		if g.openai.open() != 1 || g.openai.renewed.Load() != 1 {
+			t.Fatal(g.openai.open(), g.openai.renewed.Load())
+		}
+	})
+	t.Run("the server takes it and nobody hears", func(t *testing.T) {
+		var g *signinGateway
+		var asked atomic.Int32
+		g, id, answer, room := begin(t, func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Header.Get("X-Lost") != "" {
+				return false
+			}
+			asked.Add(1)
+			r.Header.Set("X-Lost", "1")
+			g.server.Config.Handler.ServeHTTP(httptest.NewRecorder(), r)
+			panic(http.ErrAbortHandler)
+		})
+		done := make(chan error, 1)
+		answer()
+		g.until("not asked", func() bool { return asked.Load() > 0 })
+		if !g.core.Renewing() {
+			t.Fatal("the program could end now")
+		}
+		go func() { done <- g.core.ShutdownLocal(context.Background()) }()
+		time.Sleep(time.Second)
+		select {
+		case <-done:
+			t.Fatal("the program ends before it is settled")
+		default:
+		}
+		if !server(g, id) || g.openai.open() != 1 {
+			t.Fatal("revoked what the server has", g.openai.open())
+		}
+		room(true) // and it is saved here too with the next attempt
+		g.must(<-done)
+		if v, _ := g.file(id); v != 2 || g.openai.open() != 1 {
+			t.Fatal(v, g.openai.open())
+		}
+	})
+	t.Run("no answer at all", func(t *testing.T) {
+		g, _, answer, _ := begin(t, func(w http.ResponseWriter, _ *http.Request) bool {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		})
+		answer()
+		time.Sleep(4 * time.Second)
+		if g.openai.open() != 1 || !g.core.Renewing() {
+			t.Fatal("revoked on a guess", g.openai.open(), g.core.Renewing())
+		}
+	})
+	t.Run("the server does not want it", func(t *testing.T) {
+		g, _, answer, _ := begin(t, func(w http.ResponseWriter, _ *http.Request) bool {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":"x","code":"flow_missing"}`))
+			return true
+		})
+		answer()
+		g.until("nobody revokes it", func() bool { return g.openai.open() == 0 })
+	})
+}
+
+// Whoever signs out, or whose computer is revoked, leaves no login behind that
+// only this computer knows of. It does not wait for the thirty days.
+func TestUnreportedSignInIsRevoked(t *testing.T) {
+	for name, leave := range map[string]func(*signinGateway){
+		"signs out":              func(g *signinGateway) { g.call(g.t, "logout", "") },
+		"signs out, no contact":  func(g *signinGateway) { g.unplug(); g.call(g.t, "logout", "") },
+		"revoked by the console": func(g *signinGateway) { (&restingGateway{signinGateway: g}).revokeDevice(true) },
+		"revoked, finds out":     func(g *signinGateway) { (&restingGateway{signinGateway: g}).revokeDevice(false) },
+	} {
 		t.Run(name, func(t *testing.T) {
-			g, id, answer := renewsUnreported(t)
-			var asked atomic.Int32
-			refuse := func(w http.ResponseWriter, r *http.Request) bool {
+			g, id := keptSignIn(t)
+			f := func(w http.ResponseWriter, r *http.Request) bool {
 				if !strings.HasSuffix(r.URL.Path, "/exclusive/login/result") {
 					return false
 				}
-				asked.Add(1)
-				if refused {
-					w.WriteHeader(http.StatusServiceUnavailable)
-				}
-				return refused
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
 			}
-			g.instead.Store(&refuse)
-			dir := filepath.Join(g.dir, "logins")
-			full := func(yes bool) { g.must(os.Chmod(dir, map[bool]os.FileMode{true: 0o500, false: 0o700}[yes])) }
-			full(true)
-			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-			answer()
-			if refused {
-				g.until("nobody revokes it", func() bool { return g.openai.open() == 0 })
-				full(false)
-				return
+			g.instead.Store(&f)
+			g.cut.Store(false)
+			g.until("not connected", func() bool { return g.card(id).ID != "" })
+			if v, _ := g.file(id); v != 1 || g.openai.open() != 1 {
+				t.Fatal("not kept", v, g.openai.open())
 			}
-			g.until("not reported", func() bool { own, err := g.db.OwnLogins(id); return err == nil && len(own) == 1 && own[0].Version == 2 })
-			full(false)
-			g.finds("does not get it back", func() bool { v, _ := g.file(id); return v == 2 })
-			if g.openai.open() != 1 || g.openai.renewed.Load() != 1 {
-				t.Fatal(g.openai.open(), g.openai.renewed.Load())
-			}
+			leave(g)
+			g.finds("still open", func() bool { v, _ := g.file(id); return v == 0 && g.openai.open() == 0 })
 		})
 	}
 }

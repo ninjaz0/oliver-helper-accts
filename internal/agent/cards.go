@@ -396,29 +396,9 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 		}
 	}
 	if l.Owed == owedSignIn && ended {
-		renewed, saved, err := k.renewUnreported(ctx, l)
-		switch {
-		case err != nil:
-			return out, err
-		case !saved:
-			return k.tellUnsaved(ctx, renewed)
-		case ctx.Err() != nil:
-			return out, errCardTokens // The program ends. The report is on the disk.
-		}
-		l = renewed
+		return k.renewUnreported(ctx, l)
 	}
 	return k.tell(ctx, l)
-}
-
-// tellUnsaved reports a renewed login that the disk did not take, so only the
-// server can still save it. Called with work held.
-func (k *cardKeeper) tellUnsaved(ctx context.Context, l cardLogin) (cardAnswer, error) {
-	out, err := k.tell(context.WithoutCancel(ctx), l)
-	if now, kept := k.files.get(l.CardID); kept && now.Version < l.Version && !out.OK {
-		k.discard(ctx, l) // Neither this computer nor the server has it.
-		return out, errors.New(notSaved)
-	}
-	return out, err
 }
 
 // tell is the report itself, with tokens that still work. Called with work held.

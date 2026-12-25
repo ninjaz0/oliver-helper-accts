@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
@@ -380,36 +381,54 @@ func (k *cardKeeper) reportEarlier(ctx context.Context, s *cardSignin) (done boo
 }
 
 // renewUnreported gets new tokens for a login that the server has not heard of
-// for so long that its access token has ended. It stays one that is still to be
-// reported as a sign-in. saved is false if the disk did not take them. Called
-// with work held.
-func (k *cardKeeper) renewUnreported(ctx context.Context, l cardLogin) (renewed cardLogin, saved bool, err error) {
+// for so long that its access token has ended, and reports it. It stays one that
+// is still to be reported as a sign-in. Called with work held.
+func (k *cardKeeper) renewUnreported(ctx context.Context, l cardLogin) (cardAnswer, error) {
+	var none cardAnswer
 	if v, heard := k.c.cardView(); !heard || v.paused != nil || k.paused(l.CardID) {
-		return l, false, errCardTokens
+		return none, errCardTokens
 	}
 	// OpenAI replaces the refresh token. Leaving now would lose the new one.
 	k.renewals.Add(1)
-	defer k.renewals.Add(-1)
+	saved := sync.OnceFunc(func() { k.renewals.Add(-1) })
+	defer saved()
 	if ctx.Err() != nil || k.c.handoff.Load() {
-		return l, false, errCardTokens // The program is about to end. The next one does it.
+		return none, errCardTokens // The program is about to end. The next one does it.
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 	defer cancel()
 	res, err := k.c.OpenAI.Refresh(rctx, l.Tokens.RefreshToken, "")
 	if errors.Is(err, oauth.ErrTerminalAuth) {
 		k.drop(l.CardID)
-		return l, false, errors.New("这次登录已经失效，请重新点「一键上号」")
+		return none, errors.New("这次登录已经失效，请重新点「一键上号」")
 	}
 	if err != nil {
 		k.hold(l.CardID, cardRenewRetry)
-		return l, false, errCardTokens
+		return none, errCardTokens
 	}
 	l.Version++
 	l.Tokens.AccessToken, l.Tokens.RefreshToken = res.Bundle.AccessToken, res.Bundle.RefreshToken
 	if res.Bundle.IDToken != "" {
 		l.Tokens.IDToken = res.Bundle.IDToken
 	}
-	return l, k.files.put(l) == nil, nil
+	for k.files.put(l) != nil {
+		// With a full disk, only the server can save it. Without an answer it may
+		// have done so. That must not be undone: the next list tells.
+		out, err := k.tell(rctx, l)
+		if now, kept := k.files.get(l.CardID); out.OK || !kept || now.Version >= l.Version {
+			return out, err // it has it, or does not want it
+		}
+		select {
+		case <-rctx.Done():
+			return out, errors.New(notSaved)
+		case <-time.After(2 * time.Second):
+		}
+	}
+	saved()
+	if ctx.Err() != nil {
+		return none, errCardTokens // The program ends. The report is on the disk.
+	}
+	return k.tell(ctx, l)
 }
 
 // refusedAccount explains what happens after OpenAI refused an account.
