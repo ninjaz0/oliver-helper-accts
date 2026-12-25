@@ -39,6 +39,44 @@ func (c *Core) followExclusive(ctx context.Context) {
 	c.lifeMu.Unlock()
 }
 
+// followMoved goes on with the account that the server has chosen instead of the
+// one that this computer was hosting. While it was away nobody could tell it. That
+// is no other choice than the one its user has made, who has no say in the
+// account. Anything that they did since ends it.
+func (c *Core) followMoved(ctx context.Context) {
+	c.lifeMu.Lock()
+	if c.moved != c.life.Epoch {
+		c.moved = 0
+	}
+	wanted := c.moved != 0
+	c.lifeMu.Unlock()
+	if !wanted || !c.opMu.TryLock() {
+		return
+	}
+	defer c.opMu.Unlock()
+	c.mu.Lock()
+	ready := c.isEnrolledLocked() && c.connectionState == "disconnected" && c.exclusive == nil && c.pauseLocked() == nil &&
+		(c.swapState.TenantAccessMode == store.AccessSingle || c.swapState.TenantAccessMode == store.AccessPoolManaged)
+	c.mu.Unlock()
+	if ctx.Err() != nil || !ready || c.allowChange("connect") != nil {
+		return
+	}
+	c.lifeMu.Lock()
+	start := c.moved == c.life.Epoch && c.permitted() && c.life.TargetGrant == nil && c.desk.phase == ""
+	if start {
+		c.moved = 0
+	}
+	c.lifeMu.Unlock()
+	if !start {
+		return
+	}
+	if _, err := c.selectCloud(""); err != nil {
+		c.mu.Lock()
+		c.lastError = UserErrorText(err.Error())
+		c.mu.Unlock()
+	}
+}
+
 // followsLocked reports that this computer goes on by itself with the card that
 // the server selects next. ChatGPT then stays closed until that is clear, which
 // spares it from opening with the own login in between. Called with lifeMu held.

@@ -513,6 +513,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			}
 			if !retry {
 				c.followExclusive(ctx)
+				c.followMoved(ctx)
 				c.resumeBudget(ctx)
 				c.acknowledgeBudgetCleanup(ctx)
 				c.postUpdateOutcome(ctx)

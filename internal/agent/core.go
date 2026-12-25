@@ -144,6 +144,8 @@ type Core struct {
 	// The last session ended because its shell crashed, see Lifecycle.SessionLost.
 	sessionLost bool // guarded by lifeMu
 	leaving     bool // guarded by lifeMu, the shell quits in order
+	// moved is the Epoch in which the server had another account, see followMoved.
+	moved uint64 // guarded by lifeMu
 	// updateLocked ends hosting until this program has been updated.
 	updateLocked   bool          // guarded by lifeMu
 	updateLockEnds time.Time     // unless the shell renews it, guarded by lifeMu

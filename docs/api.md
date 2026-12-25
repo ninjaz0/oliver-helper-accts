@@ -300,6 +300,8 @@
 
 流式消息里，`token_push` 带 `login: "device"` 时没有令牌，`generation` 是登录的版本。有效授权的确认带 `graceSeconds`，是断网后还能继续使用的秒数，没有或为 0 时是 120 秒。
 
+`verify_result` 的 `decision` 是 `none` 时可能带 `moved: true`：授权没有被收回，只是统一分配的用户换了账号。客户端先收回登录，再用 `interactive` 取新账号。没有这个字段时照旧结束托管，等用户手动开始。
+
 流上的 `error` 表示服务器拒绝了请求，客户端会结束托管。服务器自己出错时不发 `error`，只断开连接，由客户端重试。
 
 ## 3. 账号接入与管理接口（仅平台管理员 `role == "platform"`）
