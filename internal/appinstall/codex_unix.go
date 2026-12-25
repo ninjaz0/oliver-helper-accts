@@ -52,16 +52,18 @@ func completeRelease(dir string) error { return os.Symlink("bin/codex", filepath
 const keepsHistory = true
 
 // selection is what the installer writes about the first release that current
-// leads to: its name, no earlier one, and which link it was.
-func selection(release, current string) (string, error) {
+// leads to: its name, the one before, and which link it was.
+func selection(release, previous, current string) (string, error) {
 	var st unix.Stat_t
 	if err := unix.Lstat(current, &st); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s\n\n%d %d %d.%09d\n", release, st.Dev, st.Ino, st.Ctim.Sec, st.Ctim.Nsec), nil
+	return fmt.Sprintf("%s\n%s\n%d %d %d.%09d\n", release, previous, st.Dev, st.Ino, st.Ctim.Sec, st.Ctim.Nsec), nil
 }
 
 func linkFolderOrFile(target, path string) error { return os.Symlink(target, path) }
+
+func plainTarget(p string) string { return filepath.Clean(p) }
 
 func sameTarget(a, b string) bool { return a == b }
 
@@ -167,7 +169,7 @@ func planPath(ctx context.Context, bin string) (*pathEdit, error) {
 	if shell == "" {
 		shell = "/bin/zsh"
 	}
-	said, asked := askShell(ctx, shell)
+	said, _ := askShell(ctx, shell)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -177,10 +179,10 @@ func planPath(ctx context.Context, bin string) (*pathEdit, error) {
 	if slices.Contains(filepath.SplitList(said.path), bin) {
 		return nil, nil
 	}
-	return planFile(home, bin, filepath.Base(shell), said.zdotdir, asked)
+	return planFile(home, bin, filepath.Base(shell), said.zdotdir)
 }
 
-func planFile(home, bin, shell, zdotdir string, asked bool) (*pathEdit, error) {
+func planFile(home, bin, shell, zdotdir string) (*pathEdit, error) {
 	dir := bin
 	if rest, ok := strings.CutPrefix(bin, home+"/"); ok {
 		dir = "$HOME/" + rest
@@ -222,8 +224,8 @@ func planFile(home, bin, shell, zdotdir string, asked bool) (*pathEdit, error) {
 	case err != nil:
 		return nil, err
 	}
-	// Without an answer from the shell, lines that are there already have to do.
-	if !asked && strings.Contains(string(raw), edit.Lines) {
+	// Twice would not help, and taking ours back could hit the ones of before.
+	if strings.Contains(string(raw), edit.Lines) {
 		return nil, nil
 	}
 	return edit, writable(file)

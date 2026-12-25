@@ -181,23 +181,124 @@ func TestCodexInstall(t *testing.T) {
 
 var errHere = errors.New("it went wrong here")
 
-// Fails, is cancelled, and is killed before each change.
-func TestCodexEveryStep(t *testing.T) {
-	steps := []string{"release", "link", "marker", "path", "done"}
+// leftovers is what stays when somebody deletes the command, or the program that
+// it leads to, by hand.
+func (b *bench) leftovers() {
+	b.t.Helper()
+	old := filepath.Join(b.root(), "releases", "1.0.0-here")
+	for p, text := range map[string]string{
+		filepath.Join(old, "codex-package.json"):                  "old",
+		filepath.Join(b.root(), "releases", "1.2.3-here", "half"): "broken",
+		filepath.Join(b.root(), "auto-update-version"):            "1.0.0-here",
+		filepath.Join(b.root(), "something-else"):                 "stays",
+	} {
+		if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0755), os.WriteFile(p, []byte(text), 0644)); err != nil {
+			b.t.Fatal(err)
+		}
+	}
+	current := filepath.Join(b.root(), "current")
+	links := append([]link{{current, old}}, codexLinks(b.bin, current)...)
+	for _, l := range links {
+		if err := errors.Join(os.MkdirAll(filepath.Dir(l.Path), 0755), b.link(l.Target, l.Path)); err != nil {
+			b.t.Fatal(err)
+		}
+	}
 	if keepsHistory {
-		steps = append(steps, "history")
+		text, err := selection("1.0.0-here", "", current)
+		if err = errors.Join(err, os.WriteFile(filepath.Join(b.root(), "selection-history"), []byte(text), 0644)); err != nil {
+			b.t.Fatal(err)
+		}
+	}
+}
+
+func TestCodexTakesOverLeftovers(t *testing.T) {
+	b := newBench(t, goodPackage(t))
+	b.leftovers()
+	if err := b.ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.install(t.Context(), b.archive); err != nil {
+		t.Fatal(err)
+	}
+	b.works()
+	all := strings.Join(b.tree(), "\n")
+	if strings.Contains(all, ".accts") || strings.Contains(all, "half") {
+		t.Fatal("not tidy:\n" + all)
+	}
+	for p, want := range map[string]string{filepath.Join("releases", "1.0.0-here", "codex-package.json"): "old", "something-else": "stays"} {
+		if raw, _ := os.ReadFile(filepath.Join(b.root(), p)); string(raw) != want {
+			t.Fatalf("%s: %q", p, raw)
+		}
+	}
+	if keepsHistory {
+		if raw, _ := os.ReadFile(filepath.Join(b.root(), "selection-history")); !strings.HasPrefix(string(raw), "1.2.3-here\n1.0.0-here\n") {
+			t.Fatalf("%q", raw)
+		}
+	}
+}
+
+// It was killed when all was done but for the tidying.
+func TestCodexTidiesLater(t *testing.T) {
+	b := newBench(t, goodPackage(t))
+	b.leftovers()
+	j, err := b.prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.install(t.Context(), b.archive); err != nil {
+		t.Fatal(err)
+	}
+	after := b.tree()
+	for _, a := range j.Aside {
+		if err := os.WriteFile(a.Saved, []byte("old"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j.Done = true
+	if err := b.write(j); err != nil {
+		t.Fatal(err)
+	}
+	b.placer().sweep()
+	b.same(after, "later")
+}
+
+// Fails, is cancelled, and is killed before each change, on a new computer and on
+// one with leftovers.
+func TestCodexEveryStep(t *testing.T) {
+	t.Run("new", func(t *testing.T) { everyStep(t, false) })
+	t.Run("leftovers", func(t *testing.T) { everyStep(t, true) })
+}
+
+func everyStep(t *testing.T, leftovers bool) {
+	steps := []string{"release", "link 1", "link 2", "marker", "path", "done"}
+	if keepsHistory {
+		steps = append(steps, "link 3", "history")
+	}
+	if leftovers {
+		// The folder of the version, the marker, current, and the command.
+		steps = append(steps, "aside 1", "aside 2", "aside 3", "aside 4")
+		if keepsHistory {
+			steps = append(steps, "aside 5", "aside 6")
+		}
 	}
 	for _, how := range []string{"fails", "cancelled", "killed"} {
 		for _, at := range steps {
 			t.Run(how+" "+at, func(t *testing.T) {
 				b := newBench(t, goodPackage(t))
+				if leftovers {
+					b.leftovers()
+				}
 				before := b.tree()
+				reached, seen := false, map[string]int{}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				b.step = func(step string) error {
-					switch {
-					case step != at:
+					seen[step]++
+					if step != at && fmt.Sprint(step, " ", seen[step]) != at {
 						return nil
+					}
+					reached = true
+					switch {
 					case how == "fails":
 						return errHere
 					case how == "cancelled":
@@ -218,6 +319,9 @@ func TestCodexEveryStep(t *testing.T) {
 				}()
 				if how == "cancelled" && !errors.Is(err, context.Canceled) || how != "cancelled" && !errors.Is(err, errHere) {
 					t.Fatal(err)
+				}
+				if !reached {
+					t.Fatal("there is no such step")
 				}
 				next := b.placer()
 				if how == "killed" {
@@ -269,20 +373,48 @@ func TestCodexRefusesOthers(t *testing.T) {
 	}
 }
 
-// Whatever somebody has under one of the names stays as it is.
+// What does not come from OpenAI's installer stays as it is, and people are told
+// about it before the download.
 func TestCodexLeavesOthersAlone(t *testing.T) {
 	root := filepath.Join(".codex", "packages", "standalone")
-	for _, p := range []string{filepath.Join("apps", "bin", "codex"), filepath.Join(root, "current"), filepath.Join(root, "auto-update-version"),
-		filepath.Join(root, "releases", "1.2.3-here")} {
-		b := newBench(t, goodPackage(t))
-		if err := errors.Join(os.MkdirAll(filepath.Join(b.home, filepath.Dir(p)), 0755), os.WriteFile(filepath.Join(b.home, p), []byte("mine"), 0644)); err != nil {
+	mine := func(p string) error { return os.WriteFile(p, []byte("mine"), 0644) }
+	elsewhere := func(p string) error { return linkFolderOrFile(filepath.Dir(filepath.Dir(p)), p) }
+	for _, c := range []struct {
+		path string
+		put  func(string) error
+	}{
+		{filepath.Join(root, "current"), elsewhere},
+		{filepath.Join(root, "current"), mine},
+		{filepath.Join(root, "auto-update-version"), func(p string) error { return os.Mkdir(p, 0755) }},
+		{filepath.Join(root, "auto-update-version.accts-old"), mine},
+		{filepath.Join(root, "releases", "1.2.3-here"), mine},
+		{codexLinks(filepath.Join("apps", "bin"), "x")[0].Path, elsewhere},
+	} {
+		b, p := newBench(t, goodPackage(t)), c.path
+		full := filepath.Join(b.home, p)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0755), c.put(full)); err != nil {
 			t.Fatal(err)
 		}
+		if strings.HasSuffix(p, ".accts-old") {
+			if err := mine(strings.TrimSuffix(full, ".accts-old")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.find = func() Found { return Found{State: Missing} }
 		before := b.tree()
-		if _, err := b.install(t.Context(), b.archive); !errors.Is(err, errTaken) {
+		_, err := b.install(t.Context(), b.archive)
+		var way errInWay
+		if !errors.Is(err, errTaken) || !errors.As(err, &way) || way.path != full {
 			t.Fatal(p, err)
 		}
 		b.same(before, p)
+		if err := b.ready(t.Context()); !errors.As(err, &way) {
+			t.Fatal(p, "not known before the download:", err)
+		}
+		var s State
+		if (&Job{name: codexName}).explain(&s, err); s.Title != "Codex CLI 没有装好" || s.Text != "请先移走 "+full {
+			t.Fatalf("%+v", s)
+		}
 	}
 	// It turns up while the archive is being unpacked.
 	b := newBench(t, goodPackage(t))

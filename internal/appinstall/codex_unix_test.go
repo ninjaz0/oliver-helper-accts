@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func benchPlan(home, bin string) (*pathEdit, error) { return planFile(home, bin, "zsh", "", true) }
+func benchPlan(home, bin string) (*pathEdit, error) { return planFile(home, bin, "zsh", "") }
 
 func benchPath(home string) string {
 	raw, _ := os.ReadFile(filepath.Join(home, ".zprofile"))
@@ -42,7 +42,7 @@ func TestPathGoesAndLeavesNoTrace(t *testing.T) {
 	for _, old := range []string{"", "export A=1\n", "no newline at the end", "a\n\n\n", "Umlaute äöü\r\n"} {
 		home := t.TempDir()
 		file := write(t, filepath.Join(home, ".zprofile"), old, 0600)
-		e, err := planFile(home, filepath.Join(home, ".local", "bin"), "zsh", "", true)
+		e, err := planFile(home, filepath.Join(home, ".local", "bin"), "zsh", "")
 		if err != nil || e.File != file || e.New {
 			t.Fatal(e, err)
 		}
@@ -80,7 +80,7 @@ func TestPathFile(t *testing.T) {
 	bin := filepath.Join(home, ".local", "bin")
 	plan := func(shell, zdotdir string) *pathEdit {
 		t.Helper()
-		e, err := planFile(home, bin, shell, zdotdir, true)
+		e, err := planFile(home, bin, shell, zdotdir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -90,6 +90,9 @@ func TestPathFile(t *testing.T) {
 	e := plan("zsh", "")
 	if err := e.apply(); err != nil || !e.New || !exists(e.File) {
 		t.Fatal(err)
+	}
+	if again := plan("zsh", ""); again != nil {
+		t.Fatal("twice")
 	}
 	if err := e.undo(); err != nil || exists(e.File) {
 		t.Fatal(err)
@@ -131,7 +134,7 @@ func TestNoRights(t *testing.T) {
 	}
 	home := t.TempDir()
 	file := write(t, filepath.Join(home, ".zprofile"), "mine", 0400)
-	if _, err := planFile(home, filepath.Join(home, "bin"), "zsh", "", true); !errors.Is(err, os.ErrPermission) {
+	if _, err := planFile(home, filepath.Join(home, "bin"), "zsh", ""); !errors.Is(err, os.ErrPermission) {
 		t.Fatal(err)
 	}
 	if read(t, file) != "mine" {
@@ -263,12 +266,33 @@ func TestLikeTheInstaller(t *testing.T) {
 	if got, want := read(t, history), "1.2.3-here\n\n"+string(id); got != want {
 		t.Fatalf("%q, not %q", got, want)
 	}
-	// One that somebody has left there is not replaced.
-	b = newBench(t, goodPackage(t))
-	write(t, filepath.Join(b.root(), "selection-history"), "theirs", 0644)
-	before := b.tree()
-	if _, err := b.install(t.Context(), b.archive); !errors.Is(err, errTaken) {
+}
+
+// Somebody has deleted ~/.codex, and the command leads nowhere.
+func TestFindsNoCodexInDeadLink(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("PATH", "/usr/bin:/bin")
+	inShell.Store(nil)
+	if f := FindCodex(); f.State != Missing {
+		t.Skip("this computer has one:", f)
+	}
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0755); err != nil {
 		t.Fatal(err)
 	}
-	b.same(before, "theirs")
+	for target, want := range map[string]string{
+		filepath.Join(home, ".codex", "packages", "standalone", "current", "bin", "codex"): Missing,
+		filepath.Join(home, "mine", "codex"):                                               Unknown,
+	} {
+		p := filepath.Join(bin, "codex")
+		_ = os.Remove(p)
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+		if f := FindCodex(); f.State != want {
+			t.Fatalf("%s: %+v", target, f)
+		}
+	}
 }

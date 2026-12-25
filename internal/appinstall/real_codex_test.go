@@ -170,4 +170,18 @@ func TestCodexForReal(t *testing.T) {
 	if version, err := newTerminal(t.Context(), "codex --version"); err != nil || !strings.HasPrefix(version, "codex-cli ") {
 		t.Errorf("after the update: %q %v", version, err)
 	}
+	// Somebody deletes only the command, what OpenAI's installer has made stays.
+	if err := os.Remove(codexLinks(c.bin, filepath.Join(c.root(), "current"))[0].Path); err != nil {
+		t.Fatal(err)
+	}
+	if f := FindCodex(); f.State != Missing {
+		t.Fatalf("%+v", f)
+	}
+	j, _ = client()
+	start(j)
+	finish(j, Done)
+	finds()
+	if left, _ := filepath.Glob(filepath.Join(c.root(), "*.accts-old")); len(left) > 0 || occupied(c.journal()) {
+		t.Error("not tidy:", left)
+	}
 }

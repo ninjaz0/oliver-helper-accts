@@ -26,7 +26,11 @@ func FindCodex() Found {
 		if _, err := os.Lstat(p); err != nil {
 			continue
 		}
-		if st, err := os.Stat(p); err != nil || st.IsDir() {
+		st, err := os.Stat(p)
+		if err != nil && leadsTo(p, filepath.Join(standalone(codexHome()), "current", "bin", filepath.Base(p))) {
+			continue // Somebody has deleted the folder of Codex, and this link to it has stayed.
+		}
+		if err != nil || st.IsDir() {
 			return Found{State: Unknown, Path: p} // A link that leads nowhere belongs to somebody all the same.
 		}
 		return Found{State: Installed, Name: codexName, Path: p}

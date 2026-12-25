@@ -357,6 +357,7 @@ func (j *Job) beginPlacing(ctx context.Context) error {
 func (j *Job) explain(s *State, err error) {
 	var space errSpace
 	var locked errLocked
+	var way errInWay
 	switch {
 	case errors.Is(err, context.Canceled):
 		s.clear()
@@ -365,6 +366,8 @@ func (j *Job) explain(s *State, err error) {
 		s.interrupted(at, j.other)
 	case errors.As(err, &space):
 		s.failed("磁盘空间不够", fmt.Sprintf("还差 %.1f GB，清理后再试。", max(0.1, float64(space.missing)/1e9)), "重试", "")
+	case errors.As(err, &way):
+		s.failed(j.name+" 没有装好", "请先移走 "+way.path, "重试", j.other)
 	case errors.As(err, &locked):
 		s.failed(j.name+" 没有装好", "没有权限写入 "+locked.path, "重试", j.other)
 	case errors.Is(err, errBroken):

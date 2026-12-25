@@ -46,10 +46,12 @@ func completeRelease(string) error { return nil }
 
 const keepsHistory = false
 
-func selection(string, string) (string, error) { return "", errors.ErrUnsupported }
+func selection(string, string, string) (string, error) { return "", errors.ErrUnsupported }
+
+func plainTarget(p string) string { return filepath.Clean(strings.TrimPrefix(p, `\??\`)) }
 
 func sameTarget(a, b string) bool {
-	return strings.EqualFold(strings.TrimSuffix(strings.TrimPrefix(a, `\??\`), `\`), b)
+	return strings.EqualFold(plainTarget(a), b)
 }
 
 // linkFolderOrFile makes a junction. Unlike other links it needs no rights.
@@ -139,11 +141,6 @@ func planPath(_ context.Context, bin string) (*pathEdit, error) {
 }
 
 func planPathIn(key, bin string) (*pathEdit, error) {
-	for _, dir := range searchPath() {
-		if strings.EqualFold(strings.TrimRight(dir, `\`), bin) {
-			return nil, nil
-		}
-	}
 	if strings.ContainsAny(bin, `;"%`) {
 		return nil, errors.New("the folder cannot be part of PATH")
 	}
@@ -158,6 +155,11 @@ func planPathIn(key, bin string) (*pathEdit, error) {
 		return nil, err
 	}
 	e.New = err != nil
+	for _, dir := range append(searchPath(), filepath.SplitList(old)...) {
+		if strings.EqualFold(strings.TrimRight(dir, `\`), bin) {
+			return nil, nil
+		}
+	}
 	if old == "" || strings.HasSuffix(old, ";") {
 		e.Added = bin
 	}
