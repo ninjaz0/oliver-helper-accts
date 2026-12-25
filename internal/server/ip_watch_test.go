@@ -1824,6 +1824,35 @@ func TestIPCrowdIncludesRecentDepartures(t *testing.T) {
 	e.want(a, "region")
 }
 
+// Many users with the same new address put the region in doubt. That keeps the
+// rule from pausing more computers, but it is no evidence that the one which is
+// paused already has left the country.
+func TestIPCrowdDoesNotEndAPause(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	a, b, c := e.computer("a1"), e.computer("b1"), e.computer("c1")
+	e.rules(store.IPPause, store.IPObserve)
+	e.run(time.Minute)
+	a.ip = ipCN
+	e.run(130 * time.Second)
+	e.want(a, "region")
+	b.ip, c.ip = ipCN, ipCN
+	doubted := false
+	for range 6 * 12 {
+		e.run(5 * time.Second)
+		e.want(a, "region")
+		doubted = doubted || e.seen(a).crowded
+	}
+	if !doubted {
+		t.Fatal("nobody took it for a crowd")
+	}
+	e.want(b, "")
+	e.want(c, "")
+	a.ip = ipUS
+	e.run(2 * time.Minute)
+	e.want(a, "")
+}
+
 func TestIPGeoChangeSurvivesRestart(t *testing.T) {
 	t.Parallel()
 	e := newIPEnv(t)
