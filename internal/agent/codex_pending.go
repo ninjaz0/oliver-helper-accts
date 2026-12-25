@@ -82,7 +82,7 @@ func (w *CodexWriter) changeChecked(path string, before, data []byte, create boo
 		}
 	}
 	if data == nil {
-		return removeFile(path)
+		return removeUnchanged(path, func() error { return checkUnchanged(path, before) })
 	}
 	if create {
 		return atomicCreateFile(path, data)
@@ -184,7 +184,7 @@ func (w *CodexWriter) undoPush() error {
 			continue
 		}
 		if f.Before == nil {
-			e = removeFile(f.Path)
+			e = removeUnchanged(f.Path, func() error { return checkUnchanged(f.Path, current) })
 		} else {
 			e = w.replaceUnchanged(f.Path, current, f.Before)
 		}
