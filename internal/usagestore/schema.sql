@@ -107,6 +107,20 @@ CREATE TABLE IF NOT EXISTS account_quota_hourly (
     PRIMARY KEY (account_id, hour_utc)
 ) STRICT;
 
+-- How much was left of the limits of an account, for the chart in the console.
+-- One row for as long as the readings say the same, see quota_history.go. An
+-- earlier server does not mind this table, so user_version stays.
+CREATE TABLE IF NOT EXISTS quota_history (
+    account_id     TEXT    NOT NULL,
+    window_seconds INTEGER NOT NULL,
+    from_at        INTEGER NOT NULL,
+    to_at          INTEGER NOT NULL,
+    remaining      REAL    NOT NULL,
+    reset_at       INTEGER NOT NULL,
+    tenant_id      TEXT    NOT NULL,
+    PRIMARY KEY (account_id, window_seconds, from_at)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS grant_activity_log (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     grant_id   TEXT    NOT NULL,

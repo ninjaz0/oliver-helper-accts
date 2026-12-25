@@ -4,6 +4,7 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -145,6 +146,43 @@ func TestExclusiveSecretOnlyForLiveOwner(t *testing.T) {
 	}
 }
 
+// Pages go on showing the last reading, marked as old. What decides about
+// switching does not change with that.
+func TestLastReadingOutlivesItsWindows(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "last")
+	id := f.assign(u, "last", "plus")
+	f.sample(id, 30, 59)
+	card := func() ExclusiveCard { return mustSnap(t, s, "tenant", u).ExclusiveAccounts[0] }
+	read := card()
+	if len(read.Quota) != 2 || !slices.Equal(read.LastQuota, read.Quota) || read.QuotaFailed || !read.AutoCandidate {
+		t.Fatal(read)
+	}
+	_, err := s.db.Exec(`UPDATE exclusive_accounts SET ends_at=?,quota_json=json_set(quota_json,'$[0].resetAt',?,'$[1].resetAt',?) WHERE id=?`,
+		f.unix(500*time.Hour), FormatTime(f.unix(5*time.Hour)), FormatTime(f.unix(100*time.Hour)), id)
+	exclusiveOK(t, err)
+	// One window after the other is reset, and nobody reads.
+	for i, wait := range []time.Duration{5 * time.Hour, 95 * time.Hour} {
+		f.now = f.now.Add(wait)
+		c := card()
+		if len(c.LastQuota) != 2 || c.LastQuota[0].Remaining != 70 || c.LastQuota[1].Remaining != 41 || c.QuotaUpdatedAt != read.QuotaUpdatedAt {
+			t.Fatal("the last reading is gone", c)
+		}
+		if len(c.Quota) != 1-i || c.AutoCandidate || c.QuotaValidUntil != "" {
+			t.Fatal("an old reading counts", c)
+		}
+		if c.QuotaError == "" || c.QuotaFailed {
+			t.Fatal("a reset is no failure", c)
+		}
+	}
+	_, err = s.db.Exec(`UPDATE exclusive_accounts SET quota_error='no answer',sample_id='' WHERE id=?`, id)
+	exclusiveOK(t, err)
+	if c := card(); !c.QuotaFailed || len(c.LastQuota) != 2 {
+		t.Fatal(c)
+	}
+}
+
 func TestExclusiveConfirmationAndCandidateValidity(t *testing.T) {
 	f := newPoolFixture(t)
 	s := f.st
@@ -194,5 +232,89 @@ func TestExclusiveConfirmationAndCandidateValidity(t *testing.T) {
 		if c := card(); c.AutoCandidate || c.QuotaValidUntil != "" {
 			t.Fatal(c)
 		}
+	}
+}
+
+// The history hears of every complete reading once it is stored, whoever made
+// it, and nothing that happens there reaches the reading.
+func TestReadingsAreTold(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	var told []QuotaReading
+	s.SetOnQuotaRead(func(r QuotaReading) { told = append(told, r); panic("the history is broken") })
+	one := func(id, tenant string, five float64) {
+		t.Helper()
+		if len(told) != 1 || told[0].CardID != id || told[0].TenantID != tenant || told[0].At != f.unix(0) || len(told[0].Windows) != 2 || told[0].Windows[0].Remaining != five {
+			t.Fatalf("told %+v", told)
+		}
+		if c := loadExclusiveTest(t, s, id); c.Quota[0].Remaining != five {
+			t.Fatal("not stored", c.Quota)
+		}
+		told = nil
+	}
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d := f.laptop(u)
+	stock := f.readyCard("stock", "plus")
+	one(stock.ID, "", 100)
+	id := f.unseen("own", "plus")
+	exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
+	f.signIn(u, d, id, "own")
+	told = nil
+	q := func(five float64) QuotaSnapshot {
+		return QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: five, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800, SecondaryUsedPercent: 5}
+	}
+	_, err := s.SaveDeviceQuota(u, d, id, "plus", q(10), "")
+	exclusiveOK(t, err)
+	one(id, u, 90)
+	f.now = f.now.Add(time.Minute)
+	own, err := s.OwnLogins(id)
+	exclusiveOK(t, err)
+	exclusiveOK(t, s.SaveOwnQuota(own[0], q(20), ""))
+	one(id, u, 80)
+
+	// Neither a failure nor an answer that has been overtaken is a reading.
+	late := q(1)
+	late.ReadAt = f.now.Add(-time.Second).UnixMilli()
+	_, err = s.SaveDeviceQuota(u, d, id, "plus", late, "")
+	exclusiveOK(t, err)
+	exclusiveOK(t, s.SaveOwnQuota(own[0], late, ""))
+	f.now = f.now.Add(time.Minute)
+	_, err = s.SaveDeviceQuota(u, d, id, "plus", QuotaSnapshot{}, "no answer")
+	exclusiveOK(t, err)
+	exclusiveOK(t, s.SaveOwnQuota(own[0], QuotaSnapshot{}, "no answer"))
+	if len(told) != 0 {
+		t.Fatalf("told %+v", told)
+	}
+	s.SetOnQuotaRead(nil)
+	f.sample(stock.ID, 3, 4)
+
+	gone, err := s.MissingAccounts(t.Context(), []string{id, "exc_unknown", stock.ID})
+	if err != nil || !slices.Equal(gone, []string{"exc_unknown"}) {
+		t.Fatal(gone, err)
+	}
+}
+
+func TestDeviceQuotaHistoryUsesCommittedTime(t *testing.T) {
+	f := newPoolFixture(t)
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, f.st, "owner")
+	d := f.laptop(u)
+	id := f.unseen("own", "plus")
+	exclusiveOK(t, f.st.AssignExclusive(id, u, "platform"))
+	f.signIn(u, d, id, "own")
+	f.st.SetClock(func() time.Time {
+		f.now = f.now.Add(time.Second)
+		return f.now
+	})
+	var told QuotaReading
+	f.st.SetOnQuotaRead(func(r QuotaReading) { told = r })
+	q := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800, ReadAt: f.now.Add(time.Hour).UnixMilli()}
+	_, err := f.st.SaveDeviceQuota(u, d, id, "plus", q, "")
+	exclusiveOK(t, err)
+	var stored int64
+	exclusiveOK(t, f.st.db.QueryRow("SELECT quota_updated_at FROM exclusive_accounts WHERE id=?", id).Scan(&stored))
+	if told.At != stored {
+		t.Fatalf("history time %d differs from stored time %d", told.At, stored)
 	}
 }

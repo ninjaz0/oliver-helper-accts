@@ -79,11 +79,21 @@ func (s *Store) EgressViews(ctx context.Context, limit int) ([]AuditLogView, err
 	return s.auditRows(rows, []AuditLogView{})
 }
 
+// MissingAccounts returns those of the given accounts, of a pool or sold, that
+// have been deleted.
+func (s *Store) MissingAccounts(ctx context.Context, ids []string) ([]string, error) {
+	return s.missing(ctx, `(SELECT id FROM accounts WHERE deleted_at=0 UNION ALL SELECT id FROM exclusive_accounts)`, ids)
+}
+
 // MissingTenants returns those of the given users that no longer exist.
 func (s *Store) MissingTenants(ctx context.Context, tenantIDs []string) ([]string, error) {
+	return s.missing(ctx, "tenants", tenantIDs)
+}
+
+func (s *Store) missing(ctx context.Context, table string, ids []string) ([]string, error) {
 	var out []string
-	err := forEachChunk(uniqueNonEmpty(tenantIDs), func(chunk []string) error {
-		rows, err := s.db.QueryContext(ctx, `SELECT id FROM tenants WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+	err := forEachChunk(uniqueNonEmpty(ids), func(chunk []string) error {
+		rows, err := s.db.QueryContext(ctx, `SELECT id FROM `+table+` WHERE id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
 		if err != nil {
 			return err
 		}

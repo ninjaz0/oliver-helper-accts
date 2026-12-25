@@ -810,6 +810,17 @@ func TestQuotaHistoryAndProbeHook(t *testing.T) {
 		p["sampledAt"] != time.Unix(sampledAt, 0).UTC().Format(time.RFC3339) || p["hourUtc"] != time.Unix(sampledAt/3600*3600, 0).UTC().Format(time.RFC3339) {
 		t.Fatalf("history point: %v", p)
 	}
+	// The chart's part: one row for as long as readings say the same.
+	for i := range int64(3) {
+		if err := e.us.RecordQuotaReading(usagestore.QuotaReading{AccountID: acc, At: sampledAt + i*600, Windows: []usagestore.QuotaWindow{{Seconds: win, Remaining: 40, ResetAt: reset}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hist = e.web(t, "admin-session", http.MethodGet, "/api/admin/accounts/"+acc+"/quota-history", http.StatusOK)
+	series := rowsOf(t, hist, "windows")
+	if raw, _ := json.Marshal(series[0]["rows"]); hist["available"] != true || len(series) != 1 || num(series[0]["seconds"]) != win || string(raw) != fmt.Sprintf("[[%d,%d,40,%d]]", sampledAt, sampledAt+1200, reset) {
+		t.Fatalf("windows: %v", hist)
+	}
 	old := time.Now().Add(-30 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	if pts := rowsOf(t, e.web(t, "admin-session", http.MethodGet, "/api/admin/accounts/"+acc+"/quota-history?to="+old, http.StatusOK), "points"); len(pts) != 0 {
 		t.Fatalf("range filter: %v", pts)
@@ -904,5 +915,39 @@ func TestStateSnapshotUnchangedByUsage(t *testing.T) {
 		if strings.Contains(string(raw), needle) {
 			t.Fatalf("/api/state must not carry usage data (%s)", needle)
 		}
+	}
+}
+
+func TestQuotaHistoryStillReturnsHourlyPointsOnChartFailure(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	if err := e.us.RecordQuotaSample(usagestore.QuotaSample{AccountID: "pool", SampledAt: time.Now().Add(-time.Hour).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(filepath.Dir(e.dbPath), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("DROP TABLE quota_history"); err != nil {
+		t.Fatal(err)
+	}
+	hist := e.web(t, "admin-session", http.MethodGet, "/api/admin/accounts/pool/quota-history", http.StatusOK)
+	if len(rowsOf(t, hist, "points")) != 1 || hist["chartFailed"] != true || len(rowsOf(t, hist, "windows")) != 0 {
+		t.Fatal(hist)
+	}
+}
+
+func TestQuotaHistoryEndDoesNotOverflow(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	const path = "/api/admin/accounts/pool/quota-history"
+	for _, q := range []string{"?from=bad", "?to=-42", "?from=100&to=100", "?from=200&to=100"} {
+		e.web(t, "admin-session", http.MethodGet, path+q, http.StatusBadRequest)
+	}
+	if err := e.us.RecordQuotaReading(usagestore.QuotaReading{AccountID: "pool", At: time.Now().Unix(), Windows: []usagestore.QuotaWindow{{Seconds: 18000, Remaining: 50}}}); err != nil {
+		t.Fatal(err)
+	}
+	hist := e.web(t, "admin-session", http.MethodGet, path+"?from=1&to=9223372036854775807", http.StatusOK)
+	if len(rowsOf(t, hist, "windows")) != 1 {
+		t.Fatalf("positive end time excluded the current reading: %v", hist)
 	}
 }

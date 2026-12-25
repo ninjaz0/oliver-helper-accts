@@ -92,8 +92,8 @@
 .accounts :is(th, td) { height: 42px; padding: 3px 14px 3px 0; }
 .accounts thead th { height: 30px; }
 .accounts thead th:nth-child(2) { width: 46px; }
-.accounts thead th:nth-child(3) { width: 21%; }
-.accounts thead th:nth-child(4), .accounts thead th:nth-child(5) { width: 13%; }
+.accounts thead th:nth-child(3) { width: 17%; }
+.accounts thead th:nth-child(4), .accounts thead th:nth-child(5) { width: 15%; }
 .accounts thead th:nth-child(6) { width: 108px; }
 .accounts tr { position: relative; }
 .accounts tbody :is(th, td):first-child { padding-left: 14px; }
@@ -110,6 +110,7 @@
 .acc-open:focus-visible::after { outline: 2px solid var(--web-focus-color); outline-offset: -2px; }
 .acc-mail, .acc-note { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acc-note { font-size: var(--text-xs); line-height: 1.3; color: var(--ink-muted); }
+.acc-note.is-warn { color: var(--warn-ink); }
 .acc-plan { color: var(--ink-muted); }
 .acc-who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acc-term { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -121,6 +122,9 @@
 .accounts .mini__head { margin: 0; }
 .accounts td:not([colspan]) .mini__head span { display: none; }
 .accounts .mini__head strong { min-width: 36px; text-align: right; font-weight: 400; }
+/* An old reading needs the room of its meter for its age. */
+.accounts .is-old .mini__head { flex: 1; justify-content: flex-end; }
+.accounts .is-old .meter { display: none; }
 
 .detail { position: sticky; top: 20px; min-width: 0; max-height: calc(100dvh - 40px); overflow-y: auto; padding: 26px 24px 22px; border-radius: 24px; background: var(--canvas); --btn: var(--surface-1); --btn-ring: var(--ring-card); --under: var(--canvas); }
 .detail:empty { display: none; }
@@ -135,7 +139,44 @@
 .detail__main { margin-top: 20px; }
 .detail__windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 18px; margin-top: 22px; }
 .detail__windows .row-note { margin-top: 6px; }
+/* The line below says it once for both. */
+.detail__windows .mini__age { display: none; }
 .detail__windows + .row-note { margin-top: 10px; }
+
+/* How the quota went. Nothing in it uses opacity: what is added fades in. */
+.qc { --line: var(--accent-ink); --ground: var(--canvas); margin-top: 20px; }
+.qc [hidden] { display: none; }
+.qc__area { position: relative; margin-top: 18px; border-radius: 6px; touch-action: pan-y; -webkit-user-select: none; user-select: none; cursor: crosshair; }
+.detail .qc .qc__area:focus-visible { outline-offset: 7px; }
+.qc__panel + .qc__panel { margin-top: 18px; }
+.qc__head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; height: 24px; font-size: var(--text-sm); line-height: 24px; color: var(--ink-muted); white-space: nowrap; }
+.qc__head > span:first-child { font-weight: 500; color: var(--ink-secondary); }
+.qc__head small { margin-left: 8px; font-size: var(--fs-caption); font-weight: 400; color: var(--ink-muted); }
+.qc__head strong { font-size: 1.125rem; line-height: 1; font-weight: 600; color: var(--ink); }
+.qc__now strong { margin-left: 8px; }
+.qc__now.is-old strong { font-weight: 500; color: var(--ink-muted); }
+.qc__plot { position: relative; height: 76px; margin-top: 8px; box-shadow: inset 0 1px var(--border), inset 0 -1px var(--border-strong); }
+.qc__plot::before { content: ""; position: absolute; inset: 50% 0 auto; height: 1px; background: var(--border); }
+.qc__plot svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.qc__wash { fill: var(--line); fill-opacity: .1; }
+.qc__line { fill: none; stroke: var(--line); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.qc__plot > i { position: absolute; }
+.qc__tick { inset-block: 0; width: 1px; background: var(--border); }
+.qc__reset { top: -4px; bottom: 0; width: 1px; background: color-mix(in srgb, var(--ink-muted) 55%, var(--ground)); }
+.qc__reset::before { content: ""; position: absolute; top: 0; left: -2px; width: 5px; height: 5px; border-radius: 50%; background: inherit; }
+.qc__dot, .qc__here { width: 8px; height: 8px; margin: -4px; border-radius: 50%; background: var(--line); box-shadow: 0 0 0 2px var(--ground); }
+.qc__dot.is-old { background: var(--ground); box-shadow: inset 0 0 0 2px var(--ink-muted), 0 0 0 2px var(--ground); }
+.qc__spot { width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: var(--line); }
+.qc__bar { inset-block: 0; display: flex; align-items: flex-end; justify-content: center; }
+.qc__bar > i { width: 62%; max-width: 14px; border-radius: 3px 3px 0 0; background: color-mix(in srgb, var(--line) 70%, var(--ground)); }
+.qc__axis { position: relative; height: 20px; margin-top: 6px; font-size: var(--fs-caption); line-height: 20px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.qc__axis > * { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.is-pointed .qc__axis > span { color: color-mix(in srgb, var(--ink-muted) 25%, var(--ground)); }
+.is-pointed .qc__dot { background: color-mix(in srgb, var(--line) 35%, var(--ground)); }
+.qc__time { padding: 0 8px; border-radius: 10px; background: var(--ink); color: var(--ground); font-weight: 500; }
+.qc__cross { position: absolute; top: 28px; bottom: 26px; width: 1px; background: color-mix(in srgb, var(--ink) 35%, transparent); pointer-events: none; }
+.qc__failed { margin-top: 8px; font-size: var(--text-sm); color: var(--warn-ink); }
+.qc__failed .link-btn { margin-left: 8px; }
 .facts { margin-top: 22px; }
 .fact { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 42px; padding-block: 8px; border-top: 1px solid var(--border); font-size: var(--text-base); }
 .fact > :first-child { flex: none; color: var(--ink-muted); }
@@ -172,6 +213,7 @@
   .accounts-page { grid-template-columns: minmax(0, 1fr); }
   .detail { position: fixed; inset: 0 0 0 auto; z-index: 44; width: min(400px, 100vw); max-height: none; border-radius: 24px 0 0 24px; background: var(--surface-float); box-shadow: var(--shadow-lg); visibility: hidden; transform: translateX(100%); transition: transform var(--dur-3) var(--ease-standard), visibility var(--dur-3); --btn: var(--surface-2); --btn-ring: none; }
   .detail.is-open { visibility: visible; transform: none; }
+  .qc { --ground: var(--surface-float); }
   .detail__close { display: inline-flex; }
 }
 @media (max-width: 1080px) {
@@ -213,6 +255,8 @@
   .accounts tbody tr.is-chosen td { background: none; }
   .accounts td:not([colspan]) .mini__head span { display: inline; }
   .accounts .mini { display: block; }
+  .accounts .is-old .mini__head { justify-content: space-between; }
+  .accounts .is-old .meter { display: block; }
   .accounts .btn { height: 40px; }
 }
 @media (max-width: 720px) {

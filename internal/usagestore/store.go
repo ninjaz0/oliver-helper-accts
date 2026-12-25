@@ -11,6 +11,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,6 +47,9 @@ type Config struct {
 	PlatformTimezone string
 	// Now is the clock (default time.Now).
 	Now func() time.Time
+	// These return those of the given accounts and users that no longer exist.
+	// Their quota history is deleted. Without them only age counts.
+	MissingAccounts, MissingTenants func(ctx context.Context, ids []string) ([]string, error)
 }
 
 // Store is the server-side usage ledger.
@@ -63,6 +67,9 @@ type Store struct {
 
 	quotaCh    chan QuotaSample
 	activityCh chan GrantActivityRecord
+	readingCh  chan QuotaReading
+	// Who no longer exists, by the column of quota_history that names them.
+	missing map[string]func(context.Context, []string) ([]string, error)
 	// erasureWake nudges the maintenance loop to process a newly requested
 	// tenant erasure without running it inside the HTTP request.
 	erasureWake chan struct{}
@@ -129,8 +136,11 @@ func Open(path, installationID string, keyCheck KeyCheckFunc, cfg Config) (*Stor
 		nowFn:          cfg.Now,
 		quotaCh:        make(chan QuotaSample, quotaQueueCap),
 		activityCh:     make(chan GrantActivityRecord, activityQueueCap),
-		erasureWake:    make(chan struct{}, 1),
-		stop:           make(chan struct{}),
+		readingCh:      make(chan QuotaReading, quotaQueueCap),
+		missing: map[string]func(context.Context, []string) ([]string, error){
+			"account_id": cfg.MissingAccounts, "tenant_id": cfg.MissingTenants},
+		erasureWake: make(chan struct{}, 1),
+		stop:        make(chan struct{}),
 	}
 	if err := s.init(keyCheck); err != nil {
 		db.Close()
@@ -443,6 +453,17 @@ func (s *Store) runMaintenance(ctx context.Context) {
 			if n, err := s.ArchiveOldHourly(maintenanceBatch); err != nil || n < maintenanceBatch {
 				return
 			}
+		}
+	})
+	safe(func() {
+		// A chart with a hole is no reason to go without the ledger.
+		if err := s.importProbes(ctx); err != nil && !stopped() {
+			log.Printf("usagestore: 号池的额度记录没有补上: %v", err)
+		}
+	})
+	safe(func() {
+		if !stopped() {
+			_ = s.pruneQuotaHistory(ctx) // the next hour tries again
 		}
 	})
 	if !stopped() {

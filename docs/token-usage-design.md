@@ -250,7 +250,7 @@ internal/
 - `GET /api/usage/series?from=...&to=...&tz=Asia/Shanghai&granularity=hour|day&includeEstimated=0&accountId=...&tenantId=...&deviceId=...`
 - `GET /api/usage/breakdown?by=tenant|account|device|model&from=...&to=...&tz=Asia/Shanghai&includeEstimated=0&tenantId=...&accountId=...&deviceId=...`
 - `GET /api/usage/devices?tenantId=...`（按权限返回设备采集状态。`lastSyncAt` 为同步时间，`statusReportedAt` 为状态报告时间，收到用量批次不能代替采集健康确认）
-- `GET /api/admin/accounts/{id}/quota-history?from=...&to=...`（仅平台管理员）：返回 `account_quota_hourly` 独立百分比序列。
+- `GET /api/admin/accounts/{id}/quota-history?from=...&to=...`（仅平台管理员）：返回 `account_quota_hourly` 独立百分比序列。另含 `quota_history` 的分段记录（独享和号池，保留 35 天）。这张表的写入、转入旧记录和清理见 `internal/usagestore/quota_history.go`。
 - `POST /api/admin/tenants/{id}/usage/erase`（仅平台管理员）：触发租户历史用量异步幂等擦除。
 
 ### 7.3 三端 UI 呈现原则

@@ -10,7 +10,7 @@ import { describeDeviceStatus, formatDeviceLabel } from './devices.js';
 import { buildActionConfirm, interpretDeliveryOutcome, rented, renderGrantTerm, validateGrantDraft } from './grants.js';
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusiveWithChange } from './exclusive.js';
-import { accountAbout, chosenDevice, computers, exclusiveHome, hero, left, poolAccounts, poolsCard, pausedCard, poolWindows, tabs, weekHTML } from './home.js';
+import { accountAbout, chosenDevice, computers, exclusiveHome, hero, poolAccounts, poolsCard, pausedCard, poolWindows, remains, tabs, weekHTML } from './home.js';
 import { menuTrigger, startMenus } from './menu.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
@@ -889,7 +889,7 @@ function poolHome(ctx, s) {
   if (device && paused?.[device.id]) side = pausedCard(device.id, paused[device.id]);
   const above = tabs(active, devices, device?.id, paused), sick = account && accountHealth(account);
   const top = grant ? hero({ above, now, side, title: grant.accountEmail || grant.accountLabel, plan: account ? accountAbout(account) : '',
-    note: [sick && `<span class="is-wrong">${esc(sick)}</span>`, grant.endsAt ? `还能用 ${left(grant.endsAt, clock)}` : ''].filter(Boolean).join('，'), windows: account ? poolWindows(account, clock) : [], actions: grantActions(grant, rules, 'btn') })
+    note: [sick && `<span class="is-wrong">${esc(sick)}</span>`, grant.endsAt ? remains(grant.endsAt, clock, '还能用 ') : ''].filter(Boolean).join('，'), windows: account ? poolWindows(account, clock) : [], actions: grantActions(grant, rules, 'btn') })
     : hero({ above, now, side, title: device ? '选一个账号' : '还没有电脑', note: device ? `给${esc(deviceName(device.id))}用` : '', actions: device ? '' : '<button type="button" class="btn btn--primary btn--lg" data-open-download>下载客户端</button>' });
   const usable = [...choices.values()].includes('');
   // What the top of the page shows, and can be done there, is not listed again.
@@ -897,7 +897,7 @@ function poolHome(ctx, s) {
     add: active.length ? `<button type="button" class="btn btn--primary" data-p-action="grant" ${usable ? '' : 'disabled'}>分配账号</button>` : '' });
   // Every grant that is not over: the one in use and those that wait.
   const below = d => ctx.grants.filter(g => g.deviceId === d.id && g.id !== grant?.id).map(g => `<div class="computer__grant" data-key="${esc(g.id)}"><div class="row-title">${esc(g.accountEmail || g.accountLabel)}</div>
-    <div class="row-note">${g.pending ? '<span class="badge badge--warn">待核对</span>' : esc({ active: '使用中', standby: '备用', returning: '归还中' }[g.status] || grantStatusMeta(g.status).label)}，${g.pending || !g.endsAt ? g.endsAt ? '有效期待核对' : '长期有效' : '还剩 ' + left(g.endsAt, clock)}${g.followPoolExpiry ? '，跟随号池' : ''}</div>
+    <div class="row-note">${g.pending ? '<span class="badge badge--warn">待核对</span>' : esc({ active: '使用中', standby: '备用', returning: '归还中' }[g.status] || grantStatusMeta(g.status).label)}，${g.pending || !g.endsAt ? g.endsAt ? '有效期待核对' : '长期有效' : remains(g.endsAt, clock)}${g.followPoolExpiry ? '，跟随号池' : ''}</div>
     <div class="row-actions">${grantActions(g, rules, 'btn btn--sm')}</div></div>`).join('');
   return top + `<div class="wrap home">${list}<div class="home__pair" data-key="pair">${computers({ devices, all: devices, max: tenant.maxDevices, clock, below, paused, quality: state.snap.ipQuality })}${week(s)}</div></div>`;
 }

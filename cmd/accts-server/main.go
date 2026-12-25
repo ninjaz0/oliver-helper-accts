@@ -120,14 +120,14 @@ func resolveUsageEnabled(flagSet, flagVal bool, env string) (bool, error) {
 // path, invalid timezone, damaged key metadata) only disables usage
 // statistics: it never blocks the licensing core from starting. When usage
 // collection is disabled and usage.db does not exist yet it is not created.
-func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheckFunc, timezone string, enabled bool) (us *usagestore.Store, failed bool) {
+func openUsageStore(dataDir, installationID string, keyCheck usagestore.KeyCheckFunc, cfg usagestore.Config, enabled bool) (us *usagestore.Store, failed bool) {
 	path := filepath.Join(dataDir, "usage.db")
 	if !enabled {
 		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 			return nil, false
 		}
 	}
-	us, err := usagestore.Open(path, installationID, keyCheck, usagestore.Config{PlatformTimezone: timezone})
+	us, err := usagestore.Open(path, installationID, keyCheck, cfg)
 	if err != nil {
 		log.Printf("警告: 用量库初始化失败，已降级关闭用量统计（主授权服务正常运行）: %s", oauth.SanitizeError(err))
 		return nil, true
@@ -262,6 +262,19 @@ func quotaSampleFrom(accountID string, sampledAt int64, q store.QuotaSnapshot) u
 		sample.SecondaryPercent, sample.SecondaryWindowSeconds, sample.SecondaryResetAt = window(q.SecondaryUsedPercent, q.SecondaryWindowSeconds, q.SecondaryResetAt)
 	}
 	return sample
+}
+
+// cardReading does the same for a card, which counts what is left.
+func cardReading(r store.QuotaReading) usagestore.QuotaReading {
+	out := usagestore.QuotaReading{AccountID: r.CardID, TenantID: r.TenantID, At: r.At}
+	for _, w := range r.Windows {
+		var reset int64
+		if t, err := time.Parse(time.RFC3339, w.ResetAt); err == nil {
+			reset = t.Unix()
+		}
+		out.Windows = append(out.Windows, usagestore.QuotaWindow{Seconds: w.Seconds, Remaining: w.Remaining, ResetAt: reset})
+	}
+	return out
 }
 
 func main() {
@@ -445,16 +458,19 @@ func run() error {
 	// the single accts.db connection that serves leases and heartbeats. It is
 	// optional: if it cannot be opened, usage statistics are disabled and the
 	// licensing core keeps serving (usageStore == nil).
-	usageStore, usageFailed := openUsageStore(*dataDir, st.InstallationID(), v.UsageDedupKeyCheck, strings.TrimSpace(*usageTZ), usageEnabled)
+	usageStore, usageFailed := openUsageStore(*dataDir, st.InstallationID(), v.UsageDedupKeyCheck,
+		usagestore.Config{PlatformTimezone: strings.TrimSpace(*usageTZ), MissingAccounts: st.MissingAccounts, MissingTenants: st.MissingTenants}, usageEnabled)
 	if usageStore != nil {
 		defer usageStore.Close()
-		// Both hooks are non-blocking hand-offs to usage.db's bounded queues.
+		// The hooks are non-blocking hand-offs to usage.db's bounded queues.
 		st.SetOnGrantActivity(func(ev store.GrantActivityEvent) {
 			usageStore.EnqueueGrantActivity(usagestore.GrantActivityRecord{
 				GrantID: ev.GrantID, TenantID: ev.TenantID, DeviceID: ev.DeviceID, AccountID: ev.AccountID, Action: ev.Action, AtMs: ev.AtMs,
 			})
 		})
 		defer st.SetOnGrantActivity(nil)
+		st.SetOnQuotaRead(func(r store.QuotaReading) { usageStore.EnqueueQuotaReading(cardReading(r)) })
+		defer st.SetOnQuotaRead(nil)
 	}
 	// egress.db is optional in the same way. Its background work reads accts.db
 	// and must stop first.
@@ -494,7 +510,9 @@ func run() error {
 	coord := scheduler.New(st, oa, h, cfg)
 	if usageStore != nil {
 		coord.OnQuotaSample = func(accountID string, sampledAt int64, q store.QuotaSnapshot) {
-			usageStore.EnqueueQuotaSample(quotaSampleFrom(accountID, sampledAt, q))
+			sample := quotaSampleFrom(accountID, sampledAt, q)
+			usageStore.EnqueueQuotaSample(sample)
+			usageStore.EnqueueQuotaReading(sample.Reading())
 		}
 	}
 

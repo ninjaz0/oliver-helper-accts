@@ -59,6 +59,7 @@
 .figures { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(20px, 4vw, 88px); margin-top: clamp(20px, 2.8vw, 52px); }
 .figure__name { font-weight: 500; color: var(--ink-secondary); }
 .figure__value { display: flex; align-items: baseline; margin: 2px 0 clamp(8px, 1vw, 18px) -.05em; font-size: var(--figure); line-height: 1.08; font-weight: 600; letter-spacing: -.05em; }
+.figure.is-old .figure__value { color: var(--ink-muted); }
 .figure__value small { margin-left: .1em; font-size: .42em; letter-spacing: 0; }
 .figure .meter { display: block; height: 8px; }
 .meter--first { color: var(--accent); }

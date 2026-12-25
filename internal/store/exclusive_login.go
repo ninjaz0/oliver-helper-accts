@@ -553,7 +553,8 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 	if a.Login != LoginDevice {
 		return false, conflict("login_ended", "这台电脑的登录已结束，请重新登录")
 	}
-	if a.outdated(s.readTime(q)) {
+	readAt := s.readTime(q)
+	if a.outdated(readAt) {
 		return false, nil
 	}
 	var windows []ExclusiveWindow
@@ -567,14 +568,17 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 	} else if r := []rune(problem); len(r) > 60 {
 		problem = string(r[:60])
 	}
-	if err = a.saveReadingTx(tx, windows, s.sanitizeText(problem), s.readTime(q), now); err != nil {
+	if err = a.saveReadingTx(tx, windows, s.sanitizeText(problem), readAt, now); err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(`UPDATE exclusive_logins SET used_at=? WHERE card_id=? AND device_id=? AND state='active'`, now, card, device); err != nil {
 		return false, err
 	}
 	// Automatic switching looks at the new reading right away.
-	return suspicious, s.commitExclusive(tx, tenant, "", false)
+	if err = s.commitExclusive(tx, tenant, "", false); err == nil && problem == "" {
+		s.tellQuota(card, tenant, readAt, windows)
+	}
+	return suspicious, err
 }
 
 // ---------- accounts that cannot be signed in to ----------
@@ -1146,10 +1150,14 @@ func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error 
 		return nil
 	}
 	windows, reason := exclusiveWindows(l.Plan, q, now)
-	if err = a.saveReadingTx(tx, windows, cmp.Or(problem, reason), readAt, now); err != nil {
+	problem = cmp.Or(problem, reason)
+	if err = a.saveReadingTx(tx, windows, problem, readAt, now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err == nil && problem == "" {
+		s.tellQuota(l.CardID, l.TenantID, readAt, windows)
+	}
+	return err
 }
 
 // saveReadingTx stores what a computer's login has shown. a is the card before
