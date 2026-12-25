@@ -123,7 +123,7 @@ export function trouble(card, clock) {
   if (card.status === 'needs_relogin') return '登录失效';
   // A reading that failed once comes back by itself. An hour of it does not.
   const since = Date.parse(card.quotaUpdatedAt) || Date.parse(card.createdAt) || 0;
-  if (card.quotaFailed && at(clock) - since > 3600000) return '一直读不到额度';
+  if (card.quotaFailed && !card.signinLost && at(clock) - since > 3600000) return '一直读不到额度';
   return '';
 }
 
@@ -200,10 +200,11 @@ export function chosenDevice(devices, id) {
     active.find(d => d.exclusiveCurrentId) || active.find(d => d.online || d.hosting) || active[0];
 }
 
+const wayIn = device => device.signsIn ? '先在这台电脑上「一键上号」' : '先更新这台电脑的客户端';
 function useButton(card, device, cards, busy, clock) {
   if (!device || device.exclusiveCurrentId === card.id) return '';
   const locked = device.exclusiveNeedsLogin?.includes(card.id);
-  const why = card.status !== 'assigned' ? '' : locked ? (device.signsIn ? '先在这台电脑上「一键上号」' : '先更新这台电脑的客户端') : exclusiveExhausted(card, clock) ? '额度用完' : null;
+  const why = card.status !== 'assigned' ? '' : locked ? wayIn(device) : exclusiveExhausted(card, clock) ? '额度用完' : null;
   if (why === '') return '';
   return why ? `<span class="row-why">${why}</span>`
     : `<button type="button" class="btn" data-exclusive-device="${esc(device.id)}" data-card="${esc(card.id)}" ${busy ? 'disabled' : ''}>切换</button>`;
@@ -225,7 +226,7 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
     top = hero({ above, now, title: '选一个账号', note: `给${esc(formatDeviceLabel(device, devices))}用`, side: question || '' });
   } else {
     const state = device && computerState(device, clock), wrong = trouble(main, clock);
-    const note = wrong || device && paused?.[device.id] ? '' : main.status === 'renewing' ? '正在恢复登录' : !device ? '还没有电脑在用'
+    const note = wrong || device && paused?.[device.id] ? '' : main.signinLost ? `<span class="is-wrong">登录失效${device ? '，' + wayIn(device) : ''}</span>` : main.status === 'renewing' ? '正在恢复登录' : !device ? '还没有电脑在用'
       : device.exclusiveAllExhausted && exclusiveExhausted(main, clock) ? '<span class="is-warn">额度用完了，其他账号也没有额度</span>'
         : exclusiveExhausted(main, clock) ? '<span class="is-warn">额度用完了</span>' : state.warn || /切换/.test(state.text) ? `<span class="${state.warn ? 'is-warn' : ''}">${esc(state.text)}</span>` : '';
     top = hero({ above, now, title: main.email, plan: exclusivePlan(main), note, windows: wrong && wrong !== '一直读不到额度' ? [] : cardWindows(main, clock),
@@ -238,7 +239,7 @@ export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices
     const users = exclusiveDevices(c, devices).filter(d => d.id !== device?.id), wrong = trouble(c, clock), { order, can } = renewalOf(c, market);
     const about = [exclusivePlan(c), users.length && `${users.map(d => formatDeviceLabel(d, devices)).join('、')}在用`].filter(Boolean).join('，');
     return `<article class="account-row" data-key="${esc(c.id)}"><div class="account-row__name"><div class="row-title">${esc(c.email)}</div><div class="row-note">${esc(about)}</div></div>
-      <div class="account-row__left">${wrong ? `<span class="is-wrong">${order?.excluded ? '账号被封，不在质保内' : wrong}</span>` : c.status === 'renewing' ? '<span class="row-note">正在恢复登录</span>' : cardWindows(c, clock).map(small).join('')}</div>
+      <div class="account-row__left">${wrong ? `<span class="is-wrong">${order?.excluded ? '账号被封，不在质保内' : wrong}</span>` : c.signinLost ? '<span class="is-wrong">登录失效</span>' : c.status === 'renewing' ? '<span class="row-note">正在恢复登录</span>' : cardWindows(c, clock).map(small).join('')}</div>
       <div class="account-row__end${urgent(c.endsAt, clock) ? ' is-warn' : ''}">${c.endsAt ? order?.renewalId ? '已续费' : remains(c.endsAt, clock, '', '后到期') : '已暂停计时'}</div>
       <div class="account-row__do">${wrong && order ? helpButton(order, '') : useButton(c, device, cards, busy, clock)}
         ${!wrong && can && urgent(c.endsAt, clock) ? `<button type="button" class="btn btn--primary" data-home-renew="${esc(order.id)}">续费</button>` : ''}</div></article>`;
