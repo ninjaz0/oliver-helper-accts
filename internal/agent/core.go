@@ -425,6 +425,7 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 
 	<-ctx.Done()
 	c.usage.Stop()
+	late := time.After(usageWait)
 
 	c.mu.Lock()
 	c.ready = false
@@ -442,6 +443,10 @@ func (c *Core) run(ctx context.Context, beforeReady func() error) error {
 	c.opMu.Unlock()
 	wg.Wait()
 	c.calls.Wait()
+	select {
+	case <-c.usage.Done():
+	case <-late:
+	}
 	return nil
 }
 
@@ -623,6 +628,11 @@ func (c *Core) emit(event string, data any) {
 		}
 	}
 }
+
+// usageWait is how long the end of a Core leaves the usage worker, from the
+// moment it was told to stop. The worker allows itself a second for a last pass.
+// One that is stalled must not keep the program from ending.
+var usageWait = 1500 * time.Millisecond
 
 const (
 	// EndPatience is how long a program waits for its Core to end.

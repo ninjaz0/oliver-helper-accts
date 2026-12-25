@@ -12,6 +12,10 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
+// A test removes its directories as soon as the Core has ended. However busy the
+// computer is, the usage worker must have stopped writing there by then.
+func init() { usageWait = 30 * time.Second }
+
 // TriggerGrantsRefresh stands in for the idle presence tick in tests.
 func (c *Core) TriggerGrantsRefresh() { c.triggerGrantsRefresh() }
 
