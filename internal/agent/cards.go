@@ -602,15 +602,17 @@ func (k *cardKeeper) renewNow(ctx context.Context, l cardLogin) error {
 		l.Tokens.IDToken = res.Bundle.IDToken
 	}
 	// Without the network it goes out later. With a full disk, the server's
-	// copy saves the login.
+	// copy saves the login: then it is not safe before the server has answered.
+	// Without an answer the server may have it all the same, so nothing but a
+	// clear refusal revokes it, see settle.
 	err = k.files.put(l)
-	saved()
-	if err == nil && ctx.Err() != nil {
-		return nil // The program ends. The report is on the disk.
+	if err == nil {
+		saved()
+		if ctx.Err() != nil {
+			return nil // The program ends. The report is on the disk.
+		}
 	}
-	if answer, _ := k.settle(rctx, l); err != nil && !answer.OK {
-		k.revoke(ctx, l) // Neither this computer nor the server has it.
-	}
+	_, _ = k.settle(rctx, l)
 	return err
 }
 

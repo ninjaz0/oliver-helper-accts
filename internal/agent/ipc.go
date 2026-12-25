@@ -1545,6 +1545,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			if err != nil {
 				return nil, err
 			}
+			if !result.LocalCleaned && c.desktopWaits() {
+				return result, signOutError(method, errDesktopBusy)
+			}
 			if !result.LocalCleaned || result.PendingReturn != nil {
 				return result, errors.New("清理或归还尚未完成")
 			}
