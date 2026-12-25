@@ -165,6 +165,8 @@ type LocalSnapshot struct {
 	// Address is nil while nothing recent is known.
 	Address *AddressQuality `json:"address,omitempty"`
 	Pause   *AddressPause   `json:"pause,omitempty"`
+	// SigninPause is why the server refuses a sign-in here. Nothing is paused.
+	SigninPause *AddressPause `json:"signinPause,omitempty"`
 	// AddressUntil is a local deadline in Unix milliseconds, also for cached windows.
 	AddressUntil int64 `json:"addressUntil,omitempty"`
 	// PauseOver: the login may come back and has not yet.
@@ -695,6 +697,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, asked
 	c.cards.nudge()
 	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
+	addressChanged = c.hearSigninLocked(remote.SigninPause, reqSent) || addressChanged
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
 		c.listServerTime, c.listSent = at, reqSent
@@ -1120,7 +1123,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 	}
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
 	shopOpen, renewOrders := c.shopOpen, c.renewOrders
-	exclusive, address, pause := c.exclusive, c.addressLocked(), c.pauseLocked()
+	exclusive, address, pause, signinPause := c.exclusive, c.addressLocked(), c.pauseLocked(), c.signinPauseLocked()
 	if activeRef.Source == "cloud" {
 		c.pauseOver = false
 	}
@@ -1168,6 +1171,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		ClientUpdate:     clientUpdate,
 		Address:          address,
 		Pause:            pause,
+		SigninPause:      signinPause,
 		PauseOver:        pauseOver,
 		AddressUntil:     addressUntil,
 		UpdateLocked:     updateLocked,

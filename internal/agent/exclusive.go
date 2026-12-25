@@ -80,6 +80,7 @@ func (c *Core) followExclusiveLocked() (started bool) {
 type refusal struct {
 	status     int
 	code, text string
+	pause      *AddressPause // the same about the address, from servers since 0.7.3
 }
 
 func (r *refusal) Error() string { return r.text }
@@ -116,8 +117,7 @@ func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out a
 	}
 	// Validate the question under the same lock that selects this identity.
 	if consent, ok := body.(addressConsent); ok {
-		p := c.pauseLocked()
-		if p == nil || p.Rule != "score" || !p.CanContinue || p.CardID != consent.CardID || p.HeldAt != consent.HeldAt {
+		if !consent.askedLocked(c) {
 			c.mu.Unlock()
 			return errors.New("状态已变化，请刷新后重试")
 		}
@@ -127,7 +127,7 @@ func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out a
 		c.mu.Unlock()
 		return errors.New("状态已变化，请刷新后重试")
 	}
-	epoch := c.secretEpoch
+	epoch, gen := c.secretEpoch, c.identityGen
 	srv := c.cfg.ServerURL
 	hc, _, err := c.buildClientLocked()
 	c.mu.Unlock()
@@ -162,11 +162,20 @@ func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out a
 	}
 	c.triggerGrantsRefresh()
 	var reply struct {
-		Error string `json:"error"`
-		Code  string `json:"code"`
+		Error string        `json:"error"`
+		Code  string        `json:"code"`
+		Pause *AddressPause `json:"ipPause"`
 	}
 	_ = json.NewDecoder(io.LimitReader(res.Body, 4<<10)).Decode(&reply)
 	no := &refusal{status: res.StatusCode, code: reply.Code, text: UserErrorText(reply.Error)}
+	if reply.Code == "ip_paused" && reply.Pause != nil && reply.Pause.Text != "" {
+		no.pause = reply.Pause
+		c.mu.Lock()
+		if gen == c.identityGen {
+			c.hearSigninLocked(no.pause, c.clock())
+		}
+		c.mu.Unlock()
+	}
 	switch {
 	case no.status == http.StatusUnauthorized:
 		return errStateUnauthorized

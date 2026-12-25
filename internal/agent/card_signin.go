@@ -57,12 +57,16 @@ type cardSignin struct {
 	CardSignin
 	remote  string // the server's name for this sign-in
 	refused bool   // the password did not work, the emailed code did
-	mail    mailbox
-	resent  int    // how often OpenAI has sent another code
-	visit   string // whether the shell can look for a code on a website
-	plain   int    // how many of the newer questions about codes the server does not know
-	ended   bool
-	cancel  context.CancelFunc
+	// When the server refused something for the address, and when it was asked
+	// since whether that is over.
+	pausedAt, pausedAsk sentAt
+
+	mail   mailbox
+	resent int    // how often OpenAI has sent another code
+	visit  string // whether the shell can look for a code on a website
+	plain  int    // how many of the newer questions about codes the server does not know
+	ended  bool
+	cancel context.CancelFunc
 }
 
 // mailbox is the last look for a code sent by email. It can take seconds, and
@@ -139,6 +143,11 @@ func (k *cardKeeper) startSignin(id string) (any, error) {
 			// The card can be chosen as soon as the window hears about it.
 			_, _ = k.c.refreshCloudGrants(run)
 		}
+		var no *refusal
+		if errors.As(err, &no) && no.pause != nil {
+			err = errors.New(pauseText(no.pause.Text)) // what to do about it is a button
+			k.c.publishSnapshot()
+		}
 		k.finish(s, func() {
 			if s.Phase = SigninDone; err != nil {
 				s.Phase, s.Error = SigninFailed, UserErrorText(oauth.SanitizeError(err))
@@ -191,6 +200,12 @@ func (k *cardKeeper) status(flow string) (any, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if s := k.signin; s != nil && s.Flow == flow {
+		if s.Paused != "" && k.c.signinClearSince(s.pausedAt) {
+			s.Paused = ""
+		} else if now := k.c.clock(); s.Paused != "" && now.since(s.pausedAsk) >= pausedAsk {
+			s.pausedAsk = now
+			k.c.triggerGrantsRefresh()
+		}
 		out := s.CardSignin
 		out.Paused = cmp.Or(paused, out.Paused)
 		return out, nil
@@ -208,13 +223,16 @@ func (k *cardKeeper) restsFor() string {
 	return ""
 }
 
+// pausedAsk is how often the server is asked whether a sign-in may go on.
+const pausedAsk = 5 * time.Second
+
 // refusedForAddress notes that the server gives this sign-in nothing. It says so
 // also for a computer that is not paused, because it used no account before.
 // Called with mu held.
-func (s *cardSignin) refusedForAddress(err error) {
+func (s *cardSignin) refusedForAddress(err error, now sentAt) {
 	var no *refusal
 	if errors.As(err, &no) && no.code == "ip_paused" {
-		s.Paused = pauseText(no.text)
+		s.Paused, s.pausedAt, s.pausedAsk = pauseText(no.text), now, now
 	}
 }
 
@@ -376,7 +394,7 @@ func (k *cardKeeper) lookForMail(s *cardSignin) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	s.refusedForAddress(err)
+	s.refusedForAddress(err, k.c.clock())
 	if s.visit != "" || plain > 1 {
 		s.plain = max(s.plain, plain)
 	}
@@ -435,7 +453,7 @@ func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refus
 	}
 	if err != nil {
 		k.mu.Lock()
-		s.refusedForAddress(err)
+		s.refusedForAddress(err, k.c.clock())
 		k.mu.Unlock()
 		return nil, err
 	}

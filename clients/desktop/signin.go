@@ -50,8 +50,11 @@ const (
 	retryLimit  = 10 * time.Minute // for somebody to start again
 	closeLimit  = 3 * time.Second  // for the core to say how it went once the window is closed
 	pauseGrace  = 10 * time.Second // for what may just have happened in the browser
+	blinkLimit  = 30 * time.Second // for a good address to come back
 	browserNote = "用下面的按钮复制邮箱、密码和两步码。浏览器里如果已经登录了别的账号，请先选择「使用其他账号」。"
 )
+
+var blinkTick = 2 * time.Second // shorter in tests
 
 // signinController runs the sign-in to one exclusive card at a time. The core
 // prepares it and stores what comes of it, the window shows OpenAI's page, and a
@@ -142,7 +145,7 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 		c.set(func(s *signinState) {
 			s.Phase, s.Status = "installing", signin.Status{Step: "登录成功，正在上号"}
 		})
-		if _, err = c.call(ctx, "set_exclusive_current", map[string]any{"id": id}); err != nil {
+		if err = c.putOn(ctx, id); err != nil {
 			if ctx.Err() == nil {
 				err = errors.New("账号已登录好，还没有上号。" + agent.UserErrorText(err.Error()))
 			}
@@ -158,6 +161,52 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 		}
 	}
 	return "", nil
+}
+
+// putOn lets this computer use a card that it has just signed in to. A proxy that
+// changes its node may go without for a moment, right now. The server installs
+// nothing meanwhile, so this asks again for a while.
+func (c *signinController) putOn(ctx context.Context, id string) error {
+	for begun := time.Now(); ; {
+		_, err := c.call(ctx, "set_exclusive_current", map[string]any{"id": id})
+		if err == nil || ctx.Err() != nil || time.Since(begun) >= blinkLimit {
+			return err
+		}
+		why := c.refusedPlace(ctx)
+		if why == "" || !strings.HasPrefix(err.Error(), why) {
+			return err
+		}
+		c.set(func(s *signinState) { s.Note = strings.SplitN(why, "，", 2)[0] + "，恢复后自动继续" })
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(blinkTick):
+		}
+	}
+}
+
+// refusedPlace is what the server has against the place that this computer comes
+// from, or nothing.
+func (c *signinController) refusedPlace(ctx context.Context) string {
+	snap, err := c.snapshot(ctx)
+	if p := snap.SigninPause; err == nil && p != nil && p.Rule == "region" {
+		return p.Text
+	}
+	return ""
+}
+
+func (c *signinController) snapshot(ctx context.Context) (agent.LocalSnapshot, error) {
+	res, err := c.call(ctx, "get_snapshot", map[string]any{})
+	if err != nil {
+		return agent.LocalSnapshot{}, err
+	}
+	switch s := res.(type) {
+	case agent.LocalSnapshot:
+		return s, nil
+	case desktopSnapshot:
+		return s.LocalSnapshot, nil
+	}
+	return agent.LocalSnapshot{}, errors.New("操作未完成，请稍后重试。")
 }
 
 // login signs in to a card. If OpenAI refuses the account, the card that the
@@ -179,12 +228,8 @@ func (c *signinController) next(id, step string) {
 // computer is not signed in to them. It is empty unless cards switch by
 // themselves.
 func (c *signinController) waiting(ctx context.Context) (ids []string) {
-	res, err := c.call(ctx, "get_snapshot", map[string]any{})
-	snap, ok := res.(agent.LocalSnapshot)
-	if d, also := res.(desktopSnapshot); also {
-		snap, ok = d.LocalSnapshot, true
-	}
-	if err != nil || !ok || snap.ExclusiveState == nil || !snap.ExclusiveAutoSwitch {
+	snap, err := c.snapshot(ctx)
+	if err != nil || snap.ExclusiveState == nil || !snap.ExclusiveAutoSwitch {
 		return nil
 	}
 	for _, a := range snap.ExclusiveAccounts {

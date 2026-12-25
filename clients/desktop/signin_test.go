@@ -32,6 +32,7 @@ type signinCore struct {
 	hold   chan struct{} // no answer before this is closed
 	paused string        // why this computer may not use an account
 	refuse error         // to use the card in the end
+	place  string        // what the server has against the place of this computer
 }
 
 func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -83,7 +84,11 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 		return agent.LocalSnapshot{}, nil
 	case "get_snapshot":
 		cards := c.cards
-		return agent.LocalSnapshot{ExclusiveState: &cards}, nil
+		snap := agent.LocalSnapshot{ExclusiveState: &cards}
+		if c.place != "" {
+			snap.SigninPause = &agent.AddressPause{Rule: "region", Text: c.place}
+		}
+		return snap, nil
 	}
 	now := c.now
 	now.Paused = c.paused
@@ -913,6 +918,56 @@ func TestSigninAgreedLateWhilePaused(t *testing.T) {
 			t.Fatalf("goes on: %+v", s)
 		}
 	})
+}
+
+// The proxy goes away right when OpenAI has agreed. The card is used as soon as
+// the address is good again, and any other refusal counts at once.
+func TestSigninWaitsForAGoodAddress(t *testing.T) {
+	const place = "当前 IP 在中国大陆，换到支持的地区后再试"
+	was := blinkTick
+	blinkTick = 20 * time.Millisecond
+	defer func() { blinkTick = was }()
+	refuse := func(f *signinFixture, err error, place string) {
+		f.core.mu.Lock()
+		defer f.core.mu.Unlock()
+		f.core.refuse, f.core.place = err, place
+	}
+	agreed := func(err error, place string) *signinFixture {
+		t.Helper()
+		f := newSigninFixture(t)
+		f.begin()
+		f.wait("window")
+		refuse(f, err, place)
+		f.core.phase(agent.SigninDone)
+		return f
+	}
+	f := agreed(errors.New(place), place)
+	f.eventually("does not say why", func() bool {
+		s := f.current()
+		return s.Phase == "installing" && s.Note == "当前 IP 在中国大陆，恢复后自动继续"
+	})
+	refuse(f, nil, "")
+	if s := f.wait("done"); s.Error != "" || s.Note != "" {
+		t.Fatalf("%+v", s)
+	}
+	for _, other := range []struct{ err, place string }{{"当前 IP 评分 41，低于 60", ""}, {"账号已移除", place}} {
+		f = agreed(errors.New(other.err), other.place)
+		if s := f.wait("failed"); s.Error != "账号已登录好，还没有上号。"+other.err {
+			t.Fatalf("%+v", s)
+		}
+		f.core.mu.Lock()
+		if f.core.called2("set_exclusive_current card", 2) {
+			t.Fatal("asks again", f.core.calls)
+		}
+		f.core.mu.Unlock()
+	}
+	// Somebody who has seen enough can stop it.
+	f = agreed(errors.New(place), place)
+	f.wait("installing")
+	f.stop()
+	if f.running() {
+		t.Fatal("goes on")
+	}
 }
 
 // Each pause counts from its own beginning. Several short ones do not add up.

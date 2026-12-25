@@ -53,6 +53,8 @@ type SnapshotView struct {
 	Address *AddressQuality `json:"address,omitempty"`
 	// Pause: no account may be used here now because of the address.
 	Pause *AddressPause `json:"pause,omitempty"`
+	// SigninPause: a sign-in was refused for a score that its user may accept.
+	SigninPause *AddressPause `json:"signinPause,omitempty"`
 	// A pause may be silent on an idle device. Its login details still stay hidden.
 	SecretsPaused bool `json:"secretsPaused,omitempty"`
 	// PauseOver: only an open ChatGPT keeps the account from coming back.
@@ -114,6 +116,9 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 		Pause:             s.shownPause(),
 		SecretsPaused:     s.Enrolled && s.Pause != nil,
 		PauseOver:         s.returnsAfterPause(),
+	}
+	if p := s.SigninPause; s.Enrolled && p != nil && p.CanContinue {
+		v.SigninPause = p
 	}
 	v.HasActiveRental = v.HasActiveShare && slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.Rental && c.ID == g.GrantID })
 	v.StatusText = v.statusText(s)
