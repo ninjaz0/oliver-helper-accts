@@ -58,6 +58,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/shop", s.requireAuth(true, s.handleShopAdmin))
 	mux.HandleFunc("PUT /api/admin/shop/settings", s.requireFresh(s.handleShopSettings))
 	mux.HandleFunc("POST /api/admin/shop/products", s.requireFresh(s.handleProductSave))
+	mux.HandleFunc("DELETE /api/admin/shop/products/{id}", s.requireFresh(s.handleProductDelete))
 	mux.HandleFunc("GET /api/admin/shop/orders", s.requireAuth(true, s.handleAdminOrders))
 	mux.HandleFunc("GET /api/admin/shop/orders/{id}", s.requireAuth(true, s.handleAdminOrder))
 	mux.HandleFunc("POST /api/admin/shop/orders/{id}/answer", s.requireAuth(true, s.handleOrderAction))
@@ -564,6 +565,17 @@ func (s *Server) handleProductSave(w http.ResponseWriter, r *http.Request, a aut
 	}
 	id, err := s.store.SaveProduct(in.Product, in.KeepOldPrice, a.actor())
 	reply(w, map[string]string{"id": id}, err)
+}
+
+func (s *Server) handleProductDelete(w http.ResponseWriter, r *http.Request, a authCtx) {
+	var in struct {
+		Version int64 `json:"version"`
+	}
+	if !decodeStrictJSON(w, r, &in, "请刷新后重试") {
+		return
+	}
+	err := s.store.DeleteProduct(r.PathValue("id"), in.Version, a.actor())
+	reply(w, map[string]bool{"ok": true}, err)
 }
 
 func (s *Server) handleAdminOrders(w http.ResponseWriter, r *http.Request, _ authCtx) {

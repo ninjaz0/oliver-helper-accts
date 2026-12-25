@@ -1,8 +1,9 @@
-import { api } from '../api.js';
+import { api, APIError } from '../api.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { availability, browser, byMonth, compare, createShop, describe, inviteFrom, inviteLink, directPay, endingSoon, entriesTable, orderCard, orderStatus, ordersWith, parseYuan, productCard, purchaseNote, renewable, yuan } from '../shop.js';
-import { orderActions, parseSigned, productPayload } from '../admin/shop.js';
+import { createShopAdmin, orderActions, parseSigned, productPayload } from '../admin/shop.js';
+import { createModalController } from '../modal.js';
 
 const now = Date.parse('2026-12-22T00:00:00Z');
 const at = days => new Date(now + days * 86400000).toISOString();
@@ -378,4 +379,73 @@ test('a month only has a sum when all of it is there', () => {
   const rows = [{ at: at(0), paid: 100, html: 'a' }, { at: at(-40), paid: 50, html: 'b' }];
   assert.match(byMonth(rows, true), /¥1\.00[^]*¥0\.50/);
   assert.doesNotMatch(byMonth(rows, false), /¥0\.50/);
+});
+
+/** The product list of the console with its real dialog, on elements that only keep what they are told. */
+async function productList(t) {
+  const el = () => Object.assign(new EventTarget(), { dataset: {}, style: {}, attrs: {}, children: [], isConnected: true, tabIndex: 0, innerHTML: '', textContent: '',
+    classList: { add() {}, remove() {}, toggle() {} }, setAttribute(k, v) { this.attrs[k] = v; }, replaceChildren() { this.innerHTML = ''; }, insertBefore() {},
+    querySelector: () => null, querySelectorAll: () => [], matches: () => false, closest: () => null, focus() {} });
+  const page = el(), admin = el(), tabs = el(), body = el(), form = el(), error = el(), said = [];
+  const dialog = Object.assign(el(), { open: false, showModal() { this.open = true; }, close() { this.open = false; } }), title = el(), text = el(), foot = el(), live = el();
+  page.querySelector = sel => ({ '#shop-admin': page.innerHTML && admin, '#shop-tabs': tabs, '#shop-body': body })[sel] || null;
+  form.querySelector = sel => sel === '[data-error]' ? error : null;
+  const doc = { createElement: el, querySelector: sel => sel === '#shop-edit' && dialog.open ? form : null, activeElement: null };
+  for (const x of [dialog, title, text, foot]) x.ownerDocument = doc;
+  globalThis.document = doc;
+  t.after(() => { delete globalThis.document; });
+  const product = { ...card, id: 'prd_1', name: '测试 <b>', price: 100, rebateBp: -1, version: 3 };
+  const list = t.mock.method(api, 'shopAdmin', async () => ({ products: [product] }));
+  const change = t.mock.method(api, 'shopChange', async () => ({ ok: true }));
+  const dialogs = createModalController({ dialog, title, body: text, foot, live });
+  const shop = createShopAdmin({ workspace: () => page, snapshot: () => null, dialogs, toast: (...a) => said.push(a),
+    openModal: (heading, bodyHTML, footHTML) => dialogs.open({ title: heading, bodyHTML, footHTML }), closeModal: () => dialogs.close() });
+  shop.open('products');
+  shop.show();
+  await drain();
+  const click = dataset => admin.onclick({ target: { closest: () => ({ dataset }) } });
+  return { body, dialog, title, text, live, list, change, said, product, click, ask: () => click({ deleteProduct: product.id }), confirm: () => form.onsubmit({ preventDefault() {} }) };
+}
+
+test('a product is deleted after one question, also if somebody else was quicker', async t => {
+  for (const answer of [async () => ({ ok: true }), async () => { throw new APIError('商品已删除', 404, { code: 'product_deleted' }); }]) {
+    await t.test(String(answer).includes('throw') ? 'quicker' : 'first', async t => {
+      const { body, dialog, text, list, change, said, ask, confirm } = await productList(t);
+      assert.match(body.innerHTML, /data-delete-product="prd_1"/);
+      ask();
+      assert.ok(dialog.open);
+      assert.match(text.innerHTML, /删除「测试 &lt;b&gt;」后不能恢复，已有订单不变。/);
+      assert.equal(change.mock.callCount(), 0);
+      change.mock.mockImplementation(answer);
+      list.mock.mockImplementation(async () => ({ products: [] }));
+      await confirm();
+      await drain();
+      assert.deepEqual(change.mock.calls.map(c => c.arguments), [['DELETE', '/products/prd_1', { version: 3 }]]);
+      assert.equal(dialog.open, false);
+      assert.deepEqual(said, [['商品已删除', 'success']]);
+      assert.doesNotMatch(body.innerHTML, /prd_1/);
+    });
+  }
+});
+
+test('a product that was edited meanwhile is not deleted, and the dialog says so', async t => {
+  const { body, dialog, live, change, said, ask, confirm } = await productList(t);
+  for (const refused of [new APIError('商品已被修改，请刷新后重试', 409, { code: 'product_changed' }), new APIError('不存在', 404, {})]) {
+    change.mock.mockImplementation(async () => { throw refused; });
+    ask();
+    await confirm();
+    assert.ok(dialog.open);
+    assert.equal(live.textContent, refused.message);
+    assert.deepEqual(said, []);
+    assert.match(body.innerHTML, /prd_1/);
+  }
+});
+
+test('a price group names only products that are there', async t => {
+  const { body, list, product, click } = await productList(t);
+  list.mock.mockImplementation(async path => path === '/groups' ? { groups: [{ id: 'g', name: '老用户', members: 1, prices: { prd_1: 50, prd_gone: 70 } }] } : { products: [product] });
+  click({ shopView: 'groups' });
+  await drain();
+  assert.match(body.innerHTML, /测试 &lt;b&gt; <span class="num">¥0\.50/);
+  assert.doesNotMatch(body.innerHTML, /prd_gone|0\.70/);
 });

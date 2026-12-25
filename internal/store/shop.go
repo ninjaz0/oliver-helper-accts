@@ -111,7 +111,7 @@ func (s *Store) products(q reader, all bool, tenant string) ([]Product, error) {
 	rows, err := q.Query(`SELECT `+productColumns+`,
  CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=p.plan AND `+stockSQL("?")+`) ELSE 0 END,
  CASE WHEN p.effect='exclusive' THEN (SELECT count(*) FROM shop_orders o WHERE o.plan=p.plan AND `+orderWaitsSQL("o", "?")+`) ELSE 0 END
- FROM shop_products p WHERE ? OR p.listed=1 ORDER BY p.sort,p.created_at,p.id`, now, signsIn, now, now, all)
+ FROM shop_products p WHERE p.deleted_at=0 AND (? OR p.listed=1) ORDER BY p.sort,p.created_at,p.id`, now, signsIn, now, now, all)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +169,7 @@ func (s *Store) SaveProduct(p Product, keepOld bool, actor string) (string, erro
  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Name, p.Description, p.Price, p.Effect, p.Plan, p.Days, p.RebateBP, p.MaxPerUser, p.AllowQueue, p.Listed, p.Sort, now, now)
 	} else {
 		var old int64
-		if err = tx.QueryRow(`SELECT price FROM shop_products WHERE id=? AND version=?`, p.ID, p.Version).Scan(&old); err == nil && keepOld && p.Price > old {
+		if err = tx.QueryRow(`SELECT price FROM shop_products WHERE id=? AND version=? AND deleted_at=0`, p.ID, p.Version).Scan(&old); err == nil && keepOld && p.Price > old {
 			err = s.keepOldPriceTx(tx, p, old, actor, now)
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -177,10 +177,10 @@ func (s *Store) SaveProduct(p Product, keepOld bool, actor string) (string, erro
 		}
 		var res sql.Result
 		res, err = tx.Exec(`UPDATE shop_products SET name=?,description=?,price=?,effect=?,plan=?,days=?,rebate_bp=?,max_per_user=?,allow_queue=?,listed=?,sort=?,version=version+1,updated_at=?
- WHERE id=? AND version=?`, p.Name, p.Description, p.Price, p.Effect, p.Plan, p.Days, p.RebateBP, p.MaxPerUser, p.AllowQueue, p.Listed, p.Sort, now, p.ID, p.Version)
+ WHERE id=? AND version=? AND deleted_at=0`, p.Name, p.Description, p.Price, p.Effect, p.Plan, p.Days, p.RebateBP, p.MaxPerUser, p.AllowQueue, p.Listed, p.Sort, now, p.ID, p.Version)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n != 1 {
-				return "", conflict("product_changed", "商品已被修改，请刷新后重试")
+				return "", staleProductTx(tx, p.ID)
 			}
 		}
 	}
@@ -406,7 +406,8 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if v := in.terms; v != nil {
 		p = Product{ID: in.ProductID, Name: v.name, Price: in.Price, Effect: v.effect, Plan: v.plan, Days: v.days, RebateBP: v.rebateBP}
 		groupID, groupName = v.groupID, v.groupName
-		// Another payment may have used up the limit since checkout.
+		// Another payment may have used up the limit since checkout. The
+		// product may be deleted by now, this was paid before.
 		if err = tx.QueryRow(`SELECT max_per_user FROM shop_products WHERE id=?`, p.ID).Scan(&p.MaxPerUser); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return Order{}, false, fmt.Errorf("%w: 商品不存在", ErrNotFound)
@@ -414,7 +415,7 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 			return Order{}, false, err
 		}
 	} else {
-		if p, err = scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1`, in.ProductID)); err != nil {
+		if p, err = scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1 AND p.deleted_at=0`, in.ProductID)); err != nil {
 			return Order{}, false, err
 		}
 		if p.Price, groupID, groupName, err = priceFor(tx, tenant, p.ID, p.Price); err != nil {

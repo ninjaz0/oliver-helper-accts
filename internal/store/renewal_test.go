@@ -482,6 +482,7 @@ func TestPaidRenewalIsSettledWithThePayment(t *testing.T) {
 		"as agreed":      func(*shopFixture, Product, Order) {},
 		"other price":    change(func(p *Product) { p.Price = 9900 }),
 		"not for sale":   change(func(p *Product) { p.Listed = false }),
+		"deleted":        func(f *shopFixture, p Product, _ Order) { f.discontinue(p) },
 		"other plan":     change(func(p *Product) { p.Plan = "pro" }),
 		"50 minutes":     func(f *shopFixture, _ Product, _ Order) { f.now = f.now.Add(50 * time.Minute) },
 		"last second":    func(f *shopFixture, _ Product, o Order) { f.now = time.Unix(o.ends-1, 0) },
