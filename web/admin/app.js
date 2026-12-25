@@ -54,7 +54,7 @@ import {
   USAGE_TZ,
   usageRange,
   usageTotals,
-  usageStateMeta,
+  USAGE_STATUS,
   fmtTokens,
   fmtExactInt,
   fmtDurationCompact,
@@ -637,7 +637,7 @@ const AUDIT_ACTIONS = {
   'egress.view_history': '查看出口 IP 历史', 'egress.view_overview': '查看 IP 观测', 'egress.view_address': '查看 IP 详情',
   'ip.rules': '修改 IP 规则', 'ip.confirm': '确认停用', 'ip.pass': '放行 IP 规则', 'ip.unpass': '取消放行', 'ip.continue': '低分继续使用', 'shop.cover': '改为按售后处理',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
-  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置', 'shop.auto_reissue': '自动补发开关',
+  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.product_delete': '删除商品', 'shop.settings': '修改商店设置', 'shop.auto_reissue': '自动补发开关',
   'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
   'client_report.create': '提交反馈', 'client_report.update': '更新反馈', 'client_report.delete': '删除反馈',
   'server_error.resolve': '解决服务端错误', 'server_error.reopen': '撤回已解决', 'server_error.delete': '删除服务端错误',
@@ -1132,7 +1132,6 @@ const USAGE_BY = [
   ['device', '按电脑', '电脑'],
   ['model', '按模型', '模型'],
 ];
-const USAGE_STATE_ORDER = { degraded: 0, partial: 1, unsupported: 2, paused_by_server: 3, active: 4 };
 
 function usageRangeDays(range) {
   return (USAGE_RANGES.find(([k]) => k === range) || USAGE_RANGES[1])[1];
@@ -1333,7 +1332,7 @@ async function loadUsage({ quota = false } = {}) {
   setStale(['#usage-kpis', '#usage-trend', '#usage-devices'], false);
   if ([summary, series, devices].some((r) => r.status === 'rejected' && r.reason?.status === 401)) return;
 
-  renderUsageSummary(summary);
+  renderUsageSummary(summary, devices.value?.devices);
   $('#usage-trend').innerHTML = series.status === 'fulfilled'
     ? renderUsageTrendChart(series.value?.points, {
       granularity: series.value?.granularity || win.granularity,
@@ -1341,7 +1340,7 @@ async function loadUsage({ quota = false } = {}) {
       buckets: win.buckets,
     })
     : usageError(series.reason);
-  renderUsageDevices(devices);
+  $('#usage-devices').innerHTML = devices.status === 'fulfilled' ? renderUsageDevices(devices.value?.devices || []) : usageError(devices.reason);
   u.unavailable = summary.value?.available === false;
   if (u.unavailable) {
     // Zeros would read as a real measurement.
@@ -1358,7 +1357,7 @@ async function loadUsage({ quota = false } = {}) {
   $('#usage-updated').textContent = failed ? '部分数据加载失败' : `更新于 ${fmtDateTime(new Date().toISOString()).slice(11)}`;
 }
 
-function renderUsageSummary(res) {
+function renderUsageSummary(res, devices = []) {
   const slot = $('#usage-kpis');
   if (res.status === 'rejected') {
     $('#usage-disabled').hidden = true;
@@ -1374,10 +1373,7 @@ function renderUsageSummary(res) {
   const e = usageTotals(s.estimated);
   const conflictEvents = Number(s.conflictEvents) || 0;
   const payloadConflicts = Number(s.payloadConflicts) || 0;
-  const states = Object.entries(s.deviceStates || {})
-    .filter(([, n]) => Number(n) > 0)
-    .sort(([a], [b]) => (USAGE_STATE_ORDER[b] ?? -1) - (USAGE_STATE_ORDER[a] ?? -1))
-    .map(([k, n]) => `${usageStateMeta(k).label} ${Number(n)}`);
+  const missed = devices.filter((d) => d.status === 'missed' && (!state.usage.deviceId || d.deviceId === state.usage.deviceId)).length;
   const value = (v) => `<div class="kpi-card__value" title="${esc(fmtExactInt(v))} Token">${esc(fmtTokens(v))}</div>`;
   // Legacy estimates appear as a KPI only when explicitly requested; otherwise
   // just note that hidden estimates exist next to the checkbox.
@@ -1407,10 +1403,10 @@ function renderUsageSummary(res) {
       <div class="kpi-card__sub" title="${esc(fmtExactInt(f.reasoningOutput))}">其中推理 ${esc(fmtTokens(f.reasoningOutput))}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-card__label">在上报的电脑</div>
+      <div class="kpi-card__label">有用量的电脑</div>
       <div class="kpi-card__value">${esc(fmtExactInt(s.activeDevices || 0))}</div>
       <div class="kpi-card__sub">
-        ${states.length ? esc(states.join(' · ')) : '暂无状态上报'}
+        ${missed ? `${missed} 台有漏记` : ''}
         ${conflictEvents > 0 || payloadConflicts > 0 ? `<span class="kpi-card__badges">
           ${conflictEvents > 0 ? `<span class="badge badge--warn" title="同一请求被多台设备上报，已按单调规则只计一次">跨设备冲突 ${esc(fmtExactInt(conflictEvents))}</span>` : ''}
           ${payloadConflicts > 0 ? `<span class="badge badge--danger" title="同一事件的重复上报内容不一致，已保留首次记录">载荷冲突 ${esc(fmtExactInt(payloadConflicts))}</span>` : ''}
@@ -1510,56 +1506,31 @@ function renderUsageBreakdownTable(res, by) {
   </table></div>`;
 }
 
-function renderUsageDevices(res) {
-  const slot = $('#usage-devices');
-  if (res.status === 'rejected') {
-    slot.innerHTML = usageError(res.reason);
-    return;
-  }
-  const list = (res.value?.devices || []).slice().sort((a, b) =>
-    (USAGE_STATE_ORDER[a.collectionState] ?? -1) - (USAGE_STATE_ORDER[b.collectionState] ?? -1)
-    || (toEpochMsSafe(b.lastSyncAt) - toEpochMsSafe(a.lastSyncAt)));
-  if (!list.length) {
-    slot.innerHTML = `<div class="empty"><div class="empty__title">还没有电脑上报</div></div>`;
-    return;
-  }
-  slot.innerHTML = `<div class="table-wrap"><table>
-    <thead><tr><th>电脑</th><th>用户</th><th>上报</th><th>24 小时内在线</th><th>最近一次</th><th>异常</th></tr></thead>
+export function renderUsageDevices(devices) {
+  if (!devices.length) return '<div class="empty"><div class="empty__title">还没有电脑上报</div></div>';
+  const order = Object.keys(USAGE_STATUS);
+  const list = [...devices].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || toEpochMsSafe(b.lastSyncAt) - toEpochMsSafe(a.lastSyncAt));
+  const count = (key) => list.reduce((m, d) => m.set(key(d), (m.get(key(d)) || 0) + 1), new Map());
+  const name = (d) => JSON.stringify([d.tenantId, d.deviceName]), names = count(name);
+  return labelled(`<div class="table-wrap"><table class="list-table">
+    <thead><tr><th>电脑</th><th>用户</th><th>用量记录</th><th>24 小时托管</th><th>最近收到用量</th></tr></thead>
     <tbody>
       ${list.map((d) => {
-        const sm = usageStateMeta(d.collectionState);
-        const sync = toISOTime(d.lastSyncAt);
-        const gaps = [
-          Number(d.gapNotManagedMin) > 0 ? `非托管 ${fmtExactInt(d.gapNotManagedMin)} 分` : '',
-          Number(d.gapAgentDownMin) > 0 ? `客户端未运行 ${fmtExactInt(d.gapAgentDownMin)} 分` : '',
-        ].filter(Boolean).join(' · ');
-        const anomalies = [
-          ['超长行', d.oversizeLines, 'badge--warn'],
-          ['未知格式', d.unknownFormat, 'badge--warn'],
-          ['丢弃队列', d.droppedOutbox, 'badge--danger'],
-        ].filter(([, n]) => Number(n) > 0);
+        const [label, cls] = USAGE_STATUS[d.status] || USAGE_STATUS.idle;
+        const about = [fmtSystem(d), d.collectorVersion, names.get(name(d)) > 1 && `${fmtDateTime(d.createdAt).slice(5)} 登录`].filter(Boolean).join(' · ');
+        const unread = (Number(d.oversizeLines) || 0) + (Number(d.unknownFormat) || 0);
+        const lost = [Number(d.droppedOutbox) > 0 && `${fmtExactInt(d.droppedOutbox)} 次请求没记上`, unread > 0 && `${fmtExactInt(unread)} 条读不了`].filter(Boolean).join('，');
+        const sync = toISOTime(d.lastSyncAt), reported = toISOTime(d.statusReportedAt);
         return `<tr>
-          <td>
-            <div class="cell-main">${esc(d.deviceName || (d.deleted ? '已删除设备' : shortID(d.deviceId, 12)))}</div>
-            <div class="usage-flags">
-              ${d.deleted ? '<span class="badge badge--neutral">已删除</span>' : ''}
-              ${d.collectorVersion ? `<span class="cell-sub mono">采集器 ${esc(d.collectorVersion)}</span>` : ''}
-            </div>
-          </td>
+          <td><div class="cell-main">${esc(d.deviceName)}</div><div class="cell-sub">${esc(about)}</div></td>
           <td>${esc(d.tenantName || shortID(d.tenantId, 12))}</td>
-          <td><span class="badge ${sm.cls}">${esc(sm.label)}</span></td>
-          <td class="num">
-            <div>${esc(fmtDurationCompact(d.coveredSeconds24h))}</div>
-            ${gaps ? `<div class="cell-sub">${esc(gaps)}</div>` : ''}
-          </td>
-          <td class="num" ${sync ? `title="${esc(fmtDateTime(sync))}"` : ''}>${esc(sync ? fmtRelative(sync) : '从未')}</td>
-          <td>${anomalies.length
-            ? `<div class="usage-flags">${anomalies.map(([label, n, cls]) => `<span class="badge ${cls}">${label} ${esc(fmtExactInt(n))}</span>`).join('')}</div>`
-            : '<span class="muted">无</span>'}</td>
+          <td><div><span class="badge ${cls}">${label}</span></div>${lost ? `<div class="cell-sub">${esc(lost)}</div>` : ''}</td>
+          <td class="num"><div>${reported ? esc(fmtDurationCompact(d.coveredSeconds24h)) : '—'}</div>${!d.current && reported ? `<div class="cell-sub">截至 ${esc(fmtRelative(reported))}</div>` : ''}</td>
+          <td class="num" ${sync ? `title="${esc(fmtDateTime(sync))}"` : ''}>${sync ? esc(fmtRelative(sync)) : '<span class="muted">还没有</span>'}</td>
         </tr>`;
       }).join('')}
     </tbody>
-  </table></div>`;
+  </table></div>`);
 }
 
 function toEpochMsSafe(v) {

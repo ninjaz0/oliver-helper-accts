@@ -696,23 +696,13 @@ export function labelled(html) {
   }).join('');
 }
 
-// Device usage-collection state badge.
-export function usageStateMeta(state) {
-  switch (state) {
-    case 'active':
-      return { label: '采集中', cls: 'badge--success' };
-    case 'partial':
-      return { label: '部分覆盖', cls: 'badge--warn' };
-    case 'paused_by_server':
-      return { label: '服务端已暂停', cls: 'badge--neutral' };
-    case 'degraded':
-      return { label: '采集异常', cls: 'badge--danger' };
-    case 'unsupported':
-      return { label: '暂不支持', cls: 'badge--neutral' };
-    default:
-      return { label: state ? String(state) : '未上报', cls: 'badge--neutral' };
-  }
-}
+// Is the usage of a computer counted? In the order of the list.
+export const USAGE_STATUS = {
+  missed: ['有漏记', 'badge--warn'],
+  ok: ['正常', 'badge--success'],
+  idle: ['没在用', 'badge--neutral'],
+  paused: ['已停用统计', 'badge--neutral'],
+};
 
 // 4 小时 12 分 / 35 分 / 不足 1 分.
 export function fmtDurationCompact(sec) {

@@ -190,7 +190,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     products: ({ products }) => bar(button('data-product=""', '新建商品', 'btn--primary')) + table(['商品', '价格', '库存', '每人限购', '', ''], products.map(p => `<tr data-key="${esc(p.id)}">
         <td><div class="cell-main">${esc(p.name)}</div><div class="cell-sub">${esc(productTerms(p).replaceAll(' · ', '，'))}</div></td><td class="num">${yuan(p.price)}<div class="cell-sub">返利 ${p.rebateBp < 0 ? '默认' : percent(p.rebateBp)}</div></td>
         <td class="num">${p.effect === 'exclusive' ? `${p.stock} 个${p.waiting ? `<div class="cell-sub">${p.waiting} 人排队</div>` : ''}` : '—'}</td><td>${p.maxPerUser || '不限'}</td><td>${p.listed ? '已上架' : '<span class="muted">没有上架</span>'}</td>
-        ${actions(button(`data-product="${esc(p.id)}"`, '编辑'))}</tr>`), '还没有商品'),
+        ${actions(button(`data-product="${esc(p.id)}"`, '编辑'), menu('product-' + p.id, `${p.name} 的更多操作`, menuItem(`data-delete-product="${esc(p.id)}"`, '删除', { icon: 'i-trash', danger: true })))}</tr>`), '还没有商品'),
     orders: ({ orders, next }) => bar(`<select class="select" id="order-filter" aria-label="订单状态">${orderFilters.map(([id, name]) => `<option value="${id}" ${id === orderFilter ? 'selected' : ''}>${name}</option>`).join('')}</select>`) +
       table(['用户', '商品', '状态', '实付', ''], orders.map(orderRow)) + more(next),
     topups: ({ topups }) => bar(`<label class="checkbox-row"><input type="checkbox" role="switch" id="topup-attention" ${attention ? 'checked' : ''}><span>只看待核对</span></label>`) + table(['用户', '金额', '状态', ''], topups.map(topupRow)) + more(topups.length === 50 && 50),
@@ -200,7 +200,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         <td>${v.expiresAt ? esc(fmtDateTime(v.expiresAt)) : '长期'}</td><td>${esc(groups.find(g => g.id === v.priceGroup)?.name || '—')}</td>
         ${actions(button(`data-copy="${esc(v.code)}"`, '复制') + (v.status === 'replaced' ? '' : button(`data-invite="${esc(v.code)}"`, '编辑')))}</tr>`), '还没有邀请码，新用户现在无法注册'),
     groups: ({ groups, products }) => bar(button('data-group=""', '新建价格组', 'btn--primary')) + table(['价格组', '成员', '固定价格', ''], groups.map(g => `<tr data-key="${esc(g.id)}"><td class="cell-main">${esc(g.name)}</td><td class="num">${g.members} 人</td>
-        <td>${Object.entries(g.prices).map(([id, price]) => `<div>${esc(products.find(p => p.id === id)?.name || id)} <span class="num">${yuan(price)}</span></div>`).join('') || '—'}
+        <td>${products.filter(p => p.id in g.prices).map(p => `<div>${esc(p.name)} <span class="num">${yuan(g.prices[p.id])}</span></div>`).join('') || '—'}
           ${g.missing?.length ? `<div class="is-warn">续费仍按普通价：${esc(g.missing.join('、'))}</div>` : ''}</td>
         ${actions(button(`data-group="${esc(g.id)}"`, '编辑'), menu('group-' + g.id, `${g.name} 的更多操作`, menuItem(`data-members="${esc(g.id)}"`, '成员', { icon: 'i-users' }) + menuItem(`data-delete-group="${esc(g.id)}"`, '删除', { icon: 'i-trash', danger: true })))}</tr>`), '还没有价格组'),
     users({ users, groups }) {
@@ -328,6 +328,18 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     });
   }
 
+  function deleteProduct(p) {
+    edit('删除商品', `<p>删除「${esc(p.name)}」后不能恢复，已有订单不变。</p>`, {
+      confirm: '删除', danger: true, message: '商品已删除',
+      async send() {
+        try { await api.shopChange('DELETE', '/products/' + encodeURIComponent(p.id), { version: p.version }); } catch (err) {
+          if (err.code !== 'product_deleted') throw err; // somebody was quicker
+        }
+        return true;
+      },
+    });
+  }
+
   async function openOrder(o) {
     openModal('订单 · ' + o.name, '<p role="status" id="order-loading" class="is-late">正在读取订单…</p>');
     const loading = d('#order-loading');
@@ -449,6 +461,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     if (set.shopView) { view = set.shopView; load(); }
     else if ('shopReload' in set) load();
     else if ('product' in set) editProduct(find('products', 'id', set.product));
+    else if (set.deleteProduct) deleteProduct(find('products', 'id', set.deleteProduct));
     else if (set.order) openOrder(find('orders', 'id', set.order));
     else if (set.adjust) adjust(find('users', 'id', set.adjust));
     else if (set.ledger) ledger(find('users', 'id', set.ledger));

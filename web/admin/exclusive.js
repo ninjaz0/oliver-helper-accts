@@ -3,7 +3,7 @@ import { bindMethods, methodPicker } from './account-login.js';
 import { esc, setBusy } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
 import { parseLine } from './paste-line.js';
-import { createCardLogins, daysError, daysField, enteredDays, fullDays } from './card-logins.js';
+import { cleanNote, createCardLogins, daysError, daysField, enteredDays, fullDays, noteError, noteField } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
 import { bindSource, createAddresses, sourceError, sourceOptions } from './mail-sources.js';
 
@@ -74,6 +74,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         <select class="select" id="exclusive-plan"><option value="">请选择</option><option value="plus">Plus</option><option value="pro">Pro</option></select>
         ${snapshot().clientLogin === 'test' ? '<div class="field__hint">目前只有内测用户能领到这样的账号。</div>' : ''}</div>` : ''}
       ${daysField('exclusive-days')}
+      ${noteField('exclusive-note')}
       <div data-signin-part="server">${methodPicker()}</div>
       <div class="field__hint" role="status" id="exclusive-saved" hidden></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
@@ -82,7 +83,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const err = $('#exclusive-error', form);
     const submit = $('#exclusive-submit');
     const plan = $('#exclusive-plan', form);
-    const days = $('#exclusive-days', form);
+    const days = $('#exclusive-days', form), note = $('#exclusive-note', form);
     const saved = $('#exclusive-saved', form);
     let method, methodAction, byUser = direct;
     const showSignin = () => {
@@ -182,9 +183,9 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         ? { email: email.value.trim(), password: password.value, totpSecret: seed.value }
         : parseLine(line.value);
       const address = source.value === 'manual' ? '' : inbox.value.trim(), validDays = enteredDays(days.value);
-      const problem = entryError(entry && { ...entry, inboxUrl: '' }) || sourceError(source.value, address) || (validDays ? '' : daysError);
+      const problem = entryError(entry && { ...entry, inboxUrl: '' }) || sourceError(source.value, address) || (validDays ? '' : daysError) || noteError(note.value);
       if (problem) { showError(err, problem); return; }
-      const data = { email: entry.email, password: entry.password, totpSecret: entry.totpSecret, mailSource: source.value, ...(address && { inboxUrl: address }), validDays };
+      const data = { email: entry.email, password: entry.password, totpSecret: entry.totpSecret, mailSource: source.value, ...(address && { inboxUrl: address }), validDays, ...(cleanNote(note.value) && { note: cleanNote(note.value) }) };
       const targetEmail = entry.email;
       if (byUser) data.plan = plan.value;
       setBusy(submit, true, '正在保存…');
@@ -203,7 +204,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         if (!id) throw new Error('未收到独享账号编号');
         if (byUser) {
           if (form.isConnected) {
-            for (const el of [line, email, password, seed]) el.value = '';
+            for (const el of [line, email, password, seed, note]) el.value = '';
             inbox.value = addresses.saved(source.value, address);
             days.value = days.defaultValue;
             unlock();

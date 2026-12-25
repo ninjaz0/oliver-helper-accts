@@ -36,12 +36,16 @@ var columnsAdded070 = strings.Fields(`
 	devices.client_login
 	grants.rental grants.login_id
 	devices.resume_card_id shop_orders.auto_replaced shop_orders.last_card_id
+	shop_products.deleted_at
 	topup_purchases.effect topup_purchases.plan topup_purchases.days
 	topup_purchases.rebate_bp topup_purchases.group_id topup_purchases.group_name
 	exclusive_accounts.verified_at exclusive_accounts.fault exclusive_accounts.fault_at
 	exclusive_accounts.fault_count exclusive_accounts.login_note exclusive_accounts.has_inbox
 	exclusive_accounts.quota_due_at exclusive_accounts.quota_read_ms exclusive_accounts.signin_turn
+	exclusive_accounts.note
 `)
+
+const addNoteColumn = `ALTER TABLE exclusive_accounts ADD COLUMN note TEXT NOT NULL DEFAULT '';`
 
 func installSchema(tx *sql.Tx) error {
 	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, clientUpdateSchema, shopSchema, authSchema, clientShopSchema, ipPauseSchema} {
@@ -89,6 +93,8 @@ var currentColumns = sync.OnceValues(func() (map[string]bool, error) {
 	return columns(tx)
 })
 
+const addDeletedColumn = `ALTER TABLE shop_products ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0;`
+
 func checkLayout(tx *sql.Tx) (int, error) {
 	var version, objects int
 	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -115,9 +121,25 @@ func checkLayout(tx *sql.Tx) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Added after 0.7.3 without a new version: earlier servers name the columns
+	// that they read and write, so they neither mind it nor lose what is in it.
+	if version == schemaVersion && actual["exclusive_accounts.id"] && !actual["exclusive_accounts.note"] {
+		if _, err := tx.Exec(addNoteColumn); err != nil {
+			return 0, err
+		}
+		actual["exclusive_accounts.note"] = true
+	}
 	// 0.6.0 adds these retired columns back without resetting user_version.
 	if version == schemaVersion && actual["tenants.exclusive_current_id"] && actual["exclusive_accounts.login_verified"] {
 		return 0, fmt.Errorf("%w。这个数据库被旧版服务端打开过，请恢复备份", ErrUnsupportedSchema)
+	}
+	// Added after 0.7.3 without a new version: earlier servers name the columns
+	// that they read and write, so they neither mind it nor lose what is in it.
+	if version == schemaVersion && actual["shop_products.id"] && !actual["shop_products.deleted_at"] {
+		if _, err := tx.Exec(addDeletedColumn); err != nil {
+			return 0, err
+		}
+		actual["shop_products.deleted_at"] = true
 	}
 	want, err := currentColumns()
 	if err != nil {
@@ -205,6 +227,7 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
         ALTER TABLE shop_orders ADD COLUMN auto_replaced INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE devices ADD COLUMN resume_card_id TEXT NOT NULL DEFAULT '';
         ALTER TABLE shop_orders ADD COLUMN last_card_id TEXT NOT NULL DEFAULT '';
+        ` + addDeletedColumn + `
         ALTER TABLE exclusive_accounts DROP COLUMN login_verified;
         ALTER TABLE exclusive_accounts ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN fault TEXT NOT NULL DEFAULT '';
@@ -215,6 +238,7 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
         ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN quota_read_ms INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN signin_turn INTEGER NOT NULL DEFAULT 0;
+        ` + addNoteColumn + `
         UPDATE exclusive_accounts SET verified_at=authorized_at WHERE generation>0;
     `); err != nil {
 		return err

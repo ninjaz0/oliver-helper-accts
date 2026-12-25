@@ -462,6 +462,20 @@ func crashCases() []crashCase {
 			}
 			w.finish(1, 1000, 0)
 		}},
+		{"deleted before the money arrives", stocked(0, 0), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 10000}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			w.discontinue(p[0])
+			w.pay(v.Topup)
+			w.finish(0, 10000, 0)
+		}},
+		{"deleted while a renewal is paid", owned(0), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 9000}.with(p[0], w.parent()))
+			exclusiveOK(w.t, err)
+			w.discontinue(p[0])
+			w.pay(v.Topup)
+			w.finish(2, 0, 0)
+		}},
 		{"payment, then from the balance", stocked(9000, 0), func(w *crashWorld, p []Product) {
 			a, err := w.submit(Checkout{Amount: 1000}.with(p[0], ""))
 			exclusiveOK(w.t, err)
@@ -496,6 +510,21 @@ func (w *crashWorld) more(cash int64) {
 			exclusiveOK(w.t, err)
 			return
 		}
+	}
+}
+
+// discontinue deletes a product, and asks again if the answer gets lost.
+func (w *crashWorld) discontinue(p Product) {
+	w.t.Helper()
+	for {
+		err := w.st.DeleteProduct(p.ID, p.Version, "platform")
+		if w.after(err) {
+			continue
+		}
+		if DenialCode(err) != "product_deleted" {
+			exclusiveOK(w.t, err)
+		}
+		return
 	}
 }
 

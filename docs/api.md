@@ -310,6 +310,8 @@
 
 独享录入 `POST /api/admin/exclusive` 的 `validDays` 是分配后的有效天数，1 到 28 的整数，省略或 `null` 时为 28，超出范围返回 400。分配前可用 `PATCH /api/admin/exclusive/{id}/profile` 的 `validDays` 修改，分配后返回 409 `days_fixed`。到期时间从分配时算起。天数少于 28 的账号只能手动分配，商店接口的 `stock` 不计入，自动交付、补发和续费换新也不使用。
 
+独享账号的备注是可选字段 `note`：录入时提交，用上面的 `PATCH` 修改，空字符串表示删除，超过 64 个字返回 400。只出现在管理员的 `GET /api/state` 里（`exclusiveAccounts[].note`），用户的 `/api/state` 和 `/agent/v1` 的所有接口都不返回。
+
 独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`，可加 `validDays`（管理员确认时看到的天数），和现在不同时返回 409 `days_changed`。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
 
 以下三种方式新增账号时，`label` 去除首尾空白后最多 64 个字符。旧备注超长但未修改时，仍可编辑其他字段。
@@ -571,7 +573,7 @@
 - `from, to` 为 RFC3339 或正整数 Unix 毫秒，区间左闭右开，默认最近 30 天。`tz` 默认平台时区。`granularity` 只接受 `day`。可按 `accountId, deviceId, model` 过滤，`includeEstimated=true` 或 `1` 纳入估算。`by` 可选 `model`（默认）、`account`、`device` 或 `tenant`，客户视图按租户分组返回 403。
 - 返回 `{enabled, available, from, to, timezone, by, summary, daily, breakdown}`。汇总含 `fromMs, toMs, timezone, formal, estimated, activeDevices, conflictEvents, payloadConflicts, deviceStates`。每日项含 `bucket`（当地日期）、`formal, estimated`。分组项含 `key, label, subLabel, deleted, conflict, formal, estimated`。客户视图的 `payloadConflicts` 为 0，已不可见账号显示租户专属别名。
 - `GET /api/usage/report` 与 `GET /api/usage/summary` 的 `available:false` 表示用量库打开失败，`enabled:false` 且 `available:true` 表示管理员停用了采集。
-- `GET /api/usage/summary`、`GET /api/usage/series`、`GET /api/usage/breakdown` 可分别取汇总、`{timezone, granularity, points}` 和 `{by, rows}`。序列支持 `hour` 或 `day`。`GET /api/usage/devices` 区分最近同步 `lastSyncAt` 与状态上报 `statusReportedAt`。
+- `GET /api/usage/summary`、`GET /api/usage/series`、`GET /api/usage/breakdown` 可分别取汇总、`{timezone, granularity, points}` 和 `{by, rows}`。序列支持 `hour` 或 `day`。`GET /api/usage/devices` 区分最近同步 `lastSyncAt` 与状态上报 `statusReportedAt`。只列没移除的电脑。`status` 为 `ok`（都记上了）、`idle`（关机或没在用账号，没有可记的）、`missed`（正在托管但有用量记不上）或 `paused`（管理员停用了统计）。`collectionState` 是客户端的原始状态，0.7.2 及以前的客户端退出和归还时也报 `partial`，所以只有正在托管且连续 20 分钟以上不完整或没有报告才算 `missed`，从没报告过的这时也列出来，`statusReportedAt` 为空。`droppedOutbox` 是客户端装好以来的累计数，不影响 `status`。`coveredSeconds24h` 是最后一次报告时的数，`current` 表示这次报告在 10 分钟以内。
 - 平台管理员可用 `GET /api/admin/accounts/{id}/quota-history` 按 `from, to` 查询额度历史，默认最近 7 天，返回 `{accountId, available, windows, points, chartFailed}`。`chartFailed:true` 表示图表读取失败，`windows` 为空，原有每小时统计 `points` 仍然可用。`windows` 给后台的图表用，每项是 `{seconds, rows}`，`rows` 的每行是 `[开始, 结束, 还剩百分比, 重置时间]`，时间为 Unix 秒，重置时间未知时为 0。读数不变时只延长同一行，超过 45 分钟没有读数就另起一行。独享和号池账号都有，保留 35 天。图表按查询跨度分段，1 天以内按 1 分钟，7 天以内按 5 分钟，更长按 15 分钟。每段超过 4 行时，只返回首尾及最高、最低读数，原始记录不变。`points` 是只有号池账号才有的每小时已用百分比。`POST /api/admin/tenants/{id}/usage/erase` 冻结相关规则并异步擦除，返回 `{ok, tenantId, status, erasedBefore}`。`pending` 期间重复提交沿用原截止点。
 
 ---
@@ -845,6 +847,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
 | `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
+| `DELETE /api/admin/shop/products/{id}` | 删除商品，带读到的 `version`，商品已改过返回 `product_changed`。已经删除的（包括重复删除、旧页面再保存）返回 404 `product_deleted`。之后它不在任何商品列表里，购买返回 404，和下架相同 |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
 
 ### 桌面客户端的商店

@@ -792,6 +792,8 @@ type ExclusiveEdit struct {
 	Plan       string `json:"plan"`
 	// ValidDays can change until the card has an owner, nil keeps it.
 	ValidDays *int64 `json:"validDays"`
+	// Note replaces the note, nil keeps it and "" removes it.
+	Note *string `json:"note"`
 }
 
 func (ExclusiveEdit) String() string   { return "[REDACTED ExclusiveEdit]" }
@@ -799,7 +801,7 @@ func (ExclusiveEdit) GoString() string { return "[REDACTED ExclusiveEdit]" }
 
 // EditExclusive corrects a card and clears its fault. A card that was taken
 // back from its owner returns to stock only with a new password, because the
-// owner has seen the old one.
+// owner has seen the old one. A note alone changes nothing else.
 func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
@@ -815,6 +817,22 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 	}
 	if err != nil {
 		return err
+	}
+	noted, err := setNoteTx(tx, id, in.Note)
+	if err != nil {
+		return err
+	}
+	saveNote := func() error {
+		if !noted {
+			return nil
+		}
+		if err := s.recordAuditTx(tx, a.TenantID, actor, "exclusive.edit", "exclusive", id, "已修改备注", now); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if in.Note != nil && in == (ExclusiveEdit{Note: in.Note}) {
+		return saveNote()
 	}
 	var sealed []byte
 	if err = tx.QueryRow(`SELECT enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&sealed); err != nil {
@@ -886,7 +904,10 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 		changed = append(changed, fmt.Sprintf("有效天数（%d 改为 %d）", a.ServiceDays, days))
 	}
 	if len(changed) == 0 && a.Fault == "" && a.faultCount == 0 {
-		return nil
+		return saveNote()
+	}
+	if noted {
+		changed = append(changed, "备注")
 	}
 	over := a.TenantID != "" && a.endsUnix <= now
 	if over && a.Fault == "" {

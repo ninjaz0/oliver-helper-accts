@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { editPayload, loginList, loginModeNote, openLogins } from '../admin/card-logins.js';
+import { cleanNote, editPayload, loginList, loginModeNote, noteError, noteField, openLogins } from '../admin/card-logins.js';
 import { accountDetail, accountItems, accountList, chooseAccounts } from '../admin/accounts.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview } from '../admin/exclusive.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
@@ -399,6 +399,36 @@ test('editing a card sends only what was typed', () => {
   assert.match(editPayload(card, { ...values, days: '28' }).problem, /没有要保存的修改/);
   assert.deepEqual(editPayload(card, { ...values, days: ' 20 ' }).body, { validDays: 20 });
   for (const days of ['', '0', '29', '1.5', '-3', '1e1', '二十']) assert.match(editPayload(card, { ...values, days }).problem, /1 到 28/, days);
+});
+
+test('a note is one line, and alone it changes nothing else', () => {
+  assert.equal(cleanNote(' 甲\r\n乙\n丙\t丁 '), '甲 乙 丙 丁');
+  assert.equal(noteError('👍'.repeat(64) + ' '), '');
+  assert.match(noteError('字'.repeat(65)), /最多 64/);
+  assert.match(noteField('n', '"><b>'), /value="&quot;&gt;&lt;b&gt;"/);
+  const values = { password: '', seed: '', inbox: '', source: 'manual', plan: 'plus' }, noted = { ...card, note: '老客户' };
+  assert.deepEqual(editPayload(card, { ...values, note: ' 新\n客户 ' }).body, { note: '新 客户' });
+  assert.deepEqual(editPayload(noted, { ...values, note: '' }).body, { note: '' }, 'it can be emptied');
+  assert.match(editPayload(noted, { ...values, note: '老客户 ' }).problem, /没有要保存的修改/);
+  assert.match(editPayload(card, { ...values, note: '' }).problem, /没有要保存的修改/);
+  assert.match(editPayload(card, { ...values, note: '字'.repeat(65) }).problem, /最多 64/);
+  assert.deepEqual(editPayload({ ...noted, status: 'fault' }, { ...values, note: '换了' }).body, { note: '换了' });
+  assert.deepEqual(editPayload({ ...noted, status: 'fault' }, { ...values, note: '老客户' }).body, {}, 'saving alone still clears a fault');
+});
+
+test('a note is shown below the address and in the detail, and can be searched for', () => {
+  const old = new Date(now - 7200000).toISOString(), note = '老客户 <img src=x>';
+  const failed = { ...card, id: 'f', note, status: 'assigned', tenantId: 'u', serverLogin: 'active', quotaFailed: true, quotaError: '网络错误', quotaUpdatedAt: old, lastQuota: [{ seconds: 604800, remaining: 70 }] };
+  const items = accountItems({ tenants: [user], exclusiveAccounts: [{ ...card, note }, failed, { ...card, id: 'none' }] }, { clock: now });
+  const [good, bad, none] = items.map(i => accountList([i]));
+  assert.match(good, /class="acc-note">老客户 &lt;img src=x&gt;</);
+  assert.match(bad, /acc-note is-warn">读不到额度<span class="muted"> · 老客户 &lt;img/);
+  assert.doesNotMatch(none, /acc-note/);
+  assert.match(accountDetail(items[0], { clock: now }), /<span>备注<\/span><span>老客户 &lt;img src=x&gt;</);
+  assert.doesNotMatch(accountDetail(items[2], { clock: now }), /备注/);
+  assert.doesNotMatch(good + bad + accountDetail(items[0], { clock: now }), /<img/);
+  assert.deepEqual(chooseAccounts(items, { search: '老客户' }, (text, words) => words.filter(Boolean).join(' ').includes(text)).map(i => i.id), ['e', 'f']);
+  assert.doesNotMatch(exclusivePortal([{ ...card, note, status: 'assigned' }], now, user), /老客户/);
 });
 
 test('the portal marks computers that have to sign in first, and pauses a broken card', () => {

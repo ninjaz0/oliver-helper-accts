@@ -44,7 +44,7 @@ func (s *Store) RenewableCards(tenant string) (map[string]string, error) {
 	now := s.Now().Unix()
 	rows, err := s.db.Query(`SELECT o.card_id,o.id FROM shop_orders o WHERE o.tenant_id=?1 AND o.status='active' AND o.card_id<>'' AND o.ends_at>?2
  AND NOT EXISTS(SELECT 1 FROM shop_orders r WHERE r.parent_id=o.id AND r.status='queued')
- AND EXISTS(SELECT 1 FROM shop_products p WHERE p.effect='exclusive_renew' AND p.plan=o.plan AND p.listed=1)`, tenant, now)
+ AND EXISTS(SELECT 1 FROM shop_products p WHERE p.effect='exclusive_renew' AND p.plan=o.plan AND p.listed=1 AND p.deleted_at=0)`, tenant, now)
 	if err != nil {
 		return nil, err
 	}
