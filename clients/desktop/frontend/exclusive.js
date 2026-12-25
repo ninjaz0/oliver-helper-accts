@@ -565,7 +565,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   /** How the sign-in in the window is getting on, or why it failed. */
   function progress(list) {
     const s = signin();
-    if (!s?.phase || s.phase === 'done' || s.show === 'paused' && view.pause) return null; // the notice above says it
+    if (!s?.phase || s.phase === 'done' || (s.phase === 'failed' || s.show === 'paused') && view.pause) return null; // the notice above says what matters now
     const act = (label, method, key, params) => btn({ label, variant: 'ghost', size: 'sm', fkey: 'xc:' + key, disabled: !!busy,
       onClick: () => op('exclusive-signin', () => call(method, params)) });
     if (s.phase === 'failed') {
