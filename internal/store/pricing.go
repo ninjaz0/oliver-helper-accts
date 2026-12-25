@@ -123,8 +123,12 @@ func (s *Store) SavePriceGroup(g PriceGroup, actor string) (string, error) {
 	}
 	detail := name
 	for _, product := range sortedKeys(g.Prices) {
-		if _, err = tx.Exec(`INSERT INTO group_prices(group_id,product_id,price) VALUES(?,?,?)`, g.ID, product, g.Prices[product]); err != nil {
+		res, err := tx.Exec(`INSERT INTO group_prices(group_id,product_id,price) SELECT ?,id,? FROM shop_products WHERE id=? AND deleted_at=0`, g.ID, g.Prices[product], product)
+		if err != nil {
 			return "", groupWriteErr(err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return "", errNoSuchPrice
 		}
 		detail += fmt.Sprintf(" · %s=%s", product, Yuan(g.Prices[product]))
 	}
@@ -143,9 +147,11 @@ func sortedKeys(m map[string]int64) []string {
 	return keys
 }
 
+var errNoSuchPrice = fmt.Errorf("%w: 商品或价格组不存在，请刷新后重试", ErrInvalid)
+
 func groupWriteErr(err error) error {
 	if isForeignKeyErr(err) {
-		return fmt.Errorf("%w: 商品或价格组不存在，请刷新后重试", ErrInvalid)
+		return errNoSuchPrice
 	}
 	if strings.Contains(err.Error(), "UNIQUE") {
 		return fmt.Errorf("%w: 价格组名称已存在", ErrConflict)

@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS shop_products (
     sort INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    -- Not 0 for a deleted product that an order or a payment still names.
+    deleted_at INTEGER NOT NULL DEFAULT 0
 );
 
 -- Fixed prices for some users. A product without a row costs the normal price.

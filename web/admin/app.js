@@ -637,7 +637,7 @@ const AUDIT_ACTIONS = {
   'egress.view_history': '查看出口 IP 历史', 'egress.view_overview': '查看 IP 观测', 'egress.view_address': '查看 IP 详情',
   'ip.rules': '修改 IP 规则', 'ip.confirm': '确认停用', 'ip.pass': '放行 IP 规则', 'ip.unpass': '取消放行', 'ip.continue': '低分继续使用', 'shop.cover': '改为按售后处理',
   'shop.order': '下单', 'shop.cancel': '取消订单', 'shop.complete': '完成人工服务', 'shop.reissue': '补发独享账号', 'shop.answer': '回复售后申请', 'shop.refund': '订单退款',
-  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.settings': '修改商店设置', 'shop.auto_reissue': '自动补发开关',
+  'shop.product_add': '新建商品', 'shop.product_update': '修改商品', 'shop.product_delete': '删除商品', 'shop.settings': '修改商店设置', 'shop.auto_reissue': '自动补发开关',
   'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
   'client_report.create': '提交反馈', 'client_report.update': '更新反馈', 'client_report.delete': '删除反馈',
   'server_error.resolve': '解决服务端错误', 'server_error.reopen': '撤回已解决', 'server_error.delete': '删除服务端错误',
