@@ -135,6 +135,9 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   const current = () => cards().find((a) => a.id === viewed);
   const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout' || signin()?.phase === 'installing';
   const running = () => signingIn(signin());
+  // Once the account is on its way here it is too late, unless that waits for
+  // another address.
+  const tooLate = () => signin()?.phase === 'installing' && !signin().ask;
   /** The login details of this card may be on screen now. */
   // A sign-in waits for another address. The server gives nothing meanwhile.
   const stopped = () => signin()?.show === 'paused';
@@ -151,10 +154,12 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     p.title && p.notice ? JSON.stringify([p.cardId, p.heldAt, p.line, p.title, p.notice]) : '';
   // Either the account in use is paused, or a sign-in to one was refused.
   const pauseFor = (v, refused) => refused ? v.signinPause : v.pause;
+  // An account that shall only be able to take over is of no use without that.
+  const wanted = () => !signin()?.spare || view.exclusiveAutoSwitch;
   function mayAsk(refused) {
     const id = pauseFor(view, refused)?.cardId, card = refused ? cards().find((a) => a.id === id) : current();
     return visible() && !menu && !busy && !held() && !accountsLocked(view) &&
-      card && card.id === id && isUsable(card, viewNow(view)) && !(refused && (view.pause || running()));
+      card && card.id === id && isUsable(card, viewNow(view)) && !(refused && (view.pause || running() || !wanted()));
   }
   let question = null;
   function goOn(p, refused = false) {
@@ -522,7 +527,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
 
   /** Where login has no place, a sign-in under way can still be cancelled. */
   const cancelSignin = () => h('div', { class: 'xc-login' },
-    btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || signin().phase === 'installing',
+    btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || tooLate(),
       onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
 
   function login(card, now) {
@@ -545,7 +550,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     }
     if (running()) {
       return h('div', { class: 'xc-login' }, ...install(active).nodes,
-        btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || signin().phase === 'installing',
+        btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || tooLate(),
           onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
     }
     if (active) {
@@ -581,7 +586,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     if (s.phase === 'failed') {
       if (s.kept && !view.signinWaits?.includes(s.id)) return null; // the server has it by now, or did not want it
       const old = !view.pause && !view.pauseOver && list.find((a) => a.id === s.id && a.login === 'server');
-      const p = view.signinPause, low = !view.pause && (!s.spare || view.exclusiveAutoSwitch) && pauseKey(p) && p.cardId === s.id && list.some((a) => a.id === s.id && isUsable(a, viewNow(view)));
+      const p = view.signinPause, low = !view.pause && wanted() && pauseKey(p) && p.cardId === s.id && list.some((a) => a.id === s.id && isUsable(a, viewNow(view)));
       return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert', dataset: { part: 'signin', enter: '' } }, h('div', null, s.error || '没有登录成功，请重试。'),
         h('div', { class: 'xc-callout__end' }, low ? btn({ label: '继续使用', variant: 'ghost', size: 'sm', fkey: 'xc:signin-go-on', disabled: !!busy || held() || accountsLocked(view),
           onClick: () => goOn(p, true) }) : null, act('知道了', 'stop_card_signin', 'signin-ok'),

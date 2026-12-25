@@ -575,6 +575,9 @@ test('the card follows the sign-in in its window', async () => {
   Object.assign(signin, { step: '等待换 IP', note: '当前 IP 在中国大陆，换到支持的地区后自动上号', ask: true });
   m.draw();
   assert.ok(/等待换 IP.*后自动上号/.test(m.text()) && !m.text().includes('正在上号') && !m.nodes().some(n => /spinner/.test(n.className)));
+  calls = [];
+  await m.click('xc:login');
+  assert.deepEqual(calls.map(c => c[0]), ['stop_card_signin'], 'nobody has to wait for that');
   Object.assign(signin, { note: '', ask: false });
   Object.assign(signin, { phase: 'done', step: '' });
   m.draw();
@@ -811,6 +814,16 @@ test('a sign-in refused for a low score can go on right here', async () => {
   answer('仍要继续');
   await settle();
   assert.deepEqual(calls.filter(([name]) => /ip_continue|start_card/.test(name)).map(([name, p]) => [name, p?.id]), [['ip_continue', undefined], ['start_card_signin', undefined]]);
+  // Switching by itself is turned off elsewhere while the question is open.
+  calls = [];
+  await spare.click('xc:signin-go-on');
+  const open = body.children.at(-1);
+  spare.view = { ...spare.view, exclusiveAutoSwitch: false };
+  spare.draw();
+  assert.ok(open.inert && !spare.find('xc:signin-go-on'));
+  open.all().find(n => n.tag === 'button' && n.text === '仍要继续').click({ stopPropagation() {} });
+  await settle();
+  assert.ok(!calls.some(([name]) => /ip_continue|start_card/.test(name)));
   for (const view of [{ exclusiveAutoSwitch: false }, { exclusiveAutoSwitch: true, pause: { ...signinPause, cardId: 'b' }, installedEmail: pro().email }]) {
     const m = mount({ exclusiveAccounts: [unseen(), pro()], signinPause, ...view }, { signin: { ...signin, spare: true } });
     assert.ok(!m.find('xc:signin-go-on'), JSON.stringify(view));
