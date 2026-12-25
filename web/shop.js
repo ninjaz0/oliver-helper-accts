@@ -304,7 +304,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       retry = null;
       // One of these has arrived, and this read is the first to know. Another
       // unpaid one would take its place on the screen without a word.
-      if ([own, w.topups.find(t => t.no === watching?.no)].some(t => t && settle(t))) return;
+      const forProduct = !!wanted, done = [own, w.topups.find(t => t.no === watching?.no)].find(t => t && settle(t, true));
+      if (done?.status === 'paid' && (done.purchase || forProduct)) return; // it has led elsewhere
       const cost = wanted && (data.products?.find(p => p.id === wanted.id)?.price ?? wanted.price);
       if (cost) { // the balance or the price may be another one since the window was open
         wanted.short = cost - w.wallet.cash - w.wallet.bonus;
@@ -683,12 +684,13 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     return t;
   }
 
-  function settle(t) {
+  /** read: the wallet on screen already knows, and need not be read again. */
+  function settle(t, read = false) {
     if (t.status === 'refunding' || t.status === 'refunded') {
       stopWatching();
       if (t.no === chosen.no) chosen.no = '';
       toast(`充值 ${yuan(t.amount)} ${topupNames[t.status][0]}`, '');
-      if (view === 'wallet') views.wallet();
+      if (view === 'wallet' && !read) views.wallet();
       return true;
     }
     if (t.status !== 'paid' || t.purchase?.status === 'waiting') return false;
@@ -704,7 +706,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     toast(`充值 ${yuan(t.amount)} 已到账`, 'success');
     // Back to what the money was for. Paying still needs a click.
     if (wanted) go('shop', { id: wanted.id, parent: wanted.parent });
-    else if (view === 'wallet') views.wallet();
+    else if (view === 'wallet' && !read) views.wallet();
     return true;
   }
 
