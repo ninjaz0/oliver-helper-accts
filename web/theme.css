@@ -23,6 +23,8 @@
   --brand-hover: var(--accent-ink);
   --brand-soft: var(--accent-container);
   --brand-border: transparent;
+  /* The edge of an empty box, 3:1 on every surface, light and dark. */
+  --check-line: #7C8598;
   --focus-ring: 0 0 0 2px var(--accent-ink);
   --web-focus-color: var(--accent-ink);
 

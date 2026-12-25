@@ -189,7 +189,6 @@
 .detail__ops .menu__item { font-size: var(--text-base); min-height: 40px; }
 .detail__note { padding: 2px 12px 8px 42px; }
 .detail__more { margin-top: 10px; font-size: var(--text-sm); color: var(--ink-secondary); }
-.detail__more summary { cursor: pointer; }
 .detail__more .facts { margin-top: 10px; }
 
 /* ---------- lists ---------- */
@@ -197,8 +196,8 @@
 .list-table .cell-main { font-size: .9375rem; }
 .list-table td { vertical-align: middle; }
 .raw { font-size: inherit; }
-.raw summary { cursor: pointer; overflow-wrap: anywhere; list-style: none; }
-.raw summary::-webkit-details-marker { display: none; }
+.raw summary { overflow-wrap: anywhere; }
+.raw summary::before { display: none; }
 .raw summary:hover { color: var(--ink); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 4px; }
 .cell-main ~ .raw summary, td > .raw:not(:first-child) summary { font-size: var(--text-sm); color: var(--ink-muted); }
 .raw code { display: block; margin-top: 6px; padding: 8px 12px; border-radius: 10px; background: var(--canvas); font-family: var(--font-mono); font-size: .8125rem; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-secondary); }
@@ -409,7 +408,8 @@ button.ip-step:hover { background: var(--state-hover); }
 .ip-chip { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 9px 0 13px; border: 0; border-radius: 10px; background: var(--surface-2); color: var(--ink); font: inherit; font-size: var(--text-base); font-weight: 500; cursor: pointer; }
 .ip-chip:hover { background: var(--surface-3); }
 .ip-chip .icon { width: 14px; height: 14px; color: var(--ink-muted); }
-.ip-rules summary { display: flex; justify-content: space-between; cursor: pointer; }
+.ip-rules summary { display: flex; align-items: center; }
+.ip-rules summary b { margin-right: auto; }
 .ip-rules summary span { color: var(--ink-secondary); }
 .ip-rules details[open] summary { margin-bottom: 10px; }
 .ip-passed { display: inline-flex; align-items: center; gap: 12px; }
