@@ -145,7 +145,8 @@ type cardKeeper struct {
 	// requests, and never taken while one of Core's own locks is held.
 	work sync.Mutex
 	// renewals counts the renewals that OpenAI may have carried out, but whose
-	// result is not saved yet. It is lost if the program ends then.
+	// result is not saved yet, and new logins that are not. That is lost if the
+	// program ends then.
 	renewals atomic.Int32
 
 	mu     sync.Mutex
@@ -771,7 +772,7 @@ func (c *Core) Renewing() bool { return c.cards.renewals.Load() > 0 }
 
 // forget ends every login of this computer when its user signs out.
 func (k *cardKeeper) forget(ctx context.Context, told bool) {
-	k.cancelSignin()
+	k.cancelSignin(false)
 	k.work.Lock()
 	defer k.work.Unlock()
 	k.end(ctx, k.files.list(), told)

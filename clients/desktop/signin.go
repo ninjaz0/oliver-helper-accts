@@ -70,7 +70,7 @@ type signinController struct {
 
 	mu     sync.Mutex
 	state  signinState
-	cancel context.CancelFunc // nil if none is running
+	cancel context.CancelCauseFunc // nil if none is running
 	done   chan struct{}
 	window signinWindow
 }
@@ -106,7 +106,7 @@ func (c *signinController) start(id string) error {
 		c.show()
 		return nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	done := make(chan struct{})
 	c.cancel, c.done = cancel, done
 	c.mu.Unlock()
@@ -119,7 +119,7 @@ func (c *signinController) start(id string) error {
 		c.mu.Lock()
 		c.cancel = nil
 		c.mu.Unlock()
-		cancel()
+		cancel(nil)
 		c.set(func(s *signinState) {
 			s.Phase, s.Status, s.NewID = "done", signin.Status{}, newID
 			if err != nil {
@@ -212,18 +212,25 @@ func (c *signinController) makeWay(force bool) bool {
 		return !c.running() && signinRemoved(0)
 	}
 	if c.running() {
-		c.stop()
+		c.leave()
 	}
 	return signinRemoved(5 * time.Second)
 }
 
-// stop cancels a sign-in, or clears the outcome of the last one.
-func (c *signinController) stop() {
+// stop cancels a sign-in, or clears the outcome of the last one. Nobody wants the
+// login any more.
+func (c *signinController) stop() { c.end(errSigninStopped) }
+
+// leave does the same because this program ends. A login that OpenAI has given by
+// then is kept.
+func (c *signinController) leave() { c.end(errSigninLeft) }
+
+func (c *signinController) end(why error) {
 	c.mu.Lock()
 	cancel, done := c.cancel, c.done
 	c.mu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(why) // only the first reason counts
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
@@ -457,7 +464,11 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	leave := func(flow string) {
 		end, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		_, _ = c.ask(end, "exclusive_login_cancel", map[string]any{"flow": flow})
+		params := map[string]any{"flow": flow}
+		if errors.Is(context.Cause(ctx), errSigninLeft) {
+			params["leaving"] = true
+		}
+		_, _ = c.ask(end, "exclusive_login_cancel", params)
 	}
 	begun := c.later(context.WithoutCancel(ctx), "exclusive_login_start", map[string]any{"id": id})
 	s, err := c.meanwhile(ctx, events, begun)
@@ -707,6 +718,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 
 var (
 	errSigninStopped = errors.New("已取消登录")
+	errSigninLeft    = errors.New("the program ends")
 	errSigninClosed  = errors.New("登录窗口关闭了，还没有登录成功")
 )
 

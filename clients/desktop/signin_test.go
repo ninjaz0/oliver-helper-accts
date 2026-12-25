@@ -35,8 +35,14 @@ type signinCore struct {
 }
 
 func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
-	var p struct{ ID, Flow, Field, Fault, Visit string }
+	var p struct {
+		ID, Flow, Field, Fault, Visit string
+		Leaving                       bool
+	}
 	_ = json.Unmarshal(raw, &p)
+	if p.Leaving {
+		p.ID = "leaving"
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if hold := c.hold; hold != nil {
@@ -69,6 +75,9 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 		}
 		return store.ExclusiveSecret{Value: "secret-" + p.Field, ExpiresInMs: 20000}, nil
 	case "exclusive_login_cancel":
+		if p.Leaving && c.now.Phase == agent.SigninSaving {
+			break // it saves the login all the same
+		}
 		c.now.Phase, c.now.Error = agent.SigninFailed, "你取消了登录"
 	case "exclusive_login_fail":
 		if p.Fault == signin.FaultMail {
@@ -222,6 +231,7 @@ func (f *signinFixture) opens(id string) {
 // An update that is pushed while the window is open waits for it.
 func TestUpdateDoesNotInterruptASignIn(t *testing.T) {
 	f := newSigninFixture(t)
+	signinRemoved(10 * time.Second) // what the tests before have left
 	if !f.makeWay(false) {
 		t.Fatal("waits for nothing")
 	}
@@ -235,7 +245,7 @@ func TestUpdateDoesNotInterruptASignIn(t *testing.T) {
 	}
 	signinFolders.Add(1) // the other process on Windows has not ended yet
 	time.AfterFunc(100*time.Millisecond, func() { signinFolders.Add(-1) })
-	if !f.makeWay(true) || f.running() || f.window.count(&f.window.closed) == 0 || !f.core.called("exclusive_login_cancel") {
+	if !f.makeWay(true) || f.running() || f.window.count(&f.window.closed) == 0 || !f.core.called("exclusive_login_cancel leaving") {
 		t.Fatal("the window is still there")
 	}
 	signinFolders.Add(1)
@@ -243,6 +253,51 @@ func TestUpdateDoesNotInterruptASignIn(t *testing.T) {
 	signinFolders.Add(-1)
 	if !waits || !f.makeWay(false) {
 		t.Fatal("does not wait for the other process")
+	}
+}
+
+// Quitting and an update that cannot wait say that nobody has cancelled. Only the
+// first reason counts. See TestSigninIsNotCancelledByTheEnd for the whole way.
+func TestSigninSaysWhyItEnds(t *testing.T) {
+	stop, leave := (*signinController).stop, (*signinController).leave
+	force := func(c *signinController) { c.makeWay(true) }
+	for name, tc := range map[string]struct {
+		ends []func(*signinController)
+		says string
+	}{
+		"cancels":                    {[]func(*signinController){stop}, "exclusive_login_cancel"},
+		"quits":                      {[]func(*signinController){leave}, "exclusive_login_cancel leaving"},
+		"an update that cannot wait": {[]func(*signinController){force}, "exclusive_login_cancel leaving"},
+		"cancels and quits":          {[]func(*signinController){stop, leave}, "exclusive_login_cancel"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSigninFixture(t)
+			f.begin()
+			f.wait("window")
+			f.core.phase(agent.SigninSaving)
+			f.wait("saving")
+			for _, end := range tc.ends {
+				end(f.signinController)
+			}
+			f.core.said(t, tc.says)
+		})
+	}
+}
+
+// said checks what the core was told about the end, and that it goes on saving if
+// nobody has cancelled.
+func (c *signinCore) said(t *testing.T, want string) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var said []string
+	for _, call := range c.calls {
+		if strings.HasPrefix(call, "exclusive_login_cancel") {
+			said = append(said, call)
+		}
+	}
+	if saves := c.now.Phase == agent.SigninSaving; saves != strings.HasSuffix(want, " leaving") || !slices.Equal(said, []string{want}) {
+		t.Fatal("saves:", saves, "said:", said)
 	}
 }
 

@@ -1095,7 +1095,7 @@ func (s *Shell) shutdownCore() {
 		s.bridge.clip.flush()
 		s.bridge.install.Close()
 		s.bridge.codex.Close()
-		s.bridge.signin.stop() // the core still has to hear about it
+		s.bridge.signin.leave() // the core still has to hear about it
 		s.coreCancel()
 		agent.AwaitEnd(context.Background(), s.coreDone, coreStopTimeout, agent.RenewalPatience, func() bool {
 			c, ok := s.core.(interface{ Renewing() bool }) // a Core in its own process looks after itself

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,5 +182,42 @@ func TestNextLoginDoesNotWaitForTheLastRefusal(t *testing.T) {
 	k.pass(t.Context())
 	if _, ok := k.files.get(id); ok || k.refused(id) {
 		t.Fatal("kept the login", ok, "or its wait", k.refused(id))
+	}
+}
+
+// Somebody clicks while the disk is full, and the server does not answer either.
+// Then the login may be gone. Nothing says that it completes itself later.
+func TestSignInWithAFullDiskSaysSo(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("nothing keeps this user from writing")
+	}
+	was := unreportedWait
+	t.Cleanup(func() { unreportedWait = was })
+	unreportedWait = time.Second
+	c, _ := newTestCore(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			_, _ = w.Write([]byte(`{"access_token":"new","refresh_token":"new","id_token":"new","expires_in":3600}`))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	configureLife(t, c, srv.URL)
+	c.OpenAI.ChatGPTBaseURL, c.OpenAI.AuthBaseURL = srv.URL, srv.URL
+	c.exclusive = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: "exc_one"}}}
+	c.cardsAsked = c.Now()
+	k := c.cards
+	l := cardLogin{DeviceID: c.cfg.DeviceID, CardID: "exc_one", Version: 1, Owed: owedSignIn, Flow: "flow", Tokens: CodexAuthTokens{AccessToken: "fixture", RefreshToken: "fixture"}}
+	if err := k.files.put(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(k.files.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(k.files.dir, 0o700) })
+	s := &cardSignin{CardSignin: CardSignin{CardID: l.CardID}}
+	if err := k.report(t.Context(), s, l, 1); err != errNotSaved || s.Kept {
+		t.Fatal(err, s.Kept)
 	}
 }

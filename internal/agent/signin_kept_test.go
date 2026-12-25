@@ -273,20 +273,37 @@ func TestSignInAnswerLostAndClickedAgain(t *testing.T) {
 }
 
 // OpenAI gives the login while a slow request for another card is under way. The
-// end of the program does not cost it, but whoever cancels does not get it.
+// end of the program or an update does not cost it, although the shell takes its
+// window away first. Whoever cancels or signs out does not get it.
 func TestSignInAtTheLastMoment(t *testing.T) {
+	old := agent.Build
+	t.Cleanup(func() { agent.Build = old })
+	agent.Build = "730"
+	cancel := func(g *signinGateway, s agent.CardSignin, params string) {
+		// What the shell sends, see TestSigninIsNotCancelledByTheEnd there.
+		_, err := g.core.Call(g.ctx, "exclusive_login_cancel", json.RawMessage(`{"flow":"`+s.Flow+`"`+params+`}`))
+		g.must(err)
+	}
+	const leaving = `,"leaving":true`
 	for name, tc := range map[string]struct {
-		end  func(*signinGateway, agent.CardSignin) error
+		end  func(*signinGateway, agent.CardSignin) // before the login can be saved
+		ends func(*signinGateway) error             // then, and has to wait for that
 		kept int
 	}{
-		"the program ends": {func(g *signinGateway, _ agent.CardSignin) error {
-			go func() { _ = g.core.ShutdownLocal(context.Background()) }()
-			return nil
-		}, 1},
-		"cancelled": {func(g *signinGateway, s agent.CardSignin) error {
-			_, err := g.ask("exclusive_login_cancel", map[string]string{"flow": s.Flow})
+		"the program ends": {nil, func(g *signinGateway) error { return g.core.ShutdownLocal(context.Background()) }, 1},
+		"the shell and the program end": {func(g *signinGateway, s agent.CardSignin) { cancel(g, s, leaving) },
+			func(g *signinGateway) error { return g.core.ShutdownLocal(context.Background()) }, 1},
+		"only the shell ends": {func(g *signinGateway, s agent.CardSignin) { cancel(g, s, leaving) }, nil, 1},
+		"an update that cannot wait": {func(g *signinGateway, s agent.CardSignin) { cancel(g, s, leaving) }, func(g *signinGateway) error {
+			app := filepath.Join(g.dir, "Test.app")
+			raw, _ := json.Marshal(map[string]any{"force": true, "record": agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 740),
+				Kept: agent.StagePath(app, 740), FromBuild: 730, Build: 740, FromVersion: "0.7.3", Version: "0.7.4", Nonce: "nonce", Phase: agent.UpdatePrepared}})
+			_, err := g.core.Call(context.Background(), "prepare_update", raw)
 			return err
-		}, 0},
+		}, 1},
+		"cancelled": {func(g *signinGateway, s agent.CardSignin) { cancel(g, s, "") }, nil, 0},
+		"cancelled, then the program ends": {func(g *signinGateway, s agent.CardSignin) { cancel(g, s, ""); cancel(g, s, leaving) },
+			func(g *signinGateway) error { return g.core.ShutdownLocal(context.Background()) }, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := newSigninGateway(t)
@@ -295,15 +312,34 @@ func TestSignInAtTheLastMoment(t *testing.T) {
 			g.ctx = t.Context()
 			g.login()
 			s := g.start(id)
-			release := agent.HoldLogins(g.core)
+			release := sync.OnceFunc(agent.HoldLogins(g.core))
+			t.Cleanup(release)
 			g.person <- g.openai.signIn("one@example.test")
 			g.phase(s.Flow, agent.SigninSaving)
-			g.must(tc.end(g, s))
-			time.Sleep(300 * time.Millisecond)
+			if !g.core.Renewing() {
+				t.Fatal("the program could end now")
+			}
+			if tc.end != nil {
+				tc.end(g, s)
+			}
+			done := make(chan error, 1)
+			if tc.ends != nil {
+				go func() { done <- tc.ends(g) }()
+			}
+			// Longer than the end of a program usually takes.
+			time.Sleep(map[bool]time.Duration{true: agent.EndPatience + time.Second, false: 300 * time.Millisecond}[tc.ends != nil])
+			select {
+			case err := <-done:
+				t.Fatal("did not wait for the login", err)
+			default:
+			}
 			release()
+			if tc.ends != nil {
+				g.must(<-done)
+			}
 			for until := time.Now().Add(8 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 				v, _ := g.file(id)
-				if v == tc.kept && g.openai.open() == tc.kept && g.ended.Load() == 1 {
+				if v == tc.kept && g.openai.open() == tc.kept && g.ended.Load() == 1 && !g.core.Renewing() {
 					break
 				}
 				if time.Now().After(until) {

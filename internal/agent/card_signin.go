@@ -81,7 +81,7 @@ type mailbox struct {
 	err  error
 }
 
-const notSaved = "登录成功了，但无法保存到本机，请检查磁盘空间后重试"
+var errNotSaved = errors.New("登录成功了，但无法保存到本机，请检查磁盘空间后重试")
 
 var errNoSignin = errors.New("这次登录已经结束，请重新点「一键上号」")
 
@@ -95,6 +95,7 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 		PasswordRefused bool   `json:"passwordRefused"`
 		Resent          int    `json:"resent"`
 		Visit           string `json:"visit"`
+		Leaving         bool   `json:"leaving"` // the shell ends, nobody has cancelled. Older ones do not say so.
 	}
 	if json.Unmarshal(raw, &p) != nil {
 		return nil, errors.New("参数格式无效")
@@ -114,7 +115,7 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 		return k.failSignin(ctx, p.Flow, p.Fault)
 	default: // exclusive_login_cancel
 		if s := k.find(p.Flow); s != nil {
-			k.finish(s, func() { s.Phase, s.Error = SigninFailed, "你取消了登录" })
+			k.cancel(s, p.Leaving)
 		}
 		return k.status(p.Flow)
 	}
@@ -133,7 +134,7 @@ func (k *cardKeeper) startSignin(id string) (any, error) {
 	k.c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(run, cardSigninLimit)
 	s := &cardSignin{CardSignin: CardSignin{Flow: rand.Text(), CardID: id, Phase: SigninPreparing}, cancel: cancel}
-	k.cancelSignin()
+	k.cancelSignin(false)
 	k.mu.Lock()
 	k.signin = s
 	begun := s.CardSignin
@@ -159,13 +160,24 @@ func (k *cardKeeper) startSignin(id string) (any, error) {
 	return begun, nil
 }
 
-func (k *cardKeeper) cancelSignin() {
+func (k *cardKeeper) cancelSignin(leaving bool) {
 	k.mu.Lock()
 	s := k.signin
 	k.mu.Unlock()
 	if s != nil {
-		k.finish(s, func() { s.Phase, s.Error = SigninFailed, "你取消了登录" })
+		k.cancel(s, leaving)
 	}
+}
+
+// cancel ends a sign-in. Whoever is only leaving, to end or to replace a program,
+// does not give up a login that OpenAI has given already: it is still saved.
+func (k *cardKeeper) cancel(s *cardSignin, leaving bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if leaving && s.Phase == SigninSaving {
+		return
+	}
+	k.finishLocked(s, func() { s.Phase, s.Error = SigninFailed, "你取消了登录" })
 }
 
 func (k *cardKeeper) signingIn() bool {
@@ -178,6 +190,10 @@ func (k *cardKeeper) signingIn() bool {
 func (k *cardKeeper) finish(s *cardSignin, set func()) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	return k.finishLocked(s, set)
+}
+
+func (k *cardKeeper) finishLocked(s *cardSignin, set func()) bool {
 	if s.ended {
 		return false
 	}
@@ -280,7 +296,12 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 	}
 	s.Phase, s.Link = SigninSaving, ""
 	refused := s.refused
+	// Until it is on the disk, the end of the program or an update waits for it
+	// like for a renewal.
+	k.renewals.Add(1)
 	k.mu.Unlock()
+	saved := sync.OnceFunc(func() { k.renewals.Add(-1) })
+	defer saved()
 
 	k.c.mu.Lock()
 	device := k.c.cfg.DeviceID
@@ -305,8 +326,9 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 	// the same, and goes out later.
 	if err = k.files.put(l); err != nil {
 		k.revoke(ctx, l)
-		return errors.New(notSaved)
+		return errNotSaved
 	}
+	saved()
 	return k.report(ctx, s, l, 3)
 }
 
@@ -343,7 +365,7 @@ func (k *cardKeeper) report(ctx context.Context, s *cardSignin, l cardLogin, tri
 	if err == nil {
 		return errors.New("这次登录已经失效，请重新点「一键上号」")
 	}
-	if kept && now.Owed == owedSignIn {
+	if kept && now.Owed == owedSignIn && !errors.Is(err, errNotSaved) {
 		k.mu.Lock()
 		s.Kept = true
 		k.mu.Unlock()
@@ -380,6 +402,10 @@ func (k *cardKeeper) reportEarlier(ctx context.Context, s *cardSignin) (done boo
 	return kept || s.Fault != "", err
 }
 
+// unreportedWait is for renewing a login and, if the disk does not take it, for
+// having the server save it.
+var unreportedWait = 25 * time.Second // a variable for tests
+
 // renewUnreported gets new tokens for a login that the server has not heard of
 // for so long that its access token has ended, and reports it. It stays one that
 // is still to be reported as a sign-in. Called with work held.
@@ -395,7 +421,7 @@ func (k *cardKeeper) renewUnreported(ctx context.Context, l cardLogin) (cardAnsw
 	if ctx.Err() != nil || k.c.handoff.Load() {
 		return none, errCardTokens // The program is about to end. The next one does it.
 	}
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unreportedWait)
 	defer cancel()
 	res, err := k.c.OpenAI.Refresh(rctx, l.Tokens.RefreshToken, "")
 	if errors.Is(err, oauth.ErrTerminalAuth) {
@@ -420,7 +446,7 @@ func (k *cardKeeper) renewUnreported(ctx context.Context, l cardLogin) (cardAnsw
 		}
 		select {
 		case <-rctx.Done():
-			return out, errors.New(notSaved)
+			return out, errNotSaved
 		case <-time.After(2 * time.Second):
 		}
 	}

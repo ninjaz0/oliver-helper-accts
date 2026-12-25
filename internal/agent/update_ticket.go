@@ -124,7 +124,7 @@ func (c *Core) prepareUpdate(raw json.RawMessage) (any, error) {
 		if !p.Force {
 			return nil, ErrUpdateBusy
 		}
-		c.cards.cancelSignin()
+		c.cards.cancelSignin(true)
 	}
 	c.lifeMu.Lock()
 	hosting, err := c.updateReadyLocked(p.Force)
