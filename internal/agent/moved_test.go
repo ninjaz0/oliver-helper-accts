@@ -126,6 +126,37 @@ func TestAccountChangedWhileAway(t *testing.T) {
 	}
 }
 
+// The address of the computer is no good at the same time. The new account waits
+// until the pause is over.
+func TestAccountChangedDuringAPause(t *testing.T) {
+	p := newPoolUser(t, store.AccessSingle)
+	rules, err := p.db.IPRules()
+	p.must(err)
+	rules.Score = store.IPPause
+	rules, _, err = p.db.SetIPRules(rules, nil, "platform")
+	p.must(err)
+	p.away(func() {
+		got, err := p.db.PauseIP(store.IPPauseRequest{DeviceID: p.device, TenantID: p.tenant, Rule: store.IPScore, Score: 41, Mark: "m", Version: rules.Version, Limit: -1})
+		if err != nil || got != store.IPPaused {
+			t.Fatal(got, err)
+		}
+		p.move()
+	})
+	p.until("keeps the login", p.own)
+	p.until("does not hear of the pause", func() bool { return p.core.Snapshot().Pause != nil })
+	for range 60 {
+		p.core.TriggerGrantsRefresh()
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !p.own() || p.core.Snapshot().ConnectionState == "online" {
+		t.Fatal("hosts during the pause", p.core.Snapshot().ConnectionState)
+	}
+	if ok, err := p.db.ResumeIP(p.device, store.IPScore, "score"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	p.until("does not go on after the pause", func() bool { return p.hosts(p.other) })
+}
+
 // Everything else ends hosting as before: nobody but the person starts it again.
 func TestGrantEndedWhileAway(t *testing.T) {
 	for name, end := range map[string]func(*poolUser){
