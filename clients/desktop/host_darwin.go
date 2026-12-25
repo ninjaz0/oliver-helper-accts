@@ -333,8 +333,8 @@ func (h *macHost) reconnect(ctx context.Context) {
 		default:
 		}
 	}
-	if h.client == nil {
-		_ = h.attach(ctx, 0)
+	if h.client == nil && h.attach(ctx, 0) == nil && h.parent == nil && h.childDone != nil && h.client.hello.PID == h.childPID {
+		_ = h.claimSession(ctx) // It took longer to start than anybody waited for it.
 	}
 	h.continueSession(ctx, time.Now())
 	h.refresh()
@@ -500,18 +500,24 @@ func (h *macHost) startSessionWithin(ctx context.Context, limit time.Duration) e
 				}
 				return err
 			}
-			p, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), true, nil)
-			if err != nil || p.hello.PID != h.childPID {
-				if p != nil {
-					p.conn.Close()
-				}
-				h.detach()
-				return errIncompatible
-			}
-			h.parent = p
-			return nil
+			return h.claimSession(ctx)
 		}
 	}
+}
+
+// claimSession opens the lifetime connection to the process of this session. It
+// ends soon without one.
+func (h *macHost) claimSession(ctx context.Context) error {
+	p, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), true, nil)
+	if err != nil || p.hello.PID != h.childPID {
+		if p != nil {
+			p.conn.Close()
+		}
+		h.detach()
+		return errIncompatible
+	}
+	h.parent = p
+	return nil
 }
 
 // Called under op. A bad reply invalidates the viewer until a fresh hello

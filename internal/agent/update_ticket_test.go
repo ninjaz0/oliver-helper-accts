@@ -33,6 +33,7 @@ type updating struct {
 	stop    context.CancelFunc
 	done    chan struct{}
 	card    string
+	parent  time.Duration // how long the process of a session waits for its shell
 }
 
 var testsBegan = time.Now()
@@ -62,6 +63,13 @@ func (u *updating) boot(build string) {
 	c.AskFirst = time.Second
 	ctx, stop := context.WithCancel(context.Background())
 	u.core, u.stop, u.done = c, stop, make(chan struct{})
+	if limit := u.parent; limit > 0 { // like serve-local
+		go func() {
+			if !c.AwaitParent(ctx, limit) {
+				stop()
+			}
+		}()
+	}
 	go func(done chan struct{}) { defer close(done); _ = c.Run(ctx) }(u.done)
 	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -408,6 +416,51 @@ func TestSessionGoesOnWhileChatGPTIsOpen(t *testing.T) {
 		u.boot("700")
 		u.connect()
 		u.until("goes on in the middle of a change", func() bool { return u.app.quits.Load() > 0 })
+	})
+}
+
+// If the next session may not go on, it puts the own login back before its shell
+// can connect. ChatGPT takes its time to quit then, which is no reason to end.
+func TestSessionStartsWithASlowChatGPT(t *testing.T) {
+	begin := func(t *testing.T) *updating {
+		u := newUpdating(t, "embedded")
+		u.crash()
+		path := filepath.Join(u.dir, "lifecycle.json")
+		var l map[string]any
+		raw, err := readLive(path)
+		u.must(err)
+		u.must(json.Unmarshal(raw, &l))
+		l["recoveryCheck"] = true // it has crashed while it asked the server
+		raw, _ = json.Marshal(l)
+		u.must(os.WriteFile(path, raw, 0o600))
+		u.app.cannotAsk.Store(false)
+		u.app.quitting.Store(int64(2 * time.Second))
+		u.mode, u.parent = "session", 500*time.Millisecond
+		u.boot("700")
+		if raw, _ := readLive(u.path); string(raw) != u.personal || u.app.quits.Load() != 1 {
+			t.Fatal("did not put the own login back", u.app.quits.Load())
+		}
+		return u
+	}
+	t.Run("connects", func(t *testing.T) {
+		u := begin(t)
+		u.connect()
+		u.until("ChatGPT stays closed", func() bool { return u.app.opens.Load() == 1 && u.app.running.Load() })
+		time.Sleep(time.Second)
+		if !u.core.Ready() {
+			t.Fatal("ended although its shell is there")
+		}
+	})
+	t.Run("nobody connects", func(t *testing.T) {
+		u := begin(t)
+		select {
+		case <-u.done:
+		case <-time.After(30 * time.Second):
+			t.Fatal("goes on without a shell")
+		}
+		if raw, _ := readLive(u.path); string(raw) != u.personal {
+			t.Fatal("a login was left behind")
+		}
 	})
 }
 

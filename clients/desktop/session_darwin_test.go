@@ -28,6 +28,9 @@ func serveFakeSession(dir string) int {
 	}
 	srv.HostMode = "session"
 	srv.DesktopRunning = func() bool { return false }
+	if _, err := os.Stat(filepath.Join(dir, "slow")); err == nil {
+		time.Sleep(2 * time.Second) // ChatGPT takes its time to quit
+	}
 	if srv.Serve(ctx) != nil {
 		return 1
 	}
@@ -78,5 +81,33 @@ func TestShellContinuesAnInterruptedSession(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// Nobody waits any longer for the process of a session, but then it is there. It
+// would end soon if this program only looked on.
+func TestShellClaimsASessionThatWasSlow(t *testing.T) {
+	dir := stateDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "slow"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	h.helper = os.Args[0]
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := h.startSessionWithin(ctx, 500*time.Millisecond); err == nil {
+		t.Fatal("the process was not slow")
+	}
+	pid := h.childPID
+	for h.client == nil && ctx.Err() == nil {
+		h.reconnect(ctx)
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !h.ownsSession() || h.parent.hello.PID != pid {
+		t.Fatal("only looks on")
+	}
+	h.detach()
+	if err := h.waitChild(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
