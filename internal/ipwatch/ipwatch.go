@@ -77,6 +77,31 @@ func Judge(stretches []Stretch, now time.Time, sameAddr bool) Verdict {
 	return v
 }
 
+// LongGap is how long nothing may be known before a recovery starts over: by
+// then the computer may be somewhere else.
+const LongGap = 2 * time.Minute
+
+// Recovered is for how long a paused computer has had addresses that a rule does
+// not apply to, the latest stretch first. Unlike in Judge a gap does not end
+// this, or a network that loses samples would keep a computer paused for ever. It
+// only counts for no more than Gap. An address that the rule applies to does.
+func Recovered(stretches []Stretch) (d time.Duration) {
+	for n, s := range stretches {
+		if s.Kind == Hit {
+			break
+		}
+		if n > 0 {
+			gap := stretches[n-1].Start.Sub(s.End)
+			if gap > LongGap {
+				break
+			}
+			d += min(max(gap, 0), Gap)
+		}
+		d += max(0, s.End.Sub(s.Start))
+	}
+	return d
+}
+
 // Region says what the region rule makes of an address. local is the country
 // that the offline file names, other the one from a lookup. Either may be "".
 func Region(listed func(string) bool, local, other string) Kind {

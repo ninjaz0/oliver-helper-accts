@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
@@ -389,68 +390,87 @@ func TestCorruptionRecovery(t *testing.T) {
 	}
 }
 
+// The clock in a synctest bubble stands still while the worker uses the disk, so
+// a slow computer cannot fail these tests. A worker that never ends still can.
 func TestPanicIsolation(t *testing.T) {
-	f := newFixture(t)
-	var count atomic.Int32
-	r := New(Config{StateDir: t.TempDir(), ProbeInterval: time.Millisecond, Probe: func(string, Evidence) ProbeResult { panic("private") }, Now: func() time.Time { return f.now }, NowMono: func() time.Time { return f.now }, OnPanic: func(msg string) {
-		if strings.Contains(msg, "private") {
-			t.Error("unsanitized panic")
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		var count atomic.Int32
+		r := New(Config{StateDir: t.TempDir(), ProbeInterval: time.Millisecond, Probe: func(string, Evidence) ProbeResult { panic("private") }, Now: func() time.Time { return f.now }, NowMono: func() time.Time { return f.now }, OnPanic: func(msg string) {
+			if strings.Contains(msg, "private") {
+				t.Error("unsanitized panic")
+			}
+			count.Add(1)
+			panic("callback")
+		}})
+		r.PublishEvidence(f.evidence)
+		r.Start(t.Context())
+		select {
+		case <-r.Done():
+		case <-time.After(time.Minute):
+			t.Fatal("runtime stuck")
 		}
-		count.Add(1)
-		panic("callback")
-	}})
-	r.PublishEvidence(f.evidence)
-	r.Start(t.Context())
-	select {
-	case <-r.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("runtime stuck")
-	}
-	if count.Load() != 3 || r.Snapshot().State != usage.StateDegraded {
-		t.Fatal(count.Load(), r.Snapshot())
-	}
+		if count.Load() != 3 || r.Snapshot().State != usage.StateDegraded {
+			t.Fatal(count.Load(), r.Snapshot())
+		}
+	})
 }
 
 func TestLockAndAsyncStop(t *testing.T) {
-	f := newFixture(t)
-	started := make(chan struct{}, 1)
-	block := make(chan struct{})
-	cfg := f.cfg
-	cfg.Probe = func(string, Evidence) ProbeResult { started <- struct{}{}; <-block; return ProbeResult{} }
-	r := New(cfg)
-	r.PublishEvidence(f.evidence)
-	begin := time.Now()
-	r.Start(t.Context())
-	if time.Since(begin) > 100*time.Millisecond {
-		t.Fatal("Start blocked")
-	}
-	select {
-	case <-started:
-		t.Fatal("lock stolen")
-	case <-time.After(150 * time.Millisecond):
-	}
-	f.close()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("lock not acquired")
-	}
-	for range 100 {
-		r.SetLocalOptions(LocalOptions{})
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		started := make(chan struct{}, 1)
+		block := make(chan struct{})
+		cfg := f.cfg
+		cfg.Probe = func(string, Evidence) ProbeResult {
+			started <- struct{}{}
+			select {
+			case <-block:
+			case <-t.Context().Done(): // the test has failed
+			}
+			return ProbeResult{}
+		}
+		r := New(cfg)
 		r.PublishEvidence(f.evidence)
-		_ = r.Snapshot()
-	}
-	begin = time.Now()
-	r.Stop()
-	if time.Since(begin) > 100*time.Millisecond {
-		t.Fatal("Stop blocked")
-	}
-	close(block)
-	select {
-	case <-r.Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("stop failed")
-	}
+		begin := time.Now()
+		r.Start(t.Context())
+		if time.Since(begin) != 0 {
+			t.Fatal("Start blocked")
+		}
+		select {
+		case <-started:
+			t.Fatal("lock stolen")
+		case <-time.After(150 * time.Millisecond):
+		}
+		f.close()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("lock not acquired")
+		}
+		for range 100 {
+			r.SetLocalOptions(LocalOptions{})
+			r.PublishEvidence(f.evidence)
+			_ = r.Snapshot()
+		}
+		begin = time.Now()
+		r.Stop()
+		if time.Since(begin) != 0 {
+			t.Fatal("Stop blocked")
+		}
+		synctest.Wait()
+		select {
+		case <-r.Done():
+			t.Fatal("stopped before the probe returned")
+		default:
+		}
+		close(block)
+		select {
+		case <-r.Done():
+		case <-time.After(time.Minute):
+			t.Fatal("stop failed")
+		}
+	})
 }
 
 func TestEnrolledAfterGrantStop(t *testing.T) {
@@ -757,48 +777,50 @@ func TestLargeBaselineDefersNewFilesUntilConfig(t *testing.T) {
 }
 
 func TestRuntimeWakesOnOwnershipAndOptionChanges(t *testing.T) {
-	f := newFixture(t)
-	probed := make(chan struct{}, 1)
-	cfg := f.cfg
-	cfg.StateDir = t.TempDir()
-	cfg.ScanInterval, cfg.UploadInterval = time.Minute, time.Minute
-	cfg.Probe = func(path string, ev Evidence) ProbeResult {
-		if ev.Active {
-			notify(probed)
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		probed := make(chan struct{}, 1)
+		cfg := f.cfg
+		cfg.StateDir = t.TempDir()
+		cfg.ScanInterval, cfg.UploadInterval = time.Minute, time.Minute
+		cfg.Probe = func(path string, ev Evidence) ProbeResult {
+			if ev.Active {
+				notify(probed)
+			}
+			return f.cfg.Probe(path, ev)
 		}
-		return f.cfg.Probe(path, ev)
-	}
-	r := New(cfg)
-	r.SetLocalOptions(LocalOptions{LegacyEstimation: true})
-	r.Start(t.Context())
-	defer func() { r.Stop(); <-r.Done() }()
-	await := func(ch <-chan struct{}, why string) {
-		t.Helper()
+		r := New(cfg)
+		r.SetLocalOptions(LocalOptions{LegacyEstimation: true})
+		r.Start(t.Context())
+		defer func() { r.Stop(); <-r.Done() }()
+		await := func(ch <-chan struct{}, why string) {
+			t.Helper()
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal(why, r.Snapshot())
+			}
+		}
+		await(r.Changes(), "missing idle state")
+		if !r.Snapshot().LegacyEstimation {
+			t.Fatal(r.Snapshot())
+		}
+		r.SetLocalOptions(LocalOptions{})
+		await(r.Changes(), "settings did not wake collector")
+		if r.Snapshot().LegacyEstimation {
+			t.Fatal(r.Snapshot())
+		}
+		r.PublishEvidence(f.evidence)
+		await(probed, "grant did not wake idle worker")
+		heartbeat := f.evidence
+		heartbeat.DeadlineWall = heartbeat.DeadlineWall.Add(time.Minute)
+		r.PublishEvidence(heartbeat)
 		select {
-		case <-ch:
-		case <-time.After(5 * time.Second):
-			t.Fatal(why, r.Snapshot())
+		case <-r.wake:
+			t.Fatal("heartbeat rescheduled probe")
+		default:
 		}
-	}
-	await(r.Changes(), "missing idle state")
-	if !r.Snapshot().LegacyEstimation {
-		t.Fatal(r.Snapshot())
-	}
-	r.SetLocalOptions(LocalOptions{})
-	await(r.Changes(), "settings did not wake collector")
-	if r.Snapshot().LegacyEstimation {
-		t.Fatal(r.Snapshot())
-	}
-	r.PublishEvidence(f.evidence)
-	await(probed, "grant did not wake idle worker")
-	heartbeat := f.evidence
-	heartbeat.DeadlineWall = heartbeat.DeadlineWall.Add(time.Minute)
-	r.PublishEvidence(heartbeat)
-	select {
-	case <-r.wake:
-		t.Fatal("heartbeat rescheduled probe")
-	default:
-	}
+	})
 }
 
 func TestRuntimeCoalescesVisibleChanges(t *testing.T) {

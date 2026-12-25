@@ -19,6 +19,14 @@ func init() { usageWait = 30 * time.Second }
 // TriggerGrantsRefresh stands in for the idle presence tick in tests.
 func (c *Core) TriggerGrantsRefresh() { c.triggerGrantsRefresh() }
 
+// FinishCards returns when the work on the cards that is under way is done. A
+// test that moves the clocks before would have a reading end in the future.
+func FinishCards(c *Core) {
+	for range 3 { // one waits in the channel, the last is taken after a whole pass
+		c.cards.wake <- struct{}{}
+	}
+}
+
 // AttachSessionParent marks the shell connection that a session process needs.
 func AttachSessionParent(c *Core) { c.parent.Store(true) }
 

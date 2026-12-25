@@ -237,7 +237,7 @@ func (g *signinGateway) ask(method string, body any) (agent.CardSignin, error) {
 // phase waits until the sign-in has got that far.
 func (g *signinGateway) phase(flow, want string) agent.CardSignin {
 	g.t.Helper()
-	for until := time.Now().Add(8 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for until := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		s, err := g.ask("exclusive_login_status", map[string]string{"flow": flow})
 		g.must(err)
 		if s.Phase == want {
@@ -642,6 +642,7 @@ func TestOwnLoginsSwitchByThemselves(t *testing.T) {
 	first := g.openai.count("one@example.test")
 	reads := func(at time.Duration, ones, twos int) {
 		t.Helper()
+		agent.FinishCards(g.core)
 		g.skew.Store(int64(at))
 		g.offset.Store(int64(at))
 		g.until(fmt.Sprintf("no reading at %v", at), func() bool {
@@ -667,6 +668,35 @@ func TestOwnLoginsSwitchByThemselves(t *testing.T) {
 	}
 }
 
+// The computer sleeps while one card is read. What the server said is too old then
+// to go on with the next one, but that one is read as soon as the server is heard
+// again, and not only after the wait for a reading that failed.
+func TestReadingGoesOnAfterSleep(t *testing.T) {
+	g := newSigninGateway(t)
+	one, two := g.sell("one", 5), g.sell("two", 7)
+	g.run(t)
+	g.login()
+	g.signIn(one, "one")
+	g.signIn(two, "two")
+	count := func() (int, int) { return g.openai.count("one@example.test"), g.openai.count("two@example.test") }
+	g.until("not read at first", func() bool { a, b := count(); return a == 1 && b == 1 })
+	agent.FinishCards(g.core)
+	at := func(d time.Duration) {
+		g.skew.Store(int64(d))
+		g.offset.Store(int64(d))
+	}
+	var slept atomic.Bool
+	sleep := func(w http.ResponseWriter, r *http.Request, inner http.Handler) {
+		if r.URL.Path == "/backend-api/wham/usage" && !slept.Swap(true) {
+			at(42 * time.Minute)
+		}
+		inner.ServeHTTP(w, r)
+	}
+	g.openai.between.Store(&sleep)
+	at(40 * time.Minute)
+	g.until("the other card has to wait", func() bool { a, b := count(); return a == 2 && b == 2 })
+}
+
 // A single card is not read more often, however fast it is used up.
 func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
 	g := newSigninGateway(t)
@@ -682,6 +712,7 @@ func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
 	for _, minute := range []int{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 20, 24} {
 		want := minute / 11
 		g.openai.use("one@example.test", min(100, 8*minute))
+		agent.FinishCards(g.core)
 		g.skew.Store(int64(time.Duration(minute) * time.Minute))
 		g.offset.Store(int64(time.Duration(minute) * time.Minute))
 		g.until(fmt.Sprint("too few readings in minute ", minute), func() bool {

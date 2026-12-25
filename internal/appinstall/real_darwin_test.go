@@ -39,16 +39,7 @@ func TestInstallForReal(t *testing.T) {
 	if !j.State().Wanted {
 		t.Log("another Codex is here")
 	}
-	// Close it on the way, like somebody who shuts the computer down.
-	if err := j.Start(); err != nil {
-		t.Fatal(err)
-	}
-	for end := time.Now().Add(5 * time.Minute); j.State().Percent < 10 && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-	}
-	j.Close()
-	if _, at := j.image.have(); at == 0 {
-		t.Fatal("nothing left to go on with")
-	}
+	closeOnTheWay(t, j, 80e6)
 	j = client()
 	if s := j.State(); s.Phase != Failed || s.Retry != "继续下载" {
 		t.Fatalf("%+v", s)
