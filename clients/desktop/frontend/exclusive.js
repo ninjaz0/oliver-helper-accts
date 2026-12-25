@@ -569,6 +569,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     const act = (label, method, key, params) => btn({ label, variant: 'ghost', size: 'sm', fkey: 'xc:' + key, disabled: !!busy,
       onClick: () => op('exclusive-signin', () => call(method, params)) });
     if (s.phase === 'failed') {
+      if (s.kept && list.some((a) => a.id === s.id && a.login === 'device')) return null; // the server knows of it by now
       const old = !view.pause && !view.pauseOver && list.find((a) => a.id === s.id && a.login === 'server');
       return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert', dataset: { part: 'signin', enter: '' } }, h('div', null, s.error || '没有登录成功，请重试。'),
         h('div', { class: 'xc-callout__end' }, act('知道了', 'stop_card_signin', 'signin-ok'),

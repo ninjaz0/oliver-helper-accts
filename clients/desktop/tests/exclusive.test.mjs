@@ -603,6 +603,15 @@ test('switching by itself signs in to the other cards as well', async () => {
   assert.ok(!calls.some(c => c[0] === 'start_card_signin'), 'nothing to sign in to, or no card in use yet');
 });
 
+test('a login that waited for the server stops being an error once it has arrived', () => {
+  const signin = { id: 'a', phase: 'failed', error: '登录成功了，但暂时连不上服务器。', kept: true };
+  assert.ok(mount({ exclusiveAccounts: [unseen()] }, { signin }).text().includes('暂时连不上服务器'));
+  const there = { ...unseen(), login: 'device' };
+  const m = mount({ exclusiveAccounts: [there] }, { signin });
+  assert.ok(!m.text().includes('暂时连不上服务器') && m.text().includes('一键上号'));
+  assert.ok(mount({ exclusiveAccounts: [there] }, { signin: { ...signin, kept: false, error: '账号已登录好，还没有上号。' } }).text().includes('还没有上号'));
+});
+
 test('a failed sign-in says what happens next', async () => {
   const signin = { id: 'gone', newId: 'a', phase: 'failed', error: 'OpenAI 没有接受密码。已经自动换了一个新账号' };
   const m = mount({ exclusiveAccounts: [unseen()] }, { signin });

@@ -113,7 +113,6 @@ func runSigninWindow(dir string) int {
 				p.cover = newSigninCover(h, height-100, func(event string) { p.send(signinMessage{Do: "event", Text: event}) })
 				// Wails waits until the page has loaded, which over a slow connection
 				// looks as if nothing had happened. The cover is there already.
-				uShow.Call(h, 5 /* SW_SHOW */)
 				p.cover.bring()
 			}
 		})
