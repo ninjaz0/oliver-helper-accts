@@ -203,7 +203,7 @@ func TestUpdateGoesOnInASession(t *testing.T) {
 	quits, opened := u.app.quits.Load(), u.app.opens.Load()
 	u.handOver()
 	u.end()
-	if !agent.PendingHosting(u.dir) || agent.PendingSession(u.dir) {
+	if !agent.PendingHosting(u.dir) || agent.PendingSession(u.dir) || agent.SessionInterrupted(u.core) {
 		t.Fatal("the shell does not learn that something is hosted")
 	}
 	u.must(agent.ClearUpdateRecord(u.dir))
@@ -258,6 +258,9 @@ func TestSessionGoesOnAfterACrash(t *testing.T) {
 		t.Run(mode+"/crash", func(t *testing.T) {
 			u := begin(t)
 			u.crash()
+			if !agent.SessionInterrupted(u.core) {
+				t.Fatal("the shell does not learn of the session")
+			}
 			u.boot("700")
 			u.connect()
 			u.online()
@@ -305,6 +308,9 @@ func TestSessionGoesOnAfterACrash(t *testing.T) {
 			u := begin(t)
 			u.app.running.Store(false)
 			u.end()
+			if agent.SessionInterrupted(u.core) {
+				t.Fatal("the shell would start the session again")
+			}
 			u.boot("700")
 			u.connect()
 			time.Sleep(700 * time.Millisecond)
@@ -333,6 +339,9 @@ func TestSessionAfterItsShellIsGone(t *testing.T) {
 		u.end()
 		if raw, _ := readLive(u.path); string(raw) != u.personal {
 			t.Fatal("the session did not end")
+		}
+		if agent.SessionInterrupted(u.core) == quits {
+			t.Fatal("the shell learns the wrong thing, the person has quit:", quits)
 		}
 		u.boot("700")
 		u.connect()

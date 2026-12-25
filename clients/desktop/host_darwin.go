@@ -121,6 +121,8 @@ type macHost struct {
 	client, parent *ipcClient
 	inspectSeq     uint64 // protected by op, rejects obsolete read-only snapshots
 	nextCloudCheck time.Time
+	sessionUntil   time.Time // see continueSession
+	sessionAgain   time.Time
 	childDone      chan struct{}
 	childTail      *helperTail
 	childPID       int
@@ -218,6 +220,7 @@ func (h *macHost) WaitReady(ctx context.Context) error {
 func (h *macHost) Run(ctx context.Context) error {
 	h.op.Lock()
 	h.afterUpdate(ctx)
+	h.sessionUntil = time.Now().Add(sessionPatience)
 	h.reconnect(ctx)
 	if h.client == nil && !h.Snapshot().View.Lifecycle.ReadOnly {
 		h.inspect(ctx)
@@ -324,6 +327,7 @@ func (h *macHost) reconnect(ctx context.Context) {
 		select {
 		case <-h.client.done:
 			h.client = nil
+			h.sessionUntil = time.Now().Add(sessionPatience)
 			h.inspect(ctx)
 		default:
 		}
@@ -331,7 +335,32 @@ func (h *macHost) reconnect(ctx context.Context) {
 	if h.client == nil {
 		_ = h.attach(ctx, 0)
 	}
+	h.continueSession(ctx, time.Now())
 	h.refresh()
+}
+
+// sessionPatience is how long the process of the last session may take to end.
+const sessionPatience = 30 * time.Second
+
+// continueSession starts the process of a session again that this program or the
+// last one has lost through a crash. It goes on with the same account if the
+// server agrees. One that keeps crashing is not started over and over.
+func (h *macHost) continueSession(ctx context.Context, now time.Time) {
+	if h.client != nil || h.closed || !now.Before(h.sessionUntil) {
+		return
+	}
+	if h.service.status() == "enabled" || !agent.InterruptedSession(h.dir) || now.Sub(h.sessionAgain) < time.Minute {
+		h.sessionUntil = time.Time{}
+		return
+	}
+	if err := h.startSession(ctx); err != nil {
+		if !errors.Is(err, agent.ErrCoreLocked) { // The last one still ends.
+			_ = agent.ProcessLog(h.dir, "desktop").Line("WARN", "session", "after a crash "+err.Error())
+			h.sessionUntil = time.Time{}
+		}
+		return
+	}
+	h.sessionUntil, h.sessionAgain = time.Time{}, now
 }
 func (h *macHost) markIncompatible() {
 	s := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{Phase: "incompatible"}}

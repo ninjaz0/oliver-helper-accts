@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"time"
@@ -123,8 +125,33 @@ func (c *Core) bootTime() int64 { return c.Now().Add(-c.uptime()).Unix() }
 // has set the clock meanwhile it does not look like that, and then nothing starts
 // by itself. Called with lifeMu held, before anything is saved.
 func (c *Core) sameSession() bool {
-	at := c.life.SessionBoot
-	return (c.HostMode == "embedded" || c.HostMode == "session") && c.life.Intent == "session" && at != 0 && max(at-c.bootTime(), c.bootTime()-at) <= 60
+	return (c.HostMode == "embedded" || c.HostMode == "session") && c.life.hostedSince(c.bootTime())
+}
+
+func (l *Lifecycle) hostedSince(boot int64) bool {
+	return l.Intent == "session" && l.SessionBoot != 0 && max(l.SessionBoot-boot, boot-l.SessionBoot) <= 60
+}
+
+// InterruptedSession tells the shell for macOS whether a session has ended that
+// its user did not end. Only the shell can start its process again, which then
+// decides what comes of it.
+func InterruptedSession(dir string) bool {
+	return interruptedSession(dir, time.Now().Add(-computerUptime()).Unix())
+}
+
+func interruptedSession(dir string, boot int64) bool {
+	// An update ends it too, and has its own way to go on.
+	if r, err := ReadUpdateRecord(dir); err != nil || r != nil || pendingTicket(dir, "") {
+		return false
+	}
+	l, err := loadLifecycle(dir)
+	if err != nil || !l.hostedSince(boot) || l.TargetGrant == nil || l.PendingReturn != nil || len(l.Conflicts) > 0 {
+		return false
+	}
+	var st LocalState
+	raw, err := readOptionalFile(filepath.Join(dir, "agent-state.json"))
+	left := err == nil && json.Unmarshal(raw, &st) == nil && st.GrantID == l.TargetGrant.GrantID && !st.OfflineWiped && !st.ReturnWiped
+	return l.SessionLost || left && l.Op == nil
 }
 
 // lostParent notes that the shell of this session has gone without quitting. The
