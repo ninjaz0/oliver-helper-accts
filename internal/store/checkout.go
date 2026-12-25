@@ -41,8 +41,9 @@ type Checkout struct {
 	Instead string
 	// Fresh reports whether the code of a payment can still be shown.
 	Fresh func(no string) bool
-	// Made is the reserved payment whose code is there now. NoCode says that
-	// there is none, so that this becomes a payment in the browser.
+	// Made is the reserved payment whose code is there now. NoCode says that there
+	// is none, so that this becomes a payment in the browser. Before that, everything
+	// is looked at once more: some seconds have passed.
 	Made   string
 	NoCode bool
 }
@@ -67,13 +68,19 @@ type CheckoutResult struct {
 	// comes again with Made or NoCode. Money for this number is credited whatever
 	// happens in between, and until then the request has no answer.
 	Reserved bool
+	// Instead is the payment that this one takes the place of. It goes with the
+	// second request, in case it is paid in between.
+	Instead string
 }
 
 // OpenPaymentError names an unpaid payment for the same purpose. Before another
 // takes its place, the provider has to say that nobody has paid it.
 type OpenPaymentError struct {
-	No    string
-	after int64 // the last order of all when the first of them was found
+	No string
+	// ByCode: the provider has made it already. That it knows of no such payment
+	// is no answer then.
+	ByCode bool
+	after  int64 // the last order of all when the first of them was found
 }
 
 func (e *OpenPaymentError) Error() string { return "还有一笔未付款的付款单" }
@@ -421,12 +428,20 @@ func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, 
 	tenant := b.Tenant
 	var buy *TopupPurchase
 	if c.Buy == nil && !b.web() {
+		if c.wantsCode(set) {
+			// Each number is asked about for a day, whether or not it got a code.
+			var made int
+			if err = tx.QueryRow(`SELECT count(*) FROM topups WHERE tenant_id=? AND created_at>? AND idem LIKE 'code:%'`, tenant, now-86400).Scan(&made); err != nil {
+				return v, err
+			}
+			c.NoCode = made >= maxDailyCodes && c.Made == ""
+		}
 		if v, err = clientTopupTx(tx, b, provider, c, set, now); err != nil || v.Topup != nil {
 			return v, err
 		}
 		if c.wantsCode(set) {
 			t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, "", nil, TopupExpired)
-			return CheckoutResult{Topup: &t, Reserved: true}, err
+			return CheckoutResult{Topup: &t, Reserved: true, Instead: v.Instead}, err
 		}
 	}
 	if c.Buy != nil {
@@ -454,18 +469,14 @@ func (c Checkout) wantsCode(set ShopSettings) bool {
 // goes on with that. If it cannot be shown any more, it may still have been paid,
 // so the provider is asked before there is another one.
 func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSettings, now int64) (v CheckoutResult, err error) {
-	if c.NoCode {
-		return v, nil // everything was looked at when the number was reserved
-	}
-	code := c.wantsCode(set)
 	usable := func(t Topup) bool {
-		if t.Status != TopupPending || t.ByCode != code {
+		switch {
+		case t.Status != TopupPending:
 			return false
+		case t.ByCode:
+			return c.Way == WayCode && set.ClientCodes && c.Fresh != nil && c.Fresh(t.No)
 		}
-		if code {
-			return t.No != c.Made && c.Fresh != nil && c.Fresh(t.No)
-		}
-		return t.created > now-topupTTL+topupReuse
+		return !c.wantsCode(set) && t.created > now-topupTTL+topupReuse
 	}
 	const plain = ` AND u.tenant_id=? AND u.provider=? AND u.amount=? AND NOT EXISTS(SELECT 1 FROM topup_purchases p WHERE p.topup_no=u.no)`
 	rows, err := tx.Query(`SELECT `+topupColumns+` FROM topups u WHERE (u.no=? AND u.status<>'refunding' AND u.status<>'refunded' OR u.status='pending' AND u.created_at>?)`+plain+` ORDER BY u.no=? DESC,u.created_at DESC,u.no DESC`,
@@ -485,7 +496,7 @@ func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSet
 		}
 		// It comes first, also if there is a code on another computer.
 		if t.No == c.Instead && c.Made == "" && (c.Checked == nil || c.Checked.No != t.No) {
-			return v, &OpenPaymentError{No: t.No}
+			return v, &OpenPaymentError{No: t.No, ByCode: t.ByCode}
 		}
 		if usable(t) {
 			return CheckoutResult{Topup: &t}, nil
@@ -508,11 +519,11 @@ func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSet
 	if len(open) == 0 {
 		return v, nil
 	}
-	if no := open[0].No; c.Checked == nil || c.Checked.No != no {
-		return v, &OpenPaymentError{No: no}
+	if t := open[0]; c.Checked == nil || c.Checked.No != t.No {
+		return v, &OpenPaymentError{No: t.No, ByCode: t.ByCode}
 	}
 	// Still credited if somebody pays it, but it no longer counts as open.
-	return v, endPaymentTx(tx, open[0].No, "")
+	return CheckoutResult{Instead: open[0].No}, endPaymentTx(tx, open[0].No, "")
 }
 
 // oneOpenPaymentTx sees to it that a product, or an order to renew, has one open

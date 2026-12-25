@@ -241,6 +241,9 @@ func (s *Server) handleClientTopup(w http.ResponseWriter, r *http.Request, dev s
 	c.Fresh = func(no string) bool { return s.codes.left(no, s.store.Now()) >= codeWorth }
 	v, err := s.checkout(ctx, deviceBuyer(dev), c)
 	if err == nil && v.Reserved {
+		if v.Instead != "" {
+			c.Instead = v.Instead
+		}
 		v, err = s.withCode(ctx, deviceBuyer(dev), c, v.Topup, s.callerIP(r).String())
 	}
 	s.answerCheckout(w, v, err)
@@ -298,16 +301,18 @@ func (p *payCodes) left(no string, now time.Time) time.Duration {
 // withCode asks for the code of a reserved payment. Without one the user pays in
 // the browser, with another number: the provider may have made the first after all.
 func (s *Server) withCode(ctx context.Context, b store.Buyer, c store.Checkout, t *store.Topup, ip string) (store.CheckoutResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, codeAnswer)
+	asking, cancel := context.WithTimeout(ctx, codeAnswer)
 	defer cancel()
-	text, err := s.pay.Code(ctx, t.No, topupTitle, t.Amount, ip)
+	text, err := s.pay.Code(asking, t.No, topupTitle, t.Amount, ip)
 	if err != nil {
 		log.Printf("充值单 %s 没有拿到二维码，改用浏览器付款: %s", t.No, oauth.SanitizeError(err))
+		// This also asks once more about the payment before: it may have been paid
+		// meanwhile, and nobody should be sent to a page then.
 		c.NoCode = true
-	} else {
-		s.codes.keep(t.No, text, s.store.Now())
-		c.Made = t.No
+		return s.checkout(ctx, b, c)
 	}
+	s.codes.keep(t.No, text, s.store.Now())
+	c.Made = t.No
 	return s.store.Checkout(b, zpay.Provider, c)
 }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -701,5 +702,179 @@ func TestTwoComputersScanTheSame(t *testing.T) {
 	a, b := got[0]["payment"].(map[string]any), got[1]["payment"].(map[string]any)
 	if a["no"] != b["no"] || a["code"] != b["code"] || a["code"] == nil {
 		t.Fatal(a, b)
+	}
+}
+
+// While the provider works on the next code, the user pays the one before.
+func TestOldCodePaidWhileTheNextIsMade(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		none, told, again bool
+	}{
+		{"next code, notice", false, true, true},
+		{"no code, notice", true, true, true},
+		{"no code, nobody says so", true, false, true},
+		{"no code, window closed before", true, true, false},
+		{"no code, window closed before, nobody says so", true, false, false},
+		{"next code, window closed before", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newClientShop(t)
+			f.setting(t, "clientCodes", true)
+			ask := func(instead string) map[string]any {
+				return f.pc.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": 5000, "way": "code", "idem": idem(), "instead": instead}, 200, "")["payment"].(map[string]any)
+			}
+			no := ask("")["no"].(string)
+			f.now = f.now.Add(3 * time.Minute)
+			if tc.none {
+				f.pay.noCode = zpay.ErrUnclear
+			}
+			f.pay.onCode = func(string) {
+				f.pay.mu.Lock()
+				f.pay.paid[no] = zpay.Payment{No: no, TradeNo: "Z1", Amount: 5000, Paid: true}
+				f.pay.mu.Unlock()
+				if tc.told {
+					f.notice(no, "Z1", "50.00", "ok", 200)
+				}
+			}
+			instead := ""
+			if tc.again {
+				instead = no
+			}
+			if got := ask(instead); got["no"] != no || got["status"] != "paid" || got["path"] != nil || got["code"] != nil {
+				t.Fatal("something else to pay", got)
+			}
+			if got := f.pc.do("GET", "/agent/v1/shop", nil, 200, ""); got["balance"] != 5000.0 {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+// Two computers want the same, and only one of them gets a code.
+func TestOneCodeForTwoComputers(t *testing.T) {
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	other := &computer{t: t, h: f.h, ip: "203.0.113.6"}
+	f.signIn(other)
+	top := func(c *computer) map[string]any {
+		return c.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": 5000, "way": "code", "idem": idem()}, 200, "")["payment"].(map[string]any)
+	}
+	var first map[string]any
+	f.pay.onCode = func(string) {
+		f.pay.onCode = nil
+		first = top(other)
+		f.pay.noCode = zpay.ErrNoCode
+	}
+	if got := top(f.pc); first["code"] == nil || got["no"] != first["no"] || got["code"] != first["code"] || got["path"] != nil {
+		t.Fatal(first, got)
+	}
+}
+
+// The provider has made the code. If it knows nothing of it, something is wrong.
+func TestCodeUnknownToTheProviderIsUnclear(t *testing.T) {
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	ask := func(status int, code, way, instead string) map[string]any {
+		t.Helper()
+		body := map[string]any{"amount": 5000, "idem": idem()}
+		if way != "" {
+			body["way"], body["instead"] = way, instead
+		}
+		p, _ := f.pc.do("POST", "/agent/v1/shop/topups", body, status, code)["payment"].(map[string]any)
+		return p
+	}
+	no := ask(200, "", "code", "")["no"].(string)
+	f.now = f.now.Add(3 * time.Minute)
+	made := f.pay.made
+	f.pay.made = nil
+	ask(409, "payment_unclear", "code", no)
+	ask(409, "payment_unclear", "code", "")
+	ask(409, "payment_unclear", "", "") // an older client gets no page either
+	if len(f.pay.coded) != 1 {
+		t.Fatal("another code", f.pay.coded)
+	}
+	f.pay.made = made
+	if p := ask(200, "", "code", no); p["no"] == no || p["code"] == nil {
+		t.Fatal(p)
+	}
+}
+
+// The client gives up or its network is gone. The server finishes, and the client
+// hears of it when it asks.
+func TestCodeIsMadeForClientThatIsGone(t *testing.T) {
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	id := idem()
+	ctx, cancel := context.WithCancel(t.Context())
+	f.pay.onCode = func(string) { cancel() }
+	raw, _ := json.Marshal(map[string]any{"amount": 5000, "way": "code", "idem": id})
+	r := httptest.NewRequestWithContext(ctx, "POST", "https://accts.test/agent/v1/shop/topups", bytes.NewReader(raw))
+	r.Header.Set(buildHeader, "720")
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+f.pc.token)
+	r.RemoteAddr = f.pc.ip + ":5000"
+	f.h.ServeHTTP(httptest.NewRecorder(), r)
+	f.pay.onCode = nil
+	p := f.pc.do("POST", "/agent/v1/shop/requests/"+id+"/close", nil, 200, "")["payment"].(map[string]any)
+	if p["code"] == nil || p["path"] != nil || p["status"] != "pending" {
+		t.Fatal(p)
+	}
+}
+
+func TestCodesOfOneDay(t *testing.T) {
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	ask := func() map[string]any {
+		t.Helper()
+		f.usageLimits = newUsageLimiter() // that one goes by the real clock
+		return f.pc.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": 5000, "way": "code", "idem": idem()}, 200, "")["payment"].(map[string]any)
+	}
+	start := f.now
+	for i := range 50 {
+		if i == 49 {
+			f.pay.noCode = zpay.ErrNoCode
+		}
+		if p := ask(); (p["code"] == nil) != (i == 49) {
+			t.Fatal(i, p)
+		}
+		f.now = f.now.Add(4 * time.Minute)
+	}
+	f.pay.noCode = nil
+	page := ask()
+	if page["path"] == nil || page["code"] != nil || len(f.pay.coded) != 50 {
+		t.Fatal(page, len(f.pay.coded))
+	}
+	if again := ask(); again["no"] != page["no"] {
+		t.Fatal("another page for the same", again)
+	}
+	f.now = start.Add(24*time.Hour + time.Second)
+	if p := ask(); p["code"] == nil {
+		t.Fatal("still over", p)
+	}
+	// The number that got no code is nothing to the user, but it is still credited.
+	lost := f.pay.coded[49]
+	seen := func() (found bool) {
+		t.Helper()
+		list, err := f.store.Topups(f.id, false, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range list {
+			found = found || p.No == lost
+		}
+		return found
+	}
+	if seen() {
+		t.Fatal("listed")
+	}
+	all, err := f.store.Topups("", false, 0, 100)
+	if err != nil || len(all) != 52 {
+		t.Fatal(len(all), err) // the administrator sees everything
+	}
+	f.pay.paid[lost] = zpay.Payment{No: lost, TradeNo: "Z1", Amount: 5000, Paid: true}
+	f.notice(lost, "Z1", "50.00", "ok", 200)
+	if !seen() {
+		t.Fatal("paid and not listed")
 	}
 }

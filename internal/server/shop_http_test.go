@@ -26,17 +26,32 @@ type fakePay struct {
 	refund error
 	asked  int
 	noCode error
-	coded  []string // numbers it was asked to make a code for
+	coded  []string         // numbers it was asked to make a code for
+	made   map[string]int64 // those that got one: known, and not paid
 	onCode func(no string)
 }
 
-func (p *fakePay) Code(_ context.Context, no, _ string, _ int64, _ string) (string, error) {
+func (p *fakePay) Code(ctx context.Context, no, _ string, amount int64, _ string) (string, error) {
 	p.mu.Lock()
 	p.coded = append(p.coded, no)
-	err, on := p.noCode, p.onCode
+	on := p.onCode
 	p.mu.Unlock()
 	if on != nil {
 		on(no)
+	}
+	p.mu.Lock()
+	err := p.noCode
+	p.mu.Unlock()
+	if ctx.Err() != nil {
+		return "", zpay.ErrUnclear
+	}
+	if err == nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.made == nil {
+			p.made = map[string]int64{}
+		}
+		p.made[no] = amount
 	}
 	return "https://qr.alipay.com/" + no, err
 }
@@ -62,6 +77,9 @@ func (p *fakePay) Query(_ context.Context, no string) (zpay.Payment, error) {
 	}
 	if v, ok := p.paid[no]; ok {
 		return v, nil
+	}
+	if n, ok := p.made[no]; ok {
+		return zpay.Payment{No: no, Amount: n}, nil
 	}
 	return zpay.Payment{}, zpay.ErrUnknown
 }

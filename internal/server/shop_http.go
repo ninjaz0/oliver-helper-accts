@@ -233,7 +233,9 @@ func (s *Server) checkout(ctx context.Context, b store.Buyer, c store.Checkout) 
 				return store.CheckoutResult{}, err
 			}
 			continue // the request has its answer now
-		case err != nil && !errors.Is(err, zpay.ErrUnknown):
+		case err != nil && (open.ByCode || !errors.Is(err, zpay.ErrUnknown)):
+			// A page that nobody opened is unknown to the provider. A code is not: it
+			// answers "not paid", so anything else is no answer.
 			return store.CheckoutResult{}, errPaymentUnclear
 		}
 		c.Checked = open

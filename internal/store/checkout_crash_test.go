@@ -234,6 +234,9 @@ func (w *crashWorld) serve(c Checkout) (v CheckoutResult, err error, lost bool) 
 		if err != nil || !v.Reserved {
 			return v, err, false
 		}
+		if v.Instead != "" {
+			c.Instead = v.Instead
+		}
 		if c.NoCode = w.noCode; !c.NoCode {
 			c.Made, w.codes[v.Topup.No] = v.Topup.No, true
 		}

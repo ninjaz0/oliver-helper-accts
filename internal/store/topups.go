@@ -24,6 +24,7 @@ const (
 	topupNoDigits  = 23
 	topupUserEvery = 10     // seconds between checks a user may trigger
 	topupReuse     = 5 * 60 // time that must be left to open a payment again
+	maxDailyCodes  = 50     // for one user, then payments open in the browser
 )
 
 type Topup struct {
@@ -116,10 +117,12 @@ func (s *Store) Topup(no, tenant string) (Topup, error) {
 	return scanTopup(s.db.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?1 AND (?2='' OR u.tenant_id=?2)`, no, tenant))
 }
 
-// Topups lists the newest records, or those with a problem.
+// Topups lists the newest records, or those with a problem. A user does not see
+// numbers that were reserved for a code which never came.
 func (s *Store) Topups(tenant string, attention bool, offset, limit int) ([]Topup, error) {
 	rows, err := s.db.Query(`SELECT `+topupColumns+`,t.name FROM topups u JOIN tenants t ON t.id=u.tenant_id
- WHERE (?1='' OR u.tenant_id=?1) AND (?2=0 OR u.problem<>'' OR u.status='refunding') ORDER BY u.created_at DESC,u.no DESC LIMIT ?3 OFFSET ?4`, tenant, boolToInt(attention), limit, offset)
+ WHERE (?1='' OR u.tenant_id=?1) AND (?2=0 OR u.problem<>'' OR u.status='refunding')
+ AND (?1='' OR u.status<>'expired' OR u.idem NOT LIKE 'code:%' OR `+byCode+`) ORDER BY u.created_at DESC,u.no DESC LIMIT ?3 OFFSET ?4`, tenant, boolToInt(attention), limit, offset)
 	if err != nil {
 		return nil, err
 	}
