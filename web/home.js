@@ -213,7 +213,8 @@ function useButton(card, device, cards, busy, clock) {
 export function exclusiveHome({ cards, clock, tenant = {}, busy = false, devices = [], deviceId = '', market = null, customer = true, week = '', extra, paused, quality }) {
   const now = at(clock), ordered = cards.slice().sort(inUseOrder);
   const active = devices.filter(d => d.status === 'active'), device = chosenDevice(devices, deviceId);
-  const main = ordered.find(c => c.id === device?.exclusiveCurrentId) || (device && active.length ? null : ordered[0]);
+  // A computer loses its account with the sign-in. That one is still what matters.
+  const main = ordered.find(c => c.id === device?.exclusiveCurrentId) || (device && active.length ? ordered.find(c => c.signinLost) : ordered[0]);
   // A refused sign-in is no pause: whatever the computer uses goes on.
   const ask = device && paused?.[device.id]?.signin ? paused[device.id] : null, wanted = ask && cards.find(c => c.id === ask.cardId);
   const above = tabs(active, devices, device?.id, paused);

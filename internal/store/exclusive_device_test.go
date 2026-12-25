@@ -578,3 +578,40 @@ func TestLostSignInIsTold(t *testing.T) {
 		}
 	}
 }
+
+// The same for the server's own login. Its owner could sign in on a computer,
+// so the card stays delivered, and nobody reads it any more.
+func TestLostServerLoginIsTold(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d := f.laptop(u)
+	id := f.assign(u, "served", "plus")
+	_, err := s.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(1000*time.Hour), id)
+	exclusiveOK(t, err)
+	lost := func(want bool, why string) {
+		t.Helper()
+		for _, c := range []ExclusiveCard{mustSnap(t, s, "platform", "").ExclusiveAccounts[0], mustSnap(t, s, "tenant", u).ExclusiveAccounts[0]} {
+			if c.SigninLost != want || c.Status != "assigned" {
+				t.Fatal(why, c.SigninLost, c.Status)
+			}
+		}
+	}
+	lost(false, "the server reads it")
+	_, err = s.SaveExclusiveQuota(loadExclusiveTest(t, s, id), "plus", QuotaSnapshot{}, "refused", true)
+	exclusiveOK(t, err)
+	lost(true, "refused")
+	s.failed = nil // a restart
+	f.now = f.now.Add(61 * time.Minute)
+	lost(true, "an hour later")
+	// The page of the owner has to name the card: the computer has lost it.
+	if c := mustSnap(t, s, "tenant", u).Devices[0]; c.ExclusiveCurrentID != "" || !slices.Contains(c.ExclusiveNeedsLogin, id) {
+		t.Fatal(c.ExclusiveCurrentID, c.ExclusiveNeedsLogin)
+	}
+	f.signIn(u, d, id, "own")
+	lost(false, "its owner has signed in, the server's login does not matter")
+	_, err = s.db.Exec("UPDATE exclusive_logins SET state='ended',enc_tokens=NULL WHERE card_id=?", id)
+	exclusiveOK(t, err)
+	lost(false, "and has signed out")
+}
