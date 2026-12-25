@@ -92,6 +92,11 @@ type Lifecycle struct {
 	// then ignores the server's exclusive selection until a new login or an
 	// explicit cloud selection, even if the remote pause never arrived.
 	ExclusiveHold bool `json:"exclusiveHold,omitempty"`
+	// A session hosts until its user quits. After a crash it may go on, but not
+	// once the computer was started again: SessionBoot is when that was, in Unix
+	// seconds. Lost: the shell of a session process disappeared without quitting.
+	SessionBoot int64 `json:"sessionBoot,omitempty"`
+	SessionLost bool  `json:"sessionLost,omitempty"`
 }
 type LifecycleSnapshot struct {
 	WaitingForAccount     bool              `json:"waitingForAccount,omitempty"`
@@ -204,6 +209,10 @@ func (c *Core) saveLife() error {
 	if c.invalidLife {
 		return errors.New(badState)
 	}
+	c.life.SessionBoot = 0
+	if c.life.Intent == "session" {
+		c.life.SessionBoot = c.bootTime()
+	}
 	b, err := json.MarshalIndent(c.life, "", "  ")
 	if err == nil {
 		if c.beforeWrite != nil {
@@ -258,6 +267,8 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	c.upgradeRequired = false
 	l, err := loadLifecycle(c.stateDir)
 	c.life = l
+	same := c.sameSession()
+	c.sessionLost, c.life.SessionLost = same && l.SessionLost, false
 	c.mu.Lock()
 	cfgErr := c.readConfig(true)
 	c.cfg.CodexHomes = DiscoverCodexHomes(c.cfg.CodexHomes)
@@ -342,7 +353,7 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	if err != nil || handled && c.asking == nil {
 		return err
 	}
-	if !handled && (c.life.RecoveryCheck || !c.askFirstAtStart(d)) {
+	if !handled && (c.life.RecoveryCheck || !c.askFirstAtStart(d) && !(same && c.askFirstInSession(d))) {
 		return c.cleanup(d, false)
 	}
 	c.life.RecoveryCheck = true

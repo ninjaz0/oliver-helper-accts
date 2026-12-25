@@ -121,6 +121,8 @@ func TestTimeToAskAfterSleep(t *testing.T) {
 		sleep, awake time.Duration // of each step
 		monoSleeps   bool
 		steps        int
+		// up is how much of a step the clock without sleep counts.
+		up time.Duration
 	}{
 		{name: "awake", awake: 100 * time.Millisecond, steps: 100},
 		{name: "held up", awake: 2500 * time.Millisecond, steps: 4},
@@ -129,12 +131,21 @@ func TestTimeToAskAfterSleep(t *testing.T) {
 		{name: "awake, Windows", awake: 100 * time.Millisecond, monoSleeps: true, steps: 100},
 		{name: "held up, Windows", awake: time.Hour, monoSleeps: true, steps: 30},
 		{name: "short wakes, Windows", sleep: time.Hour, awake: 2500 * time.Millisecond, monoSleeps: true, steps: 30},
+		{name: "awake, Windows tells", awake: 100 * time.Millisecond, up: 100 * time.Millisecond, monoSleeps: true, steps: 100},
+		{name: "held up, Windows tells", awake: time.Hour, up: time.Hour, monoSleeps: true, steps: 30},
+		{name: "very short wakes, Windows tells", sleep: time.Hour, awake: 500 * time.Millisecond, up: 500 * time.Millisecond, monoSleeps: true, steps: 120},
+		{name: "modern standby", sleep: time.Hour, awake: 500 * time.Millisecond, up: time.Hour, monoSleeps: true, steps: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := monoSleeps
 			monoSleeps = tc.monoSleeps
 			defer func() { monoSleeps = old }()
 			c, _ := managedShare(t, "")
+			var up time.Duration
+			if tc.up > 0 {
+				up = time.Minute
+			}
+			c.awake = func() time.Duration { return up }
 			if !c.askFirstLocked(c.daemon, nil) {
 				t.Fatal("no check")
 			}
@@ -142,6 +153,7 @@ func TestTimeToAskAfterSleep(t *testing.T) {
 			for i := 1; ; i++ {
 				now.wall = now.wall.Add(tc.awake + tc.sleep)
 				now.mono = now.mono.Add(tc.awake)
+				up += tc.up
 				if tc.monoSleeps {
 					now.mono = now.mono.Add(tc.sleep)
 				}

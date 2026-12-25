@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -125,5 +126,59 @@ func TestSignInIsNotRenewedOnAGuess(t *testing.T) {
 				t.Fatal("kept:", kept, "renewals:", asked.Load())
 			}
 		})
+	}
+}
+
+// How long a refused report waits. A server that only has trouble hears of it
+// soon after it is back.
+func TestRefusedReportWaits(t *testing.T) {
+	c, _ := newTestCore(t)
+	k, now := c.cards, time.Now()
+	c.Now = func() time.Time { return now }
+	for _, tc := range []struct {
+		err  error
+		most time.Duration
+	}{
+		{&refusal{status: http.StatusConflict}, cardTellRetry}, {&refusal{status: http.StatusTooManyRequests}, cardTellRetry},
+		{errors.New("disk full"), cardTellRetry}, {&refusal{status: http.StatusBadGateway}, cardTellSoon},
+	} {
+		delete(k.refuse, "exc_one")
+		for want := cardTellAgain; want < 4*tc.most; want *= 2 {
+			k.tellLater("exc_one", tc.err)
+			wait, start := min(want, tc.most), now
+			if now = start.Add(wait - time.Millisecond); !k.refused("exc_one") || k.refused("exc_two") {
+				t.Fatal(tc.err, "does not wait for", wait)
+			}
+			if now = start.Add(wait); k.refused("exc_one") {
+				t.Fatal(tc.err, "waits for longer than", wait)
+			}
+		}
+		k.tellLater("exc_one", tc.err)
+		if now = now.Add(-time.Hour); k.refused("exc_one") {
+			t.Fatal("waits for a clock that was set back")
+		}
+	}
+}
+
+// The list says that a login is over while its report still has to wait. The next
+// login for that card is reported at once.
+func TestNextLoginDoesNotWaitForTheLastRefusal(t *testing.T) {
+	c, _ := newTestCore(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	configureLife(t, c, srv.URL)
+	c.OpenAI.AuthBaseURL = srv.URL
+	k := c.cards
+	const id = "exc_one"
+	if err := k.files.put(cardLogin{DeviceID: c.cfg.DeviceID, CardID: id, Version: 2, Owed: owedRenewal, Tokens: CodexAuthTokens{AccessToken: "fixture", RefreshToken: "fixture"}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 9 {
+		k.tellLater(id, &refusal{status: http.StatusConflict})
+	}
+	c.exclusive, c.cardsAsked = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: id, Login: store.LoginRequired}}}, c.Now()
+	k.pass(t.Context())
+	if _, ok := k.files.get(id); ok || k.refused(id) {
+		t.Fatal("kept the login", ok, "or its wait", k.refused(id))
 	}
 }

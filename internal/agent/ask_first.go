@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"time"
@@ -31,7 +33,8 @@ const (
 )
 
 // monoSleeps: the clock that Go calls monotonic goes on during sleep. Then a
-// program that was held up looks like a computer that has slept.
+// program that was held up looks like a computer that has slept, unless Core.awake
+// tells.
 var monoSleeps = runtime.GOOS == "windows"
 
 // asking is a login that stays in place without a confirmation until the server
@@ -42,6 +45,8 @@ type asking struct {
 	// How long the computer was awake meanwhile: since it last slept, and in all.
 	awake, total time.Duration
 	tries        int
+	up           func() time.Duration // Core.awake
+	upSeen       time.Duration
 }
 
 // askFirstLocked begins to ask if the login that is in place may still be good.
@@ -71,7 +76,7 @@ func (c *Core) beginAskingLocked(prev *confirmation, spent time.Duration) {
 	now := c.clock()
 	c.freezeUsage()
 	c.confirm = nil
-	c.asking = &asking{prev: prev, seen: now, total: spent}
+	c.asking = &asking{prev: prev, seen: now, total: spent, up: c.awake, upSeen: c.awake()}
 	c.logHosting("登录暂时保留，先向服务器核对")
 }
 
@@ -112,6 +117,88 @@ func (c *Core) askFirstAtStart(d *Daemon) bool {
 	return enrolled && c.HostMode != "session" && c.life.Intent == "auto" && c.life.TargetGrant.belongs(cfg) && c.askFirstLocked(d, nil)
 }
 
+// bootTime is when the computer was started, in Unix seconds.
+func (c *Core) bootTime() int64 { return c.Now().Add(-c.uptime()).Unix() }
+
+// sameSession reports that this program follows one that hosted for a session and
+// did not come to end it, on a computer that has been on ever since. If somebody
+// has set the clock meanwhile it does not look like that, and then nothing starts
+// by itself. Called with lifeMu held, before anything is saved.
+func (c *Core) sameSession() bool {
+	return (c.HostMode == "embedded" || c.HostMode == "session") && c.life.hostedSince(c.bootTime())
+}
+
+func (l *Lifecycle) hostedSince(boot int64) bool {
+	return l.Intent == "session" && l.SessionBoot != 0 && max(l.SessionBoot-boot, boot-l.SessionBoot) <= 60
+}
+
+// InterruptedSession tells the shell for macOS whether a session has ended that
+// its user did not end. Only the shell can start its process again, which then
+// decides what comes of it.
+func InterruptedSession(dir string) bool {
+	return interruptedSession(dir, time.Now().Add(-computerUptime()).Unix())
+}
+
+func interruptedSession(dir string, boot int64) bool {
+	// An update ends it too, and has its own way to go on.
+	if r, err := ReadUpdateRecord(dir); err != nil || r != nil || pendingTicket(dir, "") {
+		return false
+	}
+	l, err := loadLifecycle(dir)
+	if err != nil || !l.hostedSince(boot) || l.TargetGrant == nil || l.PendingReturn != nil || len(l.Conflicts) > 0 {
+		return false
+	}
+	var st LocalState
+	raw, err := readOptionalFile(filepath.Join(dir, "agent-state.json"))
+	left := err == nil && json.Unmarshal(raw, &st) == nil && st.GrantID == l.TargetGrant.GrantID && !st.OfflineWiped && !st.ReturnWiped
+	return l.SessionLost || left && l.Op == nil
+}
+
+// LeaveSession is what the shell sends on its lifetime connection before it ends
+// in order, also when its user logs out of the computer. Without it the shell has
+// crashed.
+const LeaveSession = "leave_session"
+
+func (c *Core) leaveSession() {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	c.leaving = true
+}
+
+// lostParent notes that the shell of this session has gone without quitting. The
+// session ends all the same, but the next one goes on with its account.
+func (c *Core) lostParent() {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if c.leaving || c.handoff.Load() || c.life.Intent != "session" || c.life.TargetGrant == nil || c.confirm == nil && c.asking == nil || !c.permitted() {
+		return
+	}
+	c.life.SessionLost = true
+	_ = c.saveLife()
+}
+
+// askFirstInSession is askFirstAtStart after a crash in a session. An operation
+// that was not finished, like the end of the program, is no reason to go on. In a
+// process of its own the shell has yet to connect, see continueResumed. Called
+// with lifeMu held.
+func (c *Core) askFirstInSession(d *Daemon) bool {
+	st, l := d.CurrentState(), &c.life
+	if end, ok := ParseISO8601(st.EndsAt); ok && !c.Now().Before(end) {
+		return false
+	}
+	c.mu.Lock()
+	cfg, enrolled := c.cfg, c.isEnrolledLocked()
+	c.mu.Unlock()
+	if !enrolled || c.updateLocked || l.Op != nil || !l.TargetGrant.belongs(cfg) || !c.loginInPlaceLocked(d) || l.CheckSpent < 0 || l.CheckSpent >= askWakes*c.AskFirst {
+		return false
+	}
+	spent := l.CheckSpent
+	l.CheckSpent = askWakes * c.AskFirst // saved together with RecoveryCheck
+	c.beginAskingLocked(nil, spent)
+	c.resumed = true
+	return true
+}
+
 // advance charges the interval since the last tick, including a partial
 // interval when an update takes over. It reports whether the computer slept.
 func (a *asking) advance(now sentAt) bool {
@@ -121,8 +208,17 @@ func (a *asking) advance(now sentAt) bool {
 		return false
 	}
 	slept := wall-step > askSlept
-	if monoSleeps && wall > askSlept {
-		slept, step = true, askSlept
+	if monoSleeps {
+		// Where the time awake is not known, or went on in modern standby, it may
+		// be sleep or not: then a part of it counts.
+		up := a.up()
+		if wall > askSlept {
+			slept, step = true, askSlept
+			if awake := up - a.upSeen; a.upSeen > 0 && awake >= 0 {
+				step = min(awake, askSlept)
+			}
+		}
+		a.upSeen = up
 	}
 	a.seen, a.awake, a.total = now, a.awake+step, a.total+step
 	if slept {

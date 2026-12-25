@@ -285,3 +285,79 @@ func TestReleaseWaitsForALoginBeingSaved(t *testing.T) {
 		t.Fatal(err, h.auth())
 	}
 }
+
+// slowApp takes a while to quit, like ChatGPT does.
+type slowApp struct {
+	*simulatedApp
+	quitting chan struct{}
+}
+
+func (a slowApp) StopRunning(interrupt bool) ([]agent.DesktopApp, error) {
+	if a.running.Load() {
+		select {
+		case a.quitting <- struct{}{}:
+		default:
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
+	return a.simulatedApp.StopRunning(interrupt)
+}
+
+// Somebody signs out in the moment in which the login goes back anyway. Nothing
+// would try that again later, so it has to wait.
+func TestSignOutWhileTheLoginGoes(t *testing.T) {
+	for _, way := range []string{"logout", "reset_identity"} {
+		t.Run(way, func(t *testing.T) {
+			g := newSigninGateway(t)
+			id := g.sell("one", 5)
+			app := slowApp{g.app, make(chan struct{}, 1)}
+			g.core.Desktop = agent.NewDesktopManager(app)
+			g.run(t)
+			g.login()
+			g.signIn(id, "one")
+			g.host(id)
+			g.until("not installed", func() bool { return g.installed("one") })
+			g.app.running.Store(true)
+			own, err := g.db.OwnLogins(id)
+			g.must(err)
+			g.must(g.db.EndDeviceLogin(id, own[0].ID, "platform"))
+			select {
+			case <-app.quitting:
+			case <-time.After(20 * time.Second):
+				t.Fatal("ChatGPT is not asked to quit")
+			}
+			g.call(t, way, "")
+			if s := g.core.Snapshot(); s.Enrolled || len(s.Lifecycle.Conflicts) > 0 {
+				t.Fatalf("%+v", s.Lifecycle)
+			}
+			g.until("the own login is not back", func() bool { raw, _ := readLive(g.path); return string(raw) == g.personal })
+			// There is no other account to wait for any more.
+			from := time.Now()
+			g.until("ChatGPT stays closed", g.app.running.Load)
+			if waited := time.Since(from); waited > 4*time.Second {
+				t.Fatal("ChatGPT opens only after", waited)
+			}
+		})
+	}
+}
+
+// ChatGPT does not want to quit. Whoever signs out has to do so again later, so
+// nothing may promise them otherwise.
+func TestSignOutWhileChatGPTStays(t *testing.T) {
+	d := newDesk(t, kindServer, false)
+	d.app.refuse.Store(true)
+	for _, way := range []string{"logout", "logout"} { // at first, and while the login waits
+		if _, err := d.core.Call(t.Context(), way, nil); err == nil || err.Error() != "请先退出 ChatGPT，再退出登录" {
+			t.Fatal(err)
+		}
+		d.until("no cleanup waits", func() bool { return d.core.Snapshot().Lifecycle.DesktopPhase == "waiting_cleanup" })
+	}
+	d.app.refuse.Store(false)
+	d.app.running.Store(false) // its user quits it
+	d.own()
+	d.until("still busy", func() bool { return d.core.Snapshot().Lifecycle.DesktopPhase == "" })
+	d.call(t, "logout", "")
+	if d.core.Snapshot().Enrolled {
+		t.Fatal("still signed in")
+	}
+}

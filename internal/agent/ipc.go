@@ -514,6 +514,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			}
 			if !retry {
 				c.followExclusive(ctx)
+				c.followMoved(ctx)
 				c.resumeBudget(ctx)
 				c.acknowledgeBudgetCleanup(ctx)
 				c.postUpdateOutcome(ctx)
@@ -1383,8 +1384,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	case "login", "logout", "reset_identity", "retry_pending_return", "resolve_conflict", "stop_hosting":
 		c.settleRevoked(ctx)
 	}
+	switch method {
+	case "login", "logout", "reset_identity":
+		c.awaitDesktop(ctx)
+	}
 	if err := c.allowChange(method); err != nil {
-		return nil, err
+		return nil, signOutError(method, err)
 	}
 	switch method {
 	case "login", "logout", "reset_identity":
@@ -1545,7 +1550,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			}
 		}
 		if err := c.clearChoice(true); err != nil {
-			return nil, err
+			return nil, signOutError(method, err)
 		}
 		return c.handleLogoutOrResetLocked(ctx, true)
 
@@ -1582,6 +1587,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if err := c.finishDesktop(ctx); err != nil {
 			return nil, err
 		}
+		c.leaveSession()
 		snap := c.Snapshot()
 		c.emit("snapshot", snap)
 		return snap, nil
@@ -1911,7 +1917,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	case "reset_identity":
 		if err := c.clearChoice(true); err != nil {
-			return nil, err
+			return nil, signOutError(method, err)
 		}
 		return c.handleLogoutOrResetLocked(ctx, false)
 
@@ -2006,6 +2012,10 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	}
 	c.mu.Unlock()
 	c.forgetStopReceipt()
+	c.lifeMu.Lock()
+	c.desk.follow = false // No other card takes over any more.
+	c.reopenSoonLocked()
+	c.lifeMu.Unlock()
 	snap := c.Snapshot()
 	snap.Exit = &ExitStatus{true, cloudStatus, "unknown"}
 	c.emit("snapshot", snap)

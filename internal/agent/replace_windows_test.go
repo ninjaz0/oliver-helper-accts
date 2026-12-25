@@ -164,3 +164,66 @@ func TestWindowsFallbackRechecksDestination(t *testing.T) {
 	}
 	wantFile(t, dst, "mine")
 }
+
+// Somebody has the login open without letting others delete it. That is over in a
+// moment, for example with a virus scanner.
+func TestRemoveWaitsForAReader(t *testing.T) {
+	hold := func(t *testing.T, path string, share uint32) windows.Handle {
+		t.Helper()
+		name, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := windows.CreateFile(name, windows.GENERIC_READ, share, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	before := []byte("hosted")
+	for name, share := range map[string]uint32{"shares reading": windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE, "shares nothing": 0} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "auth.json")
+			writeTestFile(t, path, "hosted")
+			w := &CodexWriter{}
+			h := hold(t, path, share)
+			timer := time.AfterFunc(100*time.Millisecond, func() { windows.CloseHandle(h) })
+			defer timer.Stop()
+			if err := w.changeFrom(path, before, nil, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("still there", err)
+			}
+		})
+	}
+	t.Run("somebody signs in meanwhile", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.json")
+		writeTestFile(t, path, "hosted")
+		h := hold(t, path, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+		done := make(chan error, 1)
+		time.AfterFunc(60*time.Millisecond, func() {
+			err := os.WriteFile(path, []byte("their own"), 0600)
+			windows.CloseHandle(h)
+			done <- err
+		})
+		err := removeUnchanged(path, func() error { return checkUnchanged(path, before) })
+		if e := <-done; e != nil || err == nil {
+			t.Fatal("removed their login", e, err)
+		}
+		wantFile(t, path, "their own")
+	})
+	t.Run("for good", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.json")
+		writeTestFile(t, path, "hosted")
+		h := hold(t, path, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+		from := time.Now()
+		err := removeFile(path)
+		took := time.Since(from)
+		windows.CloseHandle(h)
+		if err == nil || took < 200*time.Millisecond || took > 3*time.Second {
+			t.Fatal(err, took)
+		}
+		wantFile(t, path, "hosted")
+	})
+}

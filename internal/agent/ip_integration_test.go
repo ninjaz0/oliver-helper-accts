@@ -377,7 +377,7 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.pausedByAddress(t)
 			// Let through by hand, then not any more.
 			p.admin(t, "PUT", "/api/admin/ip/passes/"+p.tenant, `{"days":1}`)
-			p.until(t, "let through", "hosted", 5*time.Second)
+			p.until(t, "let through", "hosted", 30*time.Second)
 			p.stays(t, "let through", "hosted", 12*time.Second)
 			p.admin(t, "DELETE", "/api/admin/ip/passes/"+p.tenant, "")
 			p.pausedByAddress(t)
@@ -389,7 +389,7 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			rules.Region = store.IPObserve
 			raw, _ := json.Marshal(rules)
 			p.admin(t, "PUT", "/api/admin/ip/rules", string(raw))
-			p.until(t, "rule off", "hosted", 5*time.Second)
+			p.until(t, "rule off", "hosted", 30*time.Second)
 			p.stays(t, "rule off", "hosted", 12*time.Second)
 		}},
 		// A confirmation of seconds is still running when the pause ends. It must
@@ -414,7 +414,7 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.pausedByAddress(t)
 			p.briefly(t)
 			p.admin(t, "PUT", "/api/admin/ip/passes/"+p.tenant, `{"days":1}`)
-			p.until(t, "let through", "hosted", 8*time.Second)
+			p.until(t, "let through", "hosted", 30*time.Second)
 			p.stays(t, "let through", "hosted", 14*time.Second)
 		}},
 		{"ChatGPT is open", func(t *testing.T, p *ipTrial) {

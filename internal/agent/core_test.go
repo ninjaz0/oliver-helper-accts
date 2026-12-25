@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -693,4 +694,28 @@ func TestLoginDiagnosticsHidePersonalDetails(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestAwaitEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			ends, busy, want time.Duration
+			ended            bool
+		}{
+			{"at once", time.Second, 0, time.Second, true},
+			{"not in time", time.Hour, 0, 5 * time.Second, false},
+			{"busy for a while", 7500 * time.Millisecond, 7 * time.Second, 7500 * time.Millisecond, true},
+			{"busy, but does not end then", time.Hour, 7 * time.Second, 7 * time.Second, false},
+			{"busy without end", time.Hour, time.Hour, 15 * time.Second, false},
+		} {
+			from, done := time.Now(), make(chan struct{})
+			time.AfterFunc(tc.ends, func() { close(done) })
+			ended := AwaitEnd(t.Context(), done, 5*time.Second, 15*time.Second, func() bool { return time.Since(from) < tc.busy })
+			if took := time.Since(from); ended != tc.ended || took < tc.want || took > tc.want+1100*time.Millisecond {
+				t.Errorf("%s: %v after %v, want %v after %v", tc.name, ended, took, tc.ended, tc.want)
+			}
+			<-done
+		}
+	})
 }

@@ -114,13 +114,13 @@ func serveLocal(parent context.Context, dir, mode string) error {
 				return nil
 			}
 		case <-ctx.Done():
-			shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			err = srv.ShutdownLocal(shutdown)
+			if err = srv.ShutdownLocal(context.Background()); err != nil {
+				return err
+			}
 			select {
 			case <-done:
-			case <-shutdown.Done():
-				return shutdown.Err()
+			case <-time.After(agent.EndPatience):
+				return context.DeadlineExceeded
 			}
 		}
 	}

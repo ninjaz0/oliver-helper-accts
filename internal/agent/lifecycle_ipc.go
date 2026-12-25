@@ -62,6 +62,36 @@ func (c *Core) usableLocked() error {
 	}
 	return nil
 }
+
+// awaitDesktop waits for a change of the login that is just being made, for
+// example because the server has ended the grant. It is over in a moment, and
+// nobody would repeat what was refused because of it. Called with opMu held, which
+// such a change does not need.
+func (c *Core) awaitDesktop(ctx context.Context) {
+	for until := time.Now().Add(20*time.Second + desktopStart); time.Now().Before(until); {
+		c.lifeMu.Lock()
+		phase := c.desk.phase
+		c.lifeMu.Unlock()
+		if phase != "cleanup" && phase != "install" {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// signOutError: the login goes back by itself once ChatGPT has quit, but the
+// computer does not sign out by itself then.
+func signOutError(method string, err error) error {
+	if (method == "logout" || method == "reset_identity") && errors.Is(err, errDesktopBusy) {
+		return errors.New("请先退出 ChatGPT，再退出登录")
+	}
+	return err
+}
+
 func (c *Core) allowChange(method string) error {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
