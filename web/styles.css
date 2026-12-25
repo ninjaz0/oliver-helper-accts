@@ -20,8 +20,9 @@ html, body {
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
-/* Thin and quiet, as in the desktop client. */
-:root { scrollbar-color: color-mix(in srgb, var(--ink-3) 35%, transparent) transparent; }
+/* No track, a thumb of 3:1 on every surface, darker while the pointer is in the list. */
+:root { scrollbar-color: color-mix(in srgb, var(--ink-3) 80%, transparent) transparent; }
+:is(.modal__body, .detail, .check-list, .pool-expiry-list, .shop-members, .import-results, .table-wrap, .table-scroll, .textarea, pre):hover { scrollbar-color: var(--ink-3) transparent; }
 
 ::selection {
   background: var(--accent-container);
@@ -1231,7 +1232,8 @@ details[open] > summary::before { transform: rotate(45deg); }
     overflow: clip;
     transition: height var(--dur-3) var(--ease-standard), opacity var(--dur-3) var(--ease-standard), content-visibility var(--dur-3) allow-discrete;
   }
-  details[open]::details-content { height: auto; opacity: 1; }
+  /* The margin leaves room for the focus ring of what is inside. */
+  details[open]::details-content { height: auto; opacity: 1; overflow-clip-margin: 4px; }
 }
 .modal__head {
   flex: none;
@@ -1877,8 +1879,8 @@ tr[data-usage-drill] {
   outline: 2px solid var(--web-focus-color);
   outline-offset: 2px;
 }
-/* A field has its ring inside. */
-:root :is(.input, .select, .textarea):focus-visible { outline: none; }
+/* A field has its ring inside. High contrast drops that one and shows this. */
+:root :is(.input, .select, .textarea):focus-visible { outline-color: transparent; outline-offset: -2px; }
 .modal[data-phase="pending"], .modal[data-phase="checking"] { cursor: progress; }
 .modal[data-phase] :disabled { cursor: not-allowed; }
 .modal__live:not(:empty), .sync-banner, .quota-stale {
@@ -1914,10 +1916,13 @@ tr[data-usage-drill] {
 
 /* A choice made of native radios, which keep the arrow keys. */
 .grant-term p { margin-top: 8px; }
-label.segmented__item { display: inline-flex; align-items: center; }
-label.segmented__item:has(:disabled) { opacity: .45; cursor: not-allowed; }
-label.segmented__item:has(:focus-visible) { outline: 2px solid var(--web-focus-color); outline-offset: 2px; }
-.segmented__item > input[type="radio"]:not([role="switch"]) { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
+label.segmented__item { display: inline-flex; align-items: center; gap: 8px; }
+/* The circle goes only where the segment can show focus and disabled for it. */
+@supports selector(:has(*)) {
+  label.segmented__item:has(:disabled) { opacity: .45; cursor: not-allowed; }
+  label.segmented__item:has(:focus-visible) { outline: 2px solid var(--web-focus-color); outline-offset: 2px; }
+  .segmented__item > input[type="radio"]:not([role="switch"]) { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
+}
 
 /* The shared chart caps its labels at four per 240px plot. */
 .usage-chart { min-width: 0; overflow-x: auto; }
