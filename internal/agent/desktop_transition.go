@@ -36,6 +36,7 @@ type desktopTransition struct {
 	keptAt      time.Time // when a cleanup in waiting was last given up, see keepWaitingLogin
 	hold        bool      // The login that is being taken back may return in a moment.
 	follow      bool      // Another card may take its place in a moment, see followsLocked.
+	followAt    time.Time // since when, by the clock of sentAt.mono
 }
 
 // A refused first installation can re-request the same undelivered

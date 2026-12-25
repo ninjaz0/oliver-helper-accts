@@ -32,11 +32,20 @@ func (c *Core) followExclusive(ctx context.Context) {
 	}
 	started := c.followExclusiveLocked()
 	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	c.mu.Lock()
+	// Only a list that was asked for after the end of the last card tells that
+	// there is no other, and only once its connection has ended. Until then
+	// ChatGPT stays closed, or it would have to close again for the next card.
+	knows := c.connectionState == "disconnected" && c.desk.phase == "" && c.listSent.mono.After(c.desk.followAt)
+	c.mu.Unlock()
 	if c.desk.follow && !started {
+		if !knows {
+			return // The next list decides, or the time that ChatGPT may wait.
+		}
 		c.reopenSoonLocked() // There is no other card, so the own login it is.
 	}
 	c.desk.follow = false
-	c.lifeMu.Unlock()
 }
 
 // followMoved goes on with the account that the server has chosen instead of the

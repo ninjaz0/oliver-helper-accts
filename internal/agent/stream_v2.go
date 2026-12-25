@@ -541,6 +541,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.moved = epoch
 			}
 			c.desk.follow = errors.Is(err, errVerdict) && !denied && (c.followsLocked() || c.moved != 0)
+			c.desk.followAt = c.clock().mono
 			// An outdated server says nothing about the grant.
 			// A terminal connection error (e.g. TLS failure) does not end hosting.
 			ended := revoked || s.wiped || errors.Is(err, errNoGrant) || errors.Is(err, errReturning)
