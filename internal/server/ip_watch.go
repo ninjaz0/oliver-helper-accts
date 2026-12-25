@@ -113,32 +113,34 @@ type ipServer struct {
 // ipComputer is what is known about one computer.
 type ipComputer struct {
 	store.IPDevice
-	Hosting  bool
-	session  hub.Session
-	Addr     netip.Addr
-	Place    egressstore.Stretch
-	Record   int64
-	Since    time.Time // since when it has this address
-	Seen     time.Time
-	Fresh    bool
-	Lookup   *egressstore.Lookup
-	Asking   bool // nothing is known about the address yet, but it will be looked up
-	Soon     bool // within seconds
-	recent   int  // how many addresses it had within ipSpan
-	ISO      string
-	Region   ipwatch.Verdict
-	Score    ipwatch.Verdict
-	Unsure   string // why the region rule does not act
-	Holds    []store.IPHold
-	Pass     *store.IPPass
-	Would    []string // rules that would pause it, or have
-	Limited  bool     // too many at once, waits for the administrator
-	Switches int
-	Moved    bool      // another country within two hours
-	Shares   []string  // names of other users with the same address
-	Silent   bool      // hosting, but no samples
-	crowded  bool      // several users came to the address at the same time
-	useFrom  time.Time // uninterrupted evidence for this card after the choice
+	Hosting bool
+	session hub.Session
+	Addr    netip.Addr
+	Place   egressstore.Stretch
+	Record  int64
+	Since   time.Time // since when it has this address
+	Seen    time.Time
+	Fresh   bool
+	Lookup  *egressstore.Lookup
+	Asking  bool // nothing is known about the address yet, but it will be looked up
+	Soon    bool // within seconds
+	recent  int  // how many addresses it had within ipSpan
+	ISO     string
+	Region  ipwatch.Verdict
+	Score   ipwatch.Verdict
+	// How long it has been fine by each rule, for the end of a pause.
+	RegionGood, ScoreGood time.Duration
+	Unsure                string // why the region rule does not act
+	Holds                 []store.IPHold
+	Pass                  *store.IPPass
+	Would                 []string // rules that would pause it, or have
+	Limited               bool     // too many at once, waits for the administrator
+	Switches              int
+	Moved                 bool      // another country within two hours
+	Shares                []string  // names of other users with the same address
+	Silent                bool      // hosting, but no samples
+	crowded               bool      // several users came to the address at the same time
+	useFrom               time.Time // uninterrupted evidence for this card after the choice
 }
 
 type ipWant struct {
@@ -508,6 +510,7 @@ func (j ipJudge) judge(c *ipComputer, reports []egressstore.Stretch) {
 		score[n] = s
 	}
 	c.Region, c.Score = ipwatch.Judge(region, j.now, false), ipwatch.Judge(score, j.now, true)
+	c.RegionGood, c.ScoreGood = ipwatch.Recovered(region), ipwatch.Recovered(score)
 	same := make([]ipwatch.Stretch, len(region))
 	for n := range region {
 		same[n] = region[n]
@@ -757,7 +760,7 @@ func (s *Server) noteIPHit(c *ipComputer, rule string, hit bool) error {
 
 func (s *Server) mayResumeIP(c *ipComputer, h store.IPHold, wait time.Duration) bool {
 	if h.Rule == store.IPRegion {
-		return c.Region.Fresh && c.Region.Now != ipwatch.Hit && c.Region.For >= wait
+		return c.Region.Fresh && c.Region.Now != ipwatch.Hit && c.RegionGood >= wait
 	}
 	if c.WaivedAt > 0 {
 		return true // its user has another card on now, and went on with that
@@ -769,9 +772,9 @@ func (s *Server) mayResumeIP(c *ipComputer, h store.IPHold, wait time.Duration) 
 		// Only a positive answer starts recovery on the same address.
 		// Time spent with a low or missing score cannot count towards it.
 		return c.Lookup != nil && c.Score.Now == ipwatch.Clear && c.Lookup.At.Unix() >= h.HeldAt &&
-			c.Seen.Sub(c.Lookup.At) >= wait && c.Score.For >= wait
+			c.Seen.Sub(c.Lookup.At) >= wait && c.ScoreGood >= wait
 	}
-	return c.Score.Fresh && c.Score.Now != ipwatch.Hit && c.Score.For >= wait
+	return c.Score.Fresh && c.Score.Now != ipwatch.Hit && c.ScoreGood >= wait
 }
 
 // Recheck the inputs that can change between gathering observations and
