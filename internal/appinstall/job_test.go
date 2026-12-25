@@ -211,6 +211,28 @@ func TestBrokenConnection(t *testing.T) {
 	}
 }
 
+// However fast the download is, it is not over before the program ends.
+func TestClosedOnTheWay(t *testing.T) {
+	o := newOrigin(t, 5_000_000)
+	d := newDesk(t, "darwin", o)
+	d.image.most = 10_000_000
+	closeOnTheWay(t, d.Job, 2_300_000)
+	next := newDesk(t, "darwin", o)
+	next.image.dir, next.image.most = d.image.dir, 10_000_000
+	next.Prepare()
+	if s := next.phase(t, Failed); s.Retry != "继续下载" || s.Text != "已下载 2 MB，会接着下。" {
+		t.Fatalf("%+v", s)
+	}
+	o.ranges = nil
+	if err := next.Start(); err != nil {
+		t.Fatal(err)
+	}
+	next.phase(t, Done)
+	if o.ranges[0] != "bytes=2300000-" {
+		t.Fatal(o.ranges)
+	}
+}
+
 func TestPrepareRemovesOldImages(t *testing.T) {
 	for name, set := range map[string]func(*desk){
 		"installed by now": func(d *desk) { d.app = there },

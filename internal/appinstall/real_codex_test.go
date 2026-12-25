@@ -76,13 +76,7 @@ func TestCodexForReal(t *testing.T) {
 			t.Fatalf("%s: %+v", when, f)
 		}
 	}
-	start(j)
-	for end := time.Now().Add(5 * time.Minute); j.State().Percent < 10 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-	}
-	j.Close()
-	if _, at := j.image.have(); at == 0 {
-		t.Fatal("nothing left to go on with")
-	}
+	closeOnTheWay(t, j, 50e6)
 	untouched("closed")
 
 	// It fails after the last change, so everything has to be taken back.
