@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"time"
 )
 
 // Build is injected into release helpers by the bundle builder.
@@ -111,3 +112,18 @@ func inspectionCore(dir string, homes []string) *Core {
 	return c
 }
 func (c *Core) HasSessionParent() bool { return c.parent.Load() }
+
+// AwaitParent gives the shell of a session time to connect, and reports whether
+// it has. The time begins when it can: at the start the Core may first have to
+// ask ChatGPT to quit and put the person's own login back, which takes as long as
+// ChatGPT does, and must not be cut short.
+func (c *Core) AwaitParent(ctx context.Context, limit time.Duration) bool {
+	if c.WaitReady(ctx) != nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(limit):
+	}
+	return c.HasSessionParent()
+}

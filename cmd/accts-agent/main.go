@@ -98,13 +98,12 @@ func serveLocal(parent context.Context, dir, mode string) error {
 			watchIntervention(ctx, srv)
 			watchUpdate(ctx, srv, dir)
 		} else {
-			timer := time.AfterFunc(8*time.Second, func() {
-				if !srv.HasSessionParent() {
+			go func() {
+				if !srv.AwaitParent(ctx, 8*time.Second) && ctx.Err() == nil {
 					log.Print("level=WARN 父进程握手超时，结束会话")
 					stop()
 				}
-			})
-			defer timer.Stop()
+			}()
 		}
 		done := make(chan error, 1)
 		go func() { done <- srv.Serve(ctx) }()
