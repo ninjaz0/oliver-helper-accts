@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -182,6 +183,50 @@ func TestNextLoginDoesNotWaitForTheLastRefusal(t *testing.T) {
 	k.pass(t.Context())
 	if _, ok := k.files.get(id); ok || k.refused(id) {
 		t.Fatal("kept the login", ok, "or its wait", k.refused(id))
+	}
+}
+
+// The list of accounts was asked for while the last report was still under way. It
+// may be from before the server took the login, and says nothing about that.
+func TestListFromDuringAReportDoesNotCount(t *testing.T) {
+	c, _ := newTestCore(t)
+	var renewals atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/oauth/token":
+			renewals.Add(1)
+		case strings.HasSuffix(r.URL.Path, "/exclusive/login/result"):
+			c.mu.Lock()
+			c.stateRefreshSeq++ // as readCloudGrants does when it begins
+			c.mu.Unlock()
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	configureLife(t, c, srv.URL)
+	c.OpenAI.ChatGPTBaseURL, c.OpenAI.AuthBaseURL = srv.URL, srv.URL
+	k := c.cards
+	l := cardLogin{DeviceID: c.cfg.DeviceID, CardID: "exc_one", Version: 1, Owed: owedSignIn, Flow: "flow", Tokens: CodexAuthTokens{AccessToken: "fixture", RefreshToken: "fixture"}}
+	if err := k.files.put(l); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.tell(t.Context(), l); err == nil {
+		t.Fatal("reported")
+	}
+	heard := func(seq uint64) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.exclusive = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: "exc_one"}}}
+		c.cardsAsked, c.cardsSeq = c.Now(), seq
+	}
+	during := c.stateRefreshSeq
+	heard(during)
+	if _, err := k.settle(t.Context(), l); err == nil || renewals.Load() != 0 {
+		t.Fatal("goes by a list from during the report", err, renewals.Load())
+	}
+	heard(during + 1)
+	if _, err := k.settle(t.Context(), l); err == nil || renewals.Load() != 1 {
+		t.Fatal("does not go by a newer list", err, renewals.Load())
 	}
 }
 
