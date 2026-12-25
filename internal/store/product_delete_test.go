@@ -440,6 +440,8 @@ func TestDeletedColumnIsAdded(t *testing.T) {
 	for _, q := range []string{
 		`INSERT INTO shop_products(id,name,description,price,effect,plan,days,rebate_bp,max_per_user,allow_queue,listed,sort,created_at,updated_at) VALUES('prd_old','旧版新建','',700,'manual','',0,-1,0,0,1,0,1,1)`,
 		`UPDATE shop_products SET listed=1,version=version+1,updated_at=2 WHERE id='` + p.ID + `'`,
+		`INSERT INTO price_groups(id,name,created_at) VALUES('pgr_old','旧版价格组',1)`,
+		`INSERT INTO group_prices(group_id,product_id,price) VALUES('pgr_old','` + p.ID + `',900),('pgr_old','prd_old',600)`,
 	} {
 		_, err = f.st.db.Exec(q)
 		exclusiveOK(t, err)
@@ -448,6 +450,13 @@ func TestDeletedColumnIsAdded(t *testing.T) {
 	f = open()
 	defer f.st.Close()
 	f.gone(u, p, "")
+	groups, err := f.st.PriceGroups()
+	if err != nil || len(groups) != 1 || len(groups[0].Prices) != 1 || groups[0].Prices["prd_old"] != 600 {
+		t.Fatal("a price of a deleted product", groups, err)
+	}
+	if _, err = f.st.SavePriceGroup(groups[0], "platform"); err != nil {
+		t.Fatal("the group cannot be saved", err)
+	}
 	list, err := f.st.Products(false)
 	exclusiveOK(t, err)
 	if len(list) != 2 || !slices.ContainsFunc(list, func(x Product) bool { return x.ID == other.ID }) || !slices.ContainsFunc(list, func(x Product) bool { return x.ID == "prd_old" }) {

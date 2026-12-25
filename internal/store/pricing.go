@@ -37,7 +37,8 @@ func (s *Store) PriceGroups() ([]PriceGroup, error) {
 		return nil, err
 	}
 	rows, err := s.db.Query(`SELECT g.id,g.name,g.version,(SELECT count(*) FROM tenants t WHERE t.price_group=g.id),COALESCE(gp.product_id,''),COALESCE(gp.price,0)
- FROM price_groups g LEFT JOIN group_prices gp ON gp.group_id=g.id ORDER BY g.created_at,g.id`)
+ FROM price_groups g LEFT JOIN group_prices gp ON gp.group_id=g.id
+ AND NOT EXISTS(SELECT 1 FROM shop_products p WHERE p.id=gp.product_id AND p.deleted_at>0) ORDER BY g.created_at,g.id`)
 	if err != nil {
 		return nil, err
 	}
