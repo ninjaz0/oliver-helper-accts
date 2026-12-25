@@ -858,6 +858,8 @@ func TestMailCodeOfAnOlderMail(t *testing.T) {
 	id := g.sell("one", 5)
 	inner := g.server.Config.Handler
 	hold, begun := make(chan struct{}), make(chan struct{}, 9)
+	open := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(open)
 	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/agent/v1/exclusive/secret" {
 			inner.ServeHTTP(w, r)
@@ -895,7 +897,7 @@ func TestMailCodeOfAnOlderMail(t *testing.T) {
 	}
 	<-begun
 	ask(2) // the look for the second one is still under way
-	close(hold)
+	open()
 	var got store.ExclusiveSecret
 	for until := time.Now().Add(5 * time.Second); got.Value == "" && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
 		got = ask(2)
