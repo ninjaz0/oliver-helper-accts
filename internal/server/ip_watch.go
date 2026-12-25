@@ -1077,6 +1077,10 @@ func (s *Server) RunIPRelease(ctx context.Context) {
 // the reason, which clients up to 0.7.1 have no other way to learn.
 func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device) bool {
 	hold, line, err := s.ipRefusal(r.Context(), d)
+	return tellIPRefusal(w, hold, line, err)
+}
+
+func tellIPRefusal(w http.ResponseWriter, hold *store.IPHold, line int, err error) bool {
 	if err != nil {
 		writeStoreErr(w, err)
 		return true
@@ -1095,19 +1099,20 @@ const ipBlink = 30 * time.Second
 
 // refuseSigninSecret is refuseIP for what a sign-in under way needs. At first it
 // only puts the client off: that asks again every few seconds, and goes on by
-// itself. Nothing is handed out meanwhile.
+// itself. Nothing is handed out meanwhile. The address is judged only once: it
+// may change at any moment, and the first one must not end the sign-in.
 func (s *Server) refuseSigninSecret(w http.ResponseWriter, r *http.Request, d store.Device) bool {
 	hold, line, err := s.ipRefusal(r.Context(), d)
 	if err == nil && hold != nil && hold.Mark == "" && s.store.Now().Sub(time.Unix(hold.HeldAt, 0)) < ipBlink {
-		writeCodedErr(w, http.StatusConflict, "ip_wait", hold.Reason(line)+"，"+hold.Remedy()+"后自动继续登录", nil)
+		writeCodedErr(w, http.StatusConflict, "ip_wait", hold.Reason(line)+"，"+hold.GoesOn(), nil)
 		return true
 	}
-	return s.refuseIP(w, r, d)
+	return tellIPRefusal(w, hold, line, err)
 }
 
 // ipRefused tells a client the same in the form of a pause.
 func ipRefused(h *store.IPHold, line int) ipPauseView {
-	return ipPauseView{Rule: h.Rule, Text: h.Reason(line) + "，" + h.Remedy() + "后再试", Signin: true}
+	return ipPauseView{Rule: h.Rule, Text: h.Reason(line) + "，" + h.Again(), Signin: true}
 }
 
 func writeIPRefusal(w http.ResponseWriter, text string, v ipPauseView) {

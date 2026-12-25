@@ -305,6 +305,11 @@ func (h IPHold) Remedy() string {
 	return "换到支持的地区"
 }
 
+// Again and GoesOn end what a refused computer is told. Clients know a refusal
+// for its place by these words, since the reason itself names the place.
+func (h IPHold) Again() string  { return h.Remedy() + "后再试" }
+func (h IPHold) GoesOn() string { return h.Remedy() + "后自动继续登录" }
+
 // IPCountryName names a country the way the console does.
 func IPCountryName(iso, name string) string {
 	switch iso {

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,6 +129,41 @@ func TestSigninSitsOutABlink(t *testing.T) {
 	why("当前 IP 在中国大陆，换到支持的地区后再试")
 	n.from(ipUS, 5*time.Second)
 	why("")
+}
+
+// The address may change at any moment while a request is judged. The sign-in
+// gets what it wants or is put off, but it never ends for that.
+func TestBlinkBeginsWhileItIsJudged(t *testing.T) {
+	t.Parallel()
+	for n := range 12 {
+		n := n + 1
+		e := newNewcomer(t)
+		e.rules(store.IPPause, store.IPObserve)
+		e.from(ipUS, 5*time.Second)
+		flow := e.start(200)["flow"]
+		e.clock.Add(5000)
+		var left atomic.Int64 // nothing happens before it is set, or below zero
+		reached := false
+		e.st.SetClock(func() time.Time {
+			if left.Add(-1) == 0 {
+				reached = true
+				e.d.ip = ipCN
+				e.report(e.d)
+			}
+			return e.now()
+		})
+		raw, _ := json.Marshal(map[string]any{"id": e.d.card, "field": "password", "flow": flow})
+		r := httptest.NewRequest("POST", "/agent/v1/exclusive/secret", bytes.NewReader(raw))
+		w := httptest.NewRecorder()
+		left.Store(int64(n))
+		if refused := e.s.refuseSigninSecret(w, r, store.Device{ID: e.d.id, TenantID: e.d.tenant}); refused && !strings.Contains(w.Body.String(), "ip_wait") {
+			t.Fatal("change number", n, w.Code, w.Body)
+		}
+		left.Store(0)
+		if n == 1 && !reached {
+			t.Fatal("nothing asks for the time")
+		}
+	}
 }
 
 // What the address prevents is no attempt. Only real ones count.
