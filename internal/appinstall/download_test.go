@@ -331,3 +331,67 @@ func TestSystemProxy(t *testing.T) {
 		t.Fatal("half an answer")
 	}
 }
+
+// brokenOff lets only so many bytes through and says so. Then nothing comes until
+// somebody gives up, however fast the network is.
+type brokenOff struct {
+	http.RoundTripper
+	after   int64
+	once    sync.Once
+	reached chan struct{}
+}
+
+func breakOff(d *download, after int64) *brokenOff {
+	client := *d.client
+	b := &brokenOff{RoundTripper: client.Transport, after: after, reached: make(chan struct{})}
+	if b.RoundTripper == nil {
+		b.RoundTripper = http.DefaultTransport
+	}
+	client.Transport = b
+	d.client = &client
+	return b
+}
+
+func (b *brokenOff) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := b.RoundTripper.RoundTrip(req)
+	if err == nil {
+		res.Body = &brokenBody{res.Body, b, req.Context()}
+	}
+	return res, err
+}
+
+type brokenBody struct {
+	io.ReadCloser
+	b   *brokenOff
+	ctx context.Context
+}
+
+func (r *brokenBody) Read(p []byte) (int, error) {
+	if r.b.after == 0 {
+		r.b.once.Do(func() { close(r.b.reached) })
+		<-r.ctx.Done()
+		return 0, r.ctx.Err()
+	}
+	n, err := r.ReadCloser.Read(p[:min(int64(len(p)), r.b.after)])
+	r.b.after -= int64(n)
+	return n, err
+}
+
+// closeOnTheWay ends a program while it downloads, like somebody who shuts the
+// computer down.
+func closeOnTheWay(t *testing.T, j *Job, after int64) {
+	t.Helper()
+	b := breakOff(j.image, after)
+	if err := j.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-b.reached:
+	case <-time.After(5 * time.Minute):
+		t.Fatalf("not there after 5 minutes: %+v", j.State())
+	}
+	j.Close()
+	if _, at := j.image.have(); at != after {
+		t.Fatalf("%d bytes are there to go on with, not %d", at, after)
+	}
+}
