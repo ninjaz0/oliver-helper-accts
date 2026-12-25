@@ -176,6 +176,9 @@ type Contact struct {
 	Type, Intent, GrantID, AccountID, Mode string
 	Seq, Generation                        int64
 	AppInfo                                *AppInfo
+	// ShortUntil is the end of the seconds that a paused computer has been given
+	// already. Asking again before then does not make them longer.
+	ShortUntil int64
 }
 
 type Verdict struct {
@@ -266,6 +269,9 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 			// Both, or the client may take this for a mere loss of contact and
 			// leave the login in place for as long as ChatGPT runs.
 			v.IPShort, v.VerifyBy = true, earlier(now+ipShortTerm, v.VerifyBy)
+			if c.ShortUntil > now {
+				v.VerifyBy = earlier(c.ShortUntil, v.VerifyBy)
+			}
 			v.EndsAt = earlier(v.EndsAt, v.VerifyBy)
 		}
 	}

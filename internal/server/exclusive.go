@@ -280,7 +280,11 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	if s.refuseIP(w, r, d) {
+	refused := s.refuseIP
+	if body.Flow != "" {
+		refused = s.refuseSigninSecret
+	}
+	if refused(w, r, d) {
 		return
 	}
 	if body.Field == "mail" {

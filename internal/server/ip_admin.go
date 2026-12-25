@@ -522,6 +522,7 @@ type ipPauseView struct {
 	Notice      string `json:"notice,omitempty"`
 	CardID      string `json:"cardId,omitempty"`
 	HeldAt      int64  `json:"heldAt,omitempty"`
+	Line        int    `json:"line,omitempty"` // the one that Notice names
 	// Signin: nothing is paused, a sign-in to CardID was refused.
 	Signin bool `json:"signin,omitempty"`
 }
@@ -555,7 +556,7 @@ func ipPauseOf(holds []store.IPHold, line int, card, os string) ipPauseView {
 	v := ipPauseView{Rule: h.Rule, Text: reason + "。" + h.Remedy() + "后自动恢复", Restart: os == "windows", Since: store.FormatTime(h.HeldAt)}
 	if h.Rule == store.IPScore && card != "" && line > 0 {
 		title, notice, _ := strings.Cut(store.IPNotice(h.Score, line), "。")
-		v.CanContinue, v.Title, v.Notice, v.CardID, v.HeldAt = true, title, notice, card, h.HeldAt
+		v.CanContinue, v.Title, v.Notice, v.CardID, v.HeldAt, v.Line = true, title, notice, card, h.HeldAt, line
 	}
 	return v
 }
@@ -667,6 +668,7 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 	if line > 0 && s.reporting(c) {
 		resp["ip"] = ipQualityOf(c, line)
 	}
+	resp["ipSignin"] = s.ipSigninOf(r.Context(), dev)
 	held, err := s.store.IPHoldsOf(dev.ID)
 	if err != nil {
 		return err
@@ -683,6 +685,21 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 	}
 	resp["ipPause"] = ipPauseOf(held, line, d.CardID, d.OS)
 	return nil
+}
+
+// ipSigninOf is why a sign-in on this computer is refused, as far as it has tried
+// one lately. Clients up to 0.7.2 leave it alone. It is empty if nothing is wrong,
+// so that a client can tell that from a server that does not say.
+func (s *Server) ipSigninOf(ctx context.Context, dev store.Device) any {
+	if v, ok := s.signinAsksOf(dev.TenantID, nil)[dev.ID]; ok {
+		return v
+	}
+	if s.signins.latest(dev.ID, s.store.Now()) {
+		if hold, line, err := s.ipRefusal(ctx, dev); err == nil && hold != nil {
+			return ipRefused(hold, line)
+		}
+	}
+	return struct{}{}
 }
 
 // featureIPPause is what a client says that leaves its own logins alone while
@@ -705,6 +722,7 @@ type ipContinueRequest struct {
 	DeviceID string `json:"deviceId"`
 	CardID   string `json:"cardId"`
 	HeldAt   int64  `json:"heldAt"`
+	Line     int    `json:"line,omitempty"`   // not from pages and clients up to 0.7.2
 	Signin   bool   `json:"signin,omitempty"` // the answer to a refused sign-in
 }
 
@@ -753,7 +771,7 @@ func (s *Server) continueIP(w http.ResponseWriter, r *http.Request, in ipContinu
 		addr = c.Addr
 	}
 	s.ip.mu.Unlock()
-	if err := s.store.ContinueIP(store.IPContinue{DeviceID: in.DeviceID, TenantID: tenant, CardID: in.CardID, HeldAt: in.HeldAt, Addr: addr, Actor: actor}); err != nil {
+	if err := s.store.ContinueIP(store.IPContinue{DeviceID: in.DeviceID, TenantID: tenant, CardID: in.CardID, HeldAt: in.HeldAt, Line: in.Line, Addr: addr, Actor: actor}); err != nil {
 		writeStoreErr(w, err)
 		return
 	}

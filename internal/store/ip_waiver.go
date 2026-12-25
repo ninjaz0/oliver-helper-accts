@@ -22,6 +22,9 @@ func IPNotice(score, line int) string {
 	return fmt.Sprintf("IP 评分 %d，低于 %d。继续使用后，如果账号被封，不补发、不退款。", score, line)
 }
 
+// ipNoticeAge is how long a page or a client may show an older notice.
+const ipNoticeAge = 60
+
 // ErrIPChanged refuses an answer to a question that is not asked any more.
 var ErrIPChanged = conflict("ip_changed", "状态已变化，请刷新后重试")
 
@@ -31,6 +34,9 @@ type IPContinue struct {
 	// CardID and HeldAt are what the user had on screen.
 	CardID string
 	HeldAt int64
+	// Line is the lowest accepted score that the notice on screen named, or 0
+	// from pages and clients that do not say.
+	Line int
 	// Addr is the address in use at that moment.
 	Addr  netip.Addr
 	Actor string
@@ -77,7 +83,9 @@ func (s *Store) ContinueIP(in IPContinue) error {
 		// It has ended by itself, or this is the second click.
 		return nil
 	}
-	if card != in.CardID || hold.HeldAt != in.HeldAt {
+	// The record says what the user has read. Whoever does not say what that was
+	// may still have the notice from before a change of that line.
+	if card != in.CardID || hold.HeldAt != in.HeldAt || in.Line != rules.Line && (in.Line != 0 || now-rules.LineAt < ipNoticeAge) {
 		return ErrIPChanged
 	}
 	if err = s.waiveIPTx(tx, in, name, hold.Score, rules.Line, now); err != nil {

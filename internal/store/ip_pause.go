@@ -149,6 +149,7 @@ type IPRules struct {
 	Score     string   `json:"score"`
 	Line      int      `json:"line"`
 	Version   int64    `json:"version"`
+	LineAt    int64    `json:"lineAt,omitempty"` // when Line was changed last
 	// Confirmed computers were on screen when pausing was switched on.
 	Confirmed   []string `json:"confirmed,omitempty"`
 	ConfirmedAt int64    `json:"confirmedAt,omitempty"`
@@ -498,7 +499,10 @@ func (s *Store) SetIPRules(in IPRules, confirmed []string, actor string) (IPRule
 		return was, nil, conflict("rules_changed", "规则已被修改，请重新打开")
 	}
 	now := s.now().Unix()
-	next := IPRules{Region: in.Region, Countries: in.Countries, Score: in.Score, Line: in.Line, Version: was.Version + 1, Confirmed: confirmed, ConfirmedAt: now}
+	next := IPRules{Region: in.Region, Countries: in.Countries, Score: in.Score, Line: in.Line, Version: was.Version + 1, LineAt: was.LineAt, Confirmed: confirmed, ConfirmedAt: now}
+	if next.Line != was.Line {
+		next.LineAt = now
+	}
 	if err = writeIPRules(tx, next); err != nil {
 		return was, nil, err
 	}

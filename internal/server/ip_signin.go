@@ -61,11 +61,14 @@ func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, d store.De
 			return false
 		}
 		if hold != nil {
-			text := hold.Reason(line) + "，" + hold.Remedy() + "后再试"
+			v := ipRefused(hold, line)
+			text := v.Text
 			if hold.Rule == store.IPScore {
+				// Clients up to 0.7.2 only show this text.
 				text = fmt.Sprintf("当前 IP 评分 %d，低于 %d。换 IP，或在网页首页点「继续使用」后再上号", hold.Score, line)
+				v = signinQuestion(hold.Score, line, card, hold.HeldAt)
 			}
-			writeCodedErr(w, http.StatusConflict, "ip_paused", text, nil)
+			writeIPRefusal(w, text, v)
 			return true
 		}
 		if !wait {
@@ -139,7 +142,7 @@ func (s *Server) judgeSignin(ctx context.Context, d store.Device, card string) (
 			ask.at = was.at // the question may be on screen
 		}
 		i.asked[d.ID] = ask
-		return &store.IPHold{Rule: store.IPScore, Score: ask.score}, rules.Line, false, nil
+		return &store.IPHold{Rule: store.IPScore, Score: ask.score, HeldAt: ask.at}, rules.Line, false, nil
 	case !i.atOnce(c, charged):
 		return nil, 0, false, nil
 	}
@@ -166,8 +169,16 @@ func (i *ipServer) signinAsk(device string, rules store.IPRules, now time.Time) 
 	return a, true
 }
 
+// signinQuestion is what the user of a card has to answer.
+func signinQuestion(score, line int, card string, at int64) ipPauseView {
+	v := ipPauseOf([]store.IPHold{{Rule: store.IPScore, Score: score, HeldAt: at}}, line, card, "")
+	v.Signin, v.Text = true, fmt.Sprintf("当前 IP 评分 %d，低于 %d。换 IP 后再上号", score, line)
+	return v
+}
+
 // signinAsksOf adds these questions to the pauses that a user sees on the
-// portal. Clients do not get them: they would take them for a pause and rest.
+// portal. Clients get them apart, see ipSigninOf: up to 0.7.2 they would take
+// them for a pause and rest.
 func (s *Server) signinAsksOf(tenant string, out map[string]ipPauseView) map[string]ipPauseView {
 	i := s.ip
 	i.mu.Lock()
@@ -193,12 +204,10 @@ func (s *Server) signinAsksOf(tenant string, out map[string]ipPauseView) map[str
 		if !ok {
 			continue
 		}
-		v := ipPauseOf([]store.IPHold{{Rule: store.IPScore, Score: a.score, HeldAt: a.at}}, rules.Line, a.card, "")
-		v.Signin, v.Text = true, fmt.Sprintf("当前 IP 评分 %d，低于 %d。换 IP 后再上号", a.score, rules.Line)
 		if out == nil {
 			out = map[string]ipPauseView{}
 		}
-		out[id] = v
+		out[id] = signinQuestion(a.score, a.line, a.card, a.at)
 	}
 	return out
 }
@@ -211,7 +220,7 @@ func (s *Server) continueSignin(in ipContinueRequest, tenant, actor string) erro
 		return err
 	}
 	a, ok := s.ip.signinAsk(in.DeviceID, rules, s.store.Now())
-	if !ok || a.tenant != tenant || a.card != in.CardID || a.at != in.HeldAt {
+	if !ok || a.tenant != tenant || a.card != in.CardID || a.at != in.HeldAt || in.Line != 0 && in.Line != a.line {
 		if waived, err := s.store.IPWaived(tenant, in.DeviceID, in.CardID); err != nil || waived {
 			return err // the second click
 		}
