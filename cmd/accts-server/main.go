@@ -563,6 +563,7 @@ func run() error {
 		es.StartBackground(ctx)
 	}
 
+	var unused unusedConns
 	webServer := &http.Server{
 		Addr:              *listenAddr,
 		Handler:           srv.Handler(),
@@ -571,6 +572,7 @@ func run() error {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       90 * time.Second,
+		ConnState:         unused.watch,
 	}
 
 	var coordWG sync.WaitGroup
@@ -606,6 +608,7 @@ func run() error {
 	stop()
 	srv.Shutdown()
 	h.CloseAll(hub.CloseCodeServerClosing, "server shutting down")
+	defer time.AfterFunc(unusedPatience, unused.close).Stop()
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
