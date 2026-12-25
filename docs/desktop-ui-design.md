@@ -820,6 +820,8 @@ animation: flow 1.2s linear infinite;
 
 选择后立即生效：调用 `Bridge.Call("set_appearance", {mode: "system"|"light"|"dark"})`，详见 §7.3。
 
+勾选框和下拉框只在反馈对话框里用。样子和网页相同（见 [web-ui-design.md 的「控件」](web-ui-design.md#控件)），勾选框 16×16、圆角 5，不用系统自带的。开关、勾选框和分段控件在强制高对比模式（`forced-colors`）下另有一份样式。
+
 ### 5.11 对话框 Modal（只用于设置窗）
 
 | 部分 | 规格 |

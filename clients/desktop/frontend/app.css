@@ -428,11 +428,38 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
          font: var(--fw-regular) var(--fs-body)/var(--lh-body) var(--font-sans);
          transition: background-color var(--dur-1) var(--ease-standard), box-shadow var(--dur-1) var(--ease-standard); }
 .input::placeholder { color: var(--ink-3); }
-.input:hover { background: var(--surface-3); }
-.input:focus { background: var(--surface-1); box-shadow: 0 0 0 2px var(--accent-ink); outline: none; }
+.input:hover { background-color: var(--surface-3); }
+.input:focus { background-color: var(--surface-1); box-shadow: 0 0 0 2px var(--accent-ink); outline: none; }
 .input.is-invalid { box-shadow: 0 0 0 2px var(--danger); }
 .input--sm { height: 32px; font-size: var(--fs-label); }
 .input:disabled { opacity: .6; }
+/* 下拉框：箭头和网页一样，不用系统的 */
+select.input { -webkit-appearance: none; appearance: none; padding-right: 32px; text-overflow: ellipsis;
+               background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%237C8598' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
+               background-repeat: no-repeat; background-position: right 10px center; }
+/* 勾选框：和网页（web/styles.css）同一个样子。开或关的设置用开关，不用它 */
+input[type="checkbox"] { -webkit-appearance: none; appearance: none; width: 16px; height: 16px; margin: 0 8px 0 0; border-radius: 5px;
+                         vertical-align: -3px; background: var(--surface-1) center / 16px no-repeat; box-shadow: inset 0 0 0 1.5px #7C8598;
+                         transition: background-color var(--dur-1) var(--ease-standard), box-shadow var(--dur-1) var(--ease-standard); }
+input[type="checkbox"]:checked { background-color: var(--accent); box-shadow: inset 0 0 0 1.5px var(--accent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 9.3 2.7 2.7L13 6.4'/%3E%3C/svg%3E"); }
+:is(label:hover > input, input:hover)[type="checkbox"]:enabled { box-shadow: inset 0 0 0 1.5px var(--accent); }
+input[type="checkbox"]:disabled { opacity: .45; }
+/* 强制高对比会去掉底色和阴影，这几个控件只靠它们画出来 */
+@media (forced-colors: active) {
+  input[type="checkbox"] { -webkit-appearance: auto; appearance: auto; background: none; }
+  .toggle { border: 1px solid ButtonText; background: ButtonFace; }
+  .toggle__thumb { top: 1px; left: 1px; background: ButtonText; }
+  .toggle[aria-checked="true"] { border-color: Highlight; background: Highlight; }
+  .toggle[aria-checked="true"] .toggle__thumb { background: HighlightText; }
+  .toggle:disabled, .toggle[aria-disabled="true"] { border-color: GrayText; opacity: 1; }
+  :is(.toggle:disabled, .toggle[aria-disabled="true"]) .toggle__thumb { background: GrayText; }
+  .toggle[aria-checked="true"]:is(:disabled, [aria-disabled="true"]) { background: GrayText; }
+  .toggle[aria-checked="true"]:is(:disabled, [aria-disabled="true"]) .toggle__thumb { background: Canvas; }
+  .input { border: 1px solid; }
+  .input:focus, .menu__item:is(.is-hl, :focus-visible) { outline: 2px solid Highlight; outline-offset: -2px; }
+  .seg__thumb { border: 2px solid Highlight; }
+}
 .pw { position: relative; }
 .pw .input { padding-right: 40px; }
 .pw__eye { position: absolute; right: 6px; top: 6px; width: 28px; height: 28px; border-radius: 8px; }
@@ -640,7 +667,6 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 .feedback textarea.input { min-height: 86px; padding: 10px; resize: vertical; }
 .feedback textarea.feedback-preview { min-height: 160px; font: 12px/1.5 monospace; }
 .feedback [hidden], .crash-banner[hidden] { display: none; }
-.feedback input[type=checkbox] { vertical-align: middle; margin-right: 6px; }
 .feedback-options { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 .feedback .modal__body:empty { display: none; }
 .crash-banner { align-items: center; font-size: 12px; }
