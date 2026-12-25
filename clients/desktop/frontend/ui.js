@@ -1234,7 +1234,7 @@ export function identityKey(snap) {
 
 export function createSession(render) {
   let requestSeq = 0, sessionEpoch = 0, hostRevision = 0, desktopSeq = 0;
-  let healthSeq = 0, updateSeq = 0, bgSeq = 0, signinSeq = 0, installSeq = 0, retry, failures = 0;
+  let healthSeq = 0, updateSeq = 0, bgSeq = 0, signinSeq = 0, installSeq = 0, codexSeq = 0, retry, failures = 0;
   // An unchanged reading need not cause a push. Ask the local helper again
   // before expiry, but never let a failed read or cached copy extend it.
   let addressTimer, addressCheck;
@@ -1292,6 +1292,8 @@ export function createSession(render) {
     signin: null,
     /** Installing ChatGPT, see install.js. */
     install: null,
+    /** The Codex command line. */
+    codex: null,
     get epoch() { return sessionEpoch; },
     get view() { return s.snap?.view; },
     async refresh() {
@@ -1310,7 +1312,7 @@ export function createSession(render) {
       }
     },
     async refreshDesktop() {
-      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq, signin = signinSeq, install = installSeq;
+      const seq = ++desktopSeq, health = healthSeq, update = updateSeq, bg = bgSeq, signin = signinSeq, install = installSeq, codex = codexSeq;
       try {
         const d = await call('get_desktop_state');
         if (seq !== desktopSeq) return;
@@ -1320,6 +1322,7 @@ export function createSession(render) {
         if (d.update && update === updateSeq) s.update = d.update;
         if (d.signin && signin === signinSeq) s.signin = d.signin;
         if (d.install && install === installSeq) s.install = d.install;
+        if (d.codex && codex === codexSeq) s.codex = d.codex;
         if (health === healthSeq && d.coreError && (!s.snap || s.snap.stale || s.snap.cached)) s.coreError = d.coreError;
       } catch {
         return; // Retain the last known shell capabilities.
@@ -1373,6 +1376,7 @@ export function createSession(render) {
       case 'update_state': updateSeq++; s.update = msg.data; render(); break;
       case 'card_signin': signinSeq++; s.signin = msg.data; render(); break;
       case 'install_state': installSeq++; s.install = msg.data; render(); break;
+      case 'codex_state': codexSeq++; s.codex = msg.data; render(); break;
       case 'core_error': healthSeq++; s.coreError = msg.data?.message || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
       case 'quit_requested': s.onQuitRequested?.(msg.data || {}); break;

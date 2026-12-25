@@ -40,6 +40,7 @@ const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitti
 const op = createOperation(S, session, notices, render, () => quitLocked() || !!S.bgBusy);
 
 const installer = createInstaller({ session, redraw: render, onError: (text) => notices.error(text) });
+const codexInstaller = createInstaller({ session, redraw: render, onError: (text) => notices.error(text), codex: true });
 const exclusiveCard = createExclusiveCard({ op, confirmExit: run => doRestore(run), refresh: () => session.refresh(), onError: (text) => notices.error(text), redraw: render, signin: () => session.signin, install: installer.render, openShop: (order) => setTab('shop', order ? 'renew:' + order : ''), held: () => !!session.update?.locked });
 
 const $ = (id) => document.getElementById(id);
@@ -367,7 +368,7 @@ pages.env.append(slots.env,
 
 const COMPONENT_ICONS = { codex_cli: 'terminal', desktop_app: 'app-window', embedded_cli: 'package' };
 
-let probeSeq = 0, localInventory, installPhase = '';
+let probeSeq = 0, localInventory, installPhases = [];
 async function probeComponents() {
   const seq = ++probeSeq;
   try {
@@ -382,11 +383,11 @@ function renderEnv(snap, v) {
   const local = localInventory && (!snap?.inventoryAt || Date.parse(localInventory.inventoryAt) >= Date.parse(snap.inventoryAt));
   const comps = local ? localInventory.components : v?.components || [];
   // Look again once an installation has ended.
-  const phase = session.install?.phase || '';
-  if (phase !== installPhase && (!phase || phase === 'done')) probeComponents();
-  installPhase = phase;
+  const phases = [session.install?.phase || '', session.codex?.phase || ''];
+  if (phases.some((p, i) => p !== (installPhases[i] || '') && (!p || p === 'done'))) probeComponents();
+  installPhases = phases;
   preserveFocus(componentsCard, () => fill(componentsCard, ...comps.flatMap((c) => {
-    const setup = c.id === 'desktop_app' ? installer.row(c.state === 'missing') : {};
+    const setup = { desktop_app: installer, codex_cli: codexInstaller }[c.id]?.row(c.state === 'missing') || {};
     return [h('div', { class: 'row env-row' },
     h('span', { class: 'env-row__lead', 'aria-hidden': 'true' }, icon(COMPONENT_ICONS[c.id] || 'package', 'icon--15')),
     h('div', { class: 'env-row__text' }, h('div', { class: 'env-row__title' }, c.title)),

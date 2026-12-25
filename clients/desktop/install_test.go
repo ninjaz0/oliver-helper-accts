@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/appinstall"
@@ -12,6 +13,7 @@ import (
 type fakeJob struct {
 	calls  []string
 	settle error
+	busy   bool
 }
 
 func (j *fakeJob) did(name string) error { j.calls = append(j.calls, name); return nil }
@@ -23,14 +25,15 @@ func (j *fakeJob) Cancel() error                { return j.did("cancel") }
 func (j *fakeJob) Elsewhere() error             { return j.did("elsewhere") }
 func (j *fakeJob) OpenApp() error               { return j.did("open") }
 func (j *fakeJob) Settle(context.Context) error { _ = j.did("settle"); return j.settle }
-func (j *fakeJob) MakeWay(bool) bool            { return true }
-func (j *fakeJob) GoOn()                        {}
+func (j *fakeJob) MakeWay(bool) bool            { _ = j.did("way"); return !j.busy }
+func (j *fakeJob) GoOn()                        { _ = j.did("on") }
 func (j *fakeJob) Close()                       {}
 
 func TestInstallChatGPT(t *testing.T) {
 	b, _, host := newTestBridge(t)
 	job := &fakeJob{}
-	b.install = job
+	other := &fakeJob{}
+	b.install, b.codex = job, other
 	for _, action := range []string{"start", "cancel", "elsewhere", "open"} {
 		res, err := bcall(t, b, "install_chatgpt", `{"action":"`+action+`"}`)
 		if st, ok := res.(appinstall.State); err != nil || !ok || st.Phase != appinstall.Downloading {
@@ -40,7 +43,13 @@ func TestInstallChatGPT(t *testing.T) {
 			t.Fatal(job.calls)
 		}
 	}
-	if s := b.desktopState(); !s.Install.Wanted {
+	if len(other.calls) > 0 {
+		t.Fatal("the command line as well", other.calls)
+	}
+	if _, err := bcall(t, b, "install_codex", `{"action":"start"}`); err != nil || len(other.calls) != 1 {
+		t.Fatal(other.calls, err)
+	}
+	if s := b.desktopState(); !s.Install.Wanted || !s.Codex.Wanted {
 		t.Fatal("the pages do not hear about it")
 	}
 	n := len(job.calls)
@@ -48,6 +57,9 @@ func TestInstallChatGPT(t *testing.T) {
 		t.Fatal("unknown action")
 	}
 	host.untrusted = true
+	if _, err := bcall(t, b, "install_codex", `{"action":"start"}`); err == nil || len(other.calls) != 1 {
+		t.Fatal("installs without a click in the window")
+	}
 	if _, err := bcall(t, b, "install_chatgpt", `{"action":"start"}`); err == nil || len(job.calls) != n {
 		t.Fatal("installs without a click in the window")
 	}
@@ -85,5 +97,29 @@ func TestLoginWaitsForChatGPT(t *testing.T) {
 	}
 	if _, err := b.callCore(t.Context(), "pull_now", json.RawMessage(`{}`)); err != nil || len(job.calls) != len(calls) {
 		t.Fatal("others wait as well", job.calls, err)
+	}
+}
+
+// An update waits for both installations, and lets the first one go on if the
+// second one is busy.
+func TestUpdateAsksBothInstallations(t *testing.T) {
+	b, _, _ := newTestBridge(t)
+	one, two := &fakeJob{}, &fakeJob{busy: true}
+	b.install, b.codex = one, two
+	if b.installsMakeWay(false) || strings.Join(one.calls, " ") != "way on" || strings.Join(two.calls, " ") != "way" {
+		t.Fatal(one.calls, two.calls)
+	}
+	two.busy = false
+	if !b.installsMakeWay(false) {
+		t.Fatal("nothing is busy")
+	}
+	// In the end both are stopped, even if the first one takes too long.
+	one.busy, two.calls = true, nil
+	if b.installsMakeWay(true) || strings.Join(two.calls, " ") != "way" {
+		t.Fatal(two.calls)
+	}
+	b.installsGoOn()
+	if one.calls[len(one.calls)-1] != "on" || two.calls[len(two.calls)-1] != "on" {
+		t.Fatal(one.calls, two.calls)
 	}
 }

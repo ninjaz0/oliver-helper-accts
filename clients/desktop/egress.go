@@ -17,6 +17,9 @@ func (b *Bridge) desktopState() desktopState {
 	if b.install != nil {
 		s.Install = b.install.State()
 	}
+	if b.codex != nil {
+		s.Codex = b.codex.State()
+	}
 	s.PreferencesReason = snap.View.Lifecycle.ReadOnlyText
 	if !s.Background.Connected && (s.Background.SystemStatus == "requiresApproval" || s.Background.SystemStatus == "enabled") {
 		s.PreferencesReason = "请先批准并连接系统后台"

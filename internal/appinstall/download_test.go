@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,7 +85,7 @@ func (o *origin) change(data []byte, tag string) {
 }
 
 func (o *origin) download(dir string) *download {
-	return &download{url: o.URL + "/ChatGPT.dmg", dir: dir, client: o.Client(), least: 1, most: 1 << 20, stall: 300 * time.Millisecond, pause: time.Millisecond}
+	return &download{url: o.URL + "/ChatGPT.dmg", dir: dir, name: imageName, client: o.Client(), least: 1, most: 1 << 20, stall: 300 * time.Millisecond, pause: time.Millisecond}
 }
 
 func quiet(int64, int64) {}
@@ -284,12 +283,12 @@ func TestDownloadSurvivesNotes(t *testing.T) {
 	dir := t.TempDir()
 	d := o.download(dir)
 	for name, spoil := range map[string]func(){
-		"no notes":         func() { _ = os.Remove(filepath.Join(dir, notesName)) },
-		"half the notes":   func() { _ = os.WriteFile(filepath.Join(dir, notesName), []byte(`{"url":`), 0600) },
+		"no notes":         func() { _ = os.Remove(d.notes()) },
+		"half the notes":   func() { _ = os.WriteFile(d.notes(), []byte(`{"url":`), 0600) },
 		"no file":          func() { _ = os.Remove(d.image()) },
 		"longer than said": func() { _ = os.WriteFile(d.image(), make([]byte, 60_000), 0600) },
 		"another address": func() {
-			_ = os.WriteFile(filepath.Join(dir, notesName), []byte(`{"url":"https://example.invalid","etag":"\"one\"","size":50000}`), 0600)
+			_ = os.WriteFile(d.notes(), []byte(`{"url":"https://example.invalid","etag":"\"one\"","size":50000}`), 0600)
 		},
 	} {
 		if _, err := d.run(t.Context(), quiet); err != nil {

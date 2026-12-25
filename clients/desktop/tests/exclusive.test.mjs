@@ -817,5 +817,8 @@ test('a paused card suppresses quota alerts and fallback sign-in', () => {
   const m = mount({ exclusiveAccounts: [{ ...plus(), login: 'server' }], pause: { rule: 'region' },
     exclusiveAllExhausted: true }, { signin: { phase: 'failed', id: 'a' } });
   assert.doesNotMatch(m.text(), /额度|上号/);
+  assert.ok(!m.find('xc:signin-ok')); // the notice of the pause is enough
+  m.view = { ...m.view, pause: null };
+  m.draw();
   assert.ok(m.find('xc:signin-ok'));
 });

@@ -8,15 +8,18 @@ package appinstall
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 
-static int acctsSignedApp(const char *path) {
+#define ACCTS_OPENAI "anchor apple generic" \
+	" and certificate 1[field.1.2.840.113635.100.6.2.6] exists" \
+	" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" \
+	" and certificate leaf[subject.OU] = \"2DC432GLL2\""
+
+// acctsSigned checks an application, or a single program.
+static int acctsSigned(const char *path, int application) {
 	@autoreleasepool {
-		CFStringRef rule = CFSTR("anchor apple generic"
-			" and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
-			" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
-			" and certificate leaf[subject.OU] = \"2DC432GLL2\" and identifier \"com.openai.codex\"");
+		CFStringRef rule = application ? CFSTR(ACCTS_OPENAI " and identifier \"com.openai.codex\"") : CFSTR(ACCTS_OPENAI);
 		SecRequirementRef req = NULL;
 		if (SecRequirementCreateWithString(rule, 0, &req) != errSecSuccess) return -1;
-		NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+		NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:application != 0 relativeToURL:nil];
 		SecStaticCodeRef code = NULL;
 		BOOL trusted = NO;
 		if (SecStaticCodeCreateWithPath((__bridge CFURLRef)url, 0, &code) == errSecSuccess) {
@@ -43,7 +46,7 @@ import (
 func verify(ctx context.Context, app string) error {
 	path := C.CString(app)
 	defer C.free(unsafe.Pointer(path))
-	switch C.acctsSignedApp(path) {
+	switch C.acctsSigned(path, 1) {
 	case -1:
 		return errors.New("invalid signing requirement")
 	case 0:
@@ -65,4 +68,15 @@ func verify(ctx context.Context, app string) error {
 		return assessment(exit.ExitCode(), string(out))
 	}
 	return err
+}
+
+// officialProgram checks a program or library of a release. OpenAI has signed them
+// all, also the ones of others.
+func officialProgram(_ context.Context, program, name string) error {
+	path := C.CString(program)
+	defer C.free(unsafe.Pointer(path))
+	if C.acctsSigned(path, 0) != 1 {
+		return fmt.Errorf("%w: %s is not signed by OpenAI", errBroken, name)
+	}
+	return nil
 }

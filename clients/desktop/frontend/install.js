@@ -1,23 +1,25 @@
-// install.js — installing ChatGPT (docs/install-apps). The texts come from Go, see
+// install.js — installing ChatGPT and the Codex command line (docs/install-apps). The texts come from Go, see
 // internal/appinstall/job.go.
 import { h, btn, icon, spinner, call } from './ui.js';
 
 /**
  * What stands above the main button of a window. leads says that it asks for the
  * first click, so that the button below steps back.
+ * @param codex the command line instead of ChatGPT, for the environment page only
  */
-export function createInstaller({ session, redraw, onError }) {
+export function createInstaller({ session, redraw, onError, codex = false }) {
   // Apart from the other operations of a window: none of them has to wait.
   let working = false;
+  const method = codex ? 'install_codex' : 'install_chatgpt', state = () => codex ? session.codex : session.install;
   async function run(action) {
     if (working) return;
     working = true;
     redraw();
-    try { await call('install_chatgpt', { action }); }
+    try { await call(method, { action }); }
     catch (e) { onError(e.message); }
     finally { working = false; redraw(); }
   }
-  const act = (label, action, opt) => btn({ label, fkey: 'install:' + action, disabled: working, onClick: () => run(action), ...opt });
+  const act = (label, action, opt) => btn({ label, fkey: (codex ? 'codex:' : 'install:') + action, disabled: working, onClick: () => run(action), ...opt });
   const small = { size: 'sm', variant: 'ghost' };
   const first = (label, action, name) => act(label, action, { icon: name, block: true, variant: 'primary', cls: 'in-first' });
 
@@ -40,17 +42,17 @@ export function createInstaller({ session, redraw, onError }) {
      * @param begun  only what somebody has begun, nothing new
      */
     render(active, begun = false) {
-      const s = session.install;
+      const s = state();
       if (begun && (!s?.phase || s.phase === 'done')) return { leads: false, nodes: [] };
       if (!s?.phase) return s?.wanted ? { leads: true, nodes: [first('安装 ChatGPT', 'start', 'download')] } : { leads: false, nodes: [] };
       if (s.phase === 'done') return active ? { leads: true, nodes: [first('打开 ChatGPT', 'open')] } : { leads: false, nodes: [box(s)] };
       return { leads: true, nodes: [box(s)] };
     },
-    /** For the row of ChatGPT on the environment page: its button, and what goes below it. */
+    /** For its row on the environment page: its button, and what goes below it. */
     row(missing) {
-      const s = session.install;
+      const s = state();
       if (s?.phase && s.phase !== 'done') return { below: box(s) };
-      return s && missing ? { button: act('安装', 'start', { size: 'sm', variant: 'tonal' }) } : {};
+      return s && missing && !s.phase ? { button: act('安装', 'start', { size: 'sm', variant: 'tonal' }) } : {};
     },
   };
 }

@@ -1008,7 +1008,7 @@ func (c *Core) stopDaemonLocked() {
 // ProbeDesktopComponents bypasses the ten-minute cache without making
 // regular snapshots wait behind a user-requested CLI probe.
 func ProbeDesktopComponents() ([]ComponentView, string) {
-	version, status := probeCodexCLI("codex")
+	version, status := probeCodex()
 	info := store.AppInfo{CodexCLIVersion: version, DesktopAppRunning: IsDesktopAppRunning()}
 	known := detectDesktop(&info)
 	return components(LocalSnapshot{AppInfo: info, CLIProbeStatus: status, DesktopUnknown: !known, InventoryStatus: "probed"}), time.Now().UTC().Format(time.RFC3339Nano)
