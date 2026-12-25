@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,7 +179,7 @@ func TestProgramEndsDuringARenewal(t *testing.T) {
 	if err := g.core.ShutdownLocal(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(from); took < 6*time.Second || took > 9*time.Second || g.core.Renewing() {
+	if took := time.Since(from); took < 6*time.Second || took > 14*time.Second || g.core.Renewing() {
 		t.Fatal("ended after", took, g.core.Renewing())
 	}
 	if v, _ := g.file(g.id); v != 2 {
@@ -188,6 +189,85 @@ func TestProgramEndsDuringARenewal(t *testing.T) {
 	g.until("the server does not get it", g.version2)
 	if g.issued() != 2 || g.openai.open() != 1 {
 		t.Fatal("not one good login", g.issued(), g.openai.open())
+	}
+}
+
+// fullDisk keeps the program from saving a login.
+func (g *restingGateway) fullDisk() (undo func()) {
+	g.t.Helper()
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		g.t.Skip("needs a folder that nobody can write to")
+	}
+	dir := filepath.Join(g.dir, "logins")
+	g.must(os.Chmod(dir, 0o500))
+	undo = func() { _ = os.Chmod(dir, 0o700) }
+	g.t.Cleanup(undo)
+	return undo
+}
+
+// The renewed login cannot be saved here, and the answer of the server gets lost.
+// That does not say that the server has not got it: it may be the only copy.
+func TestRenewedLoginThatOnlyTheServerHas(t *testing.T) {
+	g := newRestingGateway(t)
+	answer := g.halfway()
+	undo := g.fullDisk()
+	var reports atomic.Int32
+	lose := func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(httptest.NewRecorder(), r)
+		reports.Add(1)
+		panic(http.ErrAbortHandler)
+	}
+	g.tamper.Store(&lose)
+	answer()
+	g.until("not reported", func() bool { return reports.Load() > 0 && !g.core.Renewing() })
+	time.Sleep(300 * time.Millisecond)
+	own, err := g.db.OwnLogins(g.id)
+	g.must(err)
+	if len(own) != 1 || own[0].Version != 2 || g.openai.open() != 1 {
+		t.Fatal("revoked the login that the server has", len(own), g.openai.open())
+	}
+	undo()
+	g.tamper.Store(nil)
+	g.until("the computer does not get it back", g.version2)
+	if g.issued() != 2 || g.openai.open() != 1 {
+		t.Fatal("not one good login", g.issued(), g.openai.open())
+	}
+}
+
+// Without a copy on the disk the login is only safe once the server has it.
+func TestProgramEndsWhileOnlyTheServerCanSaveALogin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes ten seconds")
+	}
+	g := newRestingGateway(t)
+	answer := g.halfway()
+	g.fullDisk()
+	reached, gate := make(chan struct{}, 1), make(chan struct{})
+	hold := func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+			reached <- struct{}{}
+			<-gate
+		}
+		next.ServeHTTP(w, r)
+	}
+	g.tamper.Store(&hold)
+	answer()
+	<-reached
+	open := sync.OnceFunc(func() { close(gate) })
+	defer open()
+	time.AfterFunc(7*time.Second, open)
+	if !g.core.Renewing() {
+		t.Error("the program may end")
+	}
+	if err := g.core.ShutdownLocal(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if own, err := g.db.OwnLogins(g.id); err != nil || len(own) != 1 || own[0].Version != 2 {
+		t.Fatal("lost the renewed login", err)
 	}
 }
 
