@@ -179,7 +179,7 @@ func (k *cardKeeper) dropRevoked(ctx context.Context) {
 	}
 	for _, l := range k.files.list() {
 		if l.DeviceID == device {
-			k.files.drop(l.CardID)
+			k.drop(l.CardID)
 		}
 	}
 }

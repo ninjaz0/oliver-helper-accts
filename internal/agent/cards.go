@@ -279,7 +279,7 @@ func (k *cardKeeper) pass(ctx context.Context) {
 			// The view itself can be older than the file list.
 			_ = k.change(l, func(l cardLogin) error {
 				if current, fresh := k.c.cardView(); fresh && current.device == v.device {
-					k.files.drop(l.CardID)
+					k.drop(l.CardID)
 				}
 				return nil
 			})
@@ -295,7 +295,7 @@ func (k *cardKeeper) pass(ctx context.Context) {
 		case v.asked.Before(l.AgreedAt):
 		case card == nil || card.Login != store.LoginDevice:
 			// The server has ended it and revokes it.
-			_ = k.change(l, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
+			_ = k.change(l, func(l cardLogin) error { k.drop(l.CardID); return nil })
 		case card.LoginVersion > l.Version:
 			_ = k.change(l, func(l cardLogin) error { return k.fetch(ctx, l.CardID, l.Version) })
 		case v.paused == nil && l.expires().Sub(k.c.Now()) < cardRenewLead:
@@ -374,7 +374,7 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 		// had not come when they were sent, so ask again.
 		return out, err
 	case err == nil && l.Owed == owedEnd:
-		k.files.drop(l.CardID)
+		k.drop(l.CardID)
 	case err == nil && out.OK:
 		l.Owed, l.PasswordRefused, l.AgreedAt = "", false, k.c.Now()
 		err = k.files.put(l)
@@ -394,16 +394,27 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 		k.tellLater(l.CardID, err) // its newer version did not arrive, or the disk is full
 		return out, err
 	}
-	k.mu.Lock()
-	delete(k.refuse, l.CardID)
-	k.mu.Unlock()
+	k.forgetRefusal(l.CardID)
 	k.c.triggerGrantsRefresh()
 	return out, err
 }
 
+// drop removes a login. What the server refused about it says nothing about the
+// next one for the same card. Called with work held.
+func (k *cardKeeper) drop(card string) {
+	k.files.drop(card)
+	k.forgetRefusal(card)
+}
+
+func (k *cardKeeper) forgetRefusal(card string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.refuse, card)
+}
+
 // discard ends a login that the server does not want. Called with work held.
 func (k *cardKeeper) discard(ctx context.Context, l cardLogin) {
-	k.files.drop(l.CardID)
+	k.drop(l.CardID)
 	if l.Owed != owedEnd {
 		k.revoke(ctx, l)
 	}
@@ -662,7 +673,7 @@ func (k *cardKeeper) forget(ctx context.Context, told bool) {
 	defer k.work.Unlock()
 	var wg sync.WaitGroup
 	for _, l := range k.files.list() {
-		k.files.drop(l.CardID)
+		k.drop(l.CardID)
 		if !told {
 			wg.Go(func() { k.revoke(ctx, l) })
 		}

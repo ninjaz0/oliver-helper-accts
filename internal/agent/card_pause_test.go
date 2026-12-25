@@ -94,3 +94,26 @@ func TestRefusedReportWaits(t *testing.T) {
 		}
 	}
 }
+
+// The list says that a login is over while its report still has to wait. The next
+// login for that card is reported at once.
+func TestNextLoginDoesNotWaitForTheLastRefusal(t *testing.T) {
+	c, _ := newTestCore(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	configureLife(t, c, srv.URL)
+	c.OpenAI.AuthBaseURL = srv.URL
+	k := c.cards
+	const id = "exc_one"
+	if err := k.files.put(cardLogin{DeviceID: c.cfg.DeviceID, CardID: id, Version: 2, Owed: owedRenewal, Tokens: CodexAuthTokens{AccessToken: "fixture", RefreshToken: "fixture"}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 9 {
+		k.tellLater(id, &refusal{status: http.StatusConflict})
+	}
+	c.exclusive, c.cardsAsked = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: id, Login: store.LoginRequired}}}, c.Now()
+	k.pass(t.Context())
+	if _, ok := k.files.get(id); ok || k.refused(id) {
+		t.Fatal("kept the login", ok, "or its wait", k.refused(id))
+	}
+}
