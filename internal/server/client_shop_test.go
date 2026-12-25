@@ -878,3 +878,69 @@ func TestCodesOfOneDay(t *testing.T) {
 		t.Fatal("paid and not listed")
 	}
 }
+
+// The provider takes all the time it has for a code. There is enough left to ask
+// about the payment before.
+func TestSlowCodeLeavesTimeToAskAgain(t *testing.T) {
+	defer func(d time.Duration) { codeAnswer = d }(codeAnswer)
+	codeAnswer = 50 * time.Millisecond
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	ask := func(instead string) map[string]any {
+		t.Helper()
+		return f.pc.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": 5000, "way": "code", "idem": idem(), "instead": instead}, 200, "")["payment"].(map[string]any)
+	}
+	no := ask("")["no"].(string)
+	f.now = f.now.Add(3 * time.Minute)
+	f.pay.hang = true
+	asked := f.pay.asked
+	if p := ask(no); p["no"] == no || p["path"] == nil {
+		t.Fatal(p)
+	}
+	if f.pay.asked != asked+2 {
+		t.Fatal("asked", f.pay.asked-asked)
+	}
+}
+
+// Nobody can say whether the old code was paid while the next one failed. The
+// next request asks about it first, also from a window that knows nothing of it.
+func TestUnclearOldCodeIsAskedAboutFirst(t *testing.T) {
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	send := func(instead string, status int, code string) map[string]any {
+		t.Helper()
+		p, _ := f.pc.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": 5000, "way": "code", "idem": idem(), "instead": instead}, status, code)["payment"].(map[string]any)
+		return p
+	}
+	no := send("", 200, "")["no"].(string)
+	f.now = f.now.Add(3 * time.Minute)
+	f.pay.noCode = zpay.ErrUnclear
+	f.pay.onCode = func(string) {
+		f.pay.paid[no] = zpay.Payment{No: no, TradeNo: "Z1", Amount: 5000, Paid: true}
+		f.pay.down = true
+	}
+	send(no, 409, "payment_unclear")
+	f.pay.noCode, f.pay.onCode, f.pay.down = nil, nil, false
+	if p := send("", 200, ""); p["no"] != no || p["status"] != "paid" || len(f.pay.coded) != 2 {
+		t.Fatal("another payment", p, f.pay.coded)
+	}
+}
+
+// The payment that is replaced does not stand in the way of its successor.
+func TestLastOpenPaymentGetsAnotherCode(t *testing.T) {
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	var no any
+	for _, amount := range []int{3000, 4000, 5000} {
+		no = f.pc.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": amount, "way": "code", "idem": idem()}, 200, "")["payment"].(map[string]any)["no"]
+	}
+	f.now = f.now.Add(3 * time.Minute)
+	p := f.pc.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": 5000, "way": "code", "idem": idem(), "instead": no}, 200, "")["payment"].(map[string]any)
+	if p["code"] == nil || p["no"] == no {
+		t.Fatal(p)
+	}
+	if old := f.pc.do("GET", "/agent/v1/shop/topups/"+no.(string), nil, 200, ""); old["status"] != "expired" {
+		t.Fatal(old)
+	}
+	f.pc.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": 6000, "way": "code", "idem": idem()}, 409, "too_many_topups")
+}

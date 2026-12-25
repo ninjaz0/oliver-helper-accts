@@ -305,7 +305,7 @@ func topupBy(t *testing.T, f *shopFixture, b Buyer, amount int64) string {
 	exclusiveOK(t, err)
 	set, err := shopSettings(tx)
 	exclusiveOK(t, err)
-	v, err := f.st.createTopupTx(tx, set, b.Tenant, "zpay", amount, "", nil, TopupExpired)
+	v, err := f.st.createTopupTx(tx, set, b.Tenant, "zpay", amount, "", nil, TopupExpired, "")
 	exclusiveOK(t, err)
 	exclusiveOK(t, tx.Commit())
 	return v.No
@@ -330,11 +330,18 @@ func TestCodesAndPages(t *testing.T) {
 		c.Checked = open
 		return c
 	}
+	status := func(no, want string) {
+		t.Helper()
+		if got, err := f.st.Topup(no, ""); err != nil || got.Status != want {
+			t.Fatal(got, err, "want", want)
+		}
+	}
+	page := ""
 	code := Checkout{Amount: 5000, Way: WayCode}
 	if v, err := ask(code); err != nil || v.Reserved || v.Topup.ByCode || v.Topup.Status != TopupPending {
 		t.Fatalf("switched off: %+v %v", v.Topup, err)
 	} else {
-		page := v.Topup.No
+		page = v.Topup.No
 		exclusiveOK(t, f.st.setClientCodes(1))
 		code.Idem = newIdem()
 		c := want(code, page)
@@ -349,21 +356,21 @@ func TestCodesAndPages(t *testing.T) {
 		c.Made = v.Topup.No
 		_, err = ask(c)
 		wantCode(t, err, "request_ended")
-		if got, err := f.st.Topup(v.Topup.No, ""); err != nil || got.Status != TopupExpired {
-			t.Fatal(got, err)
-		}
+		status(v.Topup.No, TopupExpired)
+		status(page, TopupPending) // there is nothing in its place yet
 	}
 	code.Idem = newIdem()
-	v, err := ask(code)
-	if err != nil || !v.Reserved {
+	c := want(code, page)
+	v, err := ask(c)
+	if err != nil || !v.Reserved || v.Instead != page {
 		t.Fatal(v, err)
 	}
-	c := code
-	c.Made = v.Topup.No
+	c.Made, c.Instead = v.Topup.No, v.Instead
 	no := c.Made
 	if v, err = ask(c); err != nil || v.Reserved || v.Topup.No != no || !v.Topup.ByCode || v.Topup.Status != TopupPending {
 		t.Fatalf("%+v %v", v.Topup, err)
 	}
+	status(page, TopupExpired)
 	if v, err = ask(code); err != nil || v.Topup.No != no {
 		t.Fatal("the same request", v, err)
 	}
@@ -831,7 +838,7 @@ func TestOlderServerLeftTwoOpenPayments(t *testing.T) {
 		exclusiveOK(t, err)
 		later, err := f.st.createTopupTx(tx, set, b.Tenant, "zpay", p.Price, newIdem(), &TopupPurchase{
 			ProductID: p.ID, Price: p.Price, Name: p.Name, terms: purchaseTerms{effect: p.Effect, plan: p.Plan, days: p.Days},
-		}, TopupPending)
+		}, TopupPending, "")
 		exclusiveOK(t, err)
 		exclusiveOK(t, tx.Commit())
 		if reuse {

@@ -29,6 +29,7 @@ type fakePay struct {
 	coded  []string         // numbers it was asked to make a code for
 	made   map[string]int64 // those that got one: known, and not paid
 	onCode func(no string)
+	hang   bool // no code, and no answer either
 }
 
 func (p *fakePay) Code(ctx context.Context, no, _ string, amount int64, _ string) (string, error) {
@@ -42,6 +43,9 @@ func (p *fakePay) Code(ctx context.Context, no, _ string, amount int64, _ string
 	p.mu.Lock()
 	err := p.noCode
 	p.mu.Unlock()
+	if p.hang {
+		<-ctx.Done()
+	}
 	if ctx.Err() != nil {
 		return "", zpay.ErrUnclear
 	}
@@ -68,11 +72,11 @@ func (p *fakePay) Verify(q url.Values) (zpay.Payment, error) {
 	return zpay.Payment{No: q.Get("out_trade_no"), TradeNo: q.Get("trade_no"), Amount: n, Paid: true}, err
 }
 
-func (p *fakePay) Query(_ context.Context, no string) (zpay.Payment, error) {
+func (p *fakePay) Query(ctx context.Context, no string) (zpay.Payment, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.asked++
-	if p.down {
+	if p.down || ctx.Err() != nil {
 		return zpay.Payment{}, zpay.ErrUnclear
 	}
 	if v, ok := p.paid[no]; ok {

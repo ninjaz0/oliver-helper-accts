@@ -68,8 +68,9 @@ type CheckoutResult struct {
 	// comes again with Made or NoCode. Money for this number is credited whatever
 	// happens in between, and until then the request has no answer.
 	Reserved bool
-	// Instead is the payment that this one takes the place of. It goes with the
-	// second request, in case it is paid in between.
+	// Instead is the payment that this one takes the place of. It stays open until
+	// there is something else to pay, and goes with the second request: it may be
+	// paid in between, and if nobody can say, the next request asks about it first.
 	Instead string
 }
 
@@ -440,7 +441,7 @@ func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, 
 			return v, err
 		}
 		if c.wantsCode(set) {
-			t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, "", nil, TopupExpired)
+			t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, "", nil, TopupExpired, v.Instead)
 			return CheckoutResult{Topup: &t, Reserved: true, Instead: v.Instead}, err
 		}
 	}
@@ -456,7 +457,7 @@ func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, 
 			return CheckoutResult{Topup: kept}, err
 		}
 	}
-	t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, c.Idem, buy, TopupPending)
+	t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, c.Idem, buy, TopupPending, "")
 	return CheckoutResult{Topup: &t}, err
 }
 
@@ -512,6 +513,13 @@ func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSet
 		if _, err = tx.Exec(`UPDATE topups SET status='pending' WHERE no=? AND tenant_id=? AND amount=? AND status='expired'`, c.Made, b.Tenant, c.Amount); err != nil {
 			return v, err
 		}
+		for _, old := range open {
+			if old.No == c.Instead {
+				if err = endPaymentTx(tx, old.No, ""); err != nil {
+					return v, err
+				}
+			}
+		}
 		t, err := topupTx(tx, c.Made)
 		t.ByCode = true // noted with the request, at the end of this
 		return CheckoutResult{Topup: &t}, err
@@ -522,8 +530,11 @@ func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSet
 	if t := open[0]; c.Checked == nil || c.Checked.No != t.No {
 		return v, &OpenPaymentError{No: t.No, ByCode: t.ByCode}
 	}
+	if c.wantsCode(set) {
+		return CheckoutResult{Instead: open[0].No}, nil
+	}
 	// Still credited if somebody pays it, but it no longer counts as open.
-	return CheckoutResult{Instead: open[0].No}, endPaymentTx(tx, open[0].No, "")
+	return v, endPaymentTx(tx, open[0].No, "")
 }
 
 // oneOpenPaymentTx sees to it that a product, or an order to renew, has one open

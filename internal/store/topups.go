@@ -80,14 +80,15 @@ func IsTopupNo(no string) bool {
 
 // createTopupTx records a payment that is about to be made, see Checkout. As
 // expired it is not shown or counted, but its money is credited all the same.
-func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider string, amount int64, idem string, buy *TopupPurchase, status string) (Topup, error) {
+// replaces does not count, it is still open and about to end.
+func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider string, amount int64, idem string, buy *TopupPurchase, status, replaces string) (Topup, error) {
 	if amount < set.TopupMin || amount > set.TopupMax {
 		return Topup{}, fmt.Errorf("%w: 单笔充值金额须在 %s 至 %s 元之间", ErrInvalid, Yuan(set.TopupMin), Yuan(set.TopupMax))
 	}
 	at := s.Now()
 	now := at.Unix()
 	var open int
-	if err := tx.QueryRow(`SELECT count(*) FROM topups WHERE tenant_id=? AND status='pending' AND created_at>?`, tenant, now-topupTTL).Scan(&open); err != nil {
+	if err := tx.QueryRow(`SELECT count(*) FROM topups WHERE tenant_id=? AND status='pending' AND created_at>? AND no<>?`, tenant, now-topupTTL, replaces).Scan(&open); err != nil {
 		return Topup{}, err
 	}
 	if open >= maxOpenTopups {

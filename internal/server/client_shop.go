@@ -255,8 +255,11 @@ const (
 	codeFor     = 3 * time.Minute  // a code is shown
 	codeWorth   = 30 * time.Second // must be left to show it again
 	codeRequest = 20 * time.Second // for everything, clients wait 25 seconds
-	codeAnswer  = 9 * time.Second  // of that for the provider to make one
 )
+
+// codeAnswer is what the provider has of that to make one. The rest is for the
+// questions about the payment before, also after it. Tests cannot wait that long.
+var codeAnswer = 9 * time.Second
 
 // payCodes are only kept here. After a restart the server makes a new one, once
 // the provider has said that nobody paid the one before.
