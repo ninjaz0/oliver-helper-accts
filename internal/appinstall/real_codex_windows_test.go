@@ -32,6 +32,10 @@ func pathOfUser(t *testing.T) string {
 
 const whereCodex = "where codex"
 
+var terminals = map[string]string{"Command Prompt": ""}
+
+func inTerminal(ctx context.Context, _, line string) (string, error) { return newTerminal(ctx, line) }
+
 // newTerminal uses the environment that Windows gives to new programs, not the
 // one of this test.
 func newTerminal(ctx context.Context, line string) (string, error) {

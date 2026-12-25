@@ -130,11 +130,18 @@ func TestCodexForReal(t *testing.T) {
 	}
 	finds := func() {
 		t.Helper()
-		where, err := newTerminal(t.Context(), whereCodex)
-		version, err2 := newTerminal(t.Context(), "codex --version")
-		t.Logf("a new terminal finds %q, %q", where, version)
-		if err != nil || err2 != nil || !strings.EqualFold(where, f.Path) || version != "codex-cli "+f.Version {
-			t.Fatal("a new terminal does not find it:", err, err2)
+		found := true
+		for name, how := range terminals {
+			where, err := inTerminal(t.Context(), how, whereCodex)
+			version, err2 := inTerminal(t.Context(), how, "codex --version")
+			t.Logf("%s finds %q, %q", name, where, version)
+			if err != nil || err2 != nil || !strings.EqualFold(where, f.Path) || version != "codex-cli "+f.Version {
+				t.Errorf("%s does not find it: %v, %v", name, err, err2)
+				found = false
+			}
+		}
+		if !found {
+			t.Fatalf("what a new terminal reads:\n%s", pathOfUser(t))
 		}
 	}
 	f.Version = c.version
@@ -168,7 +175,7 @@ func TestCodexForReal(t *testing.T) {
 		t.Error("its installer misses something")
 	}
 	if version, err := newTerminal(t.Context(), "codex --version"); err != nil || !strings.HasPrefix(version, "codex-cli ") {
-		t.Errorf("after the update: %q %v", version, err)
+		t.Errorf("after the update: %q %v\nwhat a new terminal reads:\n%s", version, err, pathOfUser(t))
 	}
 	// Somebody deletes only the command, what OpenAI's installer has made stays.
 	if err := os.Remove(codexLinks(c.bin, filepath.Join(c.root(), "current"))[0].Path); err != nil {

@@ -5,6 +5,7 @@ package appinstall
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -227,6 +228,11 @@ func TestNewTerminalFindsIt(t *testing.T) {
 		if said, _ := askShell(t.Context(), path); said.codex != ours {
 			t.Fatalf("%s: %+v", shell, said)
 		}
+		for name, how := range terminals {
+			if where, err := inTerminal(t.Context(), how, whereCodex); err != nil || where != ours {
+				t.Fatalf("%s, %s: %q %v", shell, name, where, err)
+			}
+		}
 		if again, err := planPath(t.Context(), bin); err != nil || again != nil {
 			t.Fatal(shell, "twice", again, err)
 		}
@@ -310,4 +316,34 @@ func hinder(t *testing.T, dir string) (free func()) {
 	free = func() { _ = os.Chmod(parent, 0755) }
 	t.Cleanup(free)
 	return free
+}
+
+const whereCodex = "command -v codex"
+
+// The ways in which people get a shell on a Mac: Terminal and the one in VS Code
+// begin a login shell. What is started from there inherits its PATH.
+var terminals = map[string]string{
+	"Terminal":             `exec "$SHELL" -l -i -c "$LINE"`,
+	"a script":             `exec "$SHELL" -l -c "$LINE"`,
+	"a shell in a shell":   `exec "$SHELL" -l -i -c '"$SHELL" -i -c "$LINE"'`,
+	"a program in a shell": `exec "$SHELL" -l -i -c '/bin/sh -c "$LINE"'`,
+}
+
+// inTerminal runs a line without anything of the environment of this test but HOME
+// and SHELL.
+func inTerminal(ctx context.Context, how, line string) (string, error) {
+	const mark = "__said__"
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", how)
+	cmd.Env = []string{"HOME=" + os.Getenv("HOME"), "USER=" + os.Getenv("USER"), "LOGNAME=" + os.Getenv("USER"), "SHELL=" + os.Getenv("SHELL"),
+		"TERM=xterm-256color", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LINE=echo; echo " + mark + "; " + line}
+	out, err := cmd.CombinedOutput()
+	_, said, ok := strings.Cut(string(out), mark+"\n")
+	if !ok {
+		return "", fmt.Errorf("the shell itself failed: %w: %s", err, out)
+	}
+	return strings.TrimSpace(said), err
+}
+
+func newTerminal(ctx context.Context, line string) (string, error) {
+	return inTerminal(ctx, terminals["Terminal"], line)
 }
