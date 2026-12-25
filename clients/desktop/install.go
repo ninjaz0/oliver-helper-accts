@@ -58,13 +58,15 @@ func (b *Bridge) installCall(job installJob, params json.RawMessage) (any, error
 // installsMakeWay reports whether an update may replace this program, see
 // appinstall.Job.
 func (b *Bridge) installsMakeWay(force bool) bool {
-	if !b.install.MakeWay(force) {
+	if force { // Both have to know, whatever the other one says.
+		first, second := b.install.MakeWay(true), b.codex.MakeWay(true)
+		return first && second
+	}
+	if !b.install.MakeWay(false) {
 		return false
 	}
-	if !b.codex.MakeWay(force) {
-		if !force {
-			b.install.GoOn()
-		}
+	if !b.codex.MakeWay(false) {
+		b.install.GoOn()
 		return false
 	}
 	return true

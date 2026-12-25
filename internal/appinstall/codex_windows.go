@@ -48,6 +48,47 @@ const keepsHistory = false
 
 func selection(string, string, string) (string, error) { return "", errors.ErrUnsupported }
 
+func fileNumbers(p string) (uint64, uint64, error) {
+	name, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return 0, 0, err
+	}
+	h, err := windows.CreateFile(name, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	err = windows.GetFileInformationByHandle(h, &info)
+	return uint64(info.VolumeSerialNumber), uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow), err
+}
+
+// tryLock opens the file for itself alone, like OpenAI's installer. isNew says that
+// it was not there.
+func tryLock(p string) (f *os.File, isNew bool, err error) {
+	name, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return nil, false, err
+	}
+	open := func(how uint32) (windows.Handle, error) {
+		return windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, how, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	}
+	h, err := open(windows.CREATE_NEW)
+	if isNew = err == nil; errors.Is(err, windows.ERROR_FILE_EXISTS) {
+		h, err = open(windows.OPEN_EXISTING)
+	}
+	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		err = errBusy
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return os.NewFile(uintptr(h), p), isNew, nil
+}
+
+func syncFolder(string) {} // Windows keeps names safe by itself.
+
 func plainTarget(p string) string { return filepath.Clean(strings.TrimPrefix(p, `\??\`)) }
 
 func sameTarget(a, b string) bool {
@@ -108,8 +149,9 @@ const (
 
 // searchPath also reads the PATH that a new terminal will get. The one of this
 // program is as old as the program.
-func searchPath() []string {
-	dirs := filepath.SplitList(os.Getenv("PATH"))
+func searchPath() []string { return append(filepath.SplitList(os.Getenv("PATH")), newPath()...) }
+
+func newPath() (dirs []string) {
 	for _, from := range []struct {
 		root registry.Key
 		path string
@@ -119,14 +161,18 @@ func searchPath() []string {
 			continue
 		}
 		if v, _, err := k.GetStringValue("Path"); err == nil {
-			if full, err := registry.ExpandString(v); err == nil {
-				v = full
-			}
-			dirs = append(dirs, filepath.SplitList(v)...)
+			dirs = append(dirs, expandedPath(v)...)
 		}
 		k.Close()
 	}
 	return dirs
+}
+
+func expandedPath(v string) []string {
+	if full, err := registry.ExpandString(v); err == nil {
+		v = full
+	}
+	return filepath.SplitList(v)
 }
 
 // pathEdit adds a folder at the end of the PATH of this user.
@@ -155,7 +201,7 @@ func planPathIn(key, bin string) (*pathEdit, error) {
 		return nil, err
 	}
 	e.New = err != nil
-	for _, dir := range append(searchPath(), filepath.SplitList(old)...) {
+	for _, dir := range append(newPath(), expandedPath(old)...) {
 		if strings.EqualFold(strings.TrimRight(dir, `\`), bin) {
 			return nil, nil
 		}

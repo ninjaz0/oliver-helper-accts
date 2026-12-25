@@ -93,7 +93,7 @@ func (b *bench) placer() *codexPlacer {
 	}
 	return &codexPlacer{dir: filepath.Join(b.home, "cache"), home: filepath.Join(b.home, ".codex"), bin: filepath.Join(b.home, "apps", "bin"),
 		files: codexFiles{target: "here"}, version: "1.2.3", sum: sum(), link: linkFolderOrFile,
-		verify: func(context.Context, string) error { return nil },
+		verify: func(context.Context, string, string) error { return nil },
 		answer: func(context.Context, string) (string, error) { return "1.2.3", nil },
 		plan:   func(_ context.Context, bin string) (*pathEdit, error) { return benchPlan(b.home, bin) },
 		find: func() Found {
@@ -241,18 +241,21 @@ func TestCodexTakesOverLeftovers(t *testing.T) {
 func TestCodexTidiesLater(t *testing.T) {
 	b := newBench(t, goodPackage(t))
 	b.leftovers()
-	j, err := b.prepare()
-	if err != nil {
+	j := &journal{Mark: newMark()}
+	if err := b.prepare(j); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.install(t.Context(), b.archive); err != nil {
 		t.Fatal(err)
 	}
 	after := b.tree()
-	for _, a := range j.Aside {
-		if err := os.WriteFile(a.Saved, []byte("old"), 0644); err != nil {
+	for _, p := range j.Aside {
+		if err := os.WriteFile(j.saved(p), []byte("old"), 0644); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(j.Release, markFile), []byte(j.Mark), 0644); err != nil {
+		t.Fatal(err)
 	}
 	j.Done = true
 	if err := b.write(j); err != nil {
@@ -348,7 +351,7 @@ func TestCodexRefusesOthers(t *testing.T) {
 	}{
 		"another sum":     {goodPackage(t), func(b *bench) { b.sum = strings.Repeat("0", 64) }, errBroken},
 		"not an archive":  {[]byte("page"), nil, errBroken},
-		"not signed":      {goodPackage(t), func(b *bench) { b.verify = func(context.Context, string) error { return errBroken } }, errBroken},
+		"not signed":      {goodPackage(t), func(b *bench) { b.verify = func(context.Context, string, string) error { return errBroken } }, errBroken},
 		"another version": {goodPackage(t), func(b *bench) { b.version = "1.2.4" }, errBroken},
 		"says another":    {goodPackage(t), func(b *bench) { b.answer = func(context.Context, string) (string, error) { return "9", nil } }, errBroken},
 		"does not run":    {goodPackage(t), func(b *bench) { b.answer = func(context.Context, string) (string, error) { return "", errHere } }, errHere},
@@ -386,7 +389,6 @@ func TestCodexLeavesOthersAlone(t *testing.T) {
 		{filepath.Join(root, "current"), elsewhere},
 		{filepath.Join(root, "current"), mine},
 		{filepath.Join(root, "auto-update-version"), func(p string) error { return os.Mkdir(p, 0755) }},
-		{filepath.Join(root, "auto-update-version.accts-old"), mine},
 		{filepath.Join(root, "releases", "1.2.3-here"), mine},
 		{codexLinks(filepath.Join("apps", "bin"), "x")[0].Path, elsewhere},
 	} {
@@ -394,11 +396,6 @@ func TestCodexLeavesOthersAlone(t *testing.T) {
 		full := filepath.Join(b.home, p)
 		if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0755), c.put(full)); err != nil {
 			t.Fatal(err)
-		}
-		if strings.HasSuffix(p, ".accts-old") {
-			if err := mine(strings.TrimSuffix(full, ".accts-old")); err != nil {
-				t.Fatal(err)
-			}
 		}
 		b.find = func() Found { return Found{State: Missing} }
 		before := b.tree()
@@ -416,14 +413,6 @@ func TestCodexLeavesOthersAlone(t *testing.T) {
 			t.Fatalf("%+v", s)
 		}
 	}
-	// It turns up while the archive is being unpacked.
-	b := newBench(t, goodPackage(t))
-	before := b.tree()
-	b.answer = func(context.Context, string) (string, error) { b.taken = true; return "1.2.3", nil }
-	if _, err := b.install(t.Context(), b.archive); !errors.Is(err, errTaken) {
-		t.Fatal(err)
-	}
-	b.same(before, "in the meantime")
 }
 
 // channel serves what OpenAI's address for the newest version says.

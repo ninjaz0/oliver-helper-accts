@@ -2,6 +2,7 @@ package appinstall
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -10,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -42,27 +45,6 @@ type codexFiles struct{ target, exe string }
 
 func (f codexFiles) entry() string { return "bin/codex" + f.exe }
 
-// link is one of ours. Undoing leaves it alone once it leads elsewhere.
-type link struct{ Path, Target string }
-
-// journal says what an installation is about to change, before it does. Whoever
-// finds it later takes everything back.
-type journal struct {
-	Done     bool // it worked, only what was put aside has to go
-	Aside    []aside
-	Previous string // the release that current led to before
-	Staging  string
-	Release  string
-	Links    []link
-	Marker   string // says that updates follow the newest version
-	History  string // which release was chosen, empty on Windows
-	Dirs     []string
-	Path     *pathEdit
-}
-
-// aside is what an earlier Codex has left behind under a name that is needed.
-type aside struct{ Path, Saved string }
-
 type codexPlacer struct {
 	dir     string // of this program, for the journal
 	home    string // the folder of Codex, usually ~/.codex
@@ -73,7 +55,7 @@ type codexPlacer struct {
 
 	client  *http.Client
 	channel string
-	verify  func(ctx context.Context, program string) error
+	verify  func(ctx context.Context, program, name string) error // name is the one inside a release
 	answer  func(ctx context.Context, program string) (version string, err error)
 	link    func(target, path string) error
 	plan    func(ctx context.Context, bin string) (*pathEdit, error)
@@ -98,7 +80,7 @@ func codexHome() string {
 
 func newCodex(dir string) (*Job, *codexPlacer) {
 	c := &codexPlacer{dir: dir, home: codexHome(), bin: codexBin(), files: codexHere(), client: downloadClient(), channel: codexChannel,
-		verify: signedByOpenAI, answer: codexVersion, link: linkFolderOrFile, plan: planPath, find: FindCodex}
+		verify: officialProgram, answer: codexVersion, link: linkFolderOrFile, plan: planPath, find: FindCodex}
 	j := &Job{name: codexName, system: runtime.GOOS, direct: true, page: codexPage, general: codexPage, other: "打开官方说明",
 		Running: func() bool { return false }, place: c.install, sweep: c.sweep, find: FindCodex, another: func() bool { return false },
 		fits: func() bool { return c.files.target != "" && filepath.IsAbs(c.home) && filepath.IsAbs(c.bin) },
@@ -139,13 +121,16 @@ var plainVersion = regexp.MustCompile(`^[0-9]{1,6}(\.[0-9]{1,6}){2}$`)
 // ready finds out what would stop the installation before anybody waits for the
 // download.
 func (c *codexPlacer) ready(ctx context.Context) error {
+	if err := c.tidy(ctx, 0); err != nil && !errors.Is(err, errBusy) {
+		return err
+	}
 	if _, err := c.plan(ctx, c.bin); err != nil {
 		return err
 	}
 	if f := c.find(); f.State != Missing { // The shell may have known one.
 		return errTaken
 	}
-	if _, err := c.prepare(); err != nil { // The version is not known yet, so this leaves out its folder.
+	if err := c.prepare(&journal{}); err != nil { // The version is not known yet, so this leaves out its folder.
 		return err
 	}
 	for _, p := range []string{filepath.Join(c.root(), "releases"), c.bin} {
@@ -211,72 +196,12 @@ func (c *codexPlacer) before(step string) error {
 	return c.step(step)
 }
 
-// prepare lists what will be where. When somebody removes Codex by hand, much of
-// it usually stays. What clearly comes from OpenAI's installer is put aside, and
-// comes back if the installation fails. Anything else is left alone.
-func (c *codexPlacer) prepare() (*journal, error) {
-	name := c.version + "-" + c.files.target
-	releases, current := filepath.Join(c.root(), "releases"), filepath.Join(c.root(), "current")
-	j := &journal{
-		Staging: filepath.Join(releases, ".staging."+name+".accts"),
-		Release: filepath.Join(releases, name),
-		Links:   append([]link{{current, filepath.Join(releases, name)}}, codexLinks(c.bin, current)...),
-		Marker:  filepath.Join(c.root(), "auto-update-version"),
-	}
-	folder := func(p string, st os.FileInfo) bool { return st.IsDir() }
-	file := func(p string, st os.FileInfo) bool { return st.Mode().IsRegular() }
-	type place struct {
-		path string
-		left func(string, os.FileInfo) bool // whether it is a leftover
-	}
-	places := []place{{j.Release, folder}, {j.Marker, file}, {current, func(p string, _ os.FileInfo) bool {
-		to, err := os.Readlink(p)
-		return err == nil && sameTarget(filepath.Dir(plainTarget(to)), releases)
-	}}}
-	for _, l := range j.Links[1:] {
-		places = append(places, place{l.Path, func(p string, _ os.FileInfo) bool { return leadsTo(p, l.Target) }})
-	}
-	if keepsHistory {
-		j.History = filepath.Join(c.root(), "selection-history")
-		places = append(places, place{j.History, file})
-	}
-	for _, p := range places {
-		st, err := os.Lstat(p.path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if !p.left(p.path, st) {
-			return nil, errInWay{p.path}
-		}
-		saved := p.path + ".accts-old"
-		if occupied(saved) {
-			return nil, errInWay{saved}
-		}
-		j.Aside = append(j.Aside, aside{p.path, saved})
-	}
-	if to, err := os.Readlink(current); err == nil && exists(current) {
-		if old := filepath.Base(plainTarget(to)); old != name {
-			j.Previous = old
-		}
-	}
-	return j, nil
-}
-
-// occupied also says so for a link that leads nowhere.
-func occupied(p string) bool { _, err := os.Lstat(p); return err == nil }
-
-func leadsTo(p, target string) bool {
-	to, err := os.Readlink(p)
-	return err == nil && sameTarget(plainTarget(to), target)
-}
-
 // install unpacks a downloaded archive and makes the command available. Whatever
 // goes wrong, it takes back all it has done.
 func (c *codexPlacer) install(ctx context.Context, archive string) (found Found, err error) {
-	c.sweep()
+	if err := c.tidy(ctx, lockWait); err != nil {
+		return Found{}, err
+	}
 	if c.sum == "" {
 		return Found{}, errors.New("the version is not known")
 	}
@@ -287,19 +212,17 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 	if err != nil {
 		return Found{}, err
 	}
-	j, err := c.prepare()
-	if err != nil {
-		return Found{}, err
-	}
-	j.Path = path
-	name, current := filepath.Base(j.Release), j.Links[0].Path
-	j.Dirs = newFolders(append([]string{j.Release}, linkPaths(j.Links)...))
+	j := &journal{Mark: newMark()}
+	c.name(j)
+	j.Dirs = newFolders(append([]string{c.lockFile(), j.Release}, linkPaths(j.Links)...))
 	if err := c.write(j); err != nil {
 		return Found{}, err
 	}
+	unlock := func() {}
+	defer func() { unlock() }()
 	defer func() {
 		if err != nil {
-			c.undo(j)
+			c.undo(j, unlock)
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			}
@@ -308,13 +231,35 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 	if err := os.MkdirAll(c.home, 0700); err != nil { // logins will be in there
 		return Found{}, err
 	}
+	if err := os.MkdirAll(filepath.Dir(j.Release), 0755); err != nil {
+		return Found{}, err
+	}
+	free, isNew, err := c.lock(ctx, lockWait)
+	if err != nil {
+		return Found{}, err
+	}
+	if unlock = free; isNew {
+		if err := j.note(c.lockFile(), c.lockFile()); err != nil {
+			return Found{}, err
+		}
+	}
+	if err := c.prepare(j); err != nil {
+		return Found{}, err
+	}
+	j.Path = path
+	if err := c.write(j); err != nil {
+		return Found{}, err
+	}
 	if err := c.unpack(ctx, archive, j.Staging); err != nil {
 		return Found{}, err
 	}
 	if err := c.check(ctx, j.Staging); err != nil {
 		return Found{}, err
 	}
-	if err := completeRelease(j.Staging); err != nil {
+	if err := errors.Join(completeRelease(j.Staging), writeSynced(filepath.Join(j.Staging, markFile), []byte(j.Mark), 0644)); err != nil {
+		return Found{}, err
+	}
+	if err := c.spares(j); err != nil {
 		return Found{}, err
 	}
 	// Somebody may have installed it in the meantime.
@@ -324,25 +269,22 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 	if err := errors.Join(c.before("release"), ctx.Err()); err != nil {
 		return Found{}, err
 	}
-	for _, a := range j.Aside {
+	for _, p := range j.Aside {
 		if err := c.before("aside"); err != nil {
 			return Found{}, err
 		}
-		if err := patiently(func() error { return renameFolder(a.Path, a.Saved) }); err != nil {
+		if err := move(p, j.saved(p)); err != nil {
 			return Found{}, err
 		}
 	}
-	if err := patiently(func() error { return renameFolder(j.Staging, j.Release) }); err != nil {
+	if err := move(j.Staging, j.Release); err != nil {
 		return Found{}, err
 	}
 	for _, l := range j.Links {
 		if err := c.before("link"); err != nil {
 			return Found{}, err
 		}
-		if err := os.MkdirAll(filepath.Dir(l.Path), 0755); err != nil {
-			return Found{}, err
-		}
-		if err := c.link(l.Target, l.Path); err != nil {
+		if err := move(j.spare(l.Path), l.Path); err != nil {
 			return Found{}, err
 		}
 	}
@@ -350,18 +292,21 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 		if err := c.before("history"); err != nil {
 			return Found{}, err
 		}
-		text, err := selection(name, j.Previous, current)
+		text, err := selection(filepath.Base(j.Release), j.Previous, j.Links[0].Path)
 		if err != nil {
 			return Found{}, err
 		}
-		if err := os.WriteFile(j.History, []byte(text), 0644); err != nil {
+		if err := errors.Join(j.spareFile(j.History, text), c.write(j)); err != nil {
+			return Found{}, err
+		}
+		if err := move(j.spare(j.History), j.History); err != nil {
 			return Found{}, err
 		}
 	}
 	if err := c.before("marker"); err != nil {
 		return Found{}, err
 	}
-	if err := os.WriteFile(j.Marker, []byte(name), 0644); err != nil {
+	if err := move(j.spare(j.Marker), j.Marker); err != nil {
 		return Found{}, err
 	}
 	if err := c.before("path"); err != nil {
@@ -389,108 +334,6 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 	return Found{State: Installed, Name: codexName, Version: c.version, Path: command}, nil
 }
 
-func (c *codexPlacer) write(j *journal) error {
-	raw, err := json.Marshal(j)
-	if err != nil {
-		return err
-	}
-	// Never half of it, not even after a power cut.
-	next := c.journal() + ".new"
-	f, err := os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(raw)
-	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return errors.Join(err, os.Remove(next))
-	}
-	return os.Rename(next, c.journal())
-}
-
-// finish removes what was put aside. If something of it is still in use, the next
-// start tries again.
-func (c *codexPlacer) finish(j *journal) {
-	var failed error
-	for _, a := range j.Aside {
-		failed = errors.Join(failed, os.RemoveAll(a.Saved))
-	}
-	if failed == nil {
-		_ = os.Remove(c.journal())
-	}
-}
-
-// sweep takes back what an interrupted installation has done.
-func (c *codexPlacer) sweep() {
-	raw, err := os.ReadFile(c.journal())
-	if err != nil {
-		return
-	}
-	var j journal
-	if json.Unmarshal(raw, &j) != nil {
-		_ = os.Remove(c.journal()) // not one of ours
-		return
-	}
-	if j.Done {
-		c.finish(&j)
-		return
-	}
-	c.undo(&j)
-}
-
-// undo leaves everything as it was. What is not ours any more stays. The journal
-// goes last, so that the next start tries again if something could not be removed.
-func (c *codexPlacer) undo(j *journal) {
-	var failed error
-	keep := func(err error) {
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			failed = errors.Join(failed, err)
-		}
-	}
-	if j.Path != nil {
-		keep(j.Path.undo())
-	}
-	// What was there before looks just like ours. As long as it has not been put
-	// aside, or once it is back, it is not ours.
-	theirs := func(p string) bool {
-		for _, a := range j.Aside {
-			if a.Path == p {
-				return !occupied(a.Saved)
-			}
-		}
-		return false
-	}
-	name := filepath.Base(j.Release)
-	if raw, err := os.ReadFile(j.Marker); err == nil && strings.HasPrefix(name, string(raw)) && !theirs(j.Marker) {
-		keep(os.Remove(j.Marker))
-	}
-	// It names the link, so it goes before that. A power cut may have left a part.
-	if raw, err := os.ReadFile(j.History); err == nil && !theirs(j.History) {
-		if ours, err := selection(name, j.Previous, j.Links[0].Path); err == nil && strings.HasPrefix(ours, string(raw)) {
-			keep(os.Remove(j.History))
-		}
-	}
-	for i := len(j.Links) - 1; i >= 0; i-- {
-		if leadsTo(j.Links[i].Path, j.Links[i].Target) && !theirs(j.Links[i].Path) {
-			keep(os.Remove(j.Links[i].Path))
-		}
-	}
-	keep(patiently(func() error { return os.RemoveAll(j.Staging) }))
-	if !theirs(j.Release) {
-		keep(patiently(func() error { return os.RemoveAll(j.Release) }))
-	}
-	for _, a := range j.Aside {
-		if occupied(a.Saved) && !occupied(a.Path) {
-			keep(patiently(func() error { return os.Rename(a.Saved, a.Path) }))
-		}
-	}
-	for i := len(j.Dirs) - 1; i >= 0; i-- {
-		_ = os.Remove(j.Dirs[i]) // only if it is empty
-	}
-	if failed == nil {
-		_ = os.Remove(c.journal())
-	}
-}
-
 // check makes sure that this is the version that was asked for, that OpenAI has
 // signed its programs, and that it runs here.
 func (c *codexPlacer) check(ctx context.Context, dir string) error {
@@ -505,14 +348,22 @@ func (c *codexPlacer) check(ctx context.Context, dir string) error {
 	if json.Unmarshal(raw, &about) != nil || about.Layout != 1 || about.Version != c.version || about.Target != c.files.target || about.Entrypoint != c.files.entry() {
 		return fmt.Errorf("%w: %s", errBroken, raw)
 	}
-	programs, err := os.ReadDir(filepath.Join(dir, "bin"))
-	if err != nil {
-		return fmt.Errorf("%w: %w", errBroken, err)
-	}
-	for _, p := range programs {
-		if err := errors.Join(ctx.Err(), c.verify(ctx, filepath.Join(dir, "bin", p.Name()))); err != nil {
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err = errors.Join(err, ctx.Err()); err != nil || d.IsDir() {
 			return err
 		}
+		name, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		name = filepath.ToSlash(name)
+		if runs, err := isProgram(p, name); err != nil || !runs {
+			return err
+		}
+		return c.verify(ctx, p, name)
+	})
+	if err != nil {
+		return err
 	}
 	got, err := c.answer(ctx, filepath.Join(dir, filepath.FromSlash(c.files.entry())))
 	if err != nil {
@@ -522,6 +373,34 @@ func (c *codexPlacer) check(ctx context.Context, dir string) error {
 		return fmt.Errorf("%w: it calls itself %q", errBroken, got)
 	}
 	return nil
+}
+
+// isProgram errs on the side of a program: whatever is where programs belong is
+// one, and so is what the system would run or load elsewhere.
+func isProgram(p, name string) (bool, error) {
+	switch path.Base(path.Dir(name)) {
+	case "bin", "codex-path":
+		return true, nil
+	}
+	switch strings.ToLower(path.Ext(name)) {
+	case ".exe", ".dll", ".dylib", ".so", ".cmd", ".bat", ".ps1", ".sh":
+		return true, nil
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	head := make([]byte, 4)
+	n, err := io.ReadFull(f, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return false, err
+	}
+	switch head = head[:n]; string(head) {
+	case "\xcf\xfa\xed\xfe", "\xce\xfa\xed\xfe", "\xfe\xed\xfa\xcf", "\xfe\xed\xfa\xce", "\xca\xfe\xba\xbe", "\xca\xfe\xba\xbf": // Mach-O
+		return true, nil
+	}
+	return bytes.HasPrefix(head, []byte("MZ")) || bytes.HasPrefix(head, []byte("#!")), nil
 }
 
 // unpack only takes files and folders below dir.
@@ -583,22 +462,22 @@ func unpackFile(ctx context.Context, from io.Reader, p string, mode os.FileMode,
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	buf := make([]byte, 1<<20)
-	for size > 0 {
+	for left := size; left > 0; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n, err := io.ReadFull(from, buf[:min(int64(len(buf)), size)])
+		n, err := io.ReadFull(from, buf[:min(int64(len(buf)), left)])
 		if _, err := f.Write(buf[:n]); err != nil {
 			if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 				return errSpace{codexRoom}
 			}
 			return err
 		}
-		if size -= int64(n); err != nil {
+		if left -= int64(n); err != nil {
 			return fmt.Errorf("%w: %w", errBroken, err)
 		}
 	}
-	return nil
+	return f.Sync() // Once it counts as installed, a power cut must not empty it.
 }
 
 func checkSum(ctx context.Context, file, want string) error {

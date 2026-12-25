@@ -368,6 +368,10 @@ func (j *Job) explain(s *State, err error) {
 		s.failed("磁盘空间不够", fmt.Sprintf("还差 %.1f GB，清理后再试。", max(0.1, float64(space.missing)/1e9)), "重试", "")
 	case errors.As(err, &way):
 		s.failed(j.name+" 没有装好", "请先移走 "+way.path, "重试", j.other)
+	case errors.Is(err, errUnfinished):
+		s.failed(j.name+" 没有装好", "上次安装的文件还被占用，请重启电脑后再试。", "重试", j.other)
+	case errors.Is(err, errBusy):
+		s.failed(j.name+" 没有装好", "另一个 Codex 安装还没结束，请稍后再试。", "重试", j.other)
 	case errors.As(err, &locked):
 		s.failed(j.name+" 没有装好", "没有权限写入 "+locked.path, "重试", j.other)
 	case errors.Is(err, errBroken):

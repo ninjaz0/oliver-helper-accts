@@ -3,6 +3,8 @@ package appinstall
 import (
 	"context"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -22,19 +24,44 @@ var (
 	cryptMsgClose    = crypt32.NewProc("CryptMsgClose")
 )
 
-func signedByOpenAI(_ context.Context, program string) error {
-	if !SignedByOpenAI(program) {
-		return fmt.Errorf("%w: %s", errBroken, program)
+// officialProgram checks a program of a release. OpenAI has signed them all but two
+// in 0.180.0. For these it may do so at any time.
+func officialProgram(_ context.Context, program, name string) error {
+	who, err := publisher(program)
+	switch {
+	case err == nil && isOpenAI(who):
+		return nil
+	case name == "codex-path/rg.exe" && unsigned(err):
+		return nil // Not signed at all. Only the sum of the archive speaks for it.
+	case name == "codex-resources/voice/bin/vcruntime140.dll" && err == nil && slices.Contains(who.Organization, "Microsoft Corporation"):
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%w: %s: %v %v", errBroken, name, who, err)
 }
 
 // SignedByOpenAI verifies the Authenticode signature of a program, without asking
 // the network whether the certificate was withdrawn.
 func SignedByOpenAI(path string) bool {
+	who, err := publisher(path)
+	return err == nil && isOpenAI(who)
+}
+
+func unsigned(err error) bool {
+	var code windows.Errno
+	return errors.As(err, &code) && uint32(code) == uint32(windows.TRUST_E_NOSIGNATURE)
+}
+
+func isOpenAI(who pkix.Name) bool {
+	return who.CommonName == trustedPublisher && slices.Contains(who.Organization, trustedPublisher)
+}
+
+var errNoPublisher = errors.New("cannot read who has signed this")
+
+// publisher returns who has signed a program, if the signature is valid.
+func publisher(path string) (who pkix.Name, err error) {
 	p16, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return false
+		return who, err
 	}
 	fileInfo := windows.WinTrustFileInfo{
 		Size:     uint32(unsafe.Sizeof(windows.WinTrustFileInfo{})),
@@ -55,7 +82,7 @@ func SignedByOpenAI(path string) bool {
 	runtime.KeepAlive(&fileInfo)
 	if verifyErr != nil {
 		runtime.KeepAlive(p16)
-		return false
+		return who, verifyErr
 	}
 	var certStore, msg windows.Handle
 	err = windows.CryptQueryObject(
@@ -67,7 +94,7 @@ func SignedByOpenAI(path string) bool {
 	)
 	runtime.KeepAlive(p16)
 	if err != nil {
-		return false
+		return who, errNoPublisher
 	}
 	defer windows.CertCloseStore(certStore, 0)
 	defer cryptMsgClose.Call(uintptr(msg))
@@ -75,14 +102,14 @@ func SignedByOpenAI(path string) bool {
 	var size uint32
 	r, _, _ := cryptMsgGetParam.Call(uintptr(msg), cmsgSignerCertInfoParam, 0, 0, uintptr(unsafe.Pointer(&size)))
 	if r == 0 || size == 0 {
-		return false
+		return who, errNoPublisher
 	}
 	// Allocate aligned storage for CERT_INFO returned by CryptMsgGetParam.
 	word := uint32(unsafe.Sizeof(uintptr(0)))
 	buf := make([]uintptr, (size+word-1)/word)
 	r, _, _ = cryptMsgGetParam.Call(uintptr(msg), cmsgSignerCertInfoParam, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
 	if r == 0 {
-		return false
+		return who, errNoPublisher
 	}
 	cert, err := windows.CertFindCertificateInStore(
 		certStore,
@@ -94,12 +121,12 @@ func SignedByOpenAI(path string) bool {
 	)
 	runtime.KeepAlive(buf)
 	if err != nil || cert == nil {
-		return false
+		return who, errNoPublisher
 	}
 	defer windows.CertFreeCertificateContext(cert)
 	parsed, err := x509.ParseCertificate(unsafe.Slice(cert.EncodedCert, cert.Length))
 	if err != nil {
-		return false
+		return who, errNoPublisher
 	}
-	return parsed.Subject.CommonName == trustedPublisher && slices.Contains(parsed.Subject.Organization, trustedPublisher)
+	return parsed.Subject, nil
 }

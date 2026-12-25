@@ -63,6 +63,39 @@ func selection(release, previous, current string) (string, error) {
 
 func linkFolderOrFile(target, path string) error { return os.Symlink(target, path) }
 
+func fileNumbers(p string) (uint64, uint64, error) {
+	var st unix.Stat_t
+	err := unix.Lstat(p, &st)
+	return uint64(st.Dev), uint64(st.Ino), err
+}
+
+// tryLock is what lockf and flock do. isNew says that the file was not there.
+func tryLock(p string) (f *os.File, isNew bool, err error) {
+	f, err = os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
+	if isNew = err == nil; errors.Is(err, os.ErrExist) {
+		f, err = os.OpenFile(p, os.O_RDWR, 0)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			err = errBusy
+		}
+		return nil, false, err
+	}
+	return f, isNew, nil
+}
+
+// syncFolder makes a new name last. Not every disk can do that.
+func syncFolder(dir string) {
+	if f, err := os.Open(dir); err == nil {
+		_ = f.Sync()
+		f.Close()
+	}
+}
+
 func plainTarget(p string) string { return filepath.Clean(p) }
 
 func sameTarget(a, b string) bool { return a == b }
@@ -151,7 +184,7 @@ func (e *pathEdit) undo() error {
 		return err
 	}
 	next := file + ".accts"
-	if err := os.WriteFile(next, []byte(before+after), st.Mode().Perm()); err != nil {
+	if err := writeSynced(next, []byte(before+after), st.Mode().Perm()); err != nil {
 		return errors.Join(err, os.Remove(next))
 	}
 	return os.Rename(next, file)

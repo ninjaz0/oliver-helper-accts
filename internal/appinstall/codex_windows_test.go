@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -151,8 +152,72 @@ func TestSignedByOpenAI(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{self, filepath.Join(os.Getenv("SystemRoot"), "System32", "kernel32.dll"), filepath.Join(t.TempDir(), "none.exe")} {
-		if err := signedByOpenAI(t.Context(), p); !errors.Is(err, errBroken) {
+		if err := officialProgram(t.Context(), p, "bin/codex.exe"); !errors.Is(err, errBroken) || SignedByOpenAI(p) {
 			t.Error(p, err)
 		}
 	}
+	// The two exceptions of a release, and nothing beyond them.
+	changed := filepath.Join(t.TempDir(), "changed.dll")
+	raw, err := os.ReadFile(filepath.Join(os.Getenv("SystemRoot"), "System32", "vcruntime140.dll"))
+	if err != nil {
+		t.Log("no library that Microsoft has signed here:", err)
+		return
+	}
+	microsoft := filepath.Join(t.TempDir(), "vcruntime140.dll")
+	raw2 := append([]byte{}, raw...)
+	raw2[len(raw2)/2] ^= 1
+	if err := errors.Join(os.WriteFile(microsoft, raw, 0644), os.WriteFile(changed, raw2, 0644)); err != nil {
+		t.Fatal(err)
+	}
+	const rg, runtime = "codex-path/rg.exe", "codex-resources/voice/bin/vcruntime140.dll"
+	for _, c := range []struct {
+		program, name string
+		ok            bool
+	}{
+		{self, rg, true}, // the test itself has no signature
+		{self, runtime, false},
+		{self, "codex-resources/rg.exe", false},
+		{microsoft, runtime, true},
+		{microsoft, rg, false},
+		{microsoft, "bin/codex.exe", false},
+		{changed, runtime, false},
+		{changed, rg, false},
+	} {
+		if err := officialProgram(t.Context(), c.program, c.name); (err == nil) != c.ok {
+			t.Errorf("%s as %s: %v", filepath.Base(c.program), c.name, err)
+		}
+	}
+}
+
+// The client keeps running while somebody deletes Codex and its folder from PATH.
+func TestPathOfThisProgramIsOld(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "bin")
+	t.Setenv("PATH", os.Getenv("PATH")+";"+bin)
+	home := filepath.Join(t.TempDir(), "home")
+	if e, err := benchPlan(home, bin); err != nil || e == nil {
+		t.Fatal("a new terminal would not find it", e, err)
+	}
+}
+
+// hinder makes a folder that cannot be moved or removed, like one whose program
+// is running.
+func hinder(t *testing.T, dir string) (free func()) {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(filepath.Join(dir, "bin", "codex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := true
+	free = func() {
+		if open {
+			open = false
+			windows.CloseHandle(h)
+		}
+	}
+	t.Cleanup(free)
+	return free
 }

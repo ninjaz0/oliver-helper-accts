@@ -296,3 +296,18 @@ func TestFindsNoCodexInDeadLink(t *testing.T) {
 		}
 	}
 }
+
+// hinder makes a folder that cannot be moved or removed.
+func hinder(t *testing.T, dir string) (free func()) {
+	t.Helper()
+	if os.Getuid() == 0 {
+		t.Skip("root may do everything")
+	}
+	parent := filepath.Dir(dir)
+	if err := os.Chmod(parent, 0500); err != nil {
+		t.Fatal(err)
+	}
+	free = func() { _ = os.Chmod(parent, 0755) }
+	t.Cleanup(free)
+	return free
+}

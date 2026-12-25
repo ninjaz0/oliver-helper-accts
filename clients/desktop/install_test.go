@@ -113,6 +113,11 @@ func TestUpdateAsksBothInstallations(t *testing.T) {
 	if !b.installsMakeWay(false) {
 		t.Fatal("nothing is busy")
 	}
+	// In the end both are stopped, even if the first one takes too long.
+	one.busy, two.calls = true, nil
+	if b.installsMakeWay(true) || strings.Join(two.calls, " ") != "way" {
+		t.Fatal(two.calls)
+	}
 	b.installsGoOn()
 	if one.calls[len(one.calls)-1] != "on" || two.calls[len(two.calls)-1] != "on" {
 		t.Fatal(one.calls, two.calls)

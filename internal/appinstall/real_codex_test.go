@@ -181,7 +181,7 @@ func TestCodexForReal(t *testing.T) {
 	start(j)
 	finish(j, Done)
 	finds()
-	if left, _ := filepath.Glob(filepath.Join(c.root(), "*.accts-old")); len(left) > 0 || occupied(c.journal()) {
+	if left, _ := filepath.Glob(filepath.Join(c.root(), "*.accts-*")); len(left) > 0 || occupied(filepath.Join(c.root(), "current", markFile)) || occupied(c.journal()) {
 		t.Error("not tidy:", left)
 	}
 }

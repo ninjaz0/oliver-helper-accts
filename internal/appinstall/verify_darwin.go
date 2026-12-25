@@ -70,12 +70,13 @@ func verify(ctx context.Context, app string) error {
 	return err
 }
 
-// signedByOpenAI checks one program of the command line.
-func signedByOpenAI(_ context.Context, program string) error {
+// officialProgram checks a program or library of a release. OpenAI has signed them
+// all, also the ones of others.
+func officialProgram(_ context.Context, program, name string) error {
 	path := C.CString(program)
 	defer C.free(unsafe.Pointer(path))
 	if C.acctsSigned(path, 0) != 1 {
-		return fmt.Errorf("%w: %s", errBroken, program)
+		return fmt.Errorf("%w: %s is not signed by OpenAI", errBroken, name)
 	}
 	return nil
 }

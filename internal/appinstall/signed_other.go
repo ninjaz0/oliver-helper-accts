@@ -7,6 +7,6 @@ import (
 	"errors"
 )
 
-func signedByOpenAI(context.Context, string) error {
+func officialProgram(context.Context, string, string) error {
 	return errors.New("cannot check programs on this system")
 }
