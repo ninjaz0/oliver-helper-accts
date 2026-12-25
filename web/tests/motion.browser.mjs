@@ -639,6 +639,11 @@ test('the payment for the product that was chosen last is offered, and a lost re
     create = async () => { throw Object.assign(Error('no'), { status: 409 }); };
     root.querySelector('#topup-amount').value = '6';
     await press('#topup-form [type=submit]'); results.push(keys.length, root.querySelector('#topup-error').textContent);
+    // Nor does it forget which one that is, when the page is read again.
+    topups.unshift(make('late')); shop.hide(); shop = start(); await visit('wallet'); results.push(offers());
+    // Neither does a purchase that was refused.
+    await visit('shop'); await press('[data-buy="b"]'); create = async () => { throw Object.assign(Error('no'), { status: 409, code: 'price_changed' }); };
+    await press('[form="buy-form"]'); controller.forceClose(); await visit('wallet'); results.push(offers());
     // What was paid for a product while another one is watched still leads back to it.
     wallet.cash = 0; topups = [make('b', 'b')]; await visit('shop'); await press('[data-buy="a"]'); await press('#buy-topup');
     create = async () => { topups.unshift(make('own')); return { topup: make('own'), payUrl: '/pay/own' }; };
@@ -649,7 +654,7 @@ test('the payment for the product that was chosen last is offered, and a lost re
     controller.forceClose(); shop.reset();
     return results;
   });
-  assert.deepEqual(result, ['APlus · 28 天', '/pay/a', '/pay/b', '/pay/a', '/pay/a', '/pay/a', '/pay/new', 2, 1, 3, 'no', '/pay/own', 'shop', 'APlus · 28 天']);
+  assert.deepEqual(result, ['APlus · 28 天', '/pay/a', '/pay/b', '/pay/a', '/pay/a', '/pay/a', '/pay/new', 2, 1, 3, 'no', '/pay/new', '/pay/new', '/pay/own', 'shop', 'APlus · 28 天']);
 });
 
 test('a refresh cannot retarget a focused action or drop the action next to a busy button', async () => {

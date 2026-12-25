@@ -204,7 +204,22 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     get no() { try { return sessionStorage.getItem('accts-topup') || ''; } catch { return ''; } },
     set no(v) { try { if (v) sessionStorage.setItem('accts-topup', v); else sessionStorage.removeItem('accts-topup'); } catch { /* the newest then */ } },
   };
-  let opening = 0; // the last request for a payment: an earlier reply may come after it
+  /** For one request to pay. The last one that succeeds counts, whenever its reply
+   * comes. A clear refusal made nothing, so the one before stays. After a lost
+   * reply the newest payment is shown, it may be the one. */
+  let requested = 0, latest = 0, before = '';
+  function opener() {
+    const mine = ++requested;
+    if (chosen.no) before = chosen.no;
+    chosen.no = '';
+    return {
+      made(t) { if (mine > latest) { latest = mine; chosen.no = t.no; before = ''; } },
+      failed(err) {
+        if (clearly(err)) chosen.no ||= before;
+        else if (mine === requested) { before = chosen.no || before; chosen.no = ''; }
+      },
+    };
+  }
   let aim = false; // somebody came to type an amount
   const seen = new Map(); // what each view showed last, until the session ends
   const $ = sel => root.querySelector(sel);
@@ -445,7 +460,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     return true;
   }
   /** What a check of a lost reply found. Closing is left to the check. */
-  const refused = (err, task) => ({ adopted: err.status >= 400 && err.status < 500 && err.status !== 408,
+  const clearly = err => err.status >= 400 && err.status < 500 && err.status !== 408;
+  const refused = (err, task) => ({ adopted: clearly(err),
     committed: modal.isCurrent(task) && startOver(err) });
 
   function buy(p, parent = '') {
@@ -511,9 +527,11 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     // Open during the click, or the browser blocks it.
     let page = null, made;
     try { page = window.open('about:blank', '_blank'); } catch { /* the wallet shows a link */ }
-    chosen.no = '';
-    const mine = ++opening;
-    const send = async () => { made = await api.createTopup(body); if (mine === opening) chosen.no = made.topup.no; };
+    const opens = opener();
+    const send = async () => {
+      try { made = await api.createTopup(body); } catch (err) { opens.failed(err); throw err; }
+      opens.made(made.topup);
+    };
     // A lost reply is asked for again, by then it may have been paid.
     const paid = () => { wanted = null; if (!settle(made.topup)) go('wallet', { paid: true }); };
     const result = await modal.runPending(send, { message: '正在打开支付宝…', async verify(task) {
@@ -589,12 +607,11 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     try { page = window.open('about:blank', '_blank'); } catch { /* the link below remains */ }
     setBusy(button, true, '正在创建…');
     if (retry?.amount !== amount) retry = { amount, idem: newIdem() };
-    chosen.no = '';
-    const mine = ++opening;
+    const opens = opener();
     try {
       const { topup, payUrl } = await createTopup(retry);
       if (owner !== session) { page?.close(); return; }
-      if (mine === opening) chosen.no = topup.no;
+      opens.made(topup);
       if (page && !page.closed) page.location.replace(payUrl);
       if (form.isConnected && drawn === draws) {
         retry = null;
@@ -602,6 +619,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         watch(topup);
       } else if (view === 'wallet') views.wallet(); // drawn again in the meantime
     } catch (err) {
+      opens.failed(err);
       page?.close();
       if (!form.isConnected) return;
       error.textContent = err.message;
@@ -616,7 +634,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   async function createTopup(body) {
     const owner = session;
     try { return await api.createTopup(body); } catch (err) {
-      if (owner !== session || err.status >= 400 && err.status < 500 && err.status !== 408) throw err;
+      if (owner !== session || clearly(err)) throw err;
       return api.createTopup(body);
     }
   }
@@ -684,18 +702,20 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     return t;
   }
 
+  const forget = no => { if (no === chosen.no) chosen.no = ''; if (no === before) before = ''; };
+
   /** read: the wallet on screen already knows, and need not be read again. */
   function settle(t, read = false) {
     if (t.status === 'refunding' || t.status === 'refunded') {
       stopWatching();
-      if (t.no === chosen.no) chosen.no = '';
+      forget(t.no);
       toast(`充值 ${yuan(t.amount)} ${topupNames[t.status][0]}`, '');
       if (view === 'wallet' && !read) views.wallet();
       return true;
     }
     if (t.status !== 'paid' || t.purchase?.status === 'waiting') return false;
     stopWatching();
-    if (t.no === chosen.no) chosen.no = '';
+    forget(t.no);
     if (t.purchase) {
       const placed = t.purchase.status === 'placed';
       toast(placed ? `付款成功，${purchaseNote(t)}` : purchaseNote(t), placed ? 'success' : 'error');
@@ -787,7 +807,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     },
     /** Opens the renewal of this order. Paying still needs a click. */
     renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
-    reset() { session++; opening++; asked.clear(); this.hide(); wanted = retry = null; chosen.no = ''; aim = false; orderNext = 0; bills = null; kind = 'all'; seen.clear(); shop = undefined; orders = []; },
+    reset() { session++; latest = ++requested; asked.clear(); this.hide(); wanted = retry = null; chosen.no = before = ''; aim = false; orderNext = 0; bills = null; kind = 'all'; seen.clear(); shop = undefined; orders = []; },
     /** Reports a problem with an order from another page. */
     help(order) { requestHelp(order, refresh); },
     /** The shop and every order that has an account, or nothing when it cannot be read. */
