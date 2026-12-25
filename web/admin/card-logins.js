@@ -65,7 +65,7 @@ export function editPayload(card, values) {
 // Only what is named here gets to the website.
 const siteExample = JSON.stringify({ url: 'https://…', email: '#email', password: '#password', secret: '#secret', submit: '#submit', refresh: '#refresh', code: '#mail', time: '#time' }, null, 2);
 
-export const loginModeNote = (set, mode) => (mode === 'test' && !set.insiders ? '还没有内测用户，请先在用户管理里勾选。' : '改回服务器登录后，没登录过的账号要重新授权。');
+export const loginModeNote = (set, mode) => (mode === 'test' && !set.insiders ? '还没有内测用户，请先在用户管理里打开。' : '改回服务器登录后，没登录过的账号要重新授权。');
 
 export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked }) {
   const find = (id) => snapshot()?.exclusiveAccounts?.find((a) => a.id === id);

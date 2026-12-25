@@ -1037,6 +1037,7 @@ function openGrantModal(trigger, preselect = '') {
       describeDeviceStatus(d).connection, dev.value, initial);
     follow.disabled = !account?.poolIds.length;
     minutes.hidden = minutes.disabled = follow.checked;
+    for (const el of form.querySelectorAll('.grant-term input')) el.parentElement.classList.toggle('is-active', el.checked);
     const draft = read();
     $('#pg-hint').textContent = draft.hint;
     $('#pg-until').textContent = (follow.checked ? '跟随号池 · ' : '1 至 43200 分钟，最长不超过号池期限 · ') +

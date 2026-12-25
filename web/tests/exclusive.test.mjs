@@ -482,7 +482,7 @@ test('a term that is over says so', () => {
 });
 
 test('the sign-in switch says when nobody could take part', () => {
-  assert.match(loginModeNote({ insiders: 0 }, 'test'), /先在用户管理里勾选/);
+  assert.match(loginModeNote({ insiders: 0 }, 'test'), /先在用户管理里打开/);
   assert.match(loginModeNote({ insiders: 2 }, 'test'), /重新授权/);
   assert.match(loginModeNote({ insiders: 0 }, 'on'), /重新授权/);
 });
