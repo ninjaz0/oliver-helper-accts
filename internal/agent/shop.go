@@ -33,6 +33,7 @@ import (
 const (
 	shopFileName = "shop-request.json"
 	shopWait     = 15 * time.Second
+	shopCodeWait = 25 * time.Second // the server asks the payment provider first
 )
 
 // ShopReply is what a window gets. A refusal is not an error of the call: the
@@ -68,6 +69,7 @@ type shopPage struct {
 	CanTopup  bool            `json:"canTopup"`
 	TopupMin  int64           `json:"topupMin"`
 	TopupMax  int64           `json:"topupMax"`
+	Codes     bool            `json:"codes"` // top up by scanning, see ShopPayment.Code
 	Orders    json.RawMessage `json:"orders,omitempty"`
 	// Payments of the server are not for the window. Pending says that there is
 	// an unpaid one made here, so that the window looks again. Results are those
@@ -85,6 +87,13 @@ type ShopPayment struct {
 	Status    string `json:"status"`
 	ExpiresAt string `json:"expiresAt"`
 	Path      string `json:"path,omitempty"`
+	// ByCode: it is scanned and has no page. The window needs to know that also
+	// when the code is not there any more.
+	ByCode bool `json:"byCode,omitempty"`
+	// Code is what the window draws as a QR code, for CodeSeconds from now. It is
+	// only in the answer to the request for it, and is neither kept nor logged.
+	Code        string `json:"code,omitempty"`
+	CodeSeconds int    `json:"codeSeconds,omitempty"`
 }
 
 // shopAsk is a request as it is sent: a top-up, or a purchase from the balance.
@@ -93,6 +102,10 @@ type shopAsk struct {
 	Idem   string   `json:"idem"`
 	Amount int64    `json:"amount,omitempty"`
 	Buy    *shopBuy `json:"buy,omitempty"`
+	// Way is "code" if the server offers that, otherwise it would refuse this.
+	// Instead is the payment whose code has run out.
+	Way     string `json:"way,omitempty"`
+	Instead string `json:"instead,omitempty"`
 }
 
 type shopBuy struct {
@@ -198,7 +211,11 @@ var errShopUnknown = errors.New("网络连接失败，请稍后重试")
 // shopCall returns a *refusal for a clear no and errShopUnknown for everything
 // that leaves the outcome open.
 func (c *Core) shopCall(ctx context.Context, u shopUser, verb, path string, body, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, shopWait)
+	wait := shopWait
+	if ask, ok := body.(shopAsk); ok && ask.Way != "" {
+		wait = shopCodeWait
+	}
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	var raw io.Reader
 	if body != nil {

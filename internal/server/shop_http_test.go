@@ -25,6 +25,20 @@ type fakePay struct {
 	down   bool
 	refund error
 	asked  int
+	noCode error
+	coded  []string // numbers it was asked to make a code for
+	onCode func(no string)
+}
+
+func (p *fakePay) Code(_ context.Context, no, _ string, _ int64, _ string) (string, error) {
+	p.mu.Lock()
+	p.coded = append(p.coded, no)
+	err, on := p.noCode, p.onCode
+	p.mu.Unlock()
+	if on != nil {
+		on(no)
+	}
+	return "https://qr.alipay.com/" + no, err
 }
 
 func (p *fakePay) Form(no, title string, amount int64) (string, map[string]string) {

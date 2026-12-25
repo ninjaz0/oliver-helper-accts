@@ -181,7 +181,8 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
           <label class="checkbox-row"><input type="checkbox" role="switch" id="set-paused" ${s.paused ? 'checked' : ''}><span>暂停商店，停止下单和充值</span></label>
           <label class="checkbox-row"><input type="checkbox" role="switch" id="set-reissue" ${s.autoReissue ? 'checked' : ''}><span>账号被封或掉订阅时自动补发</span></label>
           <div class="form-grid" data-reissue><div class="field"><label class="field__label" for="set-reissue-daily">24 小时最多自动补发</label>${input('set-reissue-daily', s.autoReissueDaily, 'type="number" min="1" max="1000"')}</div></div>
-          <div class="form-grid">${field('set-client', '客户端商店', `<select class="select" id="set-client">${[['0', '关闭'], ['1', '只给内测用户'], ['2', '所有人']].map(([v, name]) => `<option value="${v}" ${Number(v) === (s.clientShop || 0) ? 'selected' : ''}>${name}</option>`).join('')}</select>`)}</div>
+          <div class="form-grid">${field('set-client', '客户端商店', `<select class="select" id="set-client">${[['0', '关闭'], ['1', '只给内测用户'], ['2', '所有人']].map(([v, name]) => `<option value="${v}" ${Number(v) === (s.clientShop || 0) ? 'selected' : ''}>${name}</option>`).join('')}</select>`)}
+          <div class="field" data-codes><label class="field__label" for="set-codes">客户端扫码充值</label><select class="select" id="set-codes"><option value="">关闭</option><option value="1" ${s.clientCodes ? 'selected' : ''}>打开</option></select></div></div>
           <div class="form-grid">${field('set-rebate', '返利比例（%）', input('set-rebate', plain(s.rebateBp), 'inputmode="decimal"'))}${field('set-days', '返利到账天数', input('set-days', s.rebateDays, 'type="number" min="0" max="90"'))}
           ${field('set-min', '单笔最低充值（元）', input('set-min', plain(s.topupMin), 'inputmode="decimal"'))}${field('set-max', '单笔最高充值（元）', input('set-max', plain(s.topupMax), 'inputmode="decimal"'))}</div>
           ${canTopup ? '' : '<div class="banner banner--warn"><div class="banner__body">支付通道没有配置，用户不能自己充值</div></div>'}
@@ -220,11 +221,13 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       const form = $('#shop-settings'), error = $('[data-error]', form), btn = $('[type="submit"]', form);
       const daily = $('[data-reissue]', form), reissue = $('#set-reissue');
       (reissue.onchange = () => { daily.hidden = !reissue.checked; })();
+      const client = $('#set-client'), codes = $('[data-codes]', form);
+      (client.onchange = () => { codes.hidden = client.value === '0'; })();
       form.onsubmit = async (event) => {
         event.preventDefault();
         if (btn.disabled) return;
         const body = { paused: $('#set-paused').checked, rebateBp: parsePercent($('#set-rebate').value), rebateDays: Number($('#set-days').value), topupMin: parseYuan($('#set-min').value), topupMax: parseYuan($('#set-max').value),
-          autoReissue: reissue.checked, autoReissueDaily: Number($('#set-reissue-daily').value), clientShop: Number($('#set-client').value) };
+          autoReissue: reissue.checked, autoReissueDaily: Number($('#set-reissue-daily').value), clientShop: Number(client.value), clientCodes: !!$('#set-codes').value };
         error.textContent = Object.values(body).some(Number.isNaN) ? '请检查数字，金额和比例最多两位小数' : '';
         error.hidden = !error.textContent;
         if (error.textContent) return;

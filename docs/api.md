@@ -852,21 +852,22 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | --- | --- |
 | `POST /agent/v1/register` | `username`、`password`、`invite`、`idem` 和电脑信息（同 `/agent/v1/login`）。成功后返回和登录相同的内容。10 分钟内用同一 `idem` 和密码重复提交，给同一台电脑换发登录。次数和网页注册合计。商店没有对所有人开放时返回 `client_shop_off` |
 | `GET /agent/v1/register` | 不需要登录。`open` 表示现在能不能在客户端注册 |
-| `GET /agent/v1/shop` | `products`（另有 `bought`、`boughtAt`：这位用户最近 30 天买过几件、最后一次的时间）、`balance`、`orders`（使用中、排队、售后）、`payments`（在电脑上发起的充值单：未付款的，和 24 小时内到账的）、`paused`、`canTopup`、`topupMin`、`topupMax`、`lastOrder`（最后一笔订单的编号，没有时为空） |
+| `GET /agent/v1/shop` | `products`（另有 `bought`、`boughtAt`：这位用户最近 30 天买过几件、最后一次的时间）、`balance`、`orders`（使用中、排队、售后）、`payments`（在电脑上发起的充值单：未付款的，和 24 小时内到账的）、`paused`、`canTopup`、`topupMin`、`topupMax`、`codes`（能不能扫码充值）、`lastOrder`（最后一笔订单的编号，没有时为空） |
 | `POST /agent/v1/shop/confirm` | `password`。返回 `proof` 和有效秒数 `seconds`。`/agent/v1/login` 和注册也返回 `proof` |
 | `POST /agent/v1/shop/orders` | 用余额购买：`productId`、`price`、`parentId`、`seen`、`idem`、`proof`。返回 `order` |
-| `POST /agent/v1/shop/topups` | 充值：`amount`、`idem`。返回 `payment`，已有同样金额、未付款、剩余 5 分钟以上的就返回那一张。电脑不能直接付款购买，多出的字段一律拒绝 |
+| `POST /agent/v1/shop/topups` | 充值：`amount`、`idem`。返回 `payment`，已有同样金额、未付款、剩余 5 分钟以上的就返回那一张。`codes` 为真时可以带 `way: "code"`，`payment` 里就有 `byCode`、`code`（二维码内容）和 `codeSeconds`（还能显示几秒），没有 `path`；拿不到二维码时和不带一样返回 `path`。`instead` 是二维码已过期的那张单号，已经付了就返回它，状态 `paid`。旧单查不清返回 409 `payment_unclear`。最多等 25 秒。电脑不能直接付款购买，多出的字段一律拒绝 |
 | `GET /agent/v1/shop/topups/{no}`、`POST …/check` | 一张付款单。停用后仍可查询 |
 | `POST /agent/v1/shop/requests/{idem}/close` | 回复丢失后问结果：返回 `order` 或 `payment`，都没有就作废这个编号，返回 `ended: true`。停用后仍可使用 |
 
 - `payment` 在充值单之外另有 `path`（付款页，拼在服务器地址后面，不需要网页登录）。不能再付时没有。
 - `seen` 是用户点购买时看到的：`after`（打开确认窗口时的 `lastOrder`）和 `version`（商品的 `version`）。那之后买过同一商品返回 `already_bought`，商品被改过返回 `product_changed`，价格不同先返回 `price_changed`。
-- `idem` 必须是 32 位小写十六进制。
+- `idem` 必须是 32 位小写十六进制。网页接口的 `idem` 可以用字母、数字、`-` 和 `_`，最多 64 位。
 - `GET /agent/v1/state` 增加 `shop`（这位用户可以在客户端购买，正在使用号池的没有）和 `renewOrders`（账号编号对应的可续费订单）。
 - `/agent/v1/login` 的 `challenge_required` 也附带 `challenge` 和 `bits`，算出后带 `challenge`、`answer` 重新提交。
 - 错误码另有 `confirm_required`（要输登录密码）、`wrong_password`、`client_shop_off`、`account_suspended`、`admin_cannot_buy`、`device_ended`、`request_ended`、`purchase_waiting`（网站上的上一笔付款已到账，正在下单）。
 - 本机后台的 `shop_get` 和 `shop_buy` 在核对中或确认请求已作废时，用 `topupOnly: true` 标明原请求是单独充值。
-- 商店设置 `clientShop`：0 关闭，1 只给内测用户，2 所有人。
+- 商店设置 `clientShop`：0 关闭，1 只给内测用户，2 所有人。`clientCodes`：客户端扫码充值，默认关闭。
+- 充值单带 `byCode: true` 的在客户端扫码付，没有付款页。
 
 **额外验证**　`challenge_required` 附带 `challenge` 和 `bits`。求整数字符串 `answer`，使 `SHA-256(challenge + ":" + answer)` 的前 `bits` 位为 0，再连同账号密码重新提交。每题只能用一次，5 分钟内有效。
 

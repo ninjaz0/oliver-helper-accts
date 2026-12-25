@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -187,6 +188,19 @@ func TestCheckoutRefusesOddRequests(t *testing.T) {
 			t.Fatalf("%+v: %v", c, err)
 		}
 	}
+	for _, id := range []string{"", " ", "a b", "a:1", "订单", strings.Repeat("a", 65)} {
+		if _, err := f.st.Checkout(Buyer{Tenant: b.Tenant}, "zpay", Checkout{Idem: id, Amount: 5000}); !errors.Is(err, ErrInvalid) {
+			t.Fatal("took", id, err)
+		}
+	}
+	for _, c := range []Checkout{{Amount: 5000, Way: "x"}, Checkout{Amount: p.Price, Way: WayCode}.with(p, ""), {Amount: 0, Way: WayCode}} {
+		if _, err := f.checkout(b, c); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%+v: %v", c, err)
+		}
+	}
+	if _, err := f.checkout(Buyer{Tenant: b.Tenant}, Checkout{Amount: 5000, Way: WayCode}); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
 	first := Checkout{Idem: newIdem(), Amount: 8000}.with(p, "")
 	a := f.mustCheckout(b, first)
 	for _, change := range []func(*Checkout){
@@ -282,6 +296,119 @@ func TestClientGoesOnWithTopup(t *testing.T) {
 		t.Fatal("another amount")
 	}
 	f.wallet(b.Tenant, 10000, 0)
+}
+
+// topupBy is an unpaid payment whose time is over.
+func topupBy(t *testing.T, f *shopFixture, b Buyer, amount int64) string {
+	t.Helper()
+	tx, err := f.st.db.Begin()
+	exclusiveOK(t, err)
+	set, err := shopSettings(tx)
+	exclusiveOK(t, err)
+	v, err := f.st.createTopupTx(tx, set, b.Tenant, "zpay", amount, "", nil, TopupExpired)
+	exclusiveOK(t, err)
+	exclusiveOK(t, tx.Commit())
+	return v.No
+}
+
+// A payment is scanned or paid on a page. Neither takes the place of the other
+// before the provider has been asked.
+func TestCodesAndPages(t *testing.T) {
+	f, b, _ := newClientShop(t)
+	ask := func(c Checkout) (CheckoutResult, error) {
+		if c.Idem == "" {
+			c.Idem = newIdem()
+		}
+		return f.st.Checkout(b, "zpay", c)
+	}
+	var open *OpenPaymentError
+	want := func(c Checkout, no string) Checkout {
+		t.Helper()
+		if _, err := ask(c); !errors.As(err, &open) || open.No != no {
+			t.Fatalf("%v, want a question about %s", err, no)
+		}
+		c.Checked = open
+		return c
+	}
+	code := Checkout{Amount: 5000, Way: WayCode}
+	if v, err := ask(code); err != nil || v.Reserved || v.Topup.ByCode || v.Topup.Status != TopupPending {
+		t.Fatalf("switched off: %+v %v", v.Topup, err)
+	} else {
+		page := v.Topup.No
+		exclusiveOK(t, f.st.setClientCodes(1))
+		code.Idem = newIdem()
+		c := want(code, page)
+		v, err = ask(c)
+		if err != nil || !v.Reserved || v.Topup.No == page || v.Topup.Status != TopupExpired {
+			t.Fatalf("%+v %v", v.Topup, err)
+		}
+		// Nothing is open, and nobody can ask for the reserved number.
+		if w, err := f.st.CloseRequest(b, code.Idem); err != nil || !w.Ended {
+			t.Fatal(w, err)
+		}
+		c.Made = v.Topup.No
+		_, err = ask(c)
+		wantCode(t, err, "request_ended")
+		if got, err := f.st.Topup(v.Topup.No, ""); err != nil || got.Status != TopupExpired {
+			t.Fatal(got, err)
+		}
+	}
+	code.Idem = newIdem()
+	v, err := ask(code)
+	if err != nil || !v.Reserved {
+		t.Fatal(v, err)
+	}
+	c := code
+	c.Made = v.Topup.No
+	no := c.Made
+	if v, err = ask(c); err != nil || v.Reserved || v.Topup.No != no || !v.Topup.ByCode || v.Topup.Status != TopupPending {
+		t.Fatalf("%+v %v", v.Topup, err)
+	}
+	if v, err = ask(code); err != nil || v.Topup.No != no {
+		t.Fatal("the same request", v, err)
+	}
+	other := code
+	other.Way = ""
+	_, err = ask(other)
+	wantCode(t, err, "order_reused")
+	// As long as its code can be shown it is the one, and no other amount.
+	fresh := Checkout{Amount: 5000, Way: WayCode, Fresh: func(x string) bool { return x == no }}
+	if v, err = ask(fresh); err != nil || v.Topup.No != no {
+		t.Fatal(v, err)
+	}
+	// Another one has run out in front of the user: first of all, was that paid?
+	old := topupBy(t, f, b, 5000)
+	fresh.Instead = old
+	if v, err = ask(want(fresh, old)); err != nil || v.Topup.No != no {
+		t.Fatal(v, err)
+	}
+	fresh.Instead = ""
+	fresh.Amount = 6000
+	if v, err = ask(fresh); err != nil || !v.Reserved {
+		t.Fatal(v, err)
+	}
+	// An older client wants a page.
+	c = want(Checkout{Amount: 5000}, no)
+	if v, err = ask(c); err != nil || v.Topup.No == no || v.Topup.ByCode {
+		t.Fatalf("%+v %v", v.Topup, err)
+	}
+	if got, err := f.st.Topup(no, ""); err != nil || got.Status != TopupExpired {
+		t.Fatal(got, err)
+	}
+	// The one that has run out was paid in the last second.
+	f.arrive(Topup{No: no, Amount: 5000})
+	if v, err = ask(Checkout{Amount: 5000, Way: WayCode, Instead: no}); err != nil || v.Topup.No != no || v.Topup.Status != TopupPaid {
+		t.Fatal(v, err)
+	}
+	// Somebody else's number, or one for another amount, says nothing.
+	d := f.buyer(f.quickUser("bob"))
+	if v, err = f.st.Checkout(d, "zpay", Checkout{Idem: newIdem(), Amount: 5000, Way: WayCode, Instead: no}); err != nil || !v.Reserved {
+		t.Fatal(v, err)
+	}
+	if v, err = ask(Checkout{Amount: 7000, Way: WayCode, Instead: no}); err != nil || !v.Reserved {
+		t.Fatal(v, err)
+	}
+	f.wallet(b.Tenant, 5000, 0)
 }
 
 // Both are paid, whenever the old one arrives: one order, the rest in the balance.
@@ -704,7 +831,7 @@ func TestOlderServerLeftTwoOpenPayments(t *testing.T) {
 		exclusiveOK(t, err)
 		later, err := f.st.createTopupTx(tx, set, b.Tenant, "zpay", p.Price, newIdem(), &TopupPurchase{
 			ProductID: p.ID, Price: p.Price, Name: p.Name, terms: purchaseTerms{effect: p.Effect, plan: p.Plan, days: p.Days},
-		})
+		}, TopupPending)
 		exclusiveOK(t, err)
 		exclusiveOK(t, tx.Commit())
 		if reuse {

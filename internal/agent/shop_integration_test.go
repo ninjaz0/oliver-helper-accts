@@ -31,6 +31,9 @@ func (p *testPay) Form(no, _ string, _ int64) (string, map[string]string) {
 func (p *testPay) Verify(url.Values) (zpay.Payment, error) {
 	return zpay.Payment{}, zpay.ErrSignature
 }
+func (p *testPay) Code(_ context.Context, no, _ string, _ int64, _ string) (string, error) {
+	return "https://qr.alipay.com/" + no, nil
+}
 func (p *testPay) Refund(context.Context, string, int64) error { return zpay.ErrRefused }
 func (p *testPay) Query(_ context.Context, no string) (zpay.Payment, error) {
 	p.mu.Lock()
@@ -649,4 +652,69 @@ func TestShopRefusesAnEditedProduct(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	g.books(0, 5000)
+}
+
+func TestShopShowsCode(t *testing.T) {
+	g := newShopGateway(t)
+	g.login()
+	if g.shop("shop_get", nil).Codes {
+		t.Fatal("offered while switched off")
+	}
+	set, err := g.db.ShopSettings()
+	g.ok(err)
+	set.ClientCodes = true
+	g.ok(g.db.SaveShopSettings(set, "platform"))
+	if !g.shop("shop_get", nil).Codes {
+		t.Fatal("not offered")
+	}
+	ask := func(instead string) agent.ShopReply {
+		t.Helper()
+		return g.shop("shop_buy", map[string]any{"amount": 5000, "way": "code", "instead": instead})
+	}
+	a := ask("").Payment
+	if a == nil || a.Code != "https://qr.alipay.com/"+a.No || a.CodeSeconds < 170 || a.Path != "" {
+		t.Fatalf("%+v", a)
+	}
+	if _, err := g.link(a.No); err == nil {
+		t.Fatal("a page beside the code")
+	}
+	if p := g.shop("shop_payment", map[string]any{"no": a.No}).Payment; p.Code != "" || p.Status != "pending" {
+		t.Fatalf("%+v", p)
+	}
+	g.noSecrets("qr.alipay.com")
+
+	// The answer is lost: the window learns nothing, asks again and gets the same.
+	g.during(func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		next.ServeHTTP(httptest.NewRecorder(), r)
+		cut(w)
+	}, func() {
+		if r := ask(""); !r.Checking || !r.TopupOnly || r.Payment != nil {
+			t.Fatalf("%+v", r)
+		}
+	})
+	g.noSecrets("qr.alipay.com")
+	if r := g.shop("shop_get", nil); r.Checking || !r.Pending {
+		t.Fatalf("%+v", r)
+	}
+	if b := ask("").Payment; b.No != a.No || b.Code != a.Code {
+		t.Fatalf("%+v", b)
+	}
+
+	// Paid, but nobody has said so when the next code is wanted, after a restart.
+	g.restart()
+	g.pay.pay(a.No, 5000)
+	if b := ask(a.No).Payment; b == nil || b.No != a.No {
+		t.Fatalf("%+v", b)
+	}
+	if r := g.shop("shop_payment", map[string]any{"no": a.No, "check": true}); r.Payment.Status != "paid" {
+		t.Fatalf("%+v", r.Payment)
+	}
+	if b := ask(a.No).Payment; b.No != a.No || b.Status != "paid" || b.Code != "" {
+		t.Fatalf("%+v", b)
+	}
+	g.books(0, 5000)
+	if r := g.shop("shop_get", nil); len(r.Results) != 1 || r.Balance != 5000 {
+		t.Fatalf("%+v", r)
+	}
+	g.noSecrets("qr.alipay.com")
 }

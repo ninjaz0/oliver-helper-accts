@@ -691,6 +691,26 @@ test('a refund result whose answer got lost stays open until the payments were r
   assert.deepEqual(result, [0, true, ['/topups/b/refund-result'], [true, true, false], '列表已更新，请核对后再决定是否重试']);
 });
 
+test('codes for clients are off until they are switched on, and only offered beside a client shop that is open', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const settings = { paused: false, rebateBp: 1000, rebateDays: 7, topupMin: 100, topupMax: 200000, autoReissue: false, autoReissueDaily: 5, clientShop: 0 };
+    const sent = [], results = [];
+    api.shopAdmin = async () => ({ settings, canTopup: true, products: [], overview: {} });
+    api.shopChange = async (method, path, body) => { sent.push(body.clientCodes); Object.assign(settings, body); };
+    const admin = createShopAdmin({ workspace: () => root, toast() {}, snapshot: () => ({}), dialogs: controller, openModal() {} });
+    const flush = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    const save = () => { root.querySelector('#shop-settings').requestSubmit(); return flush(); };
+    const look = () => results.push([root.querySelector('[data-codes]').offsetParent !== null, root.querySelector('#set-codes').value]);
+    admin.open('settings'); admin.show(); await flush(); look();
+    await save();
+    root.querySelector('#set-client').value = '1'; root.querySelector('#set-client').dispatchEvent(new Event('change')); look();
+    root.querySelector('#set-codes').value = '1'; await save(); look();
+    return [results, sent];
+  });
+  assert.deepEqual(result, [[[false, ''], [true, ''], [true, '1']], [false, true]]);
+});
+
 test('a verified balance adjustment waits for the new list without sending another adjustment', async () => {
   const result = await page.evaluate(async () => {
     const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');

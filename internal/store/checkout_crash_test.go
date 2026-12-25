@@ -125,12 +125,16 @@ type crashWorld struct {
 	key    *vault.Vault
 	faults *faults
 	buyer  Buyer
-	made   []Checkout // every request that was ever sent
+	made   []Checkout      // every request that was ever sent
+	codes  map[string]bool // in the memory of the server
+	noCode bool            // the provider makes none
+	paid   string          // the provider knows that somebody has paid this
 }
 
 func (w *crashWorld) boot() {
 	w.t.Helper()
 	w.faults.dead = false
+	w.codes = map[string]bool{}
 	hold := *w.faults
 	w.faults.at = 0 // a start is not part of this
 	st, err := Open(w.path, w.key)
@@ -203,19 +207,36 @@ func (w *crashWorld) submit(c Checkout) (CheckoutResult, error) {
 	return CheckoutResult{}, nil
 }
 
-// serve is what the server does with a request. The provider knows of no payment.
+// serve is what the server does with a request. The provider knows of one payment
+// at most.
 func (w *crashWorld) serve(c Checkout) (v CheckoutResult, err error, lost bool) {
 	w.t.Helper()
+	c.Fresh = func(no string) bool { return w.codes[no] }
 	for {
 		v, err = w.st.Checkout(payer(w.buyer, c), "zpay", c)
 		if w.after(err) {
 			return v, err, true
 		}
 		var open *OpenPaymentError
-		if !errors.As(err, &open) {
+		if errors.As(err, &open) {
+			if c.Checked = open; open.No != w.paid {
+				continue
+			}
+			t, err := w.st.Topup(open.No, "")
+			if err == nil {
+				_, err = w.st.CreditTopup(Payment{No: t.No, Provider: "zpay", ProviderNo: "Z" + t.No, Amount: t.Amount, For: c.Note(w.buyer)})
+			}
+			if w.after(err) {
+				return v, err, true
+			}
+			continue
+		}
+		if err != nil || !v.Reserved {
 			return v, err, false
 		}
-		c.Checked = open
+		if c.NoCode = w.noCode; !c.NoCode {
+			c.Made, w.codes[v.Topup.No] = v.Topup.No, true
+		}
 	}
 }
 
@@ -264,7 +285,7 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 		"a payment credited twice":        `SELECT ref FROM wallet_entries WHERE kind='topup' GROUP BY ref HAVING count(*)>1`,
 		"a trial that left something":     `SELECT idem FROM shop_orders WHERE idem LIKE 'try:%' UNION SELECT ref FROM wallet_entries WHERE ref LIKE 'try:%'`,
 		"an order nobody asked for":       `SELECT o.id FROM shop_orders o WHERE o.idem NOT LIKE 'topup:%' AND o.idem<>'before' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=o.id)`,
-		"a payment nobody asked for":      `SELECT u.no FROM topups u WHERE NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.topup_no=u.no)`,
+		"a payment nobody asked for":      `SELECT u.no FROM topups u WHERE (u.status<>'expired' OR u.idem NOT LIKE 'code:%') AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.topup_no=u.no)`,
 		"a request with two results":      `SELECT idem FROM client_requests WHERE order_id<>'' AND topup_no<>''`,
 	} {
 		ids, err := w.st.queryIDs(q)
@@ -353,6 +374,41 @@ func crashCases() []crashCase {
 			w.pay(v.Topup)
 			w.finish(0, 5100, 0)
 		}},
+		{"code", stocked(100, 0), func(w *crashWorld, _ []Product) {
+			v := w.code("")
+			w.pay(v)
+			w.finish(0, 5100, 0)
+		}},
+		{"code run out, then paid", stocked(0, 0), func(w *crashWorld, _ []Product) {
+			a := w.code("")
+			clear(w.codes)
+			w.paid = a.No // nobody knows yet
+			if b := w.code(a.No); b.No != a.No || b.Status != TopupPaid {
+				w.t.Fatalf("another payment: %+v", b)
+			}
+			w.pay(a)
+			w.finish(0, 5000, 0)
+		}},
+		{"code run out, both paid", stocked(0, 0), func(w *crashWorld, _ []Product) {
+			a := w.code("")
+			clear(w.codes)
+			b := w.code(a.No)
+			if a.No == b.No {
+				w.t.Fatal("shown again after it has run out")
+			}
+			w.pay(b)
+			w.pay(a)
+			w.finish(0, 10000, 0)
+		}},
+		{"no code", stocked(0, 0), func(w *crashWorld, _ []Product) {
+			w.noCode = true
+			p := w.code("")
+			if p.ByCode {
+				w.t.Fatal("a code from nowhere")
+			}
+			w.pay(p)
+			w.finish(0, 5000, 0)
+		}},
 		{"direct", stocked(2000, 500), func(w *crashWorld, p []Product) {
 			v, err := w.submit(Checkout{Amount: 7500}.with(p[0], ""))
 			exclusiveOK(w.t, err)
@@ -417,6 +473,16 @@ func crashCases() []crashCase {
 	}
 }
 
+func (w *crashWorld) code(instead string) *Topup {
+	w.t.Helper()
+	v, err := w.submit(Checkout{Amount: 5000, Way: WayCode, Instead: instead})
+	exclusiveOK(w.t, err)
+	if v.Topup == nil || v.Topup.Amount != 5000 {
+		w.t.Fatalf("%+v", v)
+	}
+	return v.Topup
+}
+
 // more is money that has nothing to do with the purchase.
 func (w *crashWorld) more(cash int64) {
 	w.t.Helper()
@@ -455,6 +521,7 @@ func TestCheckoutSurvivesEveryFault(t *testing.T) {
 			f := &shopFixture{poolFixture: &poolFixture{t: t, st: st, now: now}}
 			st.SetClock(func() time.Time { return f.now })
 			exclusiveOK(t, st.setClientShop(ClientShopOn))
+			exclusiveOK(t, st.setClientCodes(1))
 			u := f.quickUser("alice")
 			b := f.buyer(u)
 			products := c.before(f, u)
@@ -519,6 +586,11 @@ func (f *shopFixture) buyer(user string) Buyer {
 	b := Buyer{Tenant: user, Device: d.ID, TokenHash: d.TokenHash, ConfirmedUntil: f.unix(10 * time.Minute)}
 	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT key_version FROM tenants WHERE id=?`, user).Scan(&b.KeyVersion))
 	return b
+}
+
+func (s *Store) setClientCodes(n int) error {
+	_, err := s.db.Exec(`INSERT INTO shop_settings(key,value) VALUES('client_codes',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, n)
+	return err
 }
 
 func (s *Store) setClientShop(n int) error {

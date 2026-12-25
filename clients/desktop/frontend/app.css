@@ -784,6 +784,13 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .modal.is-pay .modal__btns, .modal.is-done .modal__btns { width: 100%; justify-content: center; }
 .modal.is-done .modal__btns > .btn { flex: 1; }
 .shop-amount { font: var(--fw-semibold) 26px/32px var(--font-sans); color: var(--ink-1); }
+/* 出错的提示占用倒计时那一行，窗口不变高 */
+.shop-left.is-blank:has(+ .shop-state:not(:empty)) { display: none; }
+[data-pointer] .modal .btn:focus-visible { outline: none; }
+/* 二维码在深色界面里也是白底，否则手机扫不出 */
+.shop-code { flex: none; width: 196px; height: 196px; padding: 6px; border-radius: var(--r-md); background: #FFFFFF; box-shadow: var(--ring-card); }
+.shop-code.is-empty { display: grid; place-items: center; background: var(--surface-2); box-shadow: none; }
+.shop-code:not(.is-empty) > svg { display: block; width: 100%; height: 100%; }
 .shop-mark { width: 44px; height: 44px; margin-top: 4px; border-radius: 50%; display: grid; place-items: center;
              background: var(--success-container); color: var(--success-ink); }
 .shop-mark.is-wait { background: var(--accent-container); color: var(--accent-ink); }

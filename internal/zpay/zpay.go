@@ -3,6 +3,7 @@
 package zpay
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/subtle"
@@ -11,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"slices"
@@ -96,6 +98,49 @@ func (c *Client) Form(no, title string, amount int64) (string, map[string]string
 	return c.cfg.Gateway + "/submit.php", v
 }
 
+const (
+	maxCode  = 271 // what the encoder in web/qr.js can draw
+	codeHost = "qr.alipay.com"
+)
+
+// Code asks for a payment that is paid by scanning a code, and returns its
+// content. ip is where the payer is. Ask once for each number: the provider does
+// not say what a second time does. After an error it may have made one, but nobody
+// has seen it.
+func (c *Client) Code(ctx context.Context, no, title string, amount int64, ip string) (string, error) {
+	v := map[string]string{
+		"pid": c.cfg.PID, "cid": c.cfg.CID, "type": "alipay", "out_trade_no": no, "name": title, "money": yuan(amount),
+		"notify_url": c.cfg.PublicURL + "/api/payments/zpay/notify", "clientip": ip,
+	}
+	v["sign"], v["sign_type"] = c.sign(v), "MD5"
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for k, s := range v {
+		if s != "" {
+			_ = form.WriteField(k, s)
+		}
+	}
+	form.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Gateway+"/mapi.php", &body)
+	if err != nil {
+		return "", ErrNoCode
+	}
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	var r struct {
+		Code   text
+		QRCode text `json:"qrcode"`
+	}
+	if err = c.send(req, &r); err != nil {
+		return "", err
+	}
+	// Whatever is drawn here gets paid. It must lead to where it is known to lead.
+	u, err := url.Parse(string(r.QRCode))
+	if r.Code != "1" || err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || !strings.EqualFold(u.Hostname(), codeHost) || len(r.QRCode) > maxCode {
+		return "", ErrNoCode
+	}
+	return string(r.QRCode), nil
+}
+
 type Payment struct {
 	No, TradeNo string
 	Amount      int64
@@ -109,6 +154,7 @@ var (
 	ErrUnclear = errors.New("支付通道没有给出明确结果")
 	ErrUnknown = errors.New("支付通道没有这笔订单")
 	ErrRefused = errors.New("支付通道拒绝了请求")
+	ErrNoCode  = errors.New("支付通道没有给出可用的二维码")
 )
 
 // Verify reads a notice. It proves who sent it, not that it is news.
@@ -170,6 +216,10 @@ func (c *Client) call(ctx context.Context, method, act string, fields url.Values
 	if body != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
+	return c.send(req, dst)
+}
+
+func (c *Client) send(req *http.Request, dst any) error {
 	// Errors of this client contain the address and with it the key.
 	res, err := c.http.Do(req)
 	if err != nil {

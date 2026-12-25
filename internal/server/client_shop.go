@@ -1,14 +1,18 @@
 package server
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"log"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/zpay"
 )
 
 // The shop of the desktop client. A computer stays signed in for months, so its
@@ -164,20 +168,24 @@ func (s *Server) handleClientShop(w http.ResponseWriter, r *http.Request, dev st
 	writeJSON(w, http.StatusOK, map[string]any{
 		"products": v.Products, "balance": v.Wallet.Cash + v.Wallet.Bonus, "lastOrder": v.LastOrder, "paused": v.Settings.Paused,
 		"canTopup": s.pay != nil, "topupMin": v.Settings.TopupMin, "topupMax": v.Settings.TopupMax,
+		"codes":  s.pay != nil && v.Settings.ClientCodes,
 		"orders": v.Orders, "payments": list, "serverTime": s.store.Now().UTC().Format(streamTime),
 	})
 }
 
-// clientPayment is a payment with its page, as long as that is open.
+// clientPayment is a payment with its page, as long as that is open. One with a
+// code has no page. The code itself is only in the answer to who asked for it.
 type clientPayment struct {
 	store.Topup
-	Path string `json:"path,omitempty"` // on this server
+	Path        string `json:"path,omitempty"` // on this server
+	Code        string `json:"code,omitempty"`
+	CodeSeconds int    `json:"codeSeconds,omitempty"` // from now on
 }
 
 func (s *Server) clientPayment(t store.Topup) clientPayment {
 	t.TenantID, t.Problem = "", ""
 	v := clientPayment{Topup: t}
-	if t.Status == store.TopupPending && t.ExpiresAt > store.FormatTime(s.store.Now().Unix()) {
+	if t.Status == store.TopupPending && !t.ByCode && t.ExpiresAt > store.FormatTime(s.store.Now().Unix()) {
 		v.Path = "/pay/" + t.No + "?k=" + s.payKey(t.No)
 	}
 	return v
@@ -201,8 +209,10 @@ func (s *Server) handleClientOrder(w http.ResponseWriter, r *http.Request, dev s
 
 func (s *Server) handleClientTopup(w http.ResponseWriter, r *http.Request, dev store.Device) {
 	var in struct {
-		Amount int64  `json:"amount"`
-		Idem   string `json:"idem"`
+		Amount  int64  `json:"amount"`
+		Idem    string `json:"idem"`
+		Way     string `json:"way"`
+		Instead string `json:"instead"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请填写充值金额") {
 		return
@@ -218,8 +228,87 @@ func (s *Server) handleClientTopup(w http.ResponseWriter, r *http.Request, dev s
 	if !s.admit(w, "充值过于频繁，请稍后再试", usageQuota{"topup:" + dev.TenantID, 10, 10 * time.Minute}) {
 		return
 	}
-	v, err := s.checkout(r.Context(), deviceBuyer(dev), store.Checkout{Idem: in.Idem, Amount: in.Amount})
+	c := store.Checkout{Idem: in.Idem, Amount: in.Amount, Way: in.Way, Instead: in.Instead}
+	if c.Way == "" {
+		v, err := s.checkout(r.Context(), deviceBuyer(dev), c)
+		s.answerCheckout(w, v, err)
+		return
+	}
+	// Whatever is under way is finished, even if the client has gone: it asks
+	// again what came of it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), codeRequest)
+	defer cancel()
+	c.Fresh = func(no string) bool { return s.codes.left(no, s.store.Now()) >= codeWorth }
+	v, err := s.checkout(ctx, deviceBuyer(dev), c)
+	if err == nil && v.Reserved {
+		v, err = s.withCode(ctx, deviceBuyer(dev), c, v.Topup, s.callerIP(r).String())
+	}
 	s.answerCheckout(w, v, err)
+}
+
+// ---------- codes ----------
+
+const (
+	codeFor     = 3 * time.Minute  // a code is shown
+	codeWorth   = 30 * time.Second // must be left to show it again
+	codeRequest = 20 * time.Second // for everything, clients wait 25 seconds
+	codeAnswer  = 9 * time.Second  // of that for the provider to make one
+)
+
+// payCodes are only kept here. After a restart the server makes a new one, once
+// the provider has said that nobody paid the one before.
+type payCodes struct {
+	mu   sync.Mutex
+	kept map[string]payCode // by the number of the payment
+}
+
+type payCode struct {
+	text  string
+	until time.Time
+}
+
+func (p *payCodes) keep(no, text string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.kept == nil {
+		p.kept = map[string]payCode{}
+	}
+	for k, v := range p.kept {
+		if !v.until.After(now) {
+			delete(p.kept, k)
+		}
+	}
+	p.kept[no] = payCode{text, now.Add(codeFor)}
+}
+
+func (p *payCodes) get(no string) payCode {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.kept[no]
+}
+
+func (p *payCodes) left(no string, now time.Time) time.Duration {
+	v := p.get(no)
+	if v.text == "" {
+		return 0
+	}
+	return v.until.Sub(now)
+}
+
+// withCode asks for the code of a reserved payment. Without one the user pays in
+// the browser, with another number: the provider may have made the first after all.
+func (s *Server) withCode(ctx context.Context, b store.Buyer, c store.Checkout, t *store.Topup, ip string) (store.CheckoutResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, codeAnswer)
+	defer cancel()
+	text, err := s.pay.Code(ctx, t.No, topupTitle, t.Amount, ip)
+	if err != nil {
+		log.Printf("充值单 %s 没有拿到二维码，改用浏览器付款: %s", t.No, oauth.SanitizeError(err))
+		c.NoCode = true
+	} else {
+		s.codes.keep(t.No, text, s.store.Now())
+		c.Made = t.No
+	}
+	return s.store.Checkout(b, zpay.Provider, c)
 }
 
 func (s *Server) answerCheckout(w http.ResponseWriter, v store.CheckoutResult, err error) {
@@ -234,7 +323,11 @@ func (s *Server) answerCheckout(w http.ResponseWriter, v store.CheckoutResult, e
 		out["order"] = o
 	}
 	if v.Topup != nil {
-		out["payment"] = s.clientPayment(*v.Topup)
+		p := s.clientPayment(*v.Topup)
+		if left := s.codes.left(p.No, s.store.Now()); p.ByCode && p.Status == store.TopupPending && left > 0 {
+			p.Code, p.CodeSeconds = s.codes.get(p.No).text, int(left.Seconds())
+		}
+		out["payment"] = p
 	}
 	if v.Ended {
 		out["ended"] = true

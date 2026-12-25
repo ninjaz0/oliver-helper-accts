@@ -34,7 +34,28 @@ type Checkout struct {
 	// Checked is an unpaid payment for the same purpose, about which the caller
 	// has asked the provider just now. It ends if another one is made.
 	Checked *OpenPaymentError
+	// Way says how a computer wants to top up: in the browser, or WayCode.
+	Way string
+	// Instead is the payment whose code has run out in front of the user. If it
+	// has been paid after all, it is the answer.
+	Instead string
+	// Fresh reports whether the code of a payment can still be shown.
+	Fresh func(no string) bool
+	// Made is the reserved payment whose code is there now. NoCode says that
+	// there is none, so that this becomes a payment in the browser.
+	Made   string
+	NoCode bool
 }
+
+// WayCode is a payment that is scanned from the window. A payment has a code or
+// a page, never both: the user could pay each of them.
+const WayCode = "code"
+
+// gotPage marks a request for a code that was answered with a page.
+const gotPage = " got=page"
+
+// byCode is true for payments that have a code. Only the request knows it.
+const byCode = `EXISTS(SELECT 1 FROM client_requests r WHERE r.tenant_id=u.tenant_id AND r.topup_no=u.no AND r.what LIKE '% way=code')`
 
 // CheckoutResult has the order or the payment. A payment may also be an earlier
 // one: the same request again, or the same purchase that is still open.
@@ -42,6 +63,10 @@ type CheckoutResult struct {
 	Order *Order
 	Topup *Topup
 	Ended bool // CloseRequest only: nothing came of the request, and nothing will
+	// Reserved: the payment only has its number. The caller gets a code for it and
+	// comes again with Made or NoCode. Money for this number is credited whatever
+	// happens in between, and until then the request has no answer.
+	Reserved bool
 }
 
 // OpenPaymentError names an unpaid payment for the same purpose. Before another
@@ -70,8 +95,7 @@ var errRequestEnded = conflict("request_ended", "这次请求已取消，请重�
 
 func (c *Checkout) check(b Buyer) error {
 	c.Idem = strings.TrimSpace(c.Idem)
-	// The server uses numbers of its own that look different.
-	if c.Idem == "" || len(c.Idem) > 64 || !b.web() && !hexID(c.Idem) {
+	if !webID(c.Idem) || !b.web() && !hexID(c.Idem) {
 		return fmt.Errorf("%w: 缺少请求编号，请刷新页面", ErrInvalid)
 	}
 	if c.Buy != nil && c.Buy.ProductID == "" {
@@ -80,6 +104,9 @@ func (c *Checkout) check(b Buyer) error {
 	// A computer buys from the balance only. Paying for a product is for the website.
 	if c.Amount < 0 || c.Amount == 0 && c.Buy == nil || c.Amount > 0 && c.Buy != nil && !b.web() {
 		return fmt.Errorf("%w: 请检查付款金额", ErrInvalid)
+	}
+	if c.Way != "" && (c.Way != WayCode || b.web() || c.Buy != nil) {
+		return fmt.Errorf("%w: 请重新选择付款方式", ErrInvalid)
 	}
 	return nil
 }
@@ -93,12 +120,21 @@ func (c Checkout) Note(b Buyer) *RequestNote {
 	return &RequestNote{b.Tenant, b.Device, strings.TrimSpace(c.Idem), c.what()}
 }
 
+// webID is any number a website may send. Those the server makes itself contain
+// a colon, so nobody can ask for one of them.
+func webID(s string) bool {
+	return s != "" && len(s) <= 64 && strings.Trim(s, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") == ""
+}
+
 func hexID(s string) bool { return len(s) == 32 && strings.Trim(s, "0123456789abcdef") == "" }
 
 func (c Checkout) what() string {
 	v := fmt.Sprintf("amount=%d", c.Amount)
 	if c.Buy != nil {
 		v += fmt.Sprintf(" product=%s parent=%s price=%d", c.Buy.ProductID, c.Buy.ParentID, c.Buy.Price)
+	}
+	if c.Way != "" {
+		v += " way=" + c.Way
 	}
 	return v
 }
@@ -127,7 +163,7 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 		return CheckoutResult{}, err
 	case err == nil && v.Ended:
 		return CheckoutResult{}, errRequestEnded
-	case err == nil && what != c.what():
+	case err == nil && strings.TrimSuffix(what, gotPage) != c.what():
 		return CheckoutResult{}, conflict("order_reused", "请求编号已用于其他金额或商品，请刷新页面")
 	case err == nil:
 		return v, nil // buys nothing, so the confirmation need not be valid any more
@@ -190,14 +226,20 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 	if err != nil {
 		return CheckoutResult{}, err
 	}
-	order, no := "", ""
+	if v.Reserved {
+		return v, tx.Commit()
+	}
+	order, no, what := "", "", c.what()
 	if v.Order != nil {
 		order = v.Order.ID
 	} else {
 		no = v.Topup.No
+		if c.Way == WayCode && !v.Topup.ByCode && v.Topup.Status == TopupPending {
+			what += gotPage
+		}
 	}
 	if _, err = tx.Exec(`INSERT INTO client_requests(tenant_id,idem,device_id,what,order_id,topup_no,after_order,created_at) VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(seq),0) FROM shop_orders),?)`,
-		b.Tenant, c.Idem, b.Device, c.what(), order, no, now); err != nil {
+		b.Tenant, c.Idem, b.Device, what, order, no, now); err != nil {
 		return CheckoutResult{}, err
 	}
 	if err = s.commitOrder(tx, b.Tenant, delivered); err != nil {
@@ -379,12 +421,12 @@ func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, 
 	tenant := b.Tenant
 	var buy *TopupPurchase
 	if c.Buy == nil && !b.web() {
-		// A client does not list what is unpaid. Whoever closed its window and
-		// asks for the same again goes on with that.
-		t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.tenant_id=? AND u.provider=? AND u.amount=? AND u.status='pending' AND u.created_at>?
- AND NOT EXISTS(SELECT 1 FROM topup_purchases p WHERE p.topup_no=u.no) ORDER BY u.created_at DESC,u.no DESC LIMIT 1`, tenant, provider, c.Amount, now-topupTTL+topupReuse))
-		if err == nil || !errors.Is(err, ErrNotFound) {
-			return CheckoutResult{Topup: &t}, err
+		if v, err = clientTopupTx(tx, b, provider, c, set, now); err != nil || v.Topup != nil {
+			return v, err
+		}
+		if c.wantsCode(set) {
+			t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, "", nil, TopupExpired)
+			return CheckoutResult{Topup: &t, Reserved: true}, err
 		}
 	}
 	if c.Buy != nil {
@@ -399,8 +441,78 @@ func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, 
 			return CheckoutResult{Topup: kept}, err
 		}
 	}
-	t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, c.Idem, buy)
+	t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, c.Idem, buy, TopupPending)
 	return CheckoutResult{Topup: &t}, err
+}
+
+func (c Checkout) wantsCode(set ShopSettings) bool {
+	return c.Way == WayCode && set.ClientCodes && !c.NoCode
+}
+
+// clientTopupTx finds a payment that already serves the purpose. A client does
+// not list what is unpaid: whoever closed its window and asks for the same again
+// goes on with that. If it cannot be shown any more, it may still have been paid,
+// so the provider is asked before there is another one.
+func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSettings, now int64) (v CheckoutResult, err error) {
+	if c.NoCode {
+		return v, nil // everything was looked at when the number was reserved
+	}
+	code := c.wantsCode(set)
+	usable := func(t Topup) bool {
+		if t.Status != TopupPending || t.ByCode != code {
+			return false
+		}
+		if code {
+			return t.No != c.Made && c.Fresh != nil && c.Fresh(t.No)
+		}
+		return t.created > now-topupTTL+topupReuse
+	}
+	const plain = ` AND u.tenant_id=? AND u.provider=? AND u.amount=? AND NOT EXISTS(SELECT 1 FROM topup_purchases p WHERE p.topup_no=u.no)`
+	rows, err := tx.Query(`SELECT `+topupColumns+` FROM topups u WHERE (u.no=? AND u.status<>'refunding' AND u.status<>'refunded' OR u.status='pending' AND u.created_at>?)`+plain+` ORDER BY u.no=? DESC,u.created_at DESC,u.no DESC`,
+		c.Instead, now-topupTTL, b.Tenant, provider, c.Amount, c.Instead)
+	if err != nil {
+		return v, err
+	}
+	defer rows.Close()
+	var open []Topup
+	for rows.Next() {
+		t, err := scanTopup(rows)
+		if err != nil {
+			return v, err
+		}
+		if t.Status == TopupPaid {
+			return CheckoutResult{Topup: &t}, nil
+		}
+		// It comes first, also if there is a code on another computer.
+		if t.No == c.Instead && c.Made == "" && (c.Checked == nil || c.Checked.No != t.No) {
+			return v, &OpenPaymentError{No: t.No}
+		}
+		if usable(t) {
+			return CheckoutResult{Topup: &t}, nil
+		}
+		open = append(open, t)
+	}
+	if err = rows.Err(); err != nil {
+		return v, err
+	}
+	if c.Made != "" {
+		// Nobody was quicker on another computer. Its money has counted from the
+		// moment the number was reserved.
+		if _, err = tx.Exec(`UPDATE topups SET status='pending' WHERE no=? AND tenant_id=? AND amount=? AND status='expired'`, c.Made, b.Tenant, c.Amount); err != nil {
+			return v, err
+		}
+		t, err := topupTx(tx, c.Made)
+		t.ByCode = true // noted with the request, at the end of this
+		return CheckoutResult{Topup: &t}, err
+	}
+	if len(open) == 0 {
+		return v, nil
+	}
+	if no := open[0].No; c.Checked == nil || c.Checked.No != no {
+		return v, &OpenPaymentError{No: no}
+	}
+	// Still credited if somebody pays it, but it no longer counts as open.
+	return v, endPaymentTx(tx, open[0].No, "")
 }
 
 // oneOpenPaymentTx sees to it that a product, or an order to renew, has one open
