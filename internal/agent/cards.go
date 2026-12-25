@@ -154,8 +154,9 @@ type cardKeeper struct {
 	read   map[string]cardReading // the latest of each card's quota
 	pause  map[string]time.Time   // no renewal before this
 	refuse map[string]cardRefusal // what the server did not take
-	// reported is when the last report was over, with or without an answer.
-	reported map[string]time.Time
+	// reported is the latest request for the list of cards when the last report was
+	// over, with or without an answer.
+	reported map[string]uint64
 }
 
 // cardRefusal is when a refused report goes out again.
@@ -171,7 +172,7 @@ type cardReading struct {
 
 func newCardKeeper(c *Core) *cardKeeper {
 	return &cardKeeper{c: c, files: cardFiles{filepath.Join(c.stateDir, "logins")}, begin: codexlogin.Start,
-		wake: make(chan struct{}, 1), read: map[string]cardReading{}, pause: map[string]time.Time{}, refuse: map[string]cardRefusal{}, reported: map[string]time.Time{}}
+		wake: make(chan struct{}, 1), read: map[string]cardReading{}, pause: map[string]time.Time{}, refuse: map[string]cardRefusal{}, reported: map[string]uint64{}}
 }
 
 // newOpenAI reaches OpenAI the way this computer reaches the web, and names the
@@ -194,6 +195,7 @@ func newOpenAI() *oauth.Client {
 type cardView struct {
 	device  string
 	asked   time.Time
+	seq     uint64                // of the request
 	state   *store.ExclusiveState // nil if its user has none
 	wanted  []string
 	hosting bool
@@ -203,7 +205,7 @@ type cardView struct {
 func (c *Core) cardView() (cardView, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online", paused: c.pauseLocked()}
+	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, seq: c.cardsSeq, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online", paused: c.pauseLocked()}
 	age := c.Now().Sub(v.asked)
 	return v, c.canAuthenticateUploadLocked() && c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
 }
@@ -369,7 +371,7 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 	ended := l.expires().Sub(k.c.serverClock()) < time.Minute
 	if l.Owed == owedSignIn && ended {
 		v, heard := k.c.cardView()
-		if !heard || !v.asked.After(k.reportedAt(l.CardID)) {
+		if !heard || v.seq <= k.reportedSeq(l.CardID) {
 			// Its answer to the last report may have got lost. Only a newer list says
 			// whether it has the login, and renewing it on a guess would use it up.
 			k.c.triggerGrantsRefresh()
@@ -417,8 +419,11 @@ func (k *cardKeeper) tell(ctx context.Context, l cardLogin) (cardAnswer, error) 
 	defer cancel()
 	begun := k.c.clock().wall
 	err := k.c.exclusiveRequest(rctx, http.MethodPost, "login/"+l.Owed, body, &out)
+	k.c.mu.Lock()
+	asked := k.c.stateRefreshSeq
+	k.c.mu.Unlock()
 	k.mu.Lock()
-	k.reported[l.CardID] = k.c.Now()
+	k.reported[l.CardID] = asked
 	k.mu.Unlock()
 	var no *refusal
 	switch {
@@ -473,15 +478,10 @@ func (k *cardKeeper) discard(ctx context.Context, l cardLogin) {
 	}
 }
 
-// reportedAt is zero if the clock was set back since.
-func (k *cardKeeper) reportedAt(card string) time.Time {
+func (k *cardKeeper) reportedSeq(card string) uint64 {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	at := k.reported[card]
-	if at.After(k.c.Now()) {
-		return time.Time{}
-	}
-	return at
+	return k.reported[card]
 }
 
 // waiting lists the cards whose sign-in the server has not heard of yet.

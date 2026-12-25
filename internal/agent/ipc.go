@@ -696,7 +696,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	}
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState) || c.shopOpen != remote.Shop || !maps.Equal(c.renewOrders, remote.RenewOrders)
 	c.shopOpen, c.renewOrders = remote.Shop, remote.RenewOrders
-	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, asked
+	c.exclusive, c.quotaWanted, c.cardsAsked, c.cardsSeq = remote.ExclusiveState, remote.QuotaWanted, asked, reqSeq
 	c.cards.nudge()
 	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
 	addressChanged = c.hearSigninLocked(remote.SigninPause, reqSent) || addressChanged

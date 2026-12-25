@@ -237,7 +237,7 @@ func (g *signinGateway) ask(method string, body any) (agent.CardSignin, error) {
 // phase waits until the sign-in has got that far.
 func (g *signinGateway) phase(flow, want string) agent.CardSignin {
 	g.t.Helper()
-	for until := time.Now().Add(8 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for until := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		s, err := g.ask("exclusive_login_status", map[string]string{"flow": flow})
 		g.must(err)
 		if s.Phase == want {

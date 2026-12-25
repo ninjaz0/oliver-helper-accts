@@ -400,7 +400,6 @@ func (k *cardKeeper) reportEarlier(ctx context.Context, s *cardSignin) (done boo
 	if l, ok := k.files.get(s.CardID); !ok || l.Owed != owedSignIn {
 		return false, nil
 	}
-	_, _ = k.c.refreshCloudGrants(ctx) // what the server has by now
 	k.c.mu.Lock()
 	device := k.c.cfg.DeviceID
 	k.c.mu.Unlock()
@@ -413,6 +412,9 @@ func (k *cardKeeper) reportEarlier(ctx context.Context, s *cardSignin) (done boo
 	if l.Owed != owedSignIn {
 		return true, nil // it has just gone out
 	}
+	// What the server has by now. Only a list from after the last report says so,
+	// and one may just have been under way.
+	_, _ = k.c.refreshCloudGrants(ctx)
 	err = k.report(ctx, s, l, 1)
 	_, kept := k.files.get(s.CardID)
 	k.mu.Lock()

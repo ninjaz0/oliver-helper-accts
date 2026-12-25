@@ -101,9 +101,9 @@ func TestSignInOutlivesAnOlderList(t *testing.T) {
 // renewing on a guess would use up what the server has.
 func TestSignInIsNotRenewedOnAGuess(t *testing.T) {
 	for name, tc := range map[string]struct {
-		reported time.Duration // before now
+		reported uint64
 		renews   bool
-	}{"older list": {time.Second, false}, "newer list": {time.Minute, true}, "the clock was set back": {-time.Hour, true}} {
+	}{"older list": {8, false}, "the same moment": {7, false}, "newer list": {6, true}} {
 		t.Run(name, func(t *testing.T) {
 			c, _ := newTestCore(t)
 			var asked atomic.Int32
@@ -117,8 +117,8 @@ func TestSignInIsNotRenewedOnAGuess(t *testing.T) {
 			configureLife(t, c, srv.URL)
 			c.OpenAI.ChatGPTBaseURL, c.OpenAI.AuthBaseURL = srv.URL, srv.URL
 			c.exclusive = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: "exc_one"}}}
-			c.cardsAsked = c.Now().Add(-10 * time.Second)
-			c.cards.reported["exc_one"] = c.Now().Add(-tc.reported)
+			c.cardsAsked, c.cardsSeq = c.Now(), 7
+			c.cards.reported["exc_one"] = tc.reported
 			if err := c.cards.files.put(cardLogin{DeviceID: c.cfg.DeviceID, CardID: "exc_one", Version: 1, Owed: owedSignIn, Flow: "flow", AgreedAt: c.Now().Add(-time.Hour),
 				Tokens: CodexAuthTokens{AccessToken: "fixture", RefreshToken: "fixture"}}); err != nil {
 				t.Fatal(err)
@@ -206,7 +206,7 @@ func TestSignInWithAFullDiskSaysSo(t *testing.T) {
 	configureLife(t, c, srv.URL)
 	c.OpenAI.ChatGPTBaseURL, c.OpenAI.AuthBaseURL = srv.URL, srv.URL
 	c.exclusive = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: "exc_one"}}}
-	c.cardsAsked = c.Now()
+	c.cardsAsked, c.cardsSeq = c.Now(), 1
 	k := c.cards
 	l := cardLogin{DeviceID: c.cfg.DeviceID, CardID: "exc_one", Version: 1, Owed: owedSignIn, Flow: "flow", Tokens: CodexAuthTokens{AccessToken: "fixture", RefreshToken: "fixture"}}
 	if err := k.files.put(l); err != nil {

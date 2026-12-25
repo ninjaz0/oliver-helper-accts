@@ -218,6 +218,26 @@ func answerLost(t *testing.T) (g *signinGateway, id string, used *atomic.Int32) 
 	return g, id, used
 }
 
+// back brings the network back after a time without it. A report from before is
+// over by then, and the computer knows what time it is. No other begins until
+// release is called.
+func (g *signinGateway) back(d time.Duration) (release func()) {
+	g.t.Helper()
+	release = sync.OnceFunc(agent.HoldLogins(g.core))
+	g.t.Cleanup(release)
+	g.later(d)
+	g.cut.Store(false)
+	for until := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if at, err := time.Parse(time.RFC3339Nano, g.core.Snapshot().View.ServerTime); err == nil && at.After(time.Now().Add(d-time.Hour)) {
+			return release
+		}
+		if time.Now().After(until) {
+			g.t.Fatal("does not hear what time it is")
+		}
+		g.core.TriggerGrantsRefresh()
+	}
+}
+
 func (g *signinGateway) later(d time.Duration) {
 	g.server.CloseClientConnections()
 	g.skew.Store(int64(d))
@@ -228,11 +248,13 @@ func (g *signinGateway) later(d time.Duration) {
 // up by then, and OpenAI must not see it again.
 func TestSignInAnswerLostAndRenewedByTheServer(t *testing.T) {
 	g, id, used := answerLost(t)
-	g.later(11 * 24 * time.Hour)
+	const away = 11 * 24 * time.Hour
+	g.offset.Store(int64(away))
+	g.skew.Store(int64(away))
 	own, err := g.db.OwnLogins(id)
 	g.must(err)
 	g.must(g.sched.RenewOwnLogin(t.Context(), id, own[0].ID, "platform"))
-	g.cut.Store(false)
+	g.back(away)()
 	g.finds("does not get the newer one", func() bool { v, text := g.file(id); return v == 2 && !strings.Contains(text, `"owed"`) })
 	if used.Load() != 1 || g.openai.open() != 1 || g.begun.Load() != 1 {
 		t.Fatal("used up a refresh token", used.Load(), g.openai.open(), g.begun.Load())
@@ -248,7 +270,6 @@ func TestSignInAnswerLostAndRenewedByTheServer(t *testing.T) {
 // The login is there, so nothing says that the account is no good.
 func TestSignInAnswerLostAndClickedAgain(t *testing.T) {
 	g, id, used := answerLost(t)
-	g.later(11 * 24 * time.Hour)
 	refuse := func(w http.ResponseWriter, r *http.Request) bool {
 		if !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
 			return false
@@ -257,9 +278,11 @@ func TestSignInAnswerLostAndClickedAgain(t *testing.T) {
 		return true
 	}
 	g.instead.Store(&refuse)
-	g.cut.Store(false)
+	release := g.back(11 * 24 * time.Hour)
 	s, err := g.ask("exclusive_login_start", map[string]string{"id": id})
 	g.must(err)
+	time.Sleep(300 * time.Millisecond) // it has seen that the login still waits
+	release()
 	g.phase(s.Flow, agent.SigninDone)
 	if v, _ := g.file(id); v != 2 || used.Load() != 1 || g.openai.open() != 1 || g.begun.Load() != 1 {
 		t.Fatal(v, used.Load(), g.openai.open(), g.begun.Load())
@@ -271,6 +294,44 @@ func TestSignInAnswerLostAndClickedAgain(t *testing.T) {
 	})
 	g.host(id)
 	g.until("not installed", func() bool { return g.installed("one") })
+}
+
+// Somebody clicks just while an earlier report is still under way. The list that
+// counts is one from after that.
+func TestSignInClickedDuringAReport(t *testing.T) {
+	g, id, used := answerLost(t)
+	begun, gate := make(chan struct{}, 9), make(chan struct{})
+	open := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(open)
+	slow := func(_ http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "/exclusive/login/result") {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		begun <- struct{}{}
+		<-gate
+		panic(http.ErrAbortHandler) // again without an answer
+	}
+	g.instead.Store(&slow)
+	g.cut.Store(false)
+	for reported := false; !reported; {
+		g.core.TriggerGrantsRefresh()
+		select {
+		case <-begun:
+			reported = true
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	g.skew.Store(int64(11 * 24 * time.Hour)) // the access token ends meanwhile
+	g.offset.Store(int64(11 * 24 * time.Hour))
+	s, err := g.ask("exclusive_login_start", map[string]string{"id": id})
+	g.must(err)
+	time.Sleep(500 * time.Millisecond)
+	open()
+	g.phase(s.Flow, agent.SigninDone)
+	if v, _ := g.file(id); v != 2 || used.Load() != 1 || g.openai.open() != 1 || g.begun.Load() != 1 {
+		t.Fatal(v, used.Load(), g.openai.open(), g.begun.Load())
+	}
 }
 
 // OpenAI gives the login while a slow request for another card is under way. The
