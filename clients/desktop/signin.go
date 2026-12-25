@@ -43,6 +43,9 @@ type signinState struct {
 	Error string `json:"error,omitempty"`
 	NewID string `json:"newId,omitempty"` // the card that took the place of a refused one
 	Kept  bool   `json:"kept,omitempty"`  // the login is there, and only the server does not know it yet
+	// Spare: another card is in use here, and this one shall only be able to take
+	// over. The sign-in must not end by using it.
+	Spare bool `json:"spare,omitempty"`
 }
 
 const (
@@ -52,8 +55,17 @@ const (
 	closeLimit  = 3 * time.Second  // for the core to say how it went once the window is closed
 	blankPage   = "about:blank"    // until OpenAI's is ready
 	pauseGrace  = 10 * time.Second // for what may just have happened in the browser
+	blinkLimit  = 30 * time.Second // for a good address to come back
 	browserNote = "用下面的按钮复制邮箱、密码和两步码。浏览器里如果已经登录了别的账号，请先选择「使用其他账号」。"
 )
+
+// Shorter in tests.
+var (
+	blinkTick  = 2 * time.Second
+	chooseSoon = 1500 * time.Millisecond
+)
+
+const stepChoose = "登录成功，正在上号"
 
 // signinController runs the sign-in to one exclusive card at a time. The core
 // prepares it and stores what comes of it, the window shows OpenAI's page, and a
@@ -142,9 +154,9 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 			return newID, err
 		}
 		c.set(func(s *signinState) {
-			s.Phase, s.Status = "installing", signin.Status{Step: "登录成功，正在上号"}
+			s.Phase, s.Status = "installing", signin.Status{Step: stepChoose}
 		})
-		if _, err = c.call(ctx, "set_exclusive_current", map[string]any{"id": id}); err != nil {
+		if err = c.putOn(ctx, id); err != nil {
 			if ctx.Err() == nil {
 				err = errors.New("账号已登录好，还没有上号。" + agent.UserErrorText(err.Error()))
 			}
@@ -152,6 +164,7 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 		}
 	}
 	for _, id = range c.waiting(ctx) {
+		c.set(func(s *signinState) { s.Spare = true })
 		c.next(id, "正在登录其他账号，额度用完时可以自动切换")
 		if _, _, err = c.login(ctx, id); ctx.Err() != nil {
 			return "", nil // the first card is in use, and somebody has seen enough
@@ -162,6 +175,66 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 		}
 	}
 	return "", nil
+}
+
+// putOn lets this computer use a card that it has just signed in to. A proxy that
+// changes its node may go without for a moment, right now. The server installs
+// nothing meanwhile, so this asks again for a while.
+func (c *signinController) putOn(ctx context.Context, id string) error {
+	for begun := time.Now(); ; {
+		err := c.choose(ctx, id)
+		if err == nil || ctx.Err() != nil || time.Since(begun) >= blinkLimit {
+			return err
+		}
+		// What this very answer says counts, not what is known otherwise.
+		why, away := strings.CutSuffix(err.Error(), "，"+badPlace.Again())
+		if !away {
+			return err
+		}
+		c.set(func(s *signinState) {
+			s.Status = signin.Status{Step: stepPlace, Note: why + "，" + badPlace.Remedy() + "后自动上号", Ask: true}
+		})
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(blinkTick):
+		}
+	}
+}
+
+// choose asks for the card once. A refusal comes at once. Whatever takes longer
+// is the installation, so nothing waits for another address any more.
+func (c *signinController) choose(ctx context.Context, id string) error {
+	got := make(chan error, 1)
+	go func() {
+		_, err := c.call(ctx, "set_exclusive_current", map[string]any{"id": id})
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		return err
+	case <-time.After(chooseSoon):
+		c.set(func(s *signinState) { s.Status = signin.Status{Step: stepChoose} })
+		return <-got
+	}
+}
+
+// stepPlace: only another address helps, and then it goes on by itself.
+const stepPlace = "等待换 IP"
+
+// badPlace has the words of the server for a place that is not supported.
+var badPlace = store.IPHold{Rule: store.IPRegion}
+
+// putOff reports that a sign-in gets nothing right now, and only for its place.
+func putOff(text string) bool { return strings.HasSuffix(text, "，"+badPlace.GoesOn()) }
+
+// waitsForPlace shows that the server gives nothing to the place that this
+// computer comes from. Otherwise the window would only say that it is at work.
+func waitsForPlace(s signin.Status) signin.Status {
+	if s.Show == signin.ShowCover && !s.Ask && putOff(s.Note) {
+		return signin.Status{Step: stepPlace, Note: s.Note, Ask: true, Show: signin.ShowPause}
+	}
+	return s
 }
 
 // login signs in to a card. If OpenAI refuses the account, the card that the
@@ -176,7 +249,9 @@ func (c *signinController) login(ctx context.Context, id string) (used, newID st
 }
 
 func (c *signinController) next(id, step string) {
-	c.set(func(s *signinState) { *s = signinState{ID: id, Phase: "preparing", Status: signin.Status{Step: step}} })
+	c.set(func(s *signinState) {
+		*s = signinState{ID: id, Phase: "preparing", Status: signin.Status{Step: step}, Spare: s.Spare}
+	})
 }
 
 // waiting lists the cards that could not take over by themselves, because this
@@ -574,6 +649,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				return c.mailCode(ctx, s.Flow, &visits, about)
 			},
 			Say: func(status signin.Status) {
+				status = waitsForPlace(status)
 				agreed.Store(status.Step == signin.StepFinish)
 				near.Store(status.Step == signin.StepFinish || status.Step == signin.StepConsent)
 				w.say(status)

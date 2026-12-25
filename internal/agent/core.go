@@ -186,6 +186,9 @@ type Core struct {
 	address                *AddressQuality
 	pause                  *AddressPause
 	pauseOver              bool          // one has ended, and the login is not back yet
+	signinPause            *AddressPause // why the server refuses a sign-in, though nothing is paused
+	signinHeard            sentAt        // when it was asked about that, or refused one
+	signinTold             bool          // it is a server that says so
 	addressRead            sentAt        // of both, including elapsed sleep
 	addressEnds            time.Time     // when that is outdated, by the clock that windows go by
 	quotaWanted            []string      // cards whose quota the administrator is waiting for

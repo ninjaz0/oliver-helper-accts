@@ -107,6 +107,9 @@ export function hero({ above = '', title, plan = '', note = '', windows = [], ac
       ${actions ? `<div class="hero__actions">${actions}</div>` : ''}</div>${side}</div></section>`;
 }
 
+/** Going on in spite of a low score. It names what was on the screen. */
+export const pauseAnswer = (deviceId, p) => ({ deviceId, cardId: p.cardId, heldAt: p.heldAt, ...(p.line && { line: p.line }), ...(p.signin && { signin: true }) });
+
 /** Why a computer is paused, and what its user can do. name: when several could be meant. */
 export function pausedCard(id, p, name = '', cardId = '') {
   return `<aside class="due due--paused" data-key="due"><h2 class="due__title">${p.signin ? '暂时不能上号' : '已暂停'}</h2>

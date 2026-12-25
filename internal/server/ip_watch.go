@@ -82,8 +82,8 @@ type ipServer struct {
 	want []ipWant
 	// back are the computers whose login waits for a good address.
 	back map[string]ipBack
-	// short are the connections whose latest confirmation is only for seconds.
-	short map[string]uint64
+	// short are the computers whose latest confirmation is only for seconds.
+	short map[string]ipShort
 	// signing are the computers whose sign-in to a card waits for a score, asked
 	// those that were refused for one, see ip_signin.go.
 	signing map[string]bool
@@ -149,13 +149,18 @@ type ipWant struct {
 	last  int64 // the latest answer when this was listed
 }
 
+type ipShort struct {
+	conn  uint64
+	until int64
+}
+
 type ipBack struct {
 	conn  uint64
 	since time.Time
 }
 
 func newIPServer(cfg *IPConfig) *ipServer {
-	i := &ipServer{wake: make(chan struct{}, 1), ask: make(chan struct{}, 1), now: map[string]*ipComputer{}, back: map[string]ipBack{}, short: map[string]uint64{}, signing: map[string]bool{}, asked: map[string]ipSigninAsk{}, problems: map[string]string{}, switches: map[string]int{}}
+	i := &ipServer{wake: make(chan struct{}, 1), ask: make(chan struct{}, 1), now: map[string]*ipComputer{}, back: map[string]ipBack{}, short: map[string]ipShort{}, signing: map[string]bool{}, asked: map[string]ipSigninAsk{}, problems: map[string]string{}, switches: map[string]int{}}
 	if cfg != nil {
 		i.cfg = *cfg
 	}
@@ -228,17 +233,33 @@ func (s *Server) freeIP(devices []string, err error) {
 	}
 }
 
-// confirms notes what a computer is told about its grant, and returns short.
-func (i *ipServer) confirms(device string, conn uint64, short bool) bool {
+// confirms notes what a computer is told about its grant, and returns whether
+// that is only for seconds.
+func (i *ipServer) confirms(device string, conn uint64, v store.Verdict) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if short {
-		i.short[device] = conn
+	if v.IPShort {
+		i.short[device] = ipShort{conn, v.VerifyBy}
 	} else {
 		delete(i.short, device)
 	}
-	return short
+	return v.IPShort
 }
+
+// shortUntil is when the seconds of a paused computer end. They count from the
+// first confirmation: a connection that breaks again and again must not keep the
+// login in place. Once they are over the computer has begun to take it back, or
+// it was asleep or off and gets the time to do so.
+func (i *ipServer) shortUntil(device string) int64 {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.short[device].until
+}
+
+// ipShortLeast is what has to be left of them to begin with. An answer that
+// arrives after its own end would cost the client the account to go back to, so
+// it gets none, and what it was told before runs out meanwhile.
+const ipShortLeast = 4 * time.Second
 
 // pushIP hands the login back to a computer after a pause. A client that has
 // been confirmed for seconds only would install it, and take it away again when
@@ -250,10 +271,10 @@ func (s *Server) pushIP(device string) {
 	}
 	i := s.ip
 	i.mu.Lock()
-	conn, short := i.short[device]
+	last, short := i.short[device]
 	delete(i.short, device)
 	i.mu.Unlock()
-	if short && s.hub.Current(device).ID == conn {
+	if short && s.hub.Current(device).ID == last.conn {
 		s.hub.DisconnectWithCode(device, websocket.StatusTryAgainLater, "the pause is over", nil)
 		return
 	}
@@ -1056,6 +1077,10 @@ func (s *Server) RunIPRelease(ctx context.Context) {
 // the reason, which clients up to 0.7.1 have no other way to learn.
 func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device) bool {
 	hold, line, err := s.ipRefusal(r.Context(), d)
+	return tellIPRefusal(w, hold, line, err)
+}
+
+func tellIPRefusal(w http.ResponseWriter, hold *store.IPHold, line int, err error) bool {
 	if err != nil {
 		writeStoreErr(w, err)
 		return true
@@ -1063,11 +1088,39 @@ func (s *Server) refuseIP(w http.ResponseWriter, r *http.Request, d store.Device
 	if hold == nil {
 		return false
 	}
-	writeCodedErr(w, http.StatusConflict, "ip_paused", hold.Reason(line)+"，"+hold.Remedy()+"后再试", nil)
+	v := ipRefused(hold, line)
+	writeIPRefusal(w, v.Text, v)
 	return true
 }
 
-// ipRefusal says why a computer may not use its account now, nil if it may.
+// ipBlink is how long a sign-in that is under way waits for a good address. A
+// proxy that changes its node goes without for a moment.
+const ipBlink = 30 * time.Second
+
+// refuseSigninSecret is refuseIP for what a sign-in under way needs. At first it
+// only puts the client off: that asks again every few seconds, and goes on by
+// itself. Nothing is handed out meanwhile. The address is judged only once: it
+// may change at any moment, and the first one must not end the sign-in.
+func (s *Server) refuseSigninSecret(w http.ResponseWriter, r *http.Request, d store.Device) bool {
+	hold, line, err := s.ipRefusal(r.Context(), d)
+	if err == nil && hold != nil && hold.Mark == "" && s.store.Now().Sub(time.Unix(hold.HeldAt, 0)) < ipBlink {
+		writeCodedErr(w, http.StatusConflict, "ip_wait", hold.Reason(line)+"，"+hold.GoesOn(), nil)
+		return true
+	}
+	return tellIPRefusal(w, hold, line, err)
+}
+
+// ipRefused tells a client the same in the form of a pause.
+func ipRefused(h *store.IPHold, line int) ipPauseView {
+	return ipPauseView{Rule: h.Rule, Text: h.Reason(line) + "，" + h.Again(), Signin: true}
+}
+
+func writeIPRefusal(w http.ResponseWriter, text string, v ipPauseView) {
+	writeJSON(w, http.StatusConflict, map[string]any{"error": text, "code": "ip_paused", "ipPause": v})
+}
+
+// ipRefusal says why a computer may not use its account now, nil if it may. One
+// that is not paused has no Mark, and HeldAt is since when its address is bad.
 func (s *Server) ipRefusal(ctx context.Context, d store.Device) (hold *store.IPHold, line int, err error) {
 	held, err := s.store.IPHoldsOf(d.ID)
 	if err != nil {
@@ -1084,7 +1137,7 @@ func (s *Server) ipRefusal(ctx context.Context, d store.Device) (hold *store.IPH
 			passes, err := s.store.IPPasses()
 			if _, exempt := passes[d.TenantID]; err == nil && !exempt {
 				if c, err := s.lookAtIP(ctx, info, rules, s.store.Now()); err == nil && c.Fresh && c.Region.Now == ipwatch.Hit {
-					held = []store.IPHold{{Rule: store.IPRegion, Country: c.ISO, Place: ipCustomerLabel(c.Place.Place.Country)}}
+					held = []store.IPHold{{Rule: store.IPRegion, Country: c.ISO, Place: ipCustomerLabel(c.Place.Place.Country), HeldAt: c.Region.Since.Unix()}}
 				}
 			}
 		}

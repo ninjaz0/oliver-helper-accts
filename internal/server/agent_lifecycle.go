@@ -113,7 +113,7 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 	if msg.ReqID == "" {
 		return fail()
 	}
-	contact := store.Contact{Type: msg.Type, Intent: msg.Intent, GrantID: msg.GrantID, AccountID: msg.AccountID, Mode: msg.Mode, Seq: msg.DeviceSeq, Generation: msg.Generation, AppInfo: msg.AppInfo}
+	contact := store.Contact{Type: msg.Type, Intent: msg.Intent, GrantID: msg.GrantID, AccountID: msg.AccountID, Mode: msg.Mode, Seq: msg.DeviceSeq, Generation: msg.Generation, AppInfo: msg.AppInfo, ShortUntil: s.ip.shortUntil(dev.ID)}
 	kind := "verify_result"
 	switch msg.Type {
 	case "verify":
@@ -178,15 +178,18 @@ func (s *Server) processFrame(ctx context.Context, dev store.Device, stream *age
 		s.hub.Deactivate(dev.ID, stream.id)
 		return refuse(err)
 	}
-	if s.ip.confirms(dev.ID, stream.id, v.IPShort) {
+	if s.ip.confirms(dev.ID, stream.id, v) {
 		// The end of the pause may just have missed that.
 		if held, err := s.store.IPHoldsOf(dev.ID); err == nil && len(held) == 0 {
 			if v, err = s.store.CheckContact(dev.ID, contact); err != nil {
 				s.hub.Deactivate(dev.ID, stream.id)
 				return refuse(err)
 			}
-			s.ip.confirms(dev.ID, stream.id, v.IPShort)
+			s.ip.confirms(dev.ID, stream.id, v)
 		}
+	}
+	if v.IPShort && kind != "heartbeat_ack" && time.Unix(v.VerifyBy, 0).Sub(v.ServerTime) < ipShortLeast {
+		return nil, false
 	}
 	if stream.budgetResumeID != "" && v.Decision == "active" && (v.Mode != store.GrantShare || !s.store.CanResumeBudget(dev.TenantID, dev.ID, stream.budgetResumeID)) {
 		return fail()

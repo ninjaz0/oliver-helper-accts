@@ -52,6 +52,11 @@ type ipTrial struct {
 // changes the computer before it runs, or is nil.
 func newIPTrial(t *testing.T, set func(*agent.Core)) *ipTrial {
 	t.Helper()
+	return ipTrialOn(t, set, func() (*exclusiveGateway, []string) { return newIdleGateway(t, "first") })
+}
+
+func ipTrialOn(t *testing.T, set func(*agent.Core), gateway func() (*exclusiveGateway, []string)) *ipTrial {
+	t.Helper()
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -82,7 +87,7 @@ func newIPTrial(t *testing.T, set func(*agent.Core)) *ipTrial {
 		c.IP = &server.IPConfig{Source: p, Timing: ipwatch.Timing{Region: time.Second, Score: time.Second, Use: time.Second, Resume: time.Second, ResumeAgain: time.Second}}
 	}
 	defer func() { gatewayConfig = nil }()
-	p.exclusiveGateway, p.ids = newIdleGateway(t, "first")
+	p.exclusiveGateway, p.ids = gateway()
 	// A login that says whose it is, like the ones that ChatGPT writes.
 	p.personal = personalLogin("personal", "personal-rt")
 	check(os.WriteFile(p.path, []byte(p.personal), 0o600))
@@ -360,6 +365,9 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 			p.until(t, "start", "hosted", 15*time.Second)
 			p.pausedByAddress(t)
 		}},
+		// Each new connection must not give the computer its seconds again.
+		{"the connection keeps breaking", func(t *testing.T, p *ipTrial) { p.keepsBreaking(t) }},
+		{"one clock lags and the connection keeps breaking", func(t *testing.T, p *ipTrial) { p.keepsBreaking(t) }},
 		{"ChatGPT is closed", func(t *testing.T, p *ipTrial) {
 			p.signIn(t, p.ids[0])
 			p.until(t, "start", "hosted", 15*time.Second)
@@ -598,7 +606,7 @@ func TestPausedByAddressKeepsTheOwnLogin(t *testing.T) {
 	trials := make([]*ipTrial, len(scenarios))
 	for n, sc := range scenarios {
 		var set func(*agent.Core)
-		if sc.name == "one clock lags" {
+		if strings.HasPrefix(sc.name, "one clock lags") {
 			set = lagging
 		}
 		trials[n] = newIPTrial(t, set)

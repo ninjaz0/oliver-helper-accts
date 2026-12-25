@@ -572,6 +572,10 @@ test('the card follows the sign-in in its window', async () => {
   Object.assign(signin, { phase: 'installing', step: '登录成功，正在上号', note: '', ask: false });
   m.draw();
   assert.ok(m.find('xc:login').disabled && !m.text().includes('761 983'));
+  Object.assign(signin, { step: '等待换 IP', note: '当前 IP 在中国大陆，换到支持的地区后自动上号', ask: true });
+  m.draw();
+  assert.ok(/等待换 IP.*后自动上号/.test(m.text()) && !m.text().includes('正在上号') && !m.nodes().some(n => /spinner/.test(n.className)));
+  Object.assign(signin, { note: '', ask: false });
   Object.assign(signin, { phase: 'done', step: '' });
   m.draw();
   assert.ok(m.text().includes('一键上号') && !m.text().includes('正在登录'));
@@ -591,6 +595,21 @@ test('a sign-in under way can always be cancelled', async () => {
   const stopped = { id: 'a', phase: 'window', step: '已暂停', note: '停用时 IP 评分 41，低于 60。', ask: true, show: 'paused' };
   assert.ok(!mount({ exclusiveAccounts: [unseen()], pause }, { signin: stopped }).text().includes('评分 41'));
   assert.ok(mount({ exclusiveAccounts: [unseen()] }, { signin: stopped }).text().includes('评分 41'), 'without a notice above');
+  // The server would refuse the details for the same reason.
+  calls = [];
+  const waits = { id: 'a', phase: 'window', step: '填写密码' }, m = mount({ exclusiveAccounts: [unseen()] }, { signin: waits });
+  await settle();
+  assert.ok(m.text().includes('761 983'));
+  Object.assign(waits, { step: '等待换 IP', note: '当前 IP 在中国大陆，换到支持的地区后自动继续登录', ask: true, show: 'paused' });
+  m.draw();
+  calls = [];
+  await settle();
+  assert.ok(/等待换 IP.*自动继续登录/.test(m.text()) && !/761 983|密码|两步码/.test(m.text()), m.text());
+  assert.ok(!calls.some(([name]) => name === 'exclusive_secret'));
+  Object.assign(waits, { step: '填写密码', note: '', ask: false, show: '' });
+  m.draw();
+  await settle();
+  assert.ok(m.text().includes('761 983'), 'and comes back');
 });
 
 test('switching by itself signs in to the other cards as well', async () => {
@@ -759,6 +778,49 @@ test('a pause question belongs to one visible card and one press', async () => {
   last.confirm();
   last.confirm();
   assert.deepEqual(m.ops, ['ip-continue']);
+});
+
+test('a sign-in refused for a low score can go on right here', async () => {
+  const body = document.body = new Element('body');
+  Element.prototype.focus = () => {};
+  const signinPause = { rule: 'score', text: '当前 IP 评分 41，低于 60。换 IP 后再上号', canContinue: true, title: 'IP 评分 41，低于 60', notice: '继续使用后，如果账号被封，不补发、不退款。', cardId: 'a', heldAt: 7, line: 60 };
+  const signin = { id: 'a', phase: 'failed', error: '当前 IP 评分 41，低于 60。换 IP 后再上号。' };
+  const m = mount({ exclusiveAccounts: [unseen(), pro()], signinPause }, { signin });
+  assert.match(m.text(), /换 IP 后再上号。继续使用知道了/);
+  const answer = label => body.children.at(-1).all().find(n => n.tag === 'button' && n.text === label).click({ stopPropagation() {} });
+  await m.click('xc:signin-go-on');
+  assert.match(body.children.at(-1).text, /IP 评分 41，低于 60继续使用后，如果账号被封，不补发、不退款。仍要继续换 IP/);
+  answer('换 IP');
+  // The line has changed while the question was open: it asks anew.
+  await m.click('xc:signin-go-on');
+  const old = body.children.at(-1);
+  m.view = { ...m.view, signinPause: { ...signinPause, line: 50, title: 'IP 评分 41，低于 50' } };
+  m.card.checkAccess(m.view);
+  assert.ok(old.inert);
+  m.draw();
+  assert.ok(!calls.some(([name]) => /ip_continue|start_card/.test(name)));
+  await m.click('xc:signin-go-on');
+  answer('仍要继续');
+  await settle();
+  assert.deepEqual(calls.filter(([name]) => /ip_continue|start_card/.test(name)), [['ip_continue', { cardId: 'a', heldAt: 7, line: 50, signin: true }], ['start_card_signin', { id: 'a' }]]);
+
+  // An account that shall only be able to take over does not replace the one in use.
+  calls = [];
+  const spare = mount({ exclusiveAccounts: [unseen(), pro()], signinPause, exclusiveAutoSwitch: true }, { signin: { ...signin, spare: true } });
+  await spare.click('xc:signin-go-on');
+  answer('仍要继续');
+  await settle();
+  assert.deepEqual(calls.filter(([name]) => /ip_continue|start_card/.test(name)).map(([name, p]) => [name, p?.id]), [['ip_continue', undefined], ['start_card_signin', undefined]]);
+  for (const view of [{ exclusiveAutoSwitch: false }, { exclusiveAutoSwitch: true, pause: { ...signinPause, cardId: 'b' }, installedEmail: pro().email }]) {
+    const m = mount({ exclusiveAccounts: [unseen(), pro()], signinPause, ...view }, { signin: { ...signin, spare: true } });
+    assert.ok(!m.find('xc:signin-go-on'), JSON.stringify(view));
+  }
+
+  // Only for that account, only after that refusal, and never for a region.
+  for (const [view, state] of [[{ signinPause: { ...signinPause, cardId: 'b' } }, signin], [{ signinPause: { rule: 'region', text: 'x' } }, signin], [{}, signin],
+    [{ signinPause }, undefined], [{ signinPause }, { id: 'b', phase: 'failed', error: 'x' }]]) {
+    assert.ok(!mount({ exclusiveAccounts: [unseen(), pro()], ...view }, { signin: state }).text().includes('继续使用'), JSON.stringify([view, state]));
+  }
 });
 
 test('an account change or an empty list cancels the pause question', async () => {

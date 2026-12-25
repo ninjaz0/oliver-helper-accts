@@ -100,6 +100,16 @@ func (l *usageLimiter) allow(quotas ...usageQuota) (bool, time.Duration) {
 	return true, 0
 }
 
+// full returns how long a quota has no room, without counting anything.
+func (l *usageLimiter) full(q usageQuota) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if w, now := l.windows[q.key], l.now(); w != nil && now.Sub(w.start) < w.length && w.n >= q.max {
+		return w.start.Add(w.length).Sub(now)
+	}
+	return 0
+}
+
 // admitUsage applies the rate limit, answering 429 + Retry-After on refusal.
 func (s *Server) admitUsage(w http.ResponseWriter, quotas ...usageQuota) bool {
 	return s.admit(w, "用量上报过于频繁，请稍后重试", quotas...)
@@ -107,12 +117,15 @@ func (s *Server) admitUsage(w http.ResponseWriter, quotas ...usageQuota) bool {
 
 func (s *Server) admit(w http.ResponseWriter, refusal string, quotas ...usageQuota) bool {
 	ok, wait := s.usageLimits.allow(quotas...)
-	if ok {
-		return true
+	if !ok {
+		tooFrequent(w, refusal, wait)
 	}
+	return ok
+}
+
+func tooFrequent(w http.ResponseWriter, refusal string, wait time.Duration) {
 	w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
 	writeErr(w, http.StatusTooManyRequests, refusal)
-	return false
 }
 
 func (s *Server) usageEnabled() bool { return s.usageOn }

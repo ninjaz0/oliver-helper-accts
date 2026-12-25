@@ -288,7 +288,7 @@
 
 | 路径 | 请求与成功响应 |
 | --- | --- |
-| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）、`mailbox`（服务器能自动取码）和可选的 `rules`（页面规则）。 |
+| `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次，因为 IP 被拒绝的不计，连同这些最多 60 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）、`mailbox`（服务器能自动取码）和可选的 `rules`（页面规则）。 |
 | `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
 | `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。同时带 `passwordRefused` 时按 `password` 处理。套餐不符时，成功的登录也按 `plan` 处理。登录成功的结果 30 天内都收，电脑可能一直没有网络；期间同一台电脑重新登录、管理员修改资料或撤销登录，就不再收。拒绝登录结果时一定带 `code`，不带的是网关或代理的回答。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
@@ -815,12 +815,13 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/admin/ip/confirm` | `{deviceIds}`，停用因数量限制在等确认的电脑 |
 | `PUT /api/admin/ip/passes/{tenant}` | `{days}`，0 为一直。`DELETE` 取消 |
 | `POST /api/admin/shop/orders/{id}/cover` | 请求体 `{}`，把仍在服务期且不在质保内的订单改为按售后处理。管理端 `GET /api/admin/shop/orders/{id}` 的 `exclusion` 是证据，订单的 `excluded` 表示不在质保内 |
-| `POST /api/ip/continue` | 客户本人，`{deviceId, cardId, heldAt, signin}`，取自 `ipPaused`。`signin` 为真时回答的是登录前的提问，问题已经不在时返回 409 `ip_changed`。号池账号返回 403 `ip_shared`，地区停用返回 409 `ip_region`，卡或停用时间不符返回 409 `ip_changed`，找不到当前账号返回 404。停用已解除时重复确认不再记录 |
-| `POST /agent/v1/ip/continue` | 设备认证，`{cardId, heldAt}`，同上 |
+| `POST /api/ip/continue` | 客户本人，`{deviceId, cardId, heldAt, line, signin}`，取自 `ipPaused`。`line` 和现在的分数线不同时返回 409 `ip_changed`，0.7.2 的页面不传，分数线改动后 60 秒内也返回 409。`signin` 为真时回答的是登录前的提问，问题已经不在时返回 409 `ip_changed`。号池账号返回 403 `ip_shared`，地区停用返回 409 `ip_region`，卡或停用时间不符返回 409 `ip_changed`，找不到当前账号返回 404。停用已解除时重复确认不再记录 |
+| `POST /agent/v1/ip/continue` | 设备认证，`{cardId, heldAt, line, signin}`，取自 `ipPause` 或 `ipSignin`，同上 |
 
-- `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt}`，不含地址。`restart` 只对 Windows 为真。`signin` 为真表示电脑没有停用，只是登录 `cardId` 之前被拒绝，设备接口没有这一项。客户还得到 `ipQuality`，以正在上报的设备编号为键，值为 `{place, score, grade, type, low, asking, soon}`，没有的项省略，`asking` 表示评分还没查到、会查，`soon` 表示几秒内会有，不含地址。平台得到 `ipAttention`，是停用中和等确认的台数。
+- `/api/state`：客户得到 `ipPaused`，以设备编号为键，值为 `{rule, text, restart, since, canContinue, title, notice, cardId, heldAt, line}`，不含地址。`line` 是 `notice` 写的分数线。`restart` 只对 Windows 为真。`signin` 为真表示电脑没有停用，只是登录 `cardId` 之前被拒绝，设备接口放在 `ipSignin`。客户还得到 `ipQuality`，以正在上报的设备编号为键，值为 `{place, score, grade, type, low, asking, soon}`，没有的项省略，`asking` 表示评分还没查到、会查，`soon` 表示几秒内会有，不含地址。平台得到 `ipAttention`，是停用中和等确认的台数。
 - `/agent/v1/state`：多出 `ip`（`place`、`score`、`grade`、`type`、`low`、`asking`、`soon`）和 `ipPause`，结构同上。`ip` 里没有的项省略，地址超过 20 秒没有新的观测时整个 `ip` 不返回。还没上号、因为地区先不下发登录的电脑也有 `ipPause`（地区规则，没有 `canContinue`），`/api/state` 相同。0.7.0 和 0.7.1 忽略它们。客户端在 `X-Accts-Features` 里声明 `ip-pause`，表示停用时会保留并停止使用本机登录。
-- 停用期间，设备接口的选择账号、查看密码和验证码、开始本机登录返回 409 `ip_paused`。没有停用时，开始本机登录也会先等地区和评分的结果，最多 5 秒，不合格同样返回 409 `ip_paused`。申请售后时，不在质保内的订单返回 409 `not_covered`。
+- `/agent/v1/state` 的 `ipSignin`（0.7.3 起）：电脑没有停用，但现在登录会被拒绝的原因，结构同 `ipPause`。只在这台电脑 20 分钟内开始过登录，或评分的提问还在时才有内容，否则是 `{}`。没有这一项说明服务器是旧版。0.7.2 忽略它。
+- 停用期间，设备接口的选择账号、查看密码和验证码、开始本机登录返回 409 `ip_paused`。没有停用时，开始本机登录也会先等地区和评分的结果，最多 5 秒，不合格同样返回 409 `ip_paused`。0.7.3 起，`ip_paused` 的响应多出 `ipPause`，结构同 `ipSignin`。登录途中（带 `flow`）取资料时，地区刚变得不支持的 30 秒内返回 409 `ip_wait`，客户端隔几秒再取，地区恢复后照常返回。申请售后时，不在质保内的订单返回 409 `not_covered`。
 - `/api/admin/egress/history` 的地址记录多出 `country`（按当前地区库查得的国家代码）和 `lookup`（记录结束前最后一次评分，没有时取该地址最早一次评分）。`place` 仍为观测时保存的地区。
 
 ## 商店、钱包与登录安全

@@ -10,7 +10,7 @@ import { describeDeviceStatus, formatDeviceLabel } from './devices.js';
 import { buildActionConfirm, interpretDeliveryOutcome, rented, renderGrantTerm, validateGrantDraft } from './grants.js';
 import { accountFreshness, countdownText, snapshotFreshness, windowFreshness } from './freshness.js';
 import { exclusiveForUser, exclusiveWithChange } from './exclusive.js';
-import { accountAbout, chosenDevice, computers, exclusiveHome, hero, poolAccounts, poolsCard, pausedCard, poolWindows, remains, tabs, weekHTML } from './home.js';
+import { accountAbout, chosenDevice, computers, exclusiveHome, hero, poolAccounts, poolsCard, pauseAnswer, pausedCard, poolWindows, remains, tabs, weekHTML } from './home.js';
 import { menuTrigger, startMenus } from './menu.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
@@ -1175,7 +1175,7 @@ function goOn(deviceId, control) {
   const ok = $('#ip-go-on');
   if (ok) ok.onclick = async () => {
     if (!samePause()) { modal.close(task); return; }
-    const result = await modal.runPending(() => api.ipContinue({ deviceId, cardId: p.cardId, heldAt: p.heldAt, ...(p.signin && { signin: true }) }), { verify: async () => {
+    const result = await modal.runPending(() => api.ipContinue(pauseAnswer(deviceId, p)), { verify: async () => {
       const { adopted } = await poller.refresh(true);
       // Only the same pause can be retried. Retire a superseded prompt silently.
       return { adopted, committed: !samePause() };

@@ -136,7 +136,9 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout' || signin()?.phase === 'installing';
   const running = () => signingIn(signin());
   /** The login details of this card may be on screen now. */
-  const open = (card) => visible() && !menu && !view?.pause && !view?.secretsPaused && !view?.pauseOver && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
+  // A sign-in waits for another address. The server gives nothing meanwhile.
+  const stopped = () => signin()?.show === 'paused';
+  const open = (card) => visible() && !menu && !view?.pause && !stopped() && !view?.secretsPaused && !view?.pauseOver && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
 
   // Losing permission or reaching the deadline must not wait for a window redraw.
   function conceal() {
@@ -146,16 +148,18 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
 
   // The user goes on with an address of a low score, and has read what that means.
   const pauseKey = (p) => p?.canContinue && p.rule === 'score' && p.cardId && Number.isSafeInteger(p.heldAt) && p.heldAt > 0 &&
-    p.title && p.notice ? JSON.stringify([p.cardId, p.heldAt, p.title, p.notice]) : '';
-  function mayAsk() {
-    const card = current();
+    p.title && p.notice ? JSON.stringify([p.cardId, p.heldAt, p.line, p.title, p.notice]) : '';
+  // Either the account in use is paused, or a sign-in to one was refused.
+  const pauseFor = (v, refused) => refused ? v.signinPause : v.pause;
+  function mayAsk(refused) {
+    const id = pauseFor(view, refused)?.cardId, card = refused ? cards().find((a) => a.id === id) : current();
     return visible() && !menu && !busy && !held() && !accountsLocked(view) &&
-      card && view.pause?.cardId === card.id && isUsable(card, viewNow(view));
+      card && card.id === id && isUsable(card, viewNow(view)) && !(refused && (view.pause || running()));
   }
   let question = null;
-  function goOn(p) {
+  function goOn(p, refused = false) {
     const key = pauseKey(p);
-    if (question || !key || !mayAsk() || key !== pauseKey(view.pause)) return;
+    if (question || !key || !mayAsk(refused) || key !== pauseKey(pauseFor(view, refused))) return;
     const close = () => {
       if (question?.close !== close) return;
       question = null;
@@ -163,13 +167,19 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     };
     const m = openModal({ role: 'dialog', labelledby: 'ip-go-on', onCancel: close });
     const change = btn({ label: '换 IP', variant: 'primary', onClick: close });
-    question = { key, close };
+    question = { key, close, refused };
     m.dialog.append(h('h2', { class: 'modal__title', id: 'ip-go-on' }, p.title), h('p', { class: 'modal__body' }, p.notice),
       h('div', { class: 'modal__btns' }, btn({ label: '仍要继续', variant: 'secondary', onClick: () => {
         if (question?.close !== close) return;
-        if (!mayAsk() || key !== pauseKey(view.pause)) return close();
+        if (!mayAsk(refused) || key !== pauseKey(pauseFor(view, refused))) return close();
         close();
-        op('ip-continue', () => call('ip_continue', { cardId: p.cardId, heldAt: p.heldAt }));
+        const spare = signin()?.spare, answer = { cardId: p.cardId, heldAt: p.heldAt, ...(p.line && { line: p.line }) };
+        if (!refused) op('ip-continue', () => call('ip_continue', answer));
+        else op('exclusive-signin', async () => {
+          await call('ip_continue', { ...answer, signin: true });
+          // One that shall only be able to take over must not end up in use.
+          return call('start_card_signin', ...(spare ? [] : [{ id: p.cardId }]));
+        });
       } }), change));
     change.focus();
   }
@@ -571,8 +581,10 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     if (s.phase === 'failed') {
       if (s.kept && !view.signinWaits?.includes(s.id)) return null; // the server has it by now, or did not want it
       const old = !view.pause && !view.pauseOver && list.find((a) => a.id === s.id && a.login === 'server');
+      const p = view.signinPause, low = !view.pause && (!s.spare || view.exclusiveAutoSwitch) && pauseKey(p) && p.cardId === s.id && list.some((a) => a.id === s.id && isUsable(a, viewNow(view)));
       return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert', dataset: { part: 'signin', enter: '' } }, h('div', null, s.error || '没有登录成功，请重试。'),
-        h('div', { class: 'xc-callout__end' }, act('知道了', 'stop_card_signin', 'signin-ok'),
+        h('div', { class: 'xc-callout__end' }, low ? btn({ label: '继续使用', variant: 'ghost', size: 'sm', fkey: 'xc:signin-go-on', disabled: !!busy || held() || accountsLocked(view),
+          onClick: () => goOn(p, true) }) : null, act('知道了', 'stop_card_signin', 'signin-ok'),
           old ? act('先用原来的方式上号', 'set_exclusive_current', 'signin-old', { id: old.id }) : null));
     }
     const email = list.length > 1 && s.id !== viewed && list.find((a) => a.id === s.id)?.email;
@@ -640,8 +652,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       forget();
       cardKey = key;
     }
-    if (question && (!mayAsk() || question.key !== pauseKey(v.pause))) question.close();
-    if (!open(card) && (password || code || reading || signing() || accountsLocked(v) || tickTimer)) {
+    if (question && (!mayAsk(question.refused) || question.key !== pauseKey(pauseFor(v, question.refused)))) question.close();
+    if (!open(card) && (password || code || reading || signing() || stopped() || accountsLocked(v) || tickTimer)) {
       stopTick();
       forget();
     }
@@ -653,7 +665,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       !resting && v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
         list.every(a => exclusiveExhausted(a, now)) ? '所有账号的额度都已用完，恢复后会自动使用。' :
           '当前账号额度已用完，暂无已确认可用的替代账号。') : null,
-      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting || v.secretsPaused ? [] : details(card, now))),
+      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting || v.secretsPaused || stopped() ? [] : details(card, now))),
       resting ? null : quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),
@@ -679,7 +691,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       const card = v?.exclusiveAccounts?.find(a => a.id === viewed);
       if (!card || fingerprint(card) !== cardKey || accountsLocked(v) || !isUsable(card, viewNow(v)) ||
           !v.secretsPaused !== !view.secretsPaused || !v.pauseOver !== !view.pauseOver ||
-          !v.pause !== !view.pause || pauseKey(v.pause) !== pauseKey(view.pause) || (question && (busyKey || held())) ||
+          !v.pause !== !view.pause || pauseKey(v.pause) !== pauseKey(view.pause) || pauseKey(v.signinPause) !== pauseKey(view.signinPause) || (question && (busyKey || held())) ||
           v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||
           v.exclusiveSwitching || busyKey === 'exclusive-login' || busyKey === 'exclusive-logout' || signin()?.phase === 'installing') this.hide();
     },

@@ -222,6 +222,7 @@ func (c *Core) forgetCardsLocked() {
 	c.shopOpen, c.renewOrders = false, nil
 	c.secretEpoch++
 	c.address, c.pause, c.pauseOver = nil, nil, false
+	c.signinPause, c.signinTold = nil, false
 }
 
 func (v cardView) card(id string) *store.ExclusiveCard {
