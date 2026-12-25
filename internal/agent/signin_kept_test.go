@@ -2,9 +2,14 @@ package agent_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -304,6 +309,130 @@ func TestSignInAtTheLastMoment(t *testing.T) {
 				if time.Now().After(until) {
 					t.Fatal("file", v, "open", g.openai.open())
 				}
+			}
+		})
+	}
+}
+
+// renewsUnreported is a computer that comes back after days with a login that
+// the server has not heard of. OpenAI has replaced the refresh token already,
+// and its answer waits.
+func renewsUnreported(t *testing.T) (g *signinGateway, id string, answer func()) {
+	t.Helper()
+	g, id = keptSignIn(t)
+	used, open := (&restingGateway{signinGateway: g}).holdRenewal()
+	answer = sync.OnceFunc(open)
+	t.Cleanup(answer) // or OpenAI's server never closes
+	g.later(11 * 24 * time.Hour)
+	g.cut.Store(false)
+	g.core.TriggerGrantsRefresh()
+	for until := time.After(20 * time.Second); ; g.core.TriggerGrantsRefresh() {
+		select {
+		case <-used:
+			if !g.core.Renewing() {
+				t.Fatal("nobody knows that it is being renewed")
+			}
+			return g, id, answer
+		case <-until:
+			t.Fatal("no renewal")
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// An update or the end of the program waits for such a renewal too.
+func TestProgramEndsWhileAnUnreportedSignInIsRenewed(t *testing.T) {
+	ends := func(g *signinGateway, done <-chan error, answer func()) {
+		g.t.Helper()
+		time.Sleep(300 * time.Millisecond)
+		select {
+		case err := <-done:
+			g.t.Fatal("did not wait", err)
+		default:
+		}
+		g.cut.Store(true) // it cannot tell the server any more
+		answer()
+		g.must(<-done)
+	}
+	kept := func(g *signinGateway, id string) {
+		g.t.Helper()
+		if v, text := g.file(id); v != 2 || !strings.Contains(text, `"owed":"result"`) || g.openai.open() != 1 || g.openai.renewed.Load() != 1 {
+			g.t.Fatal("lost the renewed login", v, g.openai.open(), g.openai.renewed.Load())
+		}
+	}
+	t.Run("the program ends", func(t *testing.T) {
+		g, id, answer := renewsUnreported(t)
+		done := make(chan error, 1)
+		go func() { done <- g.core.ShutdownLocal(context.Background()) }()
+		ends(g, done, answer)
+		kept(g, id)
+	})
+	t.Run("an update", func(t *testing.T) {
+		old := agent.Build
+		t.Cleanup(func() { agent.Build = old })
+		agent.Build = "730"
+		g, id, answer := renewsUnreported(t)
+		app := filepath.Join(g.dir, "Test.app")
+		update := func(force bool) error {
+			raw, _ := json.Marshal(map[string]any{"force": force, "record": agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 740),
+				Kept: agent.StagePath(app, 740), FromBuild: 730, Build: 740, FromVersion: "0.7.3", Version: "0.7.4", Nonce: "nonce", Phase: agent.UpdatePrepared}})
+			_, err := g.core.Call(t.Context(), "prepare_update", raw)
+			return err
+		}
+		if err := update(false); err == nil || err.Error() != agent.ErrUpdateBusy.Error() {
+			t.Fatal("does not wait", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- update(true) }()
+		ends(g, done, answer)
+		kept(g, id)
+		// Nothing is renewed any more once the update has begun.
+		g.later(22 * 24 * time.Hour) // the renewed access token has ended as well
+		g.cut.Store(false)
+		for range 10 {
+			g.core.TriggerGrantsRefresh()
+			time.Sleep(100 * time.Millisecond)
+		}
+		kept(g, id)
+		g.must(g.core.ShutdownLocal(context.Background()))
+	})
+}
+
+// The disk does not take the renewed login. Then the server has it, or nobody.
+func TestUnreportedSignInWithAFullDisk(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("nothing keeps this user from writing")
+	}
+	for name, refused := range map[string]bool{"the server takes it": false, "nor does the server take it": true} {
+		t.Run(name, func(t *testing.T) {
+			g, id, answer := renewsUnreported(t)
+			var asked atomic.Int32
+			refuse := func(w http.ResponseWriter, r *http.Request) bool {
+				if !strings.HasSuffix(r.URL.Path, "/exclusive/login/result") {
+					return false
+				}
+				asked.Add(1)
+				if refused {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+				return refused
+			}
+			g.instead.Store(&refuse)
+			dir := filepath.Join(g.dir, "logins")
+			full := func(yes bool) { g.must(os.Chmod(dir, map[bool]os.FileMode{true: 0o500, false: 0o700}[yes])) }
+			full(true)
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			answer()
+			if refused {
+				g.until("nobody revokes it", func() bool { return g.openai.open() == 0 })
+				full(false)
+				return
+			}
+			g.until("not reported", func() bool { own, err := g.db.OwnLogins(id); return err == nil && len(own) == 1 && own[0].Version == 2 })
+			full(false)
+			g.finds("does not get it back", func() bool { v, _ := g.file(id); return v == 2 })
+			if g.openai.open() != 1 || g.openai.renewed.Load() != 1 {
+				t.Fatal(g.openai.open(), g.openai.renewed.Load())
 			}
 		})
 	}

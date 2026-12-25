@@ -80,6 +80,8 @@ type mailbox struct {
 	err  error
 }
 
+const notSaved = "登录成功了，但无法保存到本机，请检查磁盘空间后重试"
+
 var errNoSignin = errors.New("这次登录已经结束，请重新点「一键上号」")
 
 // cardSigninCall serves the shell. None of it waits for a sign-in.
@@ -302,7 +304,7 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 	// the same, and goes out later.
 	if err = k.files.put(l); err != nil {
 		k.revoke(ctx, l)
-		return errors.New("登录成功了，但无法保存到本机，请检查磁盘空间后重试")
+		return errors.New(notSaved)
 	}
 	return k.report(ctx, s, l, 3)
 }
@@ -379,30 +381,35 @@ func (k *cardKeeper) reportEarlier(ctx context.Context, s *cardSignin) (done boo
 
 // renewUnreported gets new tokens for a login that the server has not heard of
 // for so long that its access token has ended. It stays one that is still to be
-// reported as a sign-in. Called with work held.
-func (k *cardKeeper) renewUnreported(ctx context.Context, l cardLogin) (cardLogin, error) {
+// reported as a sign-in. saved is false if the disk did not take them. Called
+// with work held.
+func (k *cardKeeper) renewUnreported(ctx context.Context, l cardLogin) (renewed cardLogin, saved bool, err error) {
 	if v, heard := k.c.cardView(); !heard || v.paused != nil || k.paused(l.CardID) {
-		return l, errCardTokens
+		return l, false, errCardTokens
 	}
 	// OpenAI replaces the refresh token. Leaving now would lose the new one.
+	k.renewals.Add(1)
+	defer k.renewals.Add(-1)
+	if ctx.Err() != nil || k.c.handoff.Load() {
+		return l, false, errCardTokens // The program is about to end. The next one does it.
+	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 	defer cancel()
 	res, err := k.c.OpenAI.Refresh(rctx, l.Tokens.RefreshToken, "")
 	if errors.Is(err, oauth.ErrTerminalAuth) {
-		k.files.drop(l.CardID)
-		return l, errors.New("这次登录已经失效，请重新点「一键上号」")
+		k.drop(l.CardID)
+		return l, false, errors.New("这次登录已经失效，请重新点「一键上号」")
 	}
 	if err != nil {
 		k.hold(l.CardID, cardRenewRetry)
-		return l, errCardTokens
+		return l, false, errCardTokens
 	}
 	l.Version++
 	l.Tokens.AccessToken, l.Tokens.RefreshToken = res.Bundle.AccessToken, res.Bundle.RefreshToken
 	if res.Bundle.IDToken != "" {
 		l.Tokens.IDToken = res.Bundle.IDToken
 	}
-	_ = k.files.put(l) // with a full disk, the server's copy saves the login
-	return l, nil
+	return l, k.files.put(l) == nil, nil
 }
 
 // refusedAccount explains what happens after OpenAI refused an account.
