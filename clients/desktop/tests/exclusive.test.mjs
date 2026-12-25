@@ -750,6 +750,37 @@ test('a pause question belongs to one visible card and one press', async () => {
   assert.deepEqual(m.ops, ['ip-continue']);
 });
 
+test('a sign-in refused for a low score can go on right here', async () => {
+  const body = document.body = new Element('body');
+  Element.prototype.focus = () => {};
+  const signinPause = { rule: 'score', text: '当前 IP 评分 41，低于 60。换 IP 后再上号', canContinue: true, title: 'IP 评分 41，低于 60', notice: '继续使用后，如果账号被封，不补发、不退款。', cardId: 'a', heldAt: 7, line: 60 };
+  const signin = { id: 'a', phase: 'failed', error: '当前 IP 评分 41，低于 60。换 IP 后再上号。' };
+  const m = mount({ exclusiveAccounts: [unseen(), pro()], signinPause }, { signin });
+  assert.match(m.text(), /换 IP 后再上号。继续使用知道了/);
+  const answer = label => body.children.at(-1).all().find(n => n.tag === 'button' && n.text === label).click({ stopPropagation() {} });
+  await m.click('xc:signin-go-on');
+  assert.match(body.children.at(-1).text, /IP 评分 41，低于 60继续使用后，如果账号被封，不补发、不退款。仍要继续换 IP/);
+  answer('换 IP');
+  // The line has changed while the question was open: it asks anew.
+  await m.click('xc:signin-go-on');
+  const old = body.children.at(-1);
+  m.view = { ...m.view, signinPause: { ...signinPause, line: 50, title: 'IP 评分 41，低于 50' } };
+  m.card.checkAccess(m.view);
+  assert.ok(old.inert);
+  m.draw();
+  assert.ok(!calls.some(([name]) => /ip_continue|start_card/.test(name)));
+  await m.click('xc:signin-go-on');
+  answer('仍要继续');
+  await settle();
+  assert.deepEqual(calls.filter(([name]) => /ip_continue|start_card/.test(name)), [['ip_continue', { cardId: 'a', heldAt: 7, line: 50, signin: true }], ['start_card_signin', { id: 'a' }]]);
+
+  // Only for that account, only after that refusal, and never for a region.
+  for (const [view, state] of [[{ signinPause: { ...signinPause, cardId: 'b' } }, signin], [{ signinPause: { rule: 'region', text: 'x' } }, signin], [{}, signin],
+    [{ signinPause }, undefined], [{ signinPause }, { id: 'b', phase: 'failed', error: 'x' }]]) {
+    assert.ok(!mount({ exclusiveAccounts: [unseen(), pro()], ...view }, { signin: state }).text().includes('继续使用'), JSON.stringify([view, state]));
+  }
+});
+
 test('an account change or an empty list cancels the pause question', async () => {
   const body = document.body = new Element('body');
   Element.prototype.focus = () => {};
