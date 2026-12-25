@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -347,6 +348,48 @@ func TestSignInAtTheLastMoment(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A renewed login is saved, and the server does not answer the report. That must
+// not hold up a new login for another card until the program has ended.
+func TestSignInIsSavedBehindASlowReport(t *testing.T) {
+	g := newRestingGateway(t)
+	two := g.sell("two", 28)
+	g.until("no second card", func() bool { return g.card(two).ID != "" })
+	s := g.start(two)
+	reported, over := make(chan struct{}, 9), make(chan struct{})
+	t.Cleanup(func() { close(over) })
+	silent := func(_ http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, r.Body) // or the server does not see that nobody waits
+		reported <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-over:
+		}
+		return true
+	}
+	g.instead.Store(&silent)
+	answer := g.halfway()
+	answer()
+	select {
+	case <-reported:
+	case <-time.After(8 * time.Second):
+		t.Fatal("not reported")
+	}
+	g.person <- g.openai.signIn("two@example.test")
+	g.phase(s.Flow, agent.SigninSaving)
+	from := time.Now()
+	g.must(g.core.ShutdownLocal(context.Background()))
+	if took := time.Since(from); took > agent.EndPatience {
+		t.Fatal("ended after", took)
+	}
+	one, _ := g.file(g.id)
+	if v, _ := g.file(two); v != 1 || one != 2 || g.openai.open() != 2 {
+		t.Fatal("lost a login", v, one, g.openai.open())
 	}
 }
 

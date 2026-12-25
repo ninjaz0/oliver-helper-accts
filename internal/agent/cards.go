@@ -606,15 +606,17 @@ func (k *cardKeeper) renewNow(ctx context.Context, l cardLogin) error {
 	// copy saves the login: then it is not safe before the server has answered.
 	// Without an answer the server may have it all the same, so nothing but a
 	// clear refusal revokes it, see settle.
-	err = k.files.put(l)
-	if err == nil {
-		saved()
-		if ctx.Err() != nil {
-			return nil // The program ends. The report is on the disk.
-		}
+	if err = k.files.put(l); err != nil {
+		_, _ = k.settle(rctx, l)
+		return err
 	}
-	_, _ = k.settle(rctx, l)
-	return err
+	saved()
+	// The end of the program does not wait for this report: it is on the disk, and
+	// a new login for another card may wait to be saved behind it.
+	if ctx.Err() == nil {
+		_, _ = k.settle(ctx, l)
+	}
+	return nil
 }
 
 // fill adds the tokens to a push for a card that this computer signed in to.
