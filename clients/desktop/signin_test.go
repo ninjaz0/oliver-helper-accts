@@ -1017,9 +1017,9 @@ func TestSigninAgreedLateWhilePaused(t *testing.T) {
 // the address is good again, and any other refusal counts at once.
 func TestSigninWaitsForAGoodAddress(t *testing.T) {
 	const place = "当前 IP 在中国大陆，换到支持的地区后再试"
-	tick, soon := blinkTick, chooseSoon
-	blinkTick, chooseSoon = 20*time.Millisecond, 300*time.Millisecond
-	defer func() { blinkTick, chooseSoon = tick, soon }()
+	tick, soon, late := blinkTick, chooseSoon, chooseLate
+	blinkTick, chooseSoon, chooseLate = 20*time.Millisecond, 100*time.Millisecond, 900*time.Millisecond
+	defer func() { blinkTick, chooseSoon, chooseLate = tick, soon, late }()
 	agreed := func(err error) *signinFixture {
 		t.Helper()
 		f := newSigninFixture(t)
@@ -1036,6 +1036,17 @@ func TestSigninWaitsForAGoodAddress(t *testing.T) {
 		s := f.current()
 		return s.Phase == "installing" && s.Step == "等待换 IP" && s.Note == "当前 IP 在中国大陆，换到支持的地区后自动上号" && s.Ask
 	})
+	// Every refusal is slow. It says the same all the time.
+	for range 3 {
+		release := f.core.holdUp()
+		for from := time.Now(); time.Since(from) < 400*time.Millisecond; time.Sleep(5 * time.Millisecond) {
+			if s := f.current(); s.Step != "等待换 IP" || !s.Ask {
+				t.Fatalf("changes its mind: %+v", s)
+			}
+		}
+		release()
+		time.Sleep(50 * time.Millisecond)
+	}
 	// The answer to the good address takes its time, as with a restart of ChatGPT.
 	hold := make(chan struct{})
 	f.core.mu.Lock()
@@ -1063,12 +1074,19 @@ func TestSigninWaitsForAGoodAddress(t *testing.T) {
 		}
 		f.core.mu.Unlock()
 	}
-	// Somebody who has seen enough can stop it.
-	f = agreed(errors.New(place))
-	f.wait("installing")
-	f.stop()
-	if f.running() {
-		t.Fatal("goes on")
+	// Somebody who has seen enough can stop it, also while the server is asked.
+	for _, asking := range []bool{false, true} {
+		f = agreed(errors.New(place))
+		f.eventually("does not wait", func() bool { return f.current().Ask })
+		if asking {
+			defer f.core.holdUp()()
+			time.Sleep(50 * time.Millisecond)
+		}
+		from := time.Now()
+		f.stop()
+		if f.running() || f.current() != (signinState{}) || time.Since(from) > time.Second {
+			t.Fatal("goes on", asking, f.current(), time.Since(from))
+		}
 	}
 }
 

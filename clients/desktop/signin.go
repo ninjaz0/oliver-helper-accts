@@ -63,6 +63,9 @@ const (
 var (
 	blinkTick  = 2 * time.Second
 	chooseSoon = 1500 * time.Millisecond
+	// After a refusal. The next one may be slow behind a bad proxy, and the window
+	// must not change its mind every few seconds.
+	chooseLate = 5 * time.Second
 )
 
 const stepChoose = "登录成功，正在上号"
@@ -181,8 +184,8 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 // changes its node may go without for a moment, right now. The server installs
 // nothing meanwhile, so this asks again for a while.
 func (c *signinController) putOn(ctx context.Context, id string) error {
-	for begun := time.Now(); ; {
-		err := c.choose(ctx, id)
+	for begun, soon := time.Now(), chooseSoon; ; soon = chooseLate {
+		err := c.choose(ctx, id, soon)
 		if err == nil || ctx.Err() != nil || time.Since(begun) >= blinkLimit {
 			return err
 		}
@@ -202,9 +205,9 @@ func (c *signinController) putOn(ctx context.Context, id string) error {
 	}
 }
 
-// choose asks for the card once. A refusal comes at once. Whatever takes longer
-// is the installation, so nothing waits for another address any more.
-func (c *signinController) choose(ctx context.Context, id string) error {
+// choose asks for the card once. A refusal comes at once. What takes longer than
+// soon is the installation, so nothing waits for another address any more.
+func (c *signinController) choose(ctx context.Context, id string, soon time.Duration) error {
 	got := make(chan error, 1)
 	go func() {
 		_, err := c.call(ctx, "set_exclusive_current", map[string]any{"id": id})
@@ -213,7 +216,7 @@ func (c *signinController) choose(ctx context.Context, id string) error {
 	select {
 	case err := <-got:
 		return err
-	case <-time.After(chooseSoon):
+	case <-time.After(soon):
 		c.set(func(s *signinState) { s.Status = signin.Status{Step: stepChoose} })
 		return <-got
 	}
