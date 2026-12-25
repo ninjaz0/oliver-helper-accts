@@ -793,6 +793,18 @@ test('a sign-in refused for a low score can go on right here', async () => {
   await settle();
   assert.deepEqual(calls.filter(([name]) => /ip_continue|start_card/.test(name)), [['ip_continue', { cardId: 'a', heldAt: 7, line: 50, signin: true }], ['start_card_signin', { id: 'a' }]]);
 
+  // An account that shall only be able to take over does not replace the one in use.
+  calls = [];
+  const spare = mount({ exclusiveAccounts: [unseen(), pro()], signinPause, exclusiveAutoSwitch: true }, { signin: { ...signin, spare: true } });
+  await spare.click('xc:signin-go-on');
+  answer('仍要继续');
+  await settle();
+  assert.deepEqual(calls.filter(([name]) => /ip_continue|start_card/.test(name)).map(([name, p]) => [name, p?.id]), [['ip_continue', undefined], ['start_card_signin', undefined]]);
+  for (const view of [{ exclusiveAutoSwitch: false }, { exclusiveAutoSwitch: true, pause: { ...signinPause, cardId: 'b' }, installedEmail: pro().email }]) {
+    const m = mount({ exclusiveAccounts: [unseen(), pro()], signinPause, ...view }, { signin: { ...signin, spare: true } });
+    assert.ok(!m.find('xc:signin-go-on'), JSON.stringify(view));
+  }
+
   // Only for that account, only after that refusal, and never for a region.
   for (const [view, state] of [[{ signinPause: { ...signinPause, cardId: 'b' } }, signin], [{ signinPause: { rule: 'region', text: 'x' } }, signin], [{}, signin],
     [{ signinPause }, undefined], [{ signinPause }, { id: 'b', phase: 'failed', error: 'x' }]]) {

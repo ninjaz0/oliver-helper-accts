@@ -42,6 +42,9 @@ type signinState struct {
 	signin.Status
 	Error string `json:"error,omitempty"`
 	NewID string `json:"newId,omitempty"` // the card that took the place of a refused one
+	// Spare: another card is in use here, and this one shall only be able to take
+	// over. The sign-in must not end by using it.
+	Spare bool `json:"spare,omitempty"`
 }
 
 const (
@@ -159,6 +162,7 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 		}
 	}
 	for _, id = range c.waiting(ctx) {
+		c.set(func(s *signinState) { s.Spare = true })
 		c.next(id, "正在登录其他账号，额度用完时可以自动切换")
 		if _, _, err = c.login(ctx, id); ctx.Err() != nil {
 			return "", nil // the first card is in use, and somebody has seen enough
@@ -178,12 +182,13 @@ func (c *signinController) putOn(ctx context.Context, id string) error {
 		if err == nil || ctx.Err() != nil || time.Since(begun) >= blinkLimit {
 			return err
 		}
-		why := c.refusedPlace(ctx)
-		if why == "" || !strings.HasPrefix(err.Error(), why) {
+		// What this very answer says counts, not what is known otherwise.
+		why, away := strings.CutSuffix(err.Error(), "，"+badPlace.Again())
+		if !away {
 			return err
 		}
 		c.set(func(s *signinState) {
-			s.Status = signin.Status{Step: stepPlace, Note: strings.TrimSuffix(why, "后再试") + "后自动上号", Ask: true}
+			s.Status = signin.Status{Step: stepPlace, Note: why + "，" + badPlace.Remedy() + "后自动上号", Ask: true}
 		})
 		select {
 		case <-ctx.Done():
@@ -213,37 +218,19 @@ func (c *signinController) choose(ctx context.Context, id string) error {
 // stepPlace: only another address helps, and then it goes on by itself.
 const stepPlace = "等待换 IP"
 
+// badPlace has the words of the server for a place that is not supported.
+var badPlace = store.IPHold{Rule: store.IPRegion}
+
+// putOff reports that a sign-in gets nothing right now, and only for its place.
+func putOff(text string) bool { return strings.HasSuffix(text, "，"+badPlace.GoesOn()) }
+
 // waitsForPlace shows that the server gives nothing to the place that this
 // computer comes from. Otherwise the window would only say that it is at work.
 func waitsForPlace(s signin.Status) signin.Status {
-	if s.Show == signin.ShowCover && !s.Ask && strings.HasSuffix(s.Note, "后自动继续登录") {
+	if s.Show == signin.ShowCover && !s.Ask && putOff(s.Note) {
 		return signin.Status{Step: stepPlace, Note: s.Note, Ask: true, Show: signin.ShowPause}
 	}
 	return s
-}
-
-// refusedPlace is what the server has against the place that this computer comes
-// from, or nothing.
-func (c *signinController) refusedPlace(ctx context.Context) string {
-	snap, err := c.snapshot(ctx)
-	if p := snap.SigninPause; err == nil && p != nil && p.Rule == "region" {
-		return p.Text
-	}
-	return ""
-}
-
-func (c *signinController) snapshot(ctx context.Context) (agent.LocalSnapshot, error) {
-	res, err := c.call(ctx, "get_snapshot", map[string]any{})
-	if err != nil {
-		return agent.LocalSnapshot{}, err
-	}
-	switch s := res.(type) {
-	case agent.LocalSnapshot:
-		return s, nil
-	case desktopSnapshot:
-		return s.LocalSnapshot, nil
-	}
-	return agent.LocalSnapshot{}, errors.New("操作未完成，请稍后重试。")
 }
 
 // login signs in to a card. If OpenAI refuses the account, the card that the
@@ -258,15 +245,21 @@ func (c *signinController) login(ctx context.Context, id string) (used, newID st
 }
 
 func (c *signinController) next(id, step string) {
-	c.set(func(s *signinState) { *s = signinState{ID: id, Phase: "preparing", Status: signin.Status{Step: step}} })
+	c.set(func(s *signinState) {
+		*s = signinState{ID: id, Phase: "preparing", Status: signin.Status{Step: step}, Spare: s.Spare}
+	})
 }
 
 // waiting lists the cards that could not take over by themselves, because this
 // computer is not signed in to them. It is empty unless cards switch by
 // themselves.
 func (c *signinController) waiting(ctx context.Context) (ids []string) {
-	snap, err := c.snapshot(ctx)
-	if err != nil || snap.ExclusiveState == nil || !snap.ExclusiveAutoSwitch {
+	res, err := c.call(ctx, "get_snapshot", map[string]any{})
+	snap, ok := res.(agent.LocalSnapshot)
+	if d, also := res.(desktopSnapshot); also {
+		snap, ok = d.LocalSnapshot, true
+	}
+	if err != nil || !ok || snap.ExclusiveState == nil || !snap.ExclusiveAutoSwitch {
 		return nil
 	}
 	for _, a := range snap.ExclusiveAccounts {

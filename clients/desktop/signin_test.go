@@ -32,9 +32,8 @@ type signinCore struct {
 	hold   chan struct{} // no answer before this is closed
 	paused string        // why this computer may not use an account
 	refuse error         // to use the card in the end
-	place  string        // what the server has against the place of this computer
 
-	secretErr error // for the password and the code
+	secretErr error // for the password, the code and the website
 }
 
 func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -57,6 +56,9 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 	case "exclusive_login_start":
 		c.now = agent.CardSignin{Flow: "f", CardID: p.ID, Phase: agent.SigninPreparing, Mail: c.mail}
 	case "exclusive_login_secret":
+		if p.Field == "visit" && c.secretErr != nil {
+			return nil, c.secretErr
+		}
 		if p.Field == "visit" {
 			return store.ExclusiveSecret{Value: `{"site":{"url":"https://codes.example.test/","email":"#e","submit":"#s","code":"#c"},"email":"a@example.test"}`}, nil
 		}
@@ -89,11 +91,7 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 		return agent.LocalSnapshot{}, nil
 	case "get_snapshot":
 		cards := c.cards
-		snap := agent.LocalSnapshot{ExclusiveState: &cards}
-		if c.place != "" {
-			snap.SigninPause = &agent.AddressPause{Rule: "region", Text: c.place}
-		}
-		return snap, nil
+		return agent.LocalSnapshot{ExclusiveState: &cards}, nil
 	}
 	now := c.now
 	now.Paused = c.paused
@@ -712,6 +710,37 @@ func TestSigninWithoutTheWebsite(t *testing.T) {
 	}
 }
 
+// The address is bad just when the website shall be opened. That is no failure of
+// the website: it is asked once the address is good again.
+func TestSigninAsksForTheWebsiteAgain(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = mailPageJSON
+	site := &fakeSignin{happen: make(chan string, 4), origin: "https://codes.example.test", page: `{"state":"complete","fields":["email"],"submit":true,"text":"您的代码为 482913"}`}
+	f.open = func(link string) (signinWindow, error) {
+		if link == "https://codes.example.test/" {
+			return site, nil
+		}
+		return f.window, nil
+	}
+	f.core.mail, f.core.visits = true, true
+	f.core.secretErr = errors.New("当前 IP 在中国大陆，换到支持的地区后自动继续登录")
+	f.begin()
+	f.eventually("does not ask", func() bool { return f.core.called("exclusive_login_secret visit") })
+	f.eventually("does not ask often enough", func() bool {
+		f.core.mu.Lock()
+		defer f.core.mu.Unlock()
+		return f.core.called2("exclusive_login_secret visit", maxVisits+1)
+	})
+	f.core.mu.Lock()
+	f.core.secretErr = nil
+	said := slices.Clone(f.core.visit)
+	f.core.mu.Unlock()
+	if slices.Contains(said, "failed") {
+		t.Fatal("blames the website", said)
+	}
+	f.eventually("no code filled in", func() bool { return f.window.count(&f.window.fills) > 0 })
+}
+
 // Once the second window is gone, nobody is asked to click in it any more.
 func TestSigninForgetsTheCheckOfTheWebsite(t *testing.T) {
 	f, site := visitFixture(t, `{"state":"complete","check":{"hole":{"x":9,"y":9,"w":300,"h":65},"whole":true}}`)
@@ -932,21 +961,18 @@ func TestSigninWaitsForAGoodAddress(t *testing.T) {
 	tick, soon := blinkTick, chooseSoon
 	blinkTick, chooseSoon = 20*time.Millisecond, 300*time.Millisecond
 	defer func() { blinkTick, chooseSoon = tick, soon }()
-	refuse := func(f *signinFixture, err error, place string) {
-		f.core.mu.Lock()
-		defer f.core.mu.Unlock()
-		f.core.refuse, f.core.place = err, place
-	}
-	agreed := func(err error, place string) *signinFixture {
+	agreed := func(err error) *signinFixture {
 		t.Helper()
 		f := newSigninFixture(t)
 		f.begin()
 		f.wait("window")
-		refuse(f, err, place)
+		f.core.mu.Lock()
+		f.core.refuse = err
+		f.core.mu.Unlock()
 		f.core.phase(agent.SigninDone)
 		return f
 	}
-	f := agreed(errors.New(place), place)
+	f := agreed(errors.New(place))
 	f.eventually("does not say why", func() bool {
 		s := f.current()
 		return s.Phase == "installing" && s.Step == "等待换 IP" && s.Note == "当前 IP 在中国大陆，换到支持的地区后自动上号" && s.Ask
@@ -954,7 +980,7 @@ func TestSigninWaitsForAGoodAddress(t *testing.T) {
 	// The answer to the good address takes its time, as with a restart of ChatGPT.
 	hold := make(chan struct{})
 	f.core.mu.Lock()
-	f.core.refuse, f.core.place, f.core.hold = nil, "", hold
+	f.core.refuse, f.core.hold = nil, hold
 	f.core.mu.Unlock()
 	f.eventually("still waits", func() bool {
 		s := f.current()
@@ -967,9 +993,9 @@ func TestSigninWaitsForAGoodAddress(t *testing.T) {
 	if s := f.wait("done"); s.Error != "" || s.Note != "" {
 		t.Fatalf("%+v", s)
 	}
-	for _, other := range []struct{ err, place string }{{"当前 IP 评分 41，低于 60", ""}, {"账号已移除", place}} {
-		f = agreed(errors.New(other.err), other.place)
-		if s := f.wait("failed"); s.Error != "账号已登录好，还没有上号。"+other.err {
+	for _, other := range []string{"当前 IP 评分低于 60，换 IP 后再试", "账号已移除"} {
+		f = agreed(errors.New(other))
+		if s := f.wait("failed"); s.Error != "账号已登录好，还没有上号。"+other {
 			t.Fatalf("%+v", s)
 		}
 		f.core.mu.Lock()
@@ -979,7 +1005,7 @@ func TestSigninWaitsForAGoodAddress(t *testing.T) {
 		f.core.mu.Unlock()
 	}
 	// Somebody who has seen enough can stop it.
-	f = agreed(errors.New(place), place)
+	f = agreed(errors.New(place))
 	f.wait("installing")
 	f.stop()
 	if f.running() {
@@ -1010,6 +1036,39 @@ func TestSigninWindowWaitsForAGoodAddress(t *testing.T) {
 		if waitsForPlace(s) != s {
 			t.Fatal("changes", s)
 		}
+	}
+}
+
+// The other cards are only signed in to. If one is refused, whoever goes on with
+// it must not find it in use.
+func TestSigninKnowsASpareCard(t *testing.T) {
+	f := newSigninFixture(t)
+	f.core.cards = store.ExclusiveState{ExclusiveAutoSwitch: true, ExclusiveAccounts: []store.ExclusiveCard{{ID: "other", Status: "assigned", Login: store.LoginRequired}}}
+	f.begin()
+	if f.current().Spare {
+		t.Fatal("the chosen card is none")
+	}
+	f.core.phase(agent.SigninDone)
+	refused := func() {
+		t.Helper()
+		f.eventually("not the other card", func() bool { return f.current().ID == "other" })
+		f.core.mu.Lock()
+		f.core.now.Phase, f.core.now.Error = agent.SigninFailed, "当前 IP 评分 41，低于 60。换 IP 后再上号。"
+		f.core.mu.Unlock()
+		if s := f.wait("failed"); !s.Spare || s.ID != "other" {
+			t.Fatalf("%+v", s)
+		}
+	}
+	refused()
+	// This is how the page goes on.
+	if err := f.start(""); err != nil {
+		t.Fatal(err)
+	}
+	refused()
+	f.core.mu.Lock()
+	defer f.core.mu.Unlock()
+	if f.core.called2("set_exclusive_current other", 1) || !f.core.called2("set_exclusive_current card", 1) {
+		t.Fatal(f.core.calls)
 	}
 }
 

@@ -150,16 +150,16 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   const pauseKey = (p) => p?.canContinue && p.rule === 'score' && p.cardId && Number.isSafeInteger(p.heldAt) && p.heldAt > 0 &&
     p.title && p.notice ? JSON.stringify([p.cardId, p.heldAt, p.line, p.title, p.notice]) : '';
   // Either the account in use is paused, or a sign-in to one was refused.
-  const pauseFor = (v, signin) => signin ? v.signinPause : v.pause;
-  function mayAsk(signin) {
-    const id = pauseFor(view, signin)?.cardId, card = signin ? cards().find((a) => a.id === id) : current();
+  const pauseFor = (v, refused) => refused ? v.signinPause : v.pause;
+  function mayAsk(refused) {
+    const id = pauseFor(view, refused)?.cardId, card = refused ? cards().find((a) => a.id === id) : current();
     return visible() && !menu && !busy && !held() && !accountsLocked(view) &&
-      card && card.id === id && isUsable(card, viewNow(view)) && !(signin && (view.pause || running()));
+      card && card.id === id && isUsable(card, viewNow(view)) && !(refused && (view.pause || running()));
   }
   let question = null;
-  function goOn(p, signin = false) {
+  function goOn(p, refused = false) {
     const key = pauseKey(p);
-    if (question || !key || !mayAsk(signin) || key !== pauseKey(pauseFor(view, signin))) return;
+    if (question || !key || !mayAsk(refused) || key !== pauseKey(pauseFor(view, refused))) return;
     const close = () => {
       if (question?.close !== close) return;
       question = null;
@@ -167,17 +167,18 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     };
     const m = openModal({ role: 'dialog', labelledby: 'ip-go-on', onCancel: close });
     const change = btn({ label: '换 IP', variant: 'primary', onClick: close });
-    question = { key, close, signin };
+    question = { key, close, refused };
     m.dialog.append(h('h2', { class: 'modal__title', id: 'ip-go-on' }, p.title), h('p', { class: 'modal__body' }, p.notice),
       h('div', { class: 'modal__btns' }, btn({ label: '仍要继续', variant: 'secondary', onClick: () => {
         if (question?.close !== close) return;
-        if (!mayAsk(signin) || key !== pauseKey(pauseFor(view, signin))) return close();
+        if (!mayAsk(refused) || key !== pauseKey(pauseFor(view, refused))) return close();
         close();
-        const answer = { cardId: p.cardId, heldAt: p.heldAt, ...(p.line && { line: p.line }) };
-        if (!signin) op('ip-continue', () => call('ip_continue', answer));
+        const spare = signin()?.spare, answer = { cardId: p.cardId, heldAt: p.heldAt, ...(p.line && { line: p.line }) };
+        if (!refused) op('ip-continue', () => call('ip_continue', answer));
         else op('exclusive-signin', async () => {
           await call('ip_continue', { ...answer, signin: true });
-          return call('start_card_signin', { id: p.cardId });
+          // One that shall only be able to take over must not end up in use.
+          return call('start_card_signin', ...(spare ? [] : [{ id: p.cardId }]));
         });
       } }), change));
     change.focus();
@@ -579,7 +580,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       onClick: () => op('exclusive-signin', () => call(method, params)) });
     if (s.phase === 'failed') {
       const old = !view.pause && !view.pauseOver && list.find((a) => a.id === s.id && a.login === 'server');
-      const p = view.signinPause, low = pauseKey(p) && p.cardId === s.id && list.some((a) => a.id === s.id && isUsable(a, viewNow(view)));
+      const p = view.signinPause, low = !view.pause && (!s.spare || view.exclusiveAutoSwitch) && pauseKey(p) && p.cardId === s.id && list.some((a) => a.id === s.id && isUsable(a, viewNow(view)));
       return h('div', { class: 'xc-callout xc-callout--warn', role: 'alert', dataset: { part: 'signin', enter: '' } }, h('div', null, s.error || '没有登录成功，请重试。'),
         h('div', { class: 'xc-callout__end' }, low ? btn({ label: '继续使用', variant: 'ghost', size: 'sm', fkey: 'xc:signin-go-on', disabled: !!busy || held() || accountsLocked(view),
           onClick: () => goOn(p, true) }) : null, act('知道了', 'stop_card_signin', 'signin-ok'),
@@ -650,7 +651,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       forget();
       cardKey = key;
     }
-    if (question && (!mayAsk(question.signin) || question.key !== pauseKey(pauseFor(v, question.signin)))) question.close();
+    if (question && (!mayAsk(question.refused) || question.key !== pauseKey(pauseFor(v, question.refused)))) question.close();
     if (!open(card) && (password || code || reading || signing() || stopped() || accountsLocked(v) || tickTimer)) {
       stopTick();
       forget();
