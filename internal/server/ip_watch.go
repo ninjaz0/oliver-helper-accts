@@ -1099,7 +1099,7 @@ const ipBlink = 30 * time.Second
 func (s *Server) refuseSigninSecret(w http.ResponseWriter, r *http.Request, d store.Device) bool {
 	hold, line, err := s.ipRefusal(r.Context(), d)
 	if err == nil && hold != nil && hold.Mark == "" && s.store.Now().Sub(time.Unix(hold.HeldAt, 0)) < ipBlink {
-		writeCodedErr(w, http.StatusConflict, "ip_wait", hold.Reason(line)+"，恢复后自动继续", nil)
+		writeCodedErr(w, http.StatusConflict, "ip_wait", hold.Reason(line)+"，"+hold.Remedy()+"后自动继续登录", nil)
 		return true
 	}
 	return s.refuseIP(w, r, d)

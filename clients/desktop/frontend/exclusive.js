@@ -136,7 +136,9 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   const signing = () => !!view?.exclusiveSwitching || busy === 'exclusive-login' || busy === 'exclusive-logout' || signin()?.phase === 'installing';
   const running = () => signingIn(signin());
   /** The login details of this card may be on screen now. */
-  const open = (card) => visible() && !menu && !view?.pause && !view?.secretsPaused && !view?.pauseOver && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
+  // A sign-in waits for another address. The server gives nothing meanwhile.
+  const stopped = () => signin()?.show === 'paused';
+  const open = (card) => visible() && !menu && !view?.pause && !stopped() && !view?.secretsPaused && !view?.pauseOver && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
 
   // Losing permission or reaching the deadline must not wait for a window redraw.
   function conceal() {
@@ -649,7 +651,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       cardKey = key;
     }
     if (question && (!mayAsk(question.signin) || question.key !== pauseKey(pauseFor(v, question.signin)))) question.close();
-    if (!open(card) && (password || code || reading || signing() || accountsLocked(v) || tickTimer)) {
+    if (!open(card) && (password || code || reading || signing() || stopped() || accountsLocked(v) || tickTimer)) {
       stopTick();
       forget();
     }
@@ -661,7 +663,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       !resting && v.exclusiveAllExhausted ? h('div', { class: 'xc-callout xc-callout--warn', role: 'status' },
         list.every(a => exclusiveExhausted(a, now)) ? '所有账号的额度都已用完，恢复后会自动使用。' :
           '当前账号额度已用完，暂无已确认可用的替代账号。') : null,
-      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting || v.secretsPaused ? [] : details(card, now))),
+      h('div', { class: 'xc-surface' }, identity(card, list, now), ...(resting || v.secretsPaused || stopped() ? [] : details(card, now))),
       resting ? null : quota(card, now),
       h('div', { class: 'xc-term' }, icon('calendar'),
         h('div', { class: 'xc-term__text' }, h('strong', null, '服务有效期'),

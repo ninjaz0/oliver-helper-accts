@@ -33,6 +33,8 @@ type signinCore struct {
 	paused string        // why this computer may not use an account
 	refuse error         // to use the card in the end
 	place  string        // what the server has against the place of this computer
+
+	secretErr error // for the password and the code
 }
 
 func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -67,6 +69,9 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 		}
 		if p.Field == "mail" {
 			return store.ExclusiveSecret{ExpiresInMs: 700}, nil // and then its time is over
+		}
+		if c.secretErr != nil {
+			return nil, c.secretErr
 		}
 		return store.ExclusiveSecret{Value: "secret-" + p.Field, ExpiresInMs: 20000}, nil
 	case "exclusive_login_cancel":
@@ -924,9 +929,9 @@ func TestSigninAgreedLateWhilePaused(t *testing.T) {
 // the address is good again, and any other refusal counts at once.
 func TestSigninWaitsForAGoodAddress(t *testing.T) {
 	const place = "当前 IP 在中国大陆，换到支持的地区后再试"
-	was := blinkTick
-	blinkTick = 20 * time.Millisecond
-	defer func() { blinkTick = was }()
+	tick, soon := blinkTick, chooseSoon
+	blinkTick, chooseSoon = 20*time.Millisecond, 300*time.Millisecond
+	defer func() { blinkTick, chooseSoon = tick, soon }()
 	refuse := func(f *signinFixture, err error, place string) {
 		f.core.mu.Lock()
 		defer f.core.mu.Unlock()
@@ -944,9 +949,21 @@ func TestSigninWaitsForAGoodAddress(t *testing.T) {
 	f := agreed(errors.New(place), place)
 	f.eventually("does not say why", func() bool {
 		s := f.current()
-		return s.Phase == "installing" && s.Note == "当前 IP 在中国大陆，恢复后自动继续"
+		return s.Phase == "installing" && s.Step == "等待换 IP" && s.Note == "当前 IP 在中国大陆，换到支持的地区后自动上号" && s.Ask
 	})
-	refuse(f, nil, "")
+	// The answer to the good address takes its time, as with a restart of ChatGPT.
+	hold := make(chan struct{})
+	f.core.mu.Lock()
+	f.core.refuse, f.core.place, f.core.hold = nil, "", hold
+	f.core.mu.Unlock()
+	f.eventually("still waits", func() bool {
+		s := f.current()
+		return s.Step == "登录成功，正在上号" && s.Note == "" && !s.Ask
+	})
+	f.core.mu.Lock()
+	f.core.hold = nil
+	f.core.mu.Unlock()
+	close(hold)
 	if s := f.wait("done"); s.Error != "" || s.Note != "" {
 		t.Fatalf("%+v", s)
 	}
@@ -967,6 +984,32 @@ func TestSigninWaitsForAGoodAddress(t *testing.T) {
 	f.stop()
 	if f.running() {
 		t.Fatal("goes on")
+	}
+}
+
+// The window says the same while the server gives nothing for the address, and
+// goes on as soon as it does. Somebody at work on the page is left alone.
+func TestSigninWindowWaitsForAGoodAddress(t *testing.T) {
+	const why = "当前 IP 在中国大陆，换到支持的地区后自动继续登录"
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/log-in/password","state":"complete","fields":[{"type":"password","name":"current-password"}],"buttons":[{"tag":"button","type":"submit","text":"继续"}]}`
+	f.core.secretErr = errors.New(why)
+	f.begin()
+	f.eventually("does not say what it waits for", func() bool {
+		s := f.current()
+		return s.Phase == "window" && s.Step == "等待换 IP" && s.Note == why && s.Ask && s.Show == signin.ShowPause
+	})
+	f.core.mu.Lock()
+	f.core.secretErr = nil
+	f.core.mu.Unlock()
+	f.eventually("does not go on", func() bool {
+		s := f.current()
+		return s.Phase == "window" && s.Show == signin.ShowCover && !s.Ask && s.Note == ""
+	})
+	for _, s := range []signin.Status{{Step: "x", Note: why, Show: signin.ShowPage}, {Step: "x", Note: why, Ask: true}, {Step: "x", Note: "网络连接失败"}} {
+		if waitsForPlace(s) != s {
+			t.Fatal("changes", s)
+		}
 	}
 }
 

@@ -572,6 +572,10 @@ test('the card follows the sign-in in its window', async () => {
   Object.assign(signin, { phase: 'installing', step: '登录成功，正在上号', note: '', ask: false });
   m.draw();
   assert.ok(m.find('xc:login').disabled && !m.text().includes('761 983'));
+  Object.assign(signin, { step: '等待换 IP', note: '当前 IP 在中国大陆，换到支持的地区后自动上号', ask: true });
+  m.draw();
+  assert.ok(/等待换 IP.*后自动上号/.test(m.text()) && !m.text().includes('正在上号') && !m.nodes().some(n => /spinner/.test(n.className)));
+  Object.assign(signin, { note: '', ask: false });
   Object.assign(signin, { phase: 'done', step: '' });
   m.draw();
   assert.ok(m.text().includes('一键上号') && !m.text().includes('正在登录'));
@@ -591,6 +595,21 @@ test('a sign-in under way can always be cancelled', async () => {
   const stopped = { id: 'a', phase: 'window', step: '已暂停', note: '停用时 IP 评分 41，低于 60。', ask: true, show: 'paused' };
   assert.ok(!mount({ exclusiveAccounts: [unseen()], pause }, { signin: stopped }).text().includes('评分 41'));
   assert.ok(mount({ exclusiveAccounts: [unseen()] }, { signin: stopped }).text().includes('评分 41'), 'without a notice above');
+  // The server would refuse the details for the same reason.
+  calls = [];
+  const waits = { id: 'a', phase: 'window', step: '填写密码' }, m = mount({ exclusiveAccounts: [unseen()] }, { signin: waits });
+  await settle();
+  assert.ok(m.text().includes('761 983'));
+  Object.assign(waits, { step: '等待换 IP', note: '当前 IP 在中国大陆，换到支持的地区后自动继续登录', ask: true, show: 'paused' });
+  m.draw();
+  calls = [];
+  await settle();
+  assert.ok(/等待换 IP.*自动继续登录/.test(m.text()) && !/761 983|密码|两步码/.test(m.text()), m.text());
+  assert.ok(!calls.some(([name]) => name === 'exclusive_secret'));
+  Object.assign(waits, { step: '填写密码', note: '', ask: false, show: '' });
+  m.draw();
+  await settle();
+  assert.ok(m.text().includes('761 983'), 'and comes back');
 });
 
 test('switching by itself signs in to the other cards as well', async () => {

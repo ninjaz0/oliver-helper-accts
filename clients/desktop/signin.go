@@ -54,7 +54,13 @@ const (
 	browserNote = "用下面的按钮复制邮箱、密码和两步码。浏览器里如果已经登录了别的账号，请先选择「使用其他账号」。"
 )
 
-var blinkTick = 2 * time.Second // shorter in tests
+// Shorter in tests.
+var (
+	blinkTick  = 2 * time.Second
+	chooseSoon = 1500 * time.Millisecond
+)
+
+const stepChoose = "登录成功，正在上号"
 
 // signinController runs the sign-in to one exclusive card at a time. The core
 // prepares it and stores what comes of it, the window shows OpenAI's page, and a
@@ -143,7 +149,7 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 			return newID, err
 		}
 		c.set(func(s *signinState) {
-			s.Phase, s.Status = "installing", signin.Status{Step: "登录成功，正在上号"}
+			s.Phase, s.Status = "installing", signin.Status{Step: stepChoose}
 		})
 		if err = c.putOn(ctx, id); err != nil {
 			if ctx.Err() == nil {
@@ -168,7 +174,7 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 // nothing meanwhile, so this asks again for a while.
 func (c *signinController) putOn(ctx context.Context, id string) error {
 	for begun := time.Now(); ; {
-		_, err := c.call(ctx, "set_exclusive_current", map[string]any{"id": id})
+		err := c.choose(ctx, id)
 		if err == nil || ctx.Err() != nil || time.Since(begun) >= blinkLimit {
 			return err
 		}
@@ -176,13 +182,44 @@ func (c *signinController) putOn(ctx context.Context, id string) error {
 		if why == "" || !strings.HasPrefix(err.Error(), why) {
 			return err
 		}
-		c.set(func(s *signinState) { s.Note = strings.SplitN(why, "，", 2)[0] + "，恢复后自动继续" })
+		c.set(func(s *signinState) {
+			s.Status = signin.Status{Step: stepPlace, Note: strings.TrimSuffix(why, "后再试") + "后自动上号", Ask: true}
+		})
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(blinkTick):
 		}
 	}
+}
+
+// choose asks for the card once. A refusal comes at once. Whatever takes longer
+// is the installation, so nothing waits for another address any more.
+func (c *signinController) choose(ctx context.Context, id string) error {
+	got := make(chan error, 1)
+	go func() {
+		_, err := c.call(ctx, "set_exclusive_current", map[string]any{"id": id})
+		got <- err
+	}()
+	select {
+	case err := <-got:
+		return err
+	case <-time.After(chooseSoon):
+		c.set(func(s *signinState) { s.Status = signin.Status{Step: stepChoose} })
+		return <-got
+	}
+}
+
+// stepPlace: only another address helps, and then it goes on by itself.
+const stepPlace = "等待换 IP"
+
+// waitsForPlace shows that the server gives nothing to the place that this
+// computer comes from. Otherwise the window would only say that it is at work.
+func waitsForPlace(s signin.Status) signin.Status {
+	if s.Show == signin.ShowCover && !s.Ask && strings.HasSuffix(s.Note, "后自动继续登录") {
+		return signin.Status{Step: stepPlace, Note: s.Note, Ask: true, Show: signin.ShowPause}
+	}
+	return s
 }
 
 // refusedPlace is what the server has against the place that this computer comes
@@ -574,6 +611,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				return c.mailCode(ctx, s.Flow, &visits, about)
 			},
 			Say: func(status signin.Status) {
+				status = waitsForPlace(status)
 				agreed.Store(status.Step == signin.StepFinish)
 				near.Store(status.Step == signin.StepFinish || status.Step == signin.StepConsent)
 				w.say(status)

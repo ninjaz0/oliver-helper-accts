@@ -104,20 +104,20 @@ func throughABlink(t *testing.T, p *ipTrial, g *signinGateway, id string) {
 	}
 	secret("")
 	p.entry.source.Store(badExit)
-	secret("当前 IP 在中国大陆，恢复后自动继续")
+	secret("当前 IP 在中国大陆，换到支持的地区后自动继续登录")
 	begun := time.Now()
 	for time.Since(begun) < 8*time.Second {
 		if now := g.signinNow(s.Flow); now.Paused != "" || now.Phase != agent.SigninOpen {
 			t.Fatalf("does not wait: %+v", now)
 		}
-		secret("恢复后自动继续")
+		secret("后自动继续登录")
 	}
 	p.entry.source.Store(goodExit)
 	secret("")
 
 	// OpenAI agrees while the address is bad. The login is kept, but not used.
 	p.entry.source.Store(badExit)
-	secret("恢复后自动继续")
+	secret("后自动继续登录")
 	g.person <- g.openai.signIn("one@example.test")
 	g.phase(s.Flow, agent.SigninDone)
 	p.call(t, "set_hosting_intent", `{"intent":"auto"}`)

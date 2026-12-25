@@ -100,7 +100,7 @@ func TestSigninSitsOutABlink(t *testing.T) {
 		n.from(ipCN, 5*time.Second)
 		for range 5 {
 			for _, field := range []string{"password", "code", "mail"} {
-				if out := n.secret(flow, field, 409); out["code"] != "ip_wait" || out["error"] != "当前 IP 在中国大陆，恢复后自动继续" || out["value"] != nil {
+				if out := n.secret(flow, field, 409); out["code"] != "ip_wait" || out["error"] != "当前 IP 在中国大陆，换到支持的地区后自动继续登录" || out["value"] != nil {
 					t.Fatal(field, out)
 				}
 			}
