@@ -245,7 +245,8 @@ type ExclusiveCard struct {
 	// lacks the windows that have been reset since.
 	LastQuota []ExclusiveWindow `json:"lastQuota,omitempty"`
 	// QuotaFailed: the last check did not work. A window that has been reset
-	// also sets QuotaError, but nothing is wrong then.
+	// also sets QuotaError, but nothing is wrong then. In a snapshot, checks
+	// must have gone on failing, see unreadable.
 	QuotaFailed bool   `json:"quotaFailed,omitempty"`
 	SampleID    string `json:"sampleId,omitempty"`
 	CanAssign   bool   `json:"canAssign,omitempty"`
@@ -711,8 +712,12 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	} else {
 		err = tx.Commit()
 	}
-	if sample == "" || err != nil {
+	if err != nil {
 		return false, err
+	}
+	s.noteCheck(a.ID, sample == "", true)
+	if sample == "" {
+		return false, nil
 	}
 	s.tellQuota(a.ID, before.TenantID, readAt, windows)
 	return true, nil

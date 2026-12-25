@@ -431,6 +431,7 @@ test('whoever has trouble with an account can report it from the first page', ()
     assert.doesNotMatch(page(over), /data-home-renew/);
   }
   assert.equal(trouble({ ...mine, quotaError: '读取失败', quotaFailed: true, quotaUpdatedAt: new Date(now - 60000).toISOString() }, now), '', 'one failed reading is nothing yet');
+  assert.equal(trouble({ ...mine, quotaError: '读取失败', quotaUpdatedAt: old }, now), '', 'the computer is off, nobody goes on trying');
   const asked = { ...market, orders: [{ ...order, help: '登录不了' }] };
   assert.match(page({ status: 'fault' }, asked), /售后处理中/);
   assert.doesNotMatch(page({ status: 'fault' }, asked), /data-home-help/);

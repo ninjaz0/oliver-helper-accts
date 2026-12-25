@@ -88,6 +88,55 @@ func (s *Store) readTime(q QuotaSnapshot) int64 {
 	return min(q.ReadAt, now)
 }
 
+// failedChecks follows checks of a card that fail one after the other. It is
+// kept in memory only: after a restart it takes a while to know again.
+type failedChecks struct {
+	since, last int64
+	server      bool // the last one was made with the server's own login
+}
+
+const (
+	failedLong   = 60 * 60 // when a computer's failures are worth a word
+	failedPause  = 10 * 60 // a computer that is on tries again every 2 minutes
+	failedServer = 60 * 60 // the server waits longer after each failure
+)
+
+// noteCheck must only be called after the check has been committed.
+func (s *Store) noteCheck(card string, failed, server bool) {
+	now := s.Now().Unix()
+	s.failedMu.Lock()
+	defer s.failedMu.Unlock()
+	if !failed {
+		delete(s.failed, card)
+		return
+	}
+	f, known := s.failed[card]
+	if !known || now-f.last > failedPause {
+		f.since = now
+	}
+	f.last, f.server = now, server
+	if s.failed == nil {
+		s.failed = map[string]failedChecks{}
+	}
+	s.failed[card] = f
+}
+
+// unreadable tells a card that cannot be read from one whose computer is off.
+// Nobody tries to read that one, and its last check may have failed just
+// because the computer was about to go.
+func (s *Store) unreadable(card string, now int64) bool {
+	s.failedMu.Lock()
+	defer s.failedMu.Unlock()
+	f, known := s.failed[card]
+	if !known {
+		return false
+	}
+	if f.server {
+		return now-f.last <= failedServer
+	}
+	return now-f.last <= failedPause && now-f.since >= failedLong
+}
+
 // outdated reports that a later check is known already.
 func (a *ExclusiveCard) outdated(readAt int64) bool { return readAt < a.readMs }
 

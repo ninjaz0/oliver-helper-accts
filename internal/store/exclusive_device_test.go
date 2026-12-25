@@ -178,6 +178,7 @@ func TestLastReadingOutlivesItsWindows(t *testing.T) {
 	}
 	_, err = s.db.Exec(`UPDATE exclusive_accounts SET quota_error='no answer',sample_id='' WHERE id=?`, id)
 	exclusiveOK(t, err)
+	s.noteCheck(id, true, true)
 	if c := card(); !c.QuotaFailed || len(c.LastQuota) != 2 {
 		t.Fatal(c)
 	}
@@ -316,5 +317,102 @@ func TestDeviceQuotaHistoryUsesCommittedTime(t *testing.T) {
 	exclusiveOK(t, f.st.db.QueryRow("SELECT quota_updated_at FROM exclusive_accounts WHERE id=?", id).Scan(&stored))
 	if told.At != stored {
 		t.Fatalf("history time %d differs from stored time %d", told.At, stored)
+	}
+}
+
+// A card is only called unreadable while somebody tries to read it and goes on
+// failing. The last check of a computer that was switched off proves nothing.
+func TestSwitchedOffComputerIsNoFailure(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	f.signsIn(ClientLoginOn)
+	u := exclusiveUser(t, s, "owner")
+	d := f.laptop(u)
+	id := f.unseen("own", "plus")
+	exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
+	_, err := s.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(1000*time.Hour), id)
+	exclusiveOK(t, err)
+	f.signIn(u, d, id, "own")
+	q := QuotaSnapshot{HasPrimaryWindow: true, PrimaryWindowSeconds: 18000, PrimaryUsedPercent: 30, HasSecondaryWindow: true, SecondaryWindowSeconds: 604800, SecondaryUsedPercent: 5}
+	read := func(problem string) {
+		t.Helper()
+		_, err := s.SaveDeviceQuota(u, d, id, "plus", q, problem)
+		exclusiveOK(t, err)
+	}
+	// The console and the owner's page say the same, and both keep the numbers.
+	failed := func(want bool, why string) {
+		t.Helper()
+		for _, snap := range []DashboardSnapshot{mustSnap(t, s, "platform", ""), mustSnap(t, s, "tenant", u)} {
+			c := snap.ExclusiveAccounts[0]
+			if c.QuotaFailed != want || len(c.LastQuota) != 2 || c.LastQuota[0].Remaining != 70 {
+				t.Fatalf("%s: failed %v, last %v", why, c.QuotaFailed, c.LastQuota)
+			}
+		}
+	}
+	keepFailing := func(d time.Duration) {
+		t.Helper()
+		for end := f.now.Add(d); f.now.Before(end); f.now = f.now.Add(2 * time.Minute) {
+			read("no answer")
+		}
+	}
+	read("")
+	f.now = f.now.Add(10 * time.Minute)
+	read("no answer")
+	failed(false, "one failure")
+	for range 3 { // off for the night
+		f.now = f.now.Add(4 * time.Hour)
+		failed(false, "switched off right after a failure")
+	}
+	// In the morning the first checks fail until the network is there.
+	keepFailing(6 * time.Minute)
+	failed(false, "just switched on")
+	keepFailing(50 * time.Minute)
+	failed(false, "not yet an hour")
+	keepFailing(10 * time.Minute)
+	failed(true, "on, and nothing but failures for an hour")
+	f.now = f.now.Add(11 * time.Minute)
+	failed(false, "switched off again")
+	keepFailing(70 * time.Minute)
+	failed(true, "on and failing again")
+	read("")
+	failed(false, "it works")
+
+	// After a restart nothing is known, and it takes another hour.
+	keepFailing(70 * time.Minute)
+	s.failed = nil
+	failed(false, "restarted")
+	keepFailing(70 * time.Minute)
+	failed(true, "an hour after the restart")
+}
+
+// The server is always on, so its failures count as before. That has nothing to
+// do with the computers of the owner.
+func TestServerFailuresCountAtOnce(t *testing.T) {
+	f := newPoolFixture(t)
+	s := f.st
+	u := exclusiveUser(t, s, "owner")
+	id := f.assign(u, "served", "plus")
+	fail := func() {
+		t.Helper()
+		_, err := s.SaveExclusiveQuota(loadExclusiveTest(t, s, id), "plus", QuotaSnapshot{}, "no answer", false)
+		exclusiveOK(t, err)
+	}
+	failed := func() bool { return mustSnap(t, s, "platform", "").ExclusiveAccounts[0].QuotaFailed }
+	if failed() {
+		t.Fatal("nothing has failed")
+	}
+	f.now = f.now.Add(10 * time.Minute)
+	fail()
+	if !failed() {
+		t.Fatal("not told")
+	}
+	f.now = f.now.Add(15 * time.Minute) // its longest wait
+	if !failed() {
+		t.Fatal("forgotten between two checks")
+	}
+	fail()
+	f.sample(id, 1, 2)
+	if failed() {
+		t.Fatal("it works again")
 	}
 }

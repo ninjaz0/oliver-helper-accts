@@ -575,10 +575,14 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 		return false, err
 	}
 	// Automatic switching looks at the new reading right away.
-	if err = s.commitExclusive(tx, tenant, "", false); err == nil && problem == "" {
+	if err = s.commitExclusive(tx, tenant, "", false); err != nil {
+		return suspicious, err
+	}
+	s.noteCheck(card, problem != "", false)
+	if problem == "" {
 		s.tellQuota(card, tenant, readAt, windows)
 	}
-	return suspicious, err
+	return suspicious, nil
 }
 
 // ---------- accounts that cannot be signed in to ----------
@@ -1154,10 +1158,14 @@ func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error 
 	if err = a.saveReadingTx(tx, windows, problem, readAt, now); err != nil {
 		return err
 	}
-	if err = tx.Commit(); err == nil && problem == "" {
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	s.noteCheck(l.CardID, problem != "", false)
+	if problem == "" {
 		s.tellQuota(l.CardID, l.TenantID, readAt, windows)
 	}
-	return err
+	return nil
 }
 
 // saveReadingTx stores what a computer's login has shown. a is the card before
