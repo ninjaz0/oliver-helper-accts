@@ -69,6 +69,14 @@ func (s *signinFlows) set(device string, f signinFlow) {
 	s.changedLocked()
 }
 
+// latest reports whether a computer has begun to sign in lately.
+func (s *signinFlows) latest(device string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.open[device]
+	return ok && now.Sub(f.start) < signinTTL
+}
+
 func (s *signinFlows) saw(device, id string, m inbox.Mail) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -95,13 +103,20 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID string `json:"id"`
 	}
+	const often = "登录过于频繁，请过几分钟再试"
 	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
-	if !ok || !s.admit(w, "登录过于频繁，请过几分钟再试", usageQuota{"exclusive-login:" + d.ID, 6, 10 * time.Minute}) {
+	if !ok || !s.admit(w, often, usageQuota{"exclusive-start:" + d.ID, 60, 10 * time.Minute}) {
+		return
+	}
+	// A start that the address prevents does not count as a sign-in.
+	quota := usageQuota{"exclusive-login:" + d.ID, 6, 10 * time.Minute}
+	if wait := s.usageLimits.full(quota); wait > 0 {
+		tooFrequent(w, often, wait)
 		return
 	}
 	// Only the start: what is under way has to end properly, or the client takes
 	// the refusal for the last word and drops the login.
-	if s.refuseSignin(w, r, d, body.ID) {
+	if s.refuseSignin(w, r, d, body.ID) || !s.admit(w, often, quota) {
 		return
 	}
 	start, err := s.store.StartDeviceLogin(d.TenantID, d.ID, body.ID)
@@ -155,6 +170,9 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 	if !ok || !s.admit(w, "登录过于频繁，请过几分钟再试", usageQuota{"exclusive-result:" + d.ID, 20, 10 * time.Minute}) {
 		return
 	}
+	fail := func() (store.FaultOutcome, error) {
+		return s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
+	}
 	if body.Fault == "" {
 		in := body.input()
 		in.PasswordRefused = body.PasswordRefused
@@ -165,10 +183,13 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !errors.Is(err, store.ErrPlanMismatch) {
-			writeStoreErr(w, err)
+			writeSigninErr(w, err)
 			return
 		}
 		body.Fault = signin.FaultPlan
+		fail = func() (store.FaultOutcome, error) {
+			return s.store.RefusePlan(d.TenantID, d.ID, body.ID, body.Flow)
+		}
 	}
 	if body.Fault == signin.FaultMail && body.PasswordRefused {
 		// The code was only the way around it. But a computer that may not use an
@@ -178,9 +199,9 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			body.Fault = signin.FaultPassword
 		}
 	}
-	out, err := s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
+	out, err := fail()
 	if err != nil {
-		writeStoreErr(w, err)
+		writeSigninErr(w, err)
 		return
 	}
 	s.signins.end(func(device string, f signinFlow) bool { return device == d.ID && f.id == body.Flow })
@@ -190,6 +211,18 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "fault": body.Fault, "outcome": out.Outcome, "newId": out.CardID})
+}
+
+// writeSigninErr gives every last word about a login a code. Without one the
+// computer takes the refusal for that of a gateway or a proxy, and keeps the
+// login to report it once more.
+func writeSigninErr(w http.ResponseWriter, err error) {
+	status, text := storeErrorResponse(err)
+	if store.DenialCode(err) == "" && status >= 400 && status < 500 {
+		writeCodedErr(w, status, "signin_refused", text, nil)
+		return
+	}
+	writeStoreErr(w, err)
 }
 
 // handleLoginTokens stores what a computer got when it renewed its login.

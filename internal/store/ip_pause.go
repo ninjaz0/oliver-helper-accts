@@ -149,6 +149,7 @@ type IPRules struct {
 	Score     string   `json:"score"`
 	Line      int      `json:"line"`
 	Version   int64    `json:"version"`
+	LineAt    int64    `json:"lineAt,omitempty"` // when Line was changed last
 	// Confirmed computers were on screen when pausing was switched on.
 	Confirmed   []string `json:"confirmed,omitempty"`
 	ConfirmedAt int64    `json:"confirmedAt,omitempty"`
@@ -303,6 +304,11 @@ func (h IPHold) Remedy() string {
 	}
 	return "换到支持的地区"
 }
+
+// Again and GoesOn end what a refused computer is told. Clients know a refusal
+// for its place by these words, since the reason itself names the place.
+func (h IPHold) Again() string  { return h.Remedy() + "后再试" }
+func (h IPHold) GoesOn() string { return h.Remedy() + "后自动继续登录" }
 
 // IPCountryName names a country the way the console does.
 func IPCountryName(iso, name string) string {
@@ -498,7 +504,10 @@ func (s *Store) SetIPRules(in IPRules, confirmed []string, actor string) (IPRule
 		return was, nil, conflict("rules_changed", "规则已被修改，请重新打开")
 	}
 	now := s.now().Unix()
-	next := IPRules{Region: in.Region, Countries: in.Countries, Score: in.Score, Line: in.Line, Version: was.Version + 1, Confirmed: confirmed, ConfirmedAt: now}
+	next := IPRules{Region: in.Region, Countries: in.Countries, Score: in.Score, Line: in.Line, Version: was.Version + 1, LineAt: was.LineAt, Confirmed: confirmed, ConfirmedAt: now}
+	if next.Line != was.Line {
+		next.LineAt = now
+	}
 	if err = writeIPRules(tx, next); err != nil {
 		return was, nil, err
 	}

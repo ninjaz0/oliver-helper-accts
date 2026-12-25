@@ -16,3 +16,9 @@ var TokensCSS []byte
 //
 //go:embed motion.js
 var MotionJS []byte
+
+// QRJS draws QR codes, for the two-step key of an administrator and for payments
+// in the desktop client.
+//
+//go:embed qr.js
+var QRJS []byte

@@ -10,16 +10,22 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/appinstall"
 )
 
-func newInstallJob(s *Shell) *appinstall.Job {
+// newInstallJobs returns the one for ChatGPT and the one for the Codex command line.
+func newInstallJobs(s *Shell) (chatgpt, codex *appinstall.Job) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		cache = os.TempDir()
 	}
-	job := appinstall.NewJob(filepath.Join(cache, agent.DataFolder, "install"))
-	job.Open, job.Running = s.openURL, agent.IsDesktopAppRunning
-	job.Changed = func(st appinstall.State) { s.queue.push(pushEvent{"install_state", st}) }
-	job.Log = func(text string) {
-		_ = agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Line("INFO", "install", text)
+	cache = filepath.Join(cache, agent.DataFolder)
+	chatgpt, codex = appinstall.NewJob(filepath.Join(cache, "install")), appinstall.NewCodexJob(filepath.Join(cache, "install-codex"))
+	chatgpt.Running = agent.IsDesktopAppRunning
+	chatgpt.Changed = func(st appinstall.State) { s.queue.push(pushEvent{"install_state", st}) }
+	codex.Changed = func(st appinstall.State) { s.queue.push(pushEvent{"codex_state", st}) }
+	for _, job := range []*appinstall.Job{chatgpt, codex} {
+		job.Open = s.openURL
+		job.Log = func(text string) {
+			_ = agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Line("INFO", "install", text)
+		}
 	}
-	return job
+	return chatgpt, codex
 }

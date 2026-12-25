@@ -655,8 +655,10 @@ func (c *signinCover) holdsKeys() bool {
 
 // bring puts the window in front of the others.
 func (c *signinCover) bring() {
-	const restore = 9
-	if c.iconic() {
+	const show, restore = 5, 9
+	if seen, _, _ := uSeen.Call(c.main); seen == 0 {
+		uShow.Call(c.main, show)
+	} else if c.iconic() {
 		uShow.Call(c.main, restore)
 	}
 	uToFront.Call(c.main)

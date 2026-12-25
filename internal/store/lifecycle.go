@@ -176,6 +176,9 @@ type Contact struct {
 	Type, Intent, GrantID, AccountID, Mode string
 	Seq, Generation                        int64
 	AppInfo                                *AppInfo
+	// ShortUntil is the end of the seconds that a paused computer has been given
+	// already. Asking again before then does not make them longer.
+	ShortUntil int64
 }
 
 type Verdict struct {
@@ -188,6 +191,9 @@ type Verdict struct {
 	IPPaused                 bool      // It may not use the account now, see ip_pause.go.
 	IPShort                  bool      // Only for seconds, because it is paused and may still have the login.
 	Rental                   bool      // Nobody else may have the account meanwhile.
+	// Moved: the grant goes on to be none only because the administrator, or the
+	// pool, has given its user another account. The computer may ask for that.
+	Moved bool
 }
 
 // RecordClientPresence is only for display. Reading the account list cannot
@@ -241,6 +247,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		v.Decision = "revoked"
 	case status == GrantStatusActive && access != AccessPoolFree && target != v.AccountID:
 		v.Decision = "none"
+		v.Moved = v.Mode == GrantShare && target != "" && d.Enabled && target != d.Excluded
 	case v.OwnLogin && v.Generation == 0:
 		// The sign-in has ended, and its grant is about to.
 	case status == GrantStatusActive && d.Enabled && v.AccountID != d.Excluded:
@@ -266,6 +273,9 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 			// Both, or the client may take this for a mere loss of contact and
 			// leave the login in place for as long as ChatGPT runs.
 			v.IPShort, v.VerifyBy = true, earlier(now+ipShortTerm, v.VerifyBy)
+			if c.ShortUntil > now {
+				v.VerifyBy = earlier(c.ShortUntil, v.VerifyBy)
+			}
 			v.EndsAt = earlier(v.EndsAt, v.VerifyBy)
 		}
 	}

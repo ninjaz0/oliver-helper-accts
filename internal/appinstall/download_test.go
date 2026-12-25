@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,7 +85,7 @@ func (o *origin) change(data []byte, tag string) {
 }
 
 func (o *origin) download(dir string) *download {
-	return &download{url: o.URL + "/ChatGPT.dmg", dir: dir, client: o.Client(), least: 1, most: 1 << 20, stall: 300 * time.Millisecond, pause: time.Millisecond}
+	return &download{url: o.URL + "/ChatGPT.dmg", dir: dir, name: imageName, client: o.Client(), least: 1, most: 1 << 20, stall: 300 * time.Millisecond, pause: time.Millisecond}
 }
 
 func quiet(int64, int64) {}
@@ -284,12 +283,12 @@ func TestDownloadSurvivesNotes(t *testing.T) {
 	dir := t.TempDir()
 	d := o.download(dir)
 	for name, spoil := range map[string]func(){
-		"no notes":         func() { _ = os.Remove(filepath.Join(dir, notesName)) },
-		"half the notes":   func() { _ = os.WriteFile(filepath.Join(dir, notesName), []byte(`{"url":`), 0600) },
+		"no notes":         func() { _ = os.Remove(d.notes()) },
+		"half the notes":   func() { _ = os.WriteFile(d.notes(), []byte(`{"url":`), 0600) },
 		"no file":          func() { _ = os.Remove(d.image()) },
 		"longer than said": func() { _ = os.WriteFile(d.image(), make([]byte, 60_000), 0600) },
 		"another address": func() {
-			_ = os.WriteFile(filepath.Join(dir, notesName), []byte(`{"url":"https://example.invalid","etag":"\"one\"","size":50000}`), 0600)
+			_ = os.WriteFile(d.notes(), []byte(`{"url":"https://example.invalid","etag":"\"one\"","size":50000}`), 0600)
 		},
 	} {
 		if _, err := d.run(t.Context(), quiet); err != nil {
@@ -330,5 +329,69 @@ func TestSystemProxy(t *testing.T) {
 	t.Logf("%q %q %q", kind, host, port)
 	if (kind == "") != (host == "") {
 		t.Fatal("half an answer")
+	}
+}
+
+// brokenOff lets only so many bytes through and says so. Then nothing comes until
+// somebody gives up, however fast the network is.
+type brokenOff struct {
+	http.RoundTripper
+	after   int64
+	once    sync.Once
+	reached chan struct{}
+}
+
+func breakOff(d *download, after int64) *brokenOff {
+	client := *d.client
+	b := &brokenOff{RoundTripper: client.Transport, after: after, reached: make(chan struct{})}
+	if b.RoundTripper == nil {
+		b.RoundTripper = http.DefaultTransport
+	}
+	client.Transport = b
+	d.client = &client
+	return b
+}
+
+func (b *brokenOff) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := b.RoundTripper.RoundTrip(req)
+	if err == nil {
+		res.Body = &brokenBody{res.Body, b, req.Context()}
+	}
+	return res, err
+}
+
+type brokenBody struct {
+	io.ReadCloser
+	b   *brokenOff
+	ctx context.Context
+}
+
+func (r *brokenBody) Read(p []byte) (int, error) {
+	if r.b.after == 0 {
+		r.b.once.Do(func() { close(r.b.reached) })
+		<-r.ctx.Done()
+		return 0, r.ctx.Err()
+	}
+	n, err := r.ReadCloser.Read(p[:min(int64(len(p)), r.b.after)])
+	r.b.after -= int64(n)
+	return n, err
+}
+
+// closeOnTheWay ends a program while it downloads, like somebody who shuts the
+// computer down.
+func closeOnTheWay(t *testing.T, j *Job, after int64) {
+	t.Helper()
+	b := breakOff(j.image, after)
+	if err := j.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-b.reached:
+	case <-time.After(5 * time.Minute):
+		t.Fatalf("not there after 5 minutes: %+v", j.State())
+	}
+	j.Close()
+	if _, at := j.image.have(); at != after {
+		t.Fatalf("%d bytes are there to go on with, not %d", at, after)
 	}
 }

@@ -119,3 +119,24 @@ func TestFailedReplaceLeavesTheOldFile(t *testing.T) {
 	}
 	wantFile(t, path, "old")
 }
+
+// A login that somebody saved in the meantime is not removed.
+func TestRemoveLeavesALaterLogin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	before := []byte("hosted")
+	writeTestFile(t, path, "their own")
+	if err := removeUnchanged(path, func() error { return checkUnchanged(path, before) }); err == nil {
+		t.Fatal("removed another login")
+	}
+	wantFile(t, path, "their own")
+	writeTestFile(t, path, "hosted")
+	if err := removeUnchanged(path, func() error { return checkUnchanged(path, before) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := removeFile(path); err != nil {
+		t.Fatal("it is gone already", err)
+	}
+}

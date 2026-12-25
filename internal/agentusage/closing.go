@@ -9,6 +9,9 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
 )
 
+// closingWait is how long the end of the program waits for a last local pass.
+const closingWait = time.Second
+
 // This private manifest contains only the home roots required after restart,
 // physical identities and fixed upper bounds. No rollout paths, event data,
 // HTTP credentials or deduplication keys are serialized.
@@ -135,13 +138,11 @@ func (s *session) scanClosed(ctx context.Context, t *closingScan, now time.Time)
 // Shutdown is asynchronous. If handback won the race with cancellation,
 // checkpoint one bounded local pass without probing or waiting for HTTP.
 // The frozen manifest and queue survive a partially completed pass.
-func (s *session) finishIdle() {
+func (s *session) finishIdle(ctx context.Context) {
 	ev := s.ev.Load()
 	if s.prev == nil || ev == nil || ev.Active || len(s.key) == 0 || !s.status.EnabledByServer {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
 	if _, err := s.db.ExecContext(ctx, "UPDATE auth_coverage SET closed=1 WHERE target_ns=? AND closed=0", s.ns); err != nil {
 		return
 	}

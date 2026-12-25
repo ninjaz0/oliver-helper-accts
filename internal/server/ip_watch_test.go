@@ -403,6 +403,100 @@ func TestShortVisitsDoNotCount(t *testing.T) {
 	e.want(d, "region")
 }
 
+// lossy is how samples of a real computer arrived behind a proxy that loses
+// packets, one every five seconds: gaps of up to half a minute, and never a
+// minute in one piece.
+const lossy = "xxxx...xx.....x.x.x.x...x.xx.xx...x.xxx..."
+
+// loses lets time pass while only some of the samples of a computer arrive. It
+// returns after how long the computer was not paused any more.
+func (e *ipEnv) loses(d *ipDev, total time.Duration) (free time.Duration) {
+	e.Helper()
+	for n := 0; time.Duration(n)*5*time.Second < total; n++ {
+		e.clock.Add(5000)
+		if e.now().Unix()%300 < 5 {
+			e.checked("")
+		}
+		if lossy[n%len(lossy)] == 'x' {
+			e.report(d)
+		} else {
+			d.round++ // sent, and never seen
+		}
+		e.must(e.es.Sweep(e.Context()))
+		e.look()
+		if free == 0 && e.held(d) == "" {
+			free = time.Duration(n+1) * 5 * time.Second
+		}
+	}
+	return free
+}
+
+// Leaving a listed country ends the pause also behind such a proxy, in about the
+// time that it takes with a good one.
+func TestPauseEndsBehindALossyProxy(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.rules(store.IPPause, store.IPPause)
+	for n, most := range []time.Duration{2 * time.Minute, 2 * time.Minute, 15 * time.Minute} {
+		d.ip = ipCN
+		e.run(130 * time.Second)
+		e.want(d, "region")
+		d.ip = ipUS
+		least := map[bool]time.Duration{true: 10 * time.Minute, false: time.Minute}[n == 2]
+		if free := e.loses(d, most); free < least {
+			t.Fatal("pause", n+1, "ended after", free)
+		} else {
+			t.Log("pause", n+1, "ended after", free)
+		}
+		e.run(time.Minute)
+	}
+	// It takes no less evidence than before to pause one.
+	d.ip = ipCN
+	e.loses(d, time.Hour)
+	e.want(d, "")
+}
+
+// One sample from a listed country starts it over, and a computer that was gone
+// for minutes may be anywhere.
+func TestPauseGoesOnAfterAnotherBadSample(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.rules(store.IPPause, store.IPObserve)
+	d.ip = ipCN
+	e.run(130 * time.Second)
+	for range 5 {
+		d.ip = ipUS
+		e.run(50 * time.Second)
+		d.ip = ipCN
+		e.run(5 * time.Second)
+	}
+	for range 5 {
+		d.ip = ipUS
+		e.run(50 * time.Second)
+		e.later(3 * time.Minute)
+	}
+	e.want(d, "region")
+	e.run(70 * time.Second)
+	e.want(d, "")
+}
+
+// The same for a low score: another address counts, although some samples are lost.
+func TestScorePauseEndsBehindALossyProxy(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	d := e.computer("one")
+	e.src.score = map[string]int{ipUS: 41, ipUS2: 90}
+	e.rules(store.IPObserve, store.IPPause)
+	e.run(3 * time.Minute)
+	e.want(d, "score")
+	d.ip = ipUS2
+	if free := e.loses(d, 3*time.Minute); free < time.Minute {
+		t.Fatal("ended after", free)
+	}
+}
+
 func TestTaiwanAndUnknownPlacesAreFine(t *testing.T) {
 	t.Parallel()
 	e := newIPEnv(t)
@@ -1728,6 +1822,35 @@ func TestIPCrowdIncludesRecentDepartures(t *testing.T) {
 	e.want(b, "")
 	e.run(8 * time.Minute)
 	e.want(a, "region")
+}
+
+// Many users with the same new address put the region in doubt. That keeps the
+// rule from pausing more computers, but it is no evidence that the one which is
+// paused already has left the country.
+func TestIPCrowdDoesNotEndAPause(t *testing.T) {
+	t.Parallel()
+	e := newIPEnv(t)
+	a, b, c := e.computer("a1"), e.computer("b1"), e.computer("c1")
+	e.rules(store.IPPause, store.IPObserve)
+	e.run(time.Minute)
+	a.ip = ipCN
+	e.run(130 * time.Second)
+	e.want(a, "region")
+	b.ip, c.ip = ipCN, ipCN
+	doubted := false
+	for range 6 * 12 {
+		e.run(5 * time.Second)
+		e.want(a, "region")
+		doubted = doubted || e.seen(a).crowded
+	}
+	if !doubted {
+		t.Fatal("nobody took it for a crowd")
+	}
+	e.want(b, "")
+	e.want(c, "")
+	a.ip = ipUS
+	e.run(2 * time.Minute)
+	e.want(a, "")
 }
 
 func TestIPGeoChangeSurvivesRestart(t *testing.T) {

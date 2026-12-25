@@ -50,6 +50,9 @@ jobs:
           Write-Host '== only the check of a website shows, and a click gets there'
           & "$env:RUNNER_TEMP\practice.exe" --practice-check -shots "$env:RUNNER_TEMP\signin-window"
           if ($LASTEXITCODE -ne 0) { $failed = $true }
+          Write-Host '== the same while a part of the page still loads'
+          & "$env:RUNNER_TEMP\practice.exe" --practice-check -slow
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
           $left = Get-ChildItem $env:TEMP -Filter 'accts-login-*' -ErrorAction SilentlyContinue
           if ($left) { Write-Host 'left behind:' $left.Name; $failed = $true }
           if ($failed) { exit 1 }
@@ -65,16 +68,17 @@ jobs:
       # code is still checked, and races are looked for everywhere.
       - if: runner.os != 'Windows'
         run: go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 60m ./...
+      # Windows needs about three times as long as Linux, most of it for internal/agent.
       - if: runner.os == 'Windows' && !cancelled()
         shell: pwsh
         run: |
           if ((Get-Command gcc -ErrorAction SilentlyContinue) -and (Test-Path (gcc --print-file-name=libsynchronization.a))) {
             $env:CGO_ENABLED = '1'
             $env:CC = 'gcc'
-            go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 60m ./...
+            go test -race '-gcflags=modernc.org/...=-d=checkptr=0' -count=1 -timeout 150m ./...
           } else {
             Write-Warning 'MinGW race support unavailable. Running Windows tests without -race.'
-            go test -count=1 -timeout 60m ./...
+            go test -count=1 -timeout 150m ./...
           }
       # Linux builds the pure-Go shell stub, including the shared bridge and assets.
       - name: Test desktop client (macOS and Linux)

@@ -61,7 +61,8 @@ type Shell struct {
 	core      desktopCore
 	bridge    *Bridge
 	updates   *updateController
-	job       *appinstall.Job
+	job       *appinstall.Job // ChatGPT
+	codex     *appinstall.Job // its command line
 	runtime   runtimeInfo
 	autostart autostarter
 	notifier  notifier
@@ -147,8 +148,8 @@ func run() int {
 	s.bridge.signin.log = func(text string) {
 		_ = agent.ProcessLog(s.bridge.fallback.Dir, "desktop").Line("INFO", "signin", text)
 	}
-	s.job = newInstallJob(s)
-	s.bridge.install = s.job
+	s.job, s.codex = newInstallJobs(s)
+	s.bridge.install, s.bridge.codex = s.job, s.codex
 	s.bridge.signin.ended = func() {
 		// The window has covered or replaced the page that started it.
 		if sw := s.window(windowSettings); !s.quitting.Load() && (sw == nil || !sw.w.IsVisible()) {
@@ -320,6 +321,7 @@ func (s *Shell) onStarted() {
 	drillSignin(s)
 	go s.updates.run(s.coreCtx, s.accepted, s.coreReady)
 	go followInstall(s.coreCtx, s.job, shellWorld{s: s}.windowOpen)
+	go followInstall(s.coreCtx, s.codex, shellWorld{s: s}.windowOpen)
 	go watchAccessibility(s.stopWatch, s.broadcastEnv)
 	go migrateAutostart(s.autostart)
 	// A hand-started launch shows the main panel: the tray icon may be hidden
@@ -1092,12 +1094,13 @@ func (s *Shell) shutdownCore() {
 		s.updates.left()
 		s.bridge.clip.flush()
 		s.bridge.install.Close()
-		s.bridge.signin.stop() // the core still has to hear about it
+		s.bridge.codex.Close()
+		s.bridge.signin.leave() // the core still has to hear about it
 		s.coreCancel()
-		select {
-		case <-s.coreDone:
-		case <-time.After(coreStopTimeout):
-		}
+		agent.AwaitEnd(context.Background(), s.coreDone, coreStopTimeout, agent.RenewalPatience, func() bool {
+			c, ok := s.core.(interface{ Renewing() bool }) // a Core in its own process looks after itself
+			return ok && c.Renewing()
+		})
 		signinRemoved(3 * time.Second)
 		close(s.stopWatch)
 		s.queue.close()

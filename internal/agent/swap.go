@@ -46,6 +46,7 @@ type RemoteDeviceState struct {
 	RenewOrders    map[string]string       `json:"renewOrders"`
 	Address        *AddressQuality         `json:"ip"`
 	Pause          *AddressPause           `json:"ipPause"`
+	SigninPause    *AddressPause           `json:"ipSignin"`
 	RemoteDeviceProfile
 	RemoteSwapState
 	// revoked: a refusal is the server's own word, not one of something in between.

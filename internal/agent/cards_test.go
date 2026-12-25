@@ -39,6 +39,7 @@ type fakeOpenAI struct {
 	renewed atomic.Int32
 	now     func() time.Time
 	down    atomic.Bool
+	between atomic.Pointer[func(http.ResponseWriter, *http.Request, http.Handler)] // takes the requests first
 }
 
 type fakeLogin struct {
@@ -48,7 +49,7 @@ type fakeLogin struct {
 
 func newFakeOpenAI(t *testing.T, now func() time.Time) *fakeOpenAI {
 	f := &fakeOpenAI{logins: map[string]*fakeLogin{}, access: map[string]*fakeLogin{}, used: map[string]int{}, reads: map[string]int{}, valid: 240 * time.Hour, now: now}
-	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.down.Load() {
@@ -84,6 +85,13 @@ func newFakeOpenAI(t *testing.T, now func() time.Time) *fakeOpenAI {
 			t.Error("unexpected request", r.URL.Path)
 			w.WriteHeader(500)
 		}
+	})
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if between := f.between.Load(); between != nil {
+			(*between)(w, r, inner)
+			return
+		}
+		inner(w, r)
 	}))
 	t.Cleanup(f.Close)
 	return f
@@ -229,7 +237,7 @@ func (g *signinGateway) ask(method string, body any) (agent.CardSignin, error) {
 // phase waits until the sign-in has got that far.
 func (g *signinGateway) phase(flow, want string) agent.CardSignin {
 	g.t.Helper()
-	for until := time.Now().Add(8 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for until := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		s, err := g.ask("exclusive_login_status", map[string]string{"flow": flow})
 		g.must(err)
 		if s.Phase == want {
@@ -634,6 +642,7 @@ func TestOwnLoginsSwitchByThemselves(t *testing.T) {
 	first := g.openai.count("one@example.test")
 	reads := func(at time.Duration, ones, twos int) {
 		t.Helper()
+		agent.FinishCards(g.core)
 		g.skew.Store(int64(at))
 		g.offset.Store(int64(at))
 		g.until(fmt.Sprintf("no reading at %v", at), func() bool {
@@ -659,6 +668,35 @@ func TestOwnLoginsSwitchByThemselves(t *testing.T) {
 	}
 }
 
+// The computer sleeps while one card is read. What the server said is too old then
+// to go on with the next one, but that one is read as soon as the server is heard
+// again, and not only after the wait for a reading that failed.
+func TestReadingGoesOnAfterSleep(t *testing.T) {
+	g := newSigninGateway(t)
+	one, two := g.sell("one", 5), g.sell("two", 7)
+	g.run(t)
+	g.login()
+	g.signIn(one, "one")
+	g.signIn(two, "two")
+	count := func() (int, int) { return g.openai.count("one@example.test"), g.openai.count("two@example.test") }
+	g.until("not read at first", func() bool { a, b := count(); return a == 1 && b == 1 })
+	agent.FinishCards(g.core)
+	at := func(d time.Duration) {
+		g.skew.Store(int64(d))
+		g.offset.Store(int64(d))
+	}
+	var slept atomic.Bool
+	sleep := func(w http.ResponseWriter, r *http.Request, inner http.Handler) {
+		if r.URL.Path == "/backend-api/wham/usage" && !slept.Swap(true) {
+			at(42 * time.Minute)
+		}
+		inner.ServeHTTP(w, r)
+	}
+	g.openai.between.Store(&sleep)
+	at(40 * time.Minute)
+	g.until("the other card has to wait", func() bool { a, b := count(); return a == 2 && b == 2 })
+}
+
 // A single card is not read more often, however fast it is used up.
 func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
 	g := newSigninGateway(t)
@@ -674,6 +712,7 @@ func TestSingleOwnLoginIsReadAsUsual(t *testing.T) {
 	for _, minute := range []int{1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 20, 24} {
 		want := minute / 11
 		g.openai.use("one@example.test", min(100, 8*minute))
+		agent.FinishCards(g.core)
 		g.skew.Store(int64(time.Duration(minute) * time.Minute))
 		g.offset.Store(int64(time.Duration(minute) * time.Minute))
 		g.until(fmt.Sprint("too few readings in minute ", minute), func() bool {
@@ -819,6 +858,8 @@ func TestMailCodeOfAnOlderMail(t *testing.T) {
 	id := g.sell("one", 5)
 	inner := g.server.Config.Handler
 	hold, begun := make(chan struct{}), make(chan struct{}, 9)
+	open := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(open)
 	g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/agent/v1/exclusive/secret" {
 			inner.ServeHTTP(w, r)
@@ -856,7 +897,7 @@ func TestMailCodeOfAnOlderMail(t *testing.T) {
 	}
 	<-begun
 	ask(2) // the look for the second one is still under way
-	close(hold)
+	open()
 	var got store.ExclusiveSecret
 	for until := time.Now().Add(5 * time.Second); got.Value == "" && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
 		got = ask(2)

@@ -52,6 +52,7 @@ type ServerMessage struct {
 	Login string `json:"login,omitempty"`
 	// GraceSeconds is how long such a computer may go on without contact.
 	GraceSeconds int64  `json:"graceSeconds,omitempty"`
+	Moved        bool   `json:"moved,omitempty"` // with none: the user has another account now
 	Reason       string `json:"reason,omitempty"`
 	OK           bool   `json:"ok,omitempty"`
 	Error        string `json:"error,omitempty"`

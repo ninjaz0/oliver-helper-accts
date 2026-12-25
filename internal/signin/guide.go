@@ -558,8 +558,9 @@ func (g *Guide) look(ctx context.Context) (Page, error) {
 		return p, err
 	}
 	// The window's own word about the page beats what the page says. The script
-	// compares the origin once more right before it fills anything in.
-	if origin != p.origin() {
+	// compares the origin once more right before it fills anything in. A window
+	// that has no page yet has no origin.
+	if origin == "" || origin != p.origin() {
 		return Page{}, fmt.Errorf("the page changed")
 	}
 	return p, nil

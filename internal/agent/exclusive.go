@@ -32,11 +32,58 @@ func (c *Core) followExclusive(ctx context.Context) {
 	}
 	started := c.followExclusiveLocked()
 	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	c.mu.Lock()
+	// Only a list that was asked for after the end of the last card tells that
+	// there is no other, and only once its connection has ended. Until then
+	// ChatGPT stays closed, or it would have to close again for the next card.
+	knows := c.connectionState == "disconnected" && c.desk.phase == "" && c.listSent.mono.After(c.desk.followAt)
+	c.mu.Unlock()
 	if c.desk.follow && !started {
+		if !knows {
+			return // The next list decides, or the time that ChatGPT may wait.
+		}
 		c.reopenSoonLocked() // There is no other card, so the own login it is.
 	}
 	c.desk.follow = false
+}
+
+// followMoved goes on with the account that the server has chosen instead of the
+// one that this computer was hosting. While it was away nobody could tell it. That
+// is no other choice than the one its user has made, who has no say in the
+// account. Anything that they did since ends it.
+func (c *Core) followMoved(ctx context.Context) {
+	c.lifeMu.Lock()
+	if c.moved != c.life.Epoch {
+		c.moved = 0
+	}
+	wanted := c.moved != 0
 	c.lifeMu.Unlock()
+	if !wanted || !c.opMu.TryLock() {
+		return
+	}
+	defer c.opMu.Unlock()
+	c.mu.Lock()
+	ready := c.isEnrolledLocked() && c.connectionState == "disconnected" && c.exclusive == nil && c.pauseLocked() == nil &&
+		(c.swapState.TenantAccessMode == store.AccessSingle || c.swapState.TenantAccessMode == store.AccessPoolManaged)
+	c.mu.Unlock()
+	if ctx.Err() != nil || !ready || c.allowChange("connect") != nil {
+		return
+	}
+	c.lifeMu.Lock()
+	start := c.moved == c.life.Epoch && c.permitted() && c.life.TargetGrant == nil && c.desk.phase == ""
+	if start {
+		c.moved = 0
+	}
+	c.lifeMu.Unlock()
+	if !start {
+		return
+	}
+	if _, err := c.selectCloud(""); err != nil {
+		c.mu.Lock()
+		c.lastError = UserErrorText(err.Error())
+		c.mu.Unlock()
+	}
 }
 
 // followsLocked reports that this computer goes on by itself with the card that
@@ -80,6 +127,7 @@ func (c *Core) followExclusiveLocked() (started bool) {
 type refusal struct {
 	status     int
 	code, text string
+	pause      *AddressPause // the same about the address, from servers since 0.7.3
 }
 
 func (r *refusal) Error() string { return r.text }
@@ -102,6 +150,17 @@ func (r *refusal) endsLogin() bool {
 	return false
 }
 
+// endsSignin reports that our server does not take what somebody has signed in
+// to, now or later. A gateway or a proxy on the way refuses as well, but in words
+// of its own. That must not cost a login that OpenAI has just given.
+func (r *refusal) endsSignin() bool {
+	switch r.code {
+	case "flow_missing", "client_login_off", "client_update", "signin_refused":
+		return true
+	}
+	return r.endsLogin()
+}
+
 // exclusiveRequest sends one request about the user's cards and decodes a
 // successful reply into out. Errors are ready to show.
 func (c *Core) exclusiveRequest(ctx context.Context, verb, path string, body, out any) error {
@@ -116,8 +175,7 @@ func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out a
 	}
 	// Validate the question under the same lock that selects this identity.
 	if consent, ok := body.(addressConsent); ok {
-		p := c.pauseLocked()
-		if p == nil || p.Rule != "score" || !p.CanContinue || p.CardID != consent.CardID || p.HeldAt != consent.HeldAt {
+		if !consent.askedLocked(c) {
 			c.mu.Unlock()
 			return errors.New("状态已变化，请刷新后重试")
 		}
@@ -127,7 +185,7 @@ func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out a
 		c.mu.Unlock()
 		return errors.New("状态已变化，请刷新后重试")
 	}
-	epoch := c.secretEpoch
+	epoch, gen := c.secretEpoch, c.identityGen
 	srv := c.cfg.ServerURL
 	hc, _, err := c.buildClientLocked()
 	c.mu.Unlock()
@@ -162,11 +220,20 @@ func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out a
 	}
 	c.triggerGrantsRefresh()
 	var reply struct {
-		Error string `json:"error"`
-		Code  string `json:"code"`
+		Error string        `json:"error"`
+		Code  string        `json:"code"`
+		Pause *AddressPause `json:"ipPause"`
 	}
 	_ = json.NewDecoder(io.LimitReader(res.Body, 4<<10)).Decode(&reply)
 	no := &refusal{status: res.StatusCode, code: reply.Code, text: UserErrorText(reply.Error)}
+	if reply.Code == "ip_paused" && reply.Pause != nil && reply.Pause.Text != "" {
+		no.pause = reply.Pause
+		c.mu.Lock()
+		if gen == c.identityGen {
+			c.hearSigninLocked(no.pause, c.clock())
+		}
+		c.mu.Unlock()
+	}
 	switch {
 	case no.status == http.StatusUnauthorized:
 		return errStateUnauthorized

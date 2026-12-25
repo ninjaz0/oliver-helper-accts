@@ -28,6 +28,15 @@ var errDeviceRevoked = errors.New("设备授权已撤销，请重新登录")
 var errNoGrant = errors.New("这台设备暂无可用的云端账号，请在门户查看分配情况或联系管理员")
 var errReturning = errors.New("授权需要归还")
 
+// errMoved is an errVerdict: the grant is over, but only because the server has
+// another account for this user, see followMoved.
+var errMoved error = movedError{}
+
+type movedError struct{}
+
+func (movedError) Error() string { return "账号已更换，正在切换" }
+func (movedError) Unwrap() error { return errVerdict }
+
 // sentAt is a moment on two clocks. Both measure what has passed, neither
 // follows the time that is set on the computer. mono may stand still during
 // sleep, wall goes on.
@@ -527,7 +536,12 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || denied || budgetStop {
 				c.life.TargetGrant = nil
 			}
-			c.desk.follow = errors.Is(err, errVerdict) && !denied && c.followsLocked()
+			c.moved = 0
+			if errors.Is(err, errMoved) && !denied && len(c.life.Conflicts) == 0 {
+				c.moved = epoch
+			}
+			c.desk.follow = errors.Is(err, errVerdict) && !denied && (c.followsLocked() || c.moved != 0)
+			c.desk.followAt = c.clock().mono
 			// An outdated server says nothing about the grant.
 			// A terminal connection error (e.g. TLS failure) does not end hosting.
 			ended := revoked || s.wiped || errors.Is(err, errNoGrant) || errors.Is(err, errReturning)
@@ -681,6 +695,9 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	}
 	if s.resumeID != "" && v.Mode != "share" {
 		return errVerdict
+	}
+	if !interactive && s.change == nil && v.Decision == "none" && v.Moved && v.GrantID == q.GrantID && st.GrantID == q.GrantID && st.Mode == store.GrantShare {
+		return errMoved
 	}
 	if v.Decision != "active" || v.Generation <= 0 || v.GrantID == "" || v.AccountID == "" || v.Mode != "lease" && v.Mode != "share" || q.GrantID != "" && q.GrantID != v.GrantID || q.Mode != "" && q.Mode != v.Mode || st.Mode == "lease" && st.GrantID != "" && st.GrantID != v.GrantID || st.GrantID == v.GrantID && st.AccountID != v.AccountID {
 		return errVerdict

@@ -142,7 +142,12 @@ func (w shellWorld) downloadURL(ctx context.Context) string {
 }
 
 func (w shellWorld) handOver(ctx context.Context, r agent.UpdateRecord, force bool) error {
-	if !w.s.bridge.install.MakeWay(force) && !force {
+	// Ask about a sign-in first. Once the installations have agreed, a login that
+	// waits for ChatGPT is given up.
+	if !force && !w.s.bridge.signin.makeWay(false) {
+		return agent.ErrUpdateBusy
+	}
+	if !w.s.bridge.installsMakeWay(force) && !force {
 		return agent.ErrUpdateBusy
 	}
 	err := agent.ErrUpdateBusy
@@ -150,13 +155,13 @@ func (w shellWorld) handOver(ctx context.Context, r agent.UpdateRecord, force bo
 		err = w.s.core.handOver(ctx, r, force)
 	}
 	if err != nil {
-		w.s.bridge.install.GoOn()
+		w.s.bridge.installsGoOn()
 	}
 	return err
 }
 
 func (w shellWorld) abandon() {
-	w.s.bridge.install.GoOn()
+	w.s.bridge.installsGoOn()
 	w.s.core.abandonHandOver()
 }
 func (w shellWorld) startInstaller() error                   { return w.s.updates.in.start() }

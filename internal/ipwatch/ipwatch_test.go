@@ -45,6 +45,58 @@ func TestJudge(t *testing.T) {
 	}
 }
 
+// What two real computers behind a proxy that loses packets reported after they
+// had left a listed country, in seconds. Neither ever had a minute in one piece.
+var (
+	lossyA = [][2]int{{0, 20}, {36, 36}, {45, 61}, {81, 81}, {90, 96}, {106, 112}, {126, 126}, {137, 137}}
+	lossyB = [][2]int{{0, 17}, {36, 41}, {73, 73}, {83, 83}, {93, 93}, {103, 103}}
+)
+
+func TestRecovered(t *testing.T) {
+	good := func(seen [][2]int, before ...Stretch) (out []Stretch) {
+		out = append(out, before...)
+		for _, s := range seen {
+			out = append([]Stretch{{a1, at(s[0]), at(s[1]), Clear}}, out...)
+		}
+		return out
+	}
+	hit := func(from, to int) Stretch { return Stretch{a2, at(from), at(to), Hit} }
+	for name, tc := range map[string]struct {
+		in   []Stretch
+		want int
+	}{
+		"nothing":                         {nil, 0},
+		"in one piece":                    {good([][2]int{{0, 60}}), 60},
+		"a listed one now":                {[]Stretch{hit(70, 75), {a1, at(0), at(65), Clear}}, 0},
+		"a listed one starts it over":     {good([][2]int{{70, 90}}, hit(65, 65), Stretch{a1, at(0), at(60), Clear}), 20},
+		"the way over does not count":     {good([][2]int{{10, 30}}, hit(-60, 0)), 20},
+		"a short gap counts":              {good([][2]int{{0, 20}, {35, 55}}), 55},
+		"of a longer one only a part":     {good([][2]int{{0, 20}, {80, 100}}), 55},
+		"after a long one it starts over": {good([][2]int{{0, 50}, {171, 191}}), 20},
+		"unsure is not listed":            {[]Stretch{{a2, at(25), at(60), Unsure}, {a1, at(0), at(20), Clear}}, 60},
+		"the first real one":              {good(lossyA, hit(-90, -5)), 131},
+		"the second real one":             {good(lossyB, hit(-16, -6)), 82},
+		"a clock that was put back":       {[]Stretch{{a1, at(40), at(30), Clear}, {a1, at(0), at(50), Clear}}, 50},
+	} {
+		if got := Recovered(tc.in); got != time.Duration(tc.want)*time.Second {
+			t.Errorf("%s: %v, want %d s", name, got, tc.want)
+		}
+	}
+	// Such a network never has the time in one piece, also not after an hour.
+	for _, seen := range [][][2]int{lossyA, lossyB} {
+		if v := Judge(good(seen), at(seen[len(seen)-1][1]), false); v.For >= time.Minute {
+			t.Error("not a test of the gaps", v)
+		}
+	}
+}
+
+// Losing samples makes nobody a computer that was in a listed country for longer.
+func TestGapsStillEndASeriesOfHits(t *testing.T) {
+	if v := Judge([]Stretch{{a1, at(76), at(130), Hit}, {a1, at(0), at(60), Hit}}, at(131), false); v.For != 54*time.Second {
+		t.Fatal(v)
+	}
+}
+
 // A clock that was put back must not make a series longer than it was.
 func TestJudgeAfterClockChange(t *testing.T) {
 	v := Judge([]Stretch{{a1, at(50), at(40), Hit}}, at(41), false)

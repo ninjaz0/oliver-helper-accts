@@ -121,6 +121,8 @@ type macHost struct {
 	client, parent *ipcClient
 	inspectSeq     uint64 // protected by op, rejects obsolete read-only snapshots
 	nextCloudCheck time.Time
+	sessionUntil   time.Time // see continueSession
+	sessionAgain   time.Time
 	childDone      chan struct{}
 	childTail      *helperTail
 	childPID       int
@@ -218,6 +220,7 @@ func (h *macHost) WaitReady(ctx context.Context) error {
 func (h *macHost) Run(ctx context.Context) error {
 	h.op.Lock()
 	h.afterUpdate(ctx)
+	h.sessionUntil = time.Now().Add(sessionPatience)
 	h.reconnect(ctx)
 	if h.client == nil && !h.Snapshot().View.Lifecycle.ReadOnly {
 		h.inspect(ctx)
@@ -233,6 +236,7 @@ func (h *macHost) Run(ctx context.Context) error {
 			h.op.Lock()
 			h.closed = true
 			h.followEgress(time.Now())
+			h.leaveSession()
 			h.detach()
 			wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = h.waitChild(wait)
@@ -324,14 +328,52 @@ func (h *macHost) reconnect(ctx context.Context) {
 		select {
 		case <-h.client.done:
 			h.client = nil
+			h.sessionUntil = time.Now().Add(sessionPatience)
 			h.inspect(ctx)
 		default:
 		}
 	}
-	if h.client == nil {
-		_ = h.attach(ctx, 0)
+	if h.client == nil && h.attach(ctx, 0) == nil && h.parent == nil && h.childDone != nil && h.client.hello.PID == h.childPID {
+		_ = h.claimSession(ctx) // It took longer to start than anybody waited for it.
 	}
+	h.continueSession(ctx, time.Now())
 	h.refresh()
+}
+
+// leaveSession tells the process of this session that it ends with this program,
+// and not because that has crashed.
+func (h *macHost) leaveSession() {
+	if !h.ownsSession() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, _ = h.parent.request(ctx, agent.LeaveSession, nil)
+}
+
+// sessionPatience is how long the process of the last session may take to end.
+const sessionPatience = 30 * time.Second
+
+// continueSession starts the process of a session again that this program or the
+// last one has lost through a crash. It goes on with the same account if the
+// server agrees. One that keeps crashing is not started over and over.
+func (h *macHost) continueSession(ctx context.Context, now time.Time) {
+	if h.client != nil || h.closed || !now.Before(h.sessionUntil) {
+		return
+	}
+	if h.service.status() == "enabled" || !agent.InterruptedSession(h.dir) || now.Sub(h.sessionAgain) < time.Minute {
+		h.sessionUntil = time.Time{}
+		return
+	}
+	// If the login has to go back after all, ChatGPT may take a while to quit.
+	if err := h.startSessionWithin(ctx, updatedSessionWait); err != nil {
+		if !errors.Is(err, agent.ErrCoreLocked) { // The last one still ends.
+			_ = agent.ProcessLog(h.dir, "desktop").Line("WARN", "session", "after a crash "+err.Error())
+			h.sessionUntil = time.Time{}
+		}
+		return
+	}
+	h.sessionUntil, h.sessionAgain = time.Time{}, now
 }
 func (h *macHost) markIncompatible() {
 	s := agent.LocalSnapshot{Lifecycle: agent.LifecycleSnapshot{Phase: "incompatible"}}
@@ -458,18 +500,24 @@ func (h *macHost) startSessionWithin(ctx context.Context, limit time.Duration) e
 				}
 				return err
 			}
-			p, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), true, nil)
-			if err != nil || p.hello.PID != h.childPID {
-				if p != nil {
-					p.conn.Close()
-				}
-				h.detach()
-				return errIncompatible
-			}
-			h.parent = p
-			return nil
+			return h.claimSession(ctx)
 		}
 	}
+}
+
+// claimSession opens the lifetime connection to the process of this session. It
+// ends soon without one.
+func (h *macHost) claimSession(ctx context.Context) error {
+	p, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), true, nil)
+	if err != nil || p.hello.PID != h.childPID {
+		if p != nil {
+			p.conn.Close()
+		}
+		h.detach()
+		return errIncompatible
+	}
+	h.parent = p
+	return nil
 }
 
 // Called under op. A bad reply invalidates the viewer until a fresh hello

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { addressHTML, arrange, bandHTML, countryName, detailHTML, headHTML, listHTML, notesHTML, rulesHTML, situation, span, sureHTML, timelineHTML } from '../admin/ip-view.js';
 import { exclusionHTML, orderActions } from '../admin/shop.js';
-import { exclusiveHome, pausedCard, qualityLine } from '../home.js';
+import { exclusiveHome, pauseAnswer, pausedCard, qualityLine } from '../home.js';
 import { orderCard } from '../shop.js';
 
 const at = '2026-12-23T12:00:00.000Z', now = Date.parse(at), ago = min => new Date(now - min * 60000).toISOString();
@@ -124,6 +124,13 @@ test('the rules and those they would pause', () => {
 const clock = { now: () => now, inBand: () => false };
 const card = { id: 'c1', email: 'lin@example.com', planType: 'plus', status: 'assigned', endsAt: '2027-01-10T12:00:00Z', createdAt: at };
 const home = (extra = {}) => exclusiveHome({ cards: [card], clock, tenant: { maxDevices: 2 }, devices: [{ id: 'd1', name: 'PC', status: 'active', online: true, exclusiveCurrentId: 'c1' }], ...extra });
+test('going on names the line that was on the screen', () => {
+  const p = { rule: 'score', text: 'x', title: 't', notice: 'n', canContinue: true, cardId: 'c1', heldAt: 17 };
+  assert.deepEqual(pauseAnswer('d1', { ...p, line: 60 }), { deviceId: 'd1', cardId: 'c1', heldAt: 17, line: 60 });
+  assert.deepEqual(pauseAnswer('d1', { ...p, line: 55, signin: true }), { deviceId: 'd1', cardId: 'c1', heldAt: 17, line: 55, signin: true });
+  assert.deepEqual(pauseAnswer('d1', p), { deviceId: 'd1', cardId: 'c1', heldAt: 17 }); // from a server that does not name it
+});
+
 const low = { rule: 'score', text: '停用时 IP 评分 41，低于 60。换 IP 后自动恢复', canContinue: true, cardId: 'c1', heldAt: 17 };
 
 test('a customer reads why a computer is paused, and only Windows needs a hand', () => {

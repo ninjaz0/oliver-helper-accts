@@ -24,6 +24,7 @@ const (
 	topupNoDigits  = 23
 	topupUserEvery = 10     // seconds between checks a user may trigger
 	topupReuse     = 5 * 60 // time that must be left to open a payment again
+	maxDailyCodes  = 50     // for one user, then payments open in the browser
 )
 
 type Topup struct {
@@ -40,17 +41,19 @@ type Topup struct {
 	Problem    string `json:"problem,omitempty"`
 	// Purchase is what the payment was made for, if anything.
 	Purchase *TopupPurchase `json:"purchase,omitempty"`
+	// ByCode: it is paid by scanning a code in a client, and has no page.
+	ByCode bool `json:"byCode,omitempty"`
 
 	created, checked, paid int64
 }
 
 const topupColumns = `u.no,u.tenant_id,u.provider,u.amount,u.status,u.provider_no,u.created_at,u.paid_at,u.checked_at,u.problem,
-(SELECT json_object('productId',b.product_id,'parentId',b.parent_id,'name',b.name,'price',b.price,'status',b.status,'orderId',b.order_id,'reason',b.reason,'effect',b.effect,'plan',b.plan,'days',b.days) FROM topup_purchases b WHERE b.topup_no=u.no)`
+(SELECT json_object('productId',b.product_id,'parentId',b.parent_id,'name',b.name,'price',b.price,'status',b.status,'orderId',b.order_id,'reason',b.reason,'effect',b.effect,'plan',b.plan,'days',b.days) FROM topup_purchases b WHERE b.topup_no=u.no),` + byCode
 
 func scanTopup(row interface{ Scan(...any) error }, extra ...any) (Topup, error) {
 	var t Topup
 	var purchase []byte
-	err := row.Scan(append([]any{&t.No, &t.TenantID, &t.Provider, &t.Amount, &t.Status, &t.ProviderNo, &t.created, &t.paid, &t.checked, &t.Problem, &purchase}, extra...)...)
+	err := row.Scan(append([]any{&t.No, &t.TenantID, &t.Provider, &t.Amount, &t.Status, &t.ProviderNo, &t.created, &t.paid, &t.checked, &t.Problem, &purchase, &t.ByCode}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, fmt.Errorf("%w: 充值单不存在", ErrNotFound)
 	}
@@ -75,15 +78,17 @@ func IsTopupNo(no string) bool {
 	return len(no) == topupNoDigits && strings.HasPrefix(no, topupNoPrefix) && strings.Trim(no, "0123456789") == ""
 }
 
-// createTopupTx records a payment that is about to be made, see Checkout.
-func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider string, amount int64, idem string, buy *TopupPurchase) (Topup, error) {
+// createTopupTx records a payment that is about to be made, see Checkout. As
+// expired it is not shown or counted, but its money is credited all the same.
+// replaces does not count, it is still open and about to end.
+func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider string, amount int64, idem string, buy *TopupPurchase, status, replaces string) (Topup, error) {
 	if amount < set.TopupMin || amount > set.TopupMax {
 		return Topup{}, fmt.Errorf("%w: 单笔充值金额须在 %s 至 %s 元之间", ErrInvalid, Yuan(set.TopupMin), Yuan(set.TopupMax))
 	}
 	at := s.Now()
 	now := at.Unix()
 	var open int
-	if err := tx.QueryRow(`SELECT count(*) FROM topups WHERE tenant_id=? AND status='pending' AND created_at>?`, tenant, now-topupTTL).Scan(&open); err != nil {
+	if err := tx.QueryRow(`SELECT count(*) FROM topups WHERE tenant_id=? AND status='pending' AND created_at>? AND no<>?`, tenant, now-topupTTL, replaces).Scan(&open); err != nil {
 		return Topup{}, err
 	}
 	if open >= maxOpenTopups {
@@ -93,7 +98,10 @@ func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider str
 	if err != nil {
 		return Topup{}, err
 	}
-	if _, err = tx.Exec(`INSERT INTO topups(no,tenant_id,provider,amount,status,created_at,next_check_at,idem) VALUES(?,?,?,?,'pending',?,?,?)`, no, tenant, provider, amount, now, now+60, idem); err != nil {
+	if idem == "" {
+		idem = "code:" + no // the request is noted once there is a code
+	}
+	if _, err = tx.Exec(`INSERT INTO topups(no,tenant_id,provider,amount,status,created_at,next_check_at,idem) VALUES(?,?,?,?,?,?,?,?)`, no, tenant, provider, amount, status, now, now+60, idem); err != nil {
 		return Topup{}, err
 	}
 	if buy != nil {
@@ -110,10 +118,12 @@ func (s *Store) Topup(no, tenant string) (Topup, error) {
 	return scanTopup(s.db.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?1 AND (?2='' OR u.tenant_id=?2)`, no, tenant))
 }
 
-// Topups lists the newest records, or those with a problem.
+// Topups lists the newest records, or those with a problem. A user does not see
+// numbers that were reserved for a code which never came.
 func (s *Store) Topups(tenant string, attention bool, offset, limit int) ([]Topup, error) {
 	rows, err := s.db.Query(`SELECT `+topupColumns+`,t.name FROM topups u JOIN tenants t ON t.id=u.tenant_id
- WHERE (?1='' OR u.tenant_id=?1) AND (?2=0 OR u.problem<>'' OR u.status='refunding') ORDER BY u.created_at DESC,u.no DESC LIMIT ?3 OFFSET ?4`, tenant, boolToInt(attention), limit, offset)
+ WHERE (?1='' OR u.tenant_id=?1) AND (?2=0 OR u.problem<>'' OR u.status='refunding')
+ AND (?1='' OR u.status<>'expired' OR u.idem NOT LIKE 'code:%' OR `+byCode+`) ORDER BY u.created_at DESC,u.no DESC LIMIT ?3 OFFSET ?4`, tenant, boolToInt(attention), limit, offset)
 	if err != nil {
 		return nil, err
 	}

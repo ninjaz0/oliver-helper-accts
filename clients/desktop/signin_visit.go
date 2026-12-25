@@ -68,6 +68,17 @@ func (v *mailVisits) end(code string) {
 	v.stop, v.code, v.failed = nil, code, code == ""
 }
 
+// later is for a visit that the server has only put off.
+func (v *mailVisits) later() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.stop != nil {
+		v.stop()
+	}
+	v.stop = nil
+	v.n--
+}
+
 // over ends a visit that is not needed any more.
 func (v *mailVisits) over() {
 	v.mu.Lock()
@@ -99,6 +110,10 @@ func (c *signinController) mailCode(ctx context.Context, flow string, v *mailVis
 		if ctx, used, ok := v.begin(ctx); ok {
 			go func() {
 				code, err := c.visitMail(ctx, flow, used, v.since, time.Now().Add(left))
+				if err != nil && putOff(err.Error()) {
+					v.later()
+					return
+				}
 				if err != nil && ctx.Err() == nil {
 					c.note("取件网站：" + err.Error())
 				}

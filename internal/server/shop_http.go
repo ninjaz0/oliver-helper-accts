@@ -20,6 +20,7 @@ import (
 // PaymentChannel is what the shop needs from a payment provider.
 type PaymentChannel interface {
 	Form(no, title string, amount int64) (action string, fields map[string]string)
+	Code(ctx context.Context, no, title string, amount int64, ip string) (string, error)
 	Verify(url.Values) (zpay.Payment, error)
 	Query(ctx context.Context, no string) (zpay.Payment, error)
 	Refund(ctx context.Context, no string, amount int64) error
@@ -232,7 +233,9 @@ func (s *Server) checkout(ctx context.Context, b store.Buyer, c store.Checkout) 
 				return store.CheckoutResult{}, err
 			}
 			continue // the request has its answer now
-		case err != nil && !errors.Is(err, zpay.ErrUnknown):
+		case err != nil && (open.ByCode || !errors.Is(err, zpay.ErrUnknown)):
+			// A page that nobody opened is unknown to the provider. A code is not: it
+			// answers "not paid", so anything else is no answer.
 			return store.CheckoutResult{}, errPaymentUnclear
 		}
 		c.Checked = open
@@ -325,6 +328,8 @@ func (s *Server) handlePayPage(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusNotFound, "充值单不存在")
 	case t.Status == store.TopupPaid:
 		fail(http.StatusOK, "这笔充值已经到账")
+	case t.ByCode:
+		fail(http.StatusOK, "请在客户端扫码付款")
 	case t.Status != store.TopupPending || t.ExpiresAt <= store.FormatTime(s.store.Now().Unix()):
 		fail(http.StatusOK, "充值单已超时，请重新发起充值")
 	default:

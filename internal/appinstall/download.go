@@ -31,9 +31,9 @@ const (
 var (
 	errOffline = errors.New("the download broke off")
 	errRefused = errors.New("the address does not deliver the file")
-	errBroken  = errors.New("this is not the ChatGPT that OpenAI has signed")
+	errBroken  = errors.New("this is not what OpenAI has published")
 	errPolicy  = errors.New("this Mac only opens applications from the App Store")
-	errTaken   = errors.New("another application has the name")
+	errTaken   = errors.New("something else has the name")
 )
 
 // errSpace says how many bytes are missing.
@@ -43,7 +43,6 @@ func (e errSpace) Error() string { return fmt.Sprintf("the disk lacks %d bytes",
 
 const (
 	imageName = "ChatGPT.dmg"
-	notesName = "ChatGPT.json"
 	// The image had 604 MB in December 2026. What is far from that is something
 	// else, such as the sign-in page of a hotel.
 	leastImage = 100 << 20
@@ -66,6 +65,8 @@ type notes struct {
 type download struct {
 	url         string
 	dir         string
+	name        string
+	resolve     func(context.Context) error // finds out url, if it has the version in it
 	client      *http.Client
 	least, most int64
 	stall       time.Duration
@@ -73,12 +74,14 @@ type download struct {
 	room        func(remaining int64) error
 }
 
-func (d *download) image() string { return filepath.Join(d.dir, imageName) }
+func (d *download) image() string { return filepath.Join(d.dir, d.name) }
+
+func (d *download) notes() string { return d.image() + ".json" }
 
 // have returns what is there of the file. Without usable notes that is nothing.
 func (d *download) have() (n notes, at int64) {
-	raw, err := os.ReadFile(filepath.Join(d.dir, notesName))
-	if err != nil || json.Unmarshal(raw, &n) != nil || n.URL != d.url || n.ETag == "" || n.Size <= 0 {
+	raw, err := os.ReadFile(d.notes())
+	if err != nil || json.Unmarshal(raw, &n) != nil || d.url != "" && n.URL != d.url || n.ETag == "" || n.Size <= 0 {
 		return notes{}, 0
 	}
 	st, err := os.Stat(d.image())
@@ -89,7 +92,7 @@ func (d *download) have() (n notes, at int64) {
 }
 
 func (d *download) remove() error {
-	return errors.Join(removeFile(d.image()), removeFile(filepath.Join(d.dir, notesName)))
+	return errors.Join(removeFile(d.image()), removeFile(d.notes()))
 }
 
 func removeFile(p string) error {
@@ -107,6 +110,7 @@ func (d *download) run(ctx context.Context, on func(done, total int64)) (string,
 	}
 	var best int64
 	var last error
+	known := d.resolve == nil
 	for try := 0; try < downloadTries; try++ {
 		if try > 0 {
 			select {
@@ -114,6 +118,16 @@ func (d *download) run(ctx context.Context, on func(done, total int64)) (string,
 				return "", ctx.Err()
 			case <-time.After(d.pause << (try - 1)):
 			}
+		}
+		if !known {
+			if last = d.resolve(ctx); ctx.Err() != nil {
+				return "", ctx.Err()
+			} else if errors.Is(last, errOffline) {
+				continue
+			} else if last != nil {
+				return "", last
+			}
+			known = true
 		}
 		n, at := d.have()
 		if n.Size > 0 && at == n.Size {
@@ -183,7 +197,7 @@ func (d *download) part(ctx context.Context, n notes, at int64, on func(done, to
 	}
 	if at == 0 {
 		raw, _ := json.Marshal(n)
-		if err := os.WriteFile(filepath.Join(d.dir, notesName), raw, 0600); err != nil {
+		if err := os.WriteFile(d.notes(), raw, 0600); err != nil {
 			return 0, d.full(err, n.Size)
 		}
 	}

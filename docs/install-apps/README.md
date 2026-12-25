@@ -1,6 +1,6 @@
 # 在客户端里安装 ChatGPT 和 Codex CLI
 
-调研和计划 · 用户 2026-12-24 同意方案并要求进 0.7.2 · 第 9 节写了做到哪一步
+调研和计划 · 用户 2026-12-24 同意方案，ChatGPT 进 0.7.2，Codex CLI 进 0.7.3 · 第 9 节写了做到哪一步
 
 资料都在 2026-12-24 查阅，只看公开页面和公开下载的文件。标「实测」的是在 Linux 上检查官方文件得到的，标「推断」的还没有在真机上验证。
 
@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | Mac | 客户端自己下载 OpenAI 的安装包，断了接着下，核对后放进「应用程序」 | 用浏览器打开官方下载 |
 | Windows | 打开微软给 ChatGPT 做的安装程序，下载和安装由微软完成 | 打开商店里的 ChatGPT 页面，再不行打开官网 |
-| Codex CLI | 可选，放在设置的「环境」页，确认这台电脑没有 Codex 后运行 OpenAI 的安装脚本 | 打开官方说明 |
+| Codex CLI | 可选，放在设置的「环境」页。确认这台电脑没有 Codex 后，客户端自己下载官方文件，核对后放到官方脚本用的位置 | 打开官方说明 |
 
 - 默认只提示装 ChatGPT。它自带 Codex，多数客户不需要另装 CLI。
 - 全程不经过我们的服务器，服务端和数据库都不用改。
@@ -86,24 +86,62 @@
 
 | 方式 | 要先装别的吗 | 判断 |
 | --- | --- | --- |
-| [官方安装脚本](https://learn.chatgpt.com/docs/codex/cli) | 不用 | 选这个 |
+| 官方安装脚本用的那份文件，由客户端下载和安装 | 不用 | 选这个 |
+| 直接运行[官方安装脚本](https://learn.chatgpt.com/docs/codex/cli) | 不用 | 不选，原因见下 |
 | npm | 要 Node.js | 不选 |
 | Homebrew | 要 Homebrew | 不选 |
-| [GitHub 单文件](https://github.com/openai/codex/releases/latest) | 不用 | 不选。要自己管更新和 PATH，官方也说只拷 `codex.exe` 不算完整安装 |
+| [GitHub 单文件](https://github.com/openai/codex/releases/latest) | 不用 | 不选。官方说只拷 `codex.exe` 不算完整安装 |
 
-读[脚本](https://github.com/openai/codex/blob/main/README.md)（[Mac](https://chatgpt.com/codex/install.sh)、[Windows](https://chatgpt.com/codex/install.ps1)）得到的细节：
+2026-12-24 开工前重新下载了[Mac](https://chatgpt.com/codex/install.sh) 和 [Windows](https://chatgpt.com/codex/install.ps1) 的脚本，和调研时完全一样，最新版是 0.180.0。
 
-- 从 `releases.openai.com` 下载，失败再试 GitHub，用 SHA-256 核对。0.180.0 的 Apple 芯片包 178 MB，Windows x64 包 209 MB。
-- 程序放在 `~/.codex/packages/standalone`。命令入口在 Mac 是 `~/.local/bin/codex`，在 Windows 是 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`。
-- Mac 会在 `~/.zprofile` 或 `~/.bash_profile` 加一段 PATH，Windows 改用户 PATH。两边都要新开终端才生效。
-- 重跑一次脚本就是更新。没有查到官方的独立版卸载命令。
-- Windows 原生支持 x64 和 ARM64，不用 WSL，也不用管理员。
-- **不能续传。** Mac 从 OpenAI 下载限时 5 分钟，178 MB 需要约 5 Mbps，超时就从 GitHub 重来，GitHub 那边不限时。Windows 也设了 300 秒，慢网络下的实际表现要试。
-- **会影响已有的 Codex。** `CODEX_NON_INTERACTIVE=1` 只是不提问、不卸载 npm 或 Homebrew 版本。Mac 会直接替换已有的 `~/.local/bin/codex`，两边都会把新版排到 PATH 前面，客户终端里用的版本就变了。
+**为什么不直接运行脚本：** 它没有进度，不能续传，限时 5 分钟（178 MB 约需 5 Mbps），会替换已有的 `codex`，还把自己排到 PATH 最前面。所以只照它的文件来源、核对办法和目录结构，自己做一遍。
 
-所以只在确认没有 Codex 时才给「安装」。下面任何一种情况都不运行脚本：找到了 `codex`（包括坏的、超时的），目标位置已有文件，客户设了 `CODEX_HOME` 或 `CODEX_INSTALL_DIR`，或者检测失败。
+### 从哪里下，怎么核对
 
-它和我们托管的登录在同一个 `~/.codex` 里，但脚本只写 `packages/`，不碰 `auth.json`。
+1. 读 `https://releases.openai.com/codex/channels/latest`，得到版本号和每个文件的 SHA-256。
+2. 下载 `https://releases.openai.com/codex/releases/<版本>/codex-package-<平台>.tar.gz`。只接受这个域名，断了接着下。大小：Apple 芯片 178 MB，Intel 192 MB，Windows x64 209 MB，ARM64 193 MB，解开后 436 到 575 MB。
+3. 核对 SHA-256，不对就删掉。
+4. 解开到临时目录，核对说明文件里的版本和平台，再核对里面**每个程序和动态库**的签名：Mac 是 OpenAI 的 Team ID `2DC432GLL2`，Windows 是 OpenAI OpCo, LLC。Windows 有两个例外，只认这两个位置：`codex-path\rg.exe` 官方没有签名，只靠 SHA-256；`vcruntime140.dll` 是微软签名。官方以后给它们签上自己的名也能通过。
+5. 运行一次 `codex --version`，版本要对得上。用临时的 `CODEX_HOME`，不碰客户的设置和登录。
+
+### 放在哪里
+
+和官方脚本一样，所以装好后 `codex update` 可以照常更新，我们不管更新。
+
+| | Mac | Windows |
+| --- | --- | --- |
+| 程序 | `~/.codex/packages/standalone/releases/<版本>-<平台>`，旁边的 `current` 指向它 | 同左 |
+| 命令 | `~/.local/bin/codex` | `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` |
+| 新终端怎么找到 | 在 `~/.zprofile`（bash、fish 用各自的文件）末尾加一段，标记和官方脚本相同 | 在当前用户的 PATH 末尾加上面的目录 |
+
+都不用管理员权限，也不用 Node.js。
+
+Mac 上还要补两样安装包里没有、官方脚本自己加的东西：版本目录里的 `codex` 链接（少了它，`codex update` 会当成没装完，重下一遍），和 `selection-history`（少了它，官方脚本不清理旧版本）。Windows 不需要。
+
+**PATH 只加在最后。** 官方脚本加在最前面。加在最后，客户自己的 `codex` 和其他程序永远优先。已经在 PATH 里就不改。Windows 上原来的文字和类型（`%变量%`）原样保留。
+
+### 已经有 Codex 的
+
+「环境」页显示「已安装」，没有「安装」按钮。会查：程序自己的 PATH、注册表里的 PATH（Windows）、客户的终端里能不能找到（Mac，包括别名），以及 Homebrew、npm、bun、pnpm、Volta、asdf、nvm 的常用位置。找到了但确认不了的（例如坏掉的链接），也不装。下载前、动手前各再查一次。
+
+**手动删过 Codex、但没删干净的**（官方没有卸载命令，这种情况会有）照样能装。看得出是官方脚本留下的东西，先改名放到一边，装好后删掉，失败或断电时改回原名（中间客户又用官方脚本装过的，只还原版本目录）：同版本的目录、`current`、`auto-update-version`、`selection-history`，以及指向官方目录的旧命令链接。其他版本的目录不动。`selection-history` 只记「现在用哪个、上一个是哪个」，官方脚本每次整份重写，所以我们也重写，并把原来的版本记成「上一个」。
+
+看不出来历的（例如客户自己把 `current` 指到别处）不动，也不装，在下载前就提示「请先移走 <位置>」。
+
+### 中途失败、取消、断电
+
+**撤回只有一条原则：只删能证明是自己放的，证明不了就留下。** 官方脚本用的位置、链接和内容和我们一样，光看名字和内容分不出来，所以另外留证据：
+
+- 版本目录里放一个随机标识，改成正式名字之前就放好。装好后删掉。
+- 链接和小文件先用带标识的临时名字做好，把它们在磁盘上的编号写进记录，再改成正式名字。
+
+动手之前先写记录，写到磁盘上才继续。失败或取消时按记录撤回；程序被杀掉或断电，下次打开客户端时撤回。只要有一个位置换成了别人的东西，就说明客户后来用别的办法装过，这时我们放的也可能正在被用，全部留下，只清临时文件。
+
+安装期间占用官方脚本的 `install.lock`，两边不会同时动手；客户正在用官方脚本装时，等它装完再看。旧版 Mac 上官方脚本用另一种锁，靠上面的证据保证不误删。
+
+上次没撤干净（例如 Windows 上文件被占用）时不开始新的安装，提示重启电脑后再试。
+
+`auth.json` 和 `config.toml` 全程不读不写。
 
 ## 5. 条款
 
@@ -129,7 +167,7 @@
 | 微软安装程序 | 有效的微软签名 | `authenticOpenAI` 只认 OpenAI，要改成能指定签名者。它不联网查证书有没有被吊销，新下载的程序要查。微软签名不能说明装的是谁，所以下载地址写死，再由下一行确认 |
 | 装好的 Windows 应用 | 包身份是 `OpenAI.Codex_2p2nqsd0c76g0` | 要新写。用 [GetPackagesByPackageFamily](https://learn.microsoft.com/en-us/windows/win32/api/appmodel/nf-appmodel-getpackagesbypackagefamily) 查当前用户，再用 [Package](https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.package) 确认状态正常、有启动入口。`desktopPackages` 里还有 Beta 版：装了 Beta 也算有，但「装好了」只认正式版 |
 | Windows 离线包 | 商店签名有效，包名 `OpenAI.Codex`，发布者 `CN=50BDFD77-8903-4850-9FFE-6E8522F64D5B` | 不能用 `authenticOpenAI`：离线包由微软商店签名，不是 OpenAI 的证书（实测）。发布者算出来的后缀正是 `2p2nqsd0c76g0`（实测） |
-| Codex 脚本 | Windows 脚本带 OpenAI OpCo, LLC 的签名（实测能读到）。Mac 脚本没有签名，只能靠 HTTPS 和固定域名 | 现有函数是为程序文件写的。先试系统自带的 [Get-AuthenticodeSignature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/get-authenticodesignature) |
+| Codex CLI | 官方公布的 SHA-256，加上每个程序的 OpenAI 签名 | Windows 用原来的 `authenticOpenAI`，已移到 `internal/appinstall`，两处共用 |
 
 ## 7. 会遇到的问题
 
@@ -157,7 +195,9 @@
 | 装的是 ChatGPT Classic | 常见 | 显示要安装 ChatGPT | 装新版，不动旧版。Mac 上旧版占着 `ChatGPT.app` 时，新版装到 `~/Applications`。两处都占着就不装 | 打开官方下载页 |
 | 安装时 ChatGPT 正在运行 | 少见，新版在运行就说明已装 | 不出现安装 | 动手前再查一次。旧版在运行不影响 | |
 | 装到一半断电或关掉 | 偶尔 | 再打开时接着下，或重新装 | 先放临时名字，核对后一步改名，不会留下半个应用 | 重试 |
-| Codex 装好但终端找不到 | 常见 | 旧终端里提示找不到 | 装好时提示「打开新的终端窗口使用」。检测时直接看安装位置 | 重启电脑 |
+| Codex 装好但终端找不到 | 常见 | 装之前就开着的终端里提示找不到 | 新开的终端能找到。检测时直接看安装位置 | 重新打开终端 |
+| 目标位置有来历不明的东西 | 少见 | 「请先移走 <位置>」 | 不覆盖 | 移走后重试 |
+| 没有权限写入（以前用 `sudo` 装过东西） | 偶尔 | 「Codex CLI 没有装好」和那个文件夹的位置 | 下载前就检查 | 改好权限后重试 |
 | 第一次打开要过系统提示 | 每次都有。Windows 还可能出现「Finish Windows setup」，[有人卡在这里](https://github.com/openai/codex/issues/32492) | 系统或 ChatGPT 自己的窗口 | 不代点。真机记录出现哪些 | 客服说明 |
 | 装完接着上号 | 每次 | 「ChatGPT 已装好」下面是「一键上号」 | 见第 8 节 | |
 | 客户自己的登录不能丢 | 每次都要保证 | 没有变化 | ChatGPT 的安装不读写 `~/.codex`。上号仍走现有流程，会先存好原登录 | 「恢复原登录」 |
@@ -237,21 +277,19 @@ Mac 不需要等：装好后不会自己打开 ChatGPT。
 
 ## 9. 分几步
 
-每一步都能单独上线。0.7.2 做第 1、2 步，Codex CLI 以后再做。
+每一步都能单独上线。0.7.2 做了第 1、2 步，0.7.3 做第 3 步。
 
 | 步骤 | 内容 | 做完客户得到什么 |
 | --- | --- | --- |
 | 1 | 修好「有没有装」的判断。没装时显示「安装 ChatGPT」：Windows 打开微软安装程序，Mac 用浏览器下载官方安装包。装好后衔接上号 | 不再出现「上号成功却不知道去哪用」。最有用，先做 |
 | 2 | Mac 在客户端里下载和安装 | Mac 也点一下就装好 |
-| 3 | 「环境」页安装 Codex CLI，带上第 4 节的保护 | 会用终端的客户省事 |
-
-第 3 步开工前先实测国内能不能下完。
+| 3 | 「环境」页安装 Codex CLI，做法见第 4 节 | 会用终端的客户省事 |
 
 Windows 离线安装包暂不做。先看国内真机上微软安装程序能不能装，装不上的多了再单独设计和审查：装给谁、管理员权限怎么申请、核对后怎么防止文件被换掉。
 
 ## 10. 怎么测
 
-**自动测试：** 续传、文件中途换版本、服务器不支持续传、断网、磁盘满、每一步中断后重来、目标已存在、签名不对、只有 Classic、重复点击、代理设置、上号和安装以各种先后顺序同时发生、客户端更新打断安装。用假服务器和假安装包。检测部分要在 Mac 和 Windows 的 CI 上跑。`.github/workflows/install.yml` 在一次性的 Mac 上用真安装包走全程，在 Windows 上装官方离线包看能不能认出来，只在相关文件改动时跑。
+**自动测试：** 续传、文件中途换版本、服务器不支持续传、断网、磁盘满、每一步中断后重来、目标已存在、签名不对、只有 Classic、重复点击、代理设置、上号和安装以各种先后顺序同时发生、客户端更新打断安装。用假服务器和假安装包。检测部分要在 Mac 和 Windows 的 CI 上跑。`.github/workflows/install.yml` 在一次性的 Mac 上用真安装包走全程，在 Windows 上装官方离线包看能不能认出来，只在相关文件改动时跑。Codex CLI 在一次性的 Mac 和 Windows 上各装一遍：下到一半断开、接着下、最后一步故意失败看有没有撤干净、核对值不对、装好、新开终端运行 `codex --version`、再点一次不会重装、`codex update` 能用、只删掉命令后能重新装上。
 
 **先做小试验再写正式代码：**
 
@@ -286,6 +324,7 @@ Windows 离线安装包暂不做。先看国内真机上微软安装程序能不
 
 没试过的：
 
+- Codex CLI 在真实客户电脑上的安装，Intel 芯片的 Mac，bash 和 zsh 以外的终端。
 - 国内不用代理能不能连上 `persistent.oaistatic.com` 和 `releases.openai.com`，速度多少。
 - 微软安装程序在国内的成功率，以及它的下载走不走客户的代理。
 - 微软安装程序装给普通账户时，用了别人的管理员密码会怎样。
@@ -293,7 +332,7 @@ Windows 离线安装包暂不做。先看国内真机上微软安装程序能不
 
 ## 12. 用户定的
 
-用户 2026-12-24 回复「同意」，全部按建议做。第 3 条改为进 0.7.2。
+用户 2026-12-24 回复「同意」，全部按建议做。第 3 条改为进 0.7.2。Codex CLI 的安装 2026-12-25 定进 0.7.3。
 
 | | 问题 | 建议 |
 | --- | --- | --- |
@@ -304,7 +343,7 @@ Windows 离线安装包暂不做。先看国内真机上微软安装程序能不
 | 5 | Intel 芯片的 Mac | 只打开官方下载页，不单独做 |
 | 6 | 测试机器 | 要一台国内网络的 Windows 电脑和一台没装过 ChatGPT 的 Mac，虚拟机也行 |
 
-样图在主检出目录的 `dist/ui-install/`，不进 git。
+样图在主检出目录的 `dist/ui-install/` 和 `dist/ui-codex-cli/`，不进 git。
 
 ## 13. 审查
 

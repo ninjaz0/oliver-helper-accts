@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -284,7 +285,10 @@ func TestUsageRotatedLeaseBeforeMarkerUpdate(t *testing.T) {
 	}
 }
 
-func TestUsageShutdownDoesNotJoinWorker(t *testing.T) {
+func TestUsageShutdownDoesNotWaitForStalledWorker(t *testing.T) {
+	usual := usageWait
+	usageWait = 100 * time.Millisecond
+	defer func() { usageWait = usual }()
 	c, _ := newTestCore(t)
 	c.DesktopRunning = func() bool { return false }
 	block, entered := make(chan struct{}), make(chan struct{})
@@ -338,6 +342,55 @@ func TestUsageShutdownDoesNotJoinWorker(t *testing.T) {
 	case <-c.usage.Done():
 		t.Fatal("worker should still be blocked")
 	default:
+	}
+}
+
+// A worker that only needs a moment has written everything when the Core has
+// ended: the directory may be removed or used by the next program then.
+func TestUsageWorkerEndsWithTheCore(t *testing.T) {
+	c, _ := newTestCore(t)
+	c.DesktopRunning = func() bool { return false }
+	entered, gate := make(chan struct{}), make(chan struct{})
+	open := sync.OnceFunc(func() { close(gate) })
+	defer open()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- c.run(ctx, func() error {
+			c.usage.Stop()
+			c.usage = agentusage.New(agentusage.Config{StateDir: c.stateDir, HTTPProvider: func() agentusage.HTTPClientSnapshot {
+				select {
+				case <-entered:
+				default:
+					close(entered)
+				}
+				<-gate
+				return agentusage.HTTPClientSnapshot{}
+			}})
+			deadline := time.Now().Add(time.Minute)
+			c.usage.PublishEvidence(agentusage.Evidence{
+				Active: true, ServerURL: "https://unit.invalid", TenantID: "tenant", DeviceID: "device",
+				GrantID: "grant", AccountID: "acct", ChatGPTAccountID: "cg", ChatGPTUserID: "user",
+				DeadlineWall: deadline, DeadlineMono: deadline,
+			})
+			return nil
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("worker never started")
+	}
+	cancel()
+	time.AfterFunc(300*time.Millisecond, open)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c.usage.Done():
+	default:
+		t.Fatal("the core ended before the worker")
 	}
 }
 

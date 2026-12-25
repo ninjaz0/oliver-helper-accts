@@ -1,4 +1,4 @@
-name: Install ChatGPT for real
+name: Install ChatGPT and Codex for real
 
 # Downloads more than a gigabyte, so it only runs for the code that it tests.
 on:
@@ -23,6 +23,23 @@ jobs:
       - run: go test -count=1 -v -timeout 40m -run TestInstallForReal ./internal/appinstall
         env:
           ACCTS_DISPOSABLE_MAC: 'yes'
+
+  # Its own machine: with the command line there, ChatGPT is no longer offered.
+  codex:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: clients/desktop/go.mod
+      - run: go test -count=1 -v -timeout 40m -run TestCodexForReal ./internal/appinstall
+        env:
+          ACCTS_DISPOSABLE_COMPUTER: 'yes'
 
   # The client only has to recognise what Microsoft's installer leaves. The Store
   # is not there on these machines, so OpenAI's package for administrators is used.

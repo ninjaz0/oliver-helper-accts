@@ -23,6 +23,7 @@ type SnapshotView struct {
 	InstalledEmail    string                `json:"installedEmail,omitempty"`
 	Shop              bool                  `json:"shop,omitempty"`
 	RenewOrders       map[string]string     `json:"renewOrders,omitempty"`
+	SigninWaits       []string              `json:"signinWaits,omitempty"`
 	Lifecycle         LifecycleView         `json:"lifecycle"`
 	StatusText        string                `json:"statusText"`
 	StatusTone        string                `json:"statusTone"`
@@ -53,6 +54,8 @@ type SnapshotView struct {
 	Address *AddressQuality `json:"address,omitempty"`
 	// Pause: no account may be used here now because of the address.
 	Pause *AddressPause `json:"pause,omitempty"`
+	// SigninPause: a sign-in was refused for a score that its user may accept.
+	SigninPause *AddressPause `json:"signinPause,omitempty"`
 	// A pause may be silent on an idle device. Its login details still stay hidden.
 	SecretsPaused bool `json:"secretsPaused,omitempty"`
 	// PauseOver: only an open ChatGPT keeps the account from coming back.
@@ -111,9 +114,13 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 		SwapControl:       swapControl(s),
 		Shop:              s.Shop && s.Enrolled,
 		RenewOrders:       s.RenewOrders,
+		SigninWaits:       s.SigninWaits,
 		Pause:             s.shownPause(),
 		SecretsPaused:     s.Enrolled && s.Pause != nil,
 		PauseOver:         s.returnsAfterPause(),
+	}
+	if p := s.SigninPause; s.Enrolled && p != nil && p.CanContinue {
+		v.SigninPause = p
 	}
 	v.HasActiveRental = v.HasActiveShare && slices.ContainsFunc(s.CloudGrants, func(c store.DeviceGrantView) bool { return c.Rental && c.ID == g.GrantID })
 	v.StatusText = v.statusText(s)

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +46,10 @@ func TestMain(m *testing.M) {
 				case "crash":
 					os.Exit(3)
 				case "slow":
+				case "agreed": // like version 0.179, in two pieces
+					fmt.Fprint(os.Stderr, "INFO codex_login::server: received login callback\nINFO codex_login::server: starting oauth to")
+					time.Sleep(50 * time.Millisecond)
+					fmt.Fprint(os.Stderr, "ken exchange redirect_uri=x\n")
 				default:
 					b, _ := json.Marshal(map[string]any{"tokens": map[string]string{"id_token": "id", "access_token": "at", "refresh_token": "rt", "account_id": "ws"}})
 					_ = os.WriteFile(filepath.Join(os.Getenv("CODEX_HOME"), "auth.json"), b, 0600)
@@ -124,7 +129,17 @@ func TestCodexThatDoesNotHelp(t *testing.T) {
 
 func TestSignInWithoutCodex(t *testing.T) {
 	var verifier string
+	var trouble atomic.Int32
 	openai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch n := trouble.Load(); n {
+		case 2:
+			trouble.Store(1)
+			panic(http.ErrAbortHandler)
+		case 1:
+			trouble.Store(0)
+			w.WriteHeader(503)
+			return
+		}
 		if r.URL.Path != "/oauth/token" || r.FormValue("code") != "good" {
 			w.WriteHeader(400)
 			return
@@ -160,10 +175,19 @@ func TestSignInWithoutCodex(t *testing.T) {
 	if answer("code=good&state="+url.QueryEscape(u.Query().Get("state"))) != 200 {
 		t.Fatal("refused its own answer")
 	}
+	select {
+	case <-a.Agreed:
+		t.Fatal("nobody has asked for the login yet")
+	default:
+	}
+	// OpenAI is out of reach just then.
+	exchangeAgain = time.Millisecond
+	trouble.Store(2)
 	b, err := a.Wait(t.Context())
-	if err != nil || b.RefreshToken != "rt" || verifier == "" {
+	if err != nil || b.RefreshToken != "rt" || verifier == "" || trouble.Load() != 0 {
 		t.Fatal(b, err)
 	}
+	<-a.Agreed
 	a.End()
 
 	if a, err = withoutCodex(oa); err != nil {
@@ -174,6 +198,37 @@ func TestSignInWithoutCodex(t *testing.T) {
 	answer("error=access_denied&state=" + url.QueryEscape(u.Query().Get("state")))
 	if _, err = a.Wait(t.Context()); err == nil || !strings.Contains(err.Error(), "access_denied") {
 		t.Fatal(err)
+	}
+}
+
+// Codex gets OpenAI's answer itself. Its log is the only place that tells when.
+func TestCodexTellsWhenOpenAIHasAgreed(t *testing.T) {
+	a, _, err := codex(t, "agreed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.End()
+	select {
+	case <-a.Agreed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("does not say so")
+	}
+	b, _, err := codex(t, "slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.End()
+	select {
+	case <-b.Agreed:
+		t.Fatal("nobody has agreed")
+	case <-time.After(200 * time.Millisecond):
+	}
+	l := &listener{found: make(chan struct{})}
+	for range 1000 {
+		_, _ = l.Write([]byte("something else entirely, again and again\n"))
+	}
+	if len(l.tail) > len(codexAgreed) {
+		t.Fatal("keeps the log", len(l.tail))
 	}
 }
 

@@ -27,6 +27,7 @@ type simulatedApp struct {
 	running, refuse, failOpen atomic.Bool
 	cannotAsk                 atomic.Bool // like ChatGPT for Windows, about running tasks
 	quits, opens              atomic.Int32
+	quitting                  atomic.Int64 // how long it takes to quit
 }
 
 func (a *simulatedApp) StopRunning(interrupt bool) ([]agent.DesktopApp, error) {
@@ -40,6 +41,7 @@ func (a *simulatedApp) StopRunning(interrupt bool) ([]agent.DesktopApp, error) {
 	if a.refuse.Load() {
 		return nil, errors.New("user cancelled")
 	}
+	time.Sleep(time.Duration(a.quitting.Load()))
 	a.running.Store(false)
 	return []agent.DesktopApp{{Path: "/Applications/ChatGPT.app", Name: "ChatGPT"}}, nil
 }

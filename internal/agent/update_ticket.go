@@ -60,6 +60,10 @@ const (
 	// HandoffPatience is after which time a handoff that nobody finished is given
 	// up. The shell for macOS waits less for the helper to end.
 	HandoffPatience = 75 * time.Second
+
+	// updateRenewal is how long an update that cannot wait any longer still waits
+	// for a login that is just being renewed.
+	updateRenewal = 10 * time.Second
 )
 
 // ErrUpdateBusy asks the shell to try again in a moment.
@@ -120,7 +124,7 @@ func (c *Core) prepareUpdate(raw json.RawMessage) (any, error) {
 		if !p.Force {
 			return nil, ErrUpdateBusy
 		}
-		c.cards.cancelSignin()
+		c.cards.cancelSignin(true)
 	}
 	c.lifeMu.Lock()
 	hosting, err := c.updateReadyLocked(p.Force)
@@ -131,6 +135,10 @@ func (c *Core) prepareUpdate(raw json.RawMessage) (any, error) {
 
 	// No application may be asked to quit or be opened from now on.
 	c.handoff.Store(true)
+	if !c.cards.settled(p.Force) {
+		c.handoff.Store(false)
+		return nil, ErrUpdateBusy
+	}
 	c.stopDaemonLocked()
 	if err := c.freezeForUpdate(p.Record, hosting); err != nil {
 		c.withdrawUpdate()
@@ -329,8 +337,8 @@ func (c *Core) continueResumed() {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	c.lifeMu.Lock()
-	resumed := c.resumed && (c.confirm != nil || c.asking != nil) && c.permitted()
-	c.resumed = c.resumed && !resumed
+	resumed := (c.resumed && (c.confirm != nil || c.asking != nil) || c.sessionLost && c.life.TargetGrant != nil) && c.permitted()
+	c.resumed, c.sessionLost = c.resumed && !resumed, c.sessionLost && !resumed
 	c.lifeMu.Unlock()
 	if !resumed {
 		return

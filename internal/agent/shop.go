@@ -33,6 +33,7 @@ import (
 const (
 	shopFileName = "shop-request.json"
 	shopWait     = 15 * time.Second
+	shopCodeWait = 25 * time.Second // the server asks the payment provider first
 )
 
 // ShopReply is what a window gets. A refusal is not an error of the call: the
@@ -49,6 +50,11 @@ type ShopReply struct {
 	Checking  bool `json:"checking,omitempty"`
 	Ended     bool `json:"ended,omitempty"`
 	TopupOnly bool `json:"topupOnly,omitempty"` // checking or ending a top-up, not a purchase
+	// A top-up has ended, but an earlier one that was made here may have been paid,
+	// so nothing can be said about money. Again: it was for another code in the
+	// place of that one.
+	Others bool `json:"others,omitempty"`
+	Again  bool `json:"again,omitempty"`
 	// Confirmed: the password need not be entered for a purchase now.
 	Confirmed bool `json:"confirmed"`
 }
@@ -68,6 +74,7 @@ type shopPage struct {
 	CanTopup  bool            `json:"canTopup"`
 	TopupMin  int64           `json:"topupMin"`
 	TopupMax  int64           `json:"topupMax"`
+	Codes     bool            `json:"codes"` // top up by scanning, see ShopPayment.Code
 	Orders    json.RawMessage `json:"orders,omitempty"`
 	// Payments of the server are not for the window. Pending says that there is
 	// an unpaid one made here, so that the window looks again. Results are those
@@ -85,6 +92,13 @@ type ShopPayment struct {
 	Status    string `json:"status"`
 	ExpiresAt string `json:"expiresAt"`
 	Path      string `json:"path,omitempty"`
+	// ByCode: it is scanned and has no page. The window needs to know that also
+	// when the code is not there any more.
+	ByCode bool `json:"byCode,omitempty"`
+	// Code is what the window draws as a QR code, for CodeSeconds from now. It is
+	// only in the answer to the request for it, and is neither kept nor logged.
+	Code        string `json:"code,omitempty"`
+	CodeSeconds int    `json:"codeSeconds,omitempty"`
 }
 
 // shopAsk is a request as it is sent: a top-up, or a purchase from the balance.
@@ -93,6 +107,10 @@ type shopAsk struct {
 	Idem   string   `json:"idem"`
 	Amount int64    `json:"amount,omitempty"`
 	Buy    *shopBuy `json:"buy,omitempty"`
+	// Way is "code" if the server offers that, otherwise it would refuse this.
+	// Instead is the payment whose code has run out.
+	Way     string `json:"way,omitempty"`
+	Instead string `json:"instead,omitempty"`
 }
 
 type shopBuy struct {
@@ -198,7 +216,11 @@ var errShopUnknown = errors.New("网络连接失败，请稍后重试")
 // shopCall returns a *refusal for a clear no and errShopUnknown for everything
 // that leaves the outcome open.
 func (c *Core) shopCall(ctx context.Context, u shopUser, verb, path string, body, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, shopWait)
+	wait := shopWait
+	if ask, ok := body.(shopAsk); ok && ask.Way != "" {
+		wait = shopCodeWait
+	}
+	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	var raw io.Reader
 	if body != nil {
@@ -372,7 +394,8 @@ func (c *Core) settleShop(ctx context.Context, u shopUser) (*ShopReply, error) {
 	if err = c.shopAnswered(u, got); err != nil {
 		return nil, err
 	}
-	return &ShopReply{Order: got.Order, Ended: got.Ended, TopupOnly: got.Ended && ask.Buy == nil}, nil
+	topup := got.Ended && ask.Buy == nil
+	return &ShopReply{Order: got.Order, Ended: got.Ended, TopupOnly: topup, Others: topup && len(notes[u.key].Watch) > 0, Again: topup && ask.Instead != ""}, nil
 }
 
 // shopAnswered goes from waiting for an answer to watching the payment, if it
@@ -427,7 +450,7 @@ func (c *Core) shopBuy(ctx context.Context, u shopUser, raw json.RawMessage) (*S
 	ask := p.shopAsk
 	ask.Idem = newRequestID()
 	if err := c.changeShopNote(u.key, func(n *shopNote) { n.Ask = &ask }); err != nil {
-		return nil, fmt.Errorf("无法保存购买记录，没有付款: %w", err)
+		return nil, fmt.Errorf("无法保存购买记录: %w", err)
 	}
 	path, body := "/topups", any(ask)
 	if ask.Buy != nil {

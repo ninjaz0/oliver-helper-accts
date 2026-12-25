@@ -225,7 +225,9 @@ func (r *Runtime) serve(ctx context.Context, panics *int) (panicked bool) {
 	}
 	defer func() {
 		if ctx.Err() != nil {
-			s.finishIdle()
+			last, cancel := context.WithTimeout(context.Background(), closingWait)
+			defer cancel()
+			s.finishIdle(last)
 		}
 	}()
 	// Sleep relative to completion. A fixed ticker can land a few microseconds

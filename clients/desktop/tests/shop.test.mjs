@@ -21,15 +21,20 @@ class Element {
   addEventListener(k, fn) { (this.listeners[k] ||= []).push(fn); }
   removeEventListener(k, fn) { this.listeners[k] = (this.listeners[k] || []).filter((f) => f !== fn); }
   append(...els) { this.children.push(...els); }
-  replaceChildren(...els) { this.children = els; }
+  replaceChildren(...els) {
+    const had = this.all().includes(document.activeElement);
+    this.children = els;
+    if (had && !this.all().includes(document.activeElement)) document.activeElement = body;
+  }
   remove() {}
-  focus() { document.activeElement = this; }
+  focus() { if (!this.disabled) document.activeElement = this; }
   contains(el) { return this.all().includes(el); }
   all() { return [this, ...this.children.flatMap((c) => (c instanceof Element ? c.all() : []))]; }
-  querySelectorAll(q) { return this.all().filter((n) => q.split(',').some((s) => s.trim().startsWith('.') ? s.trim().slice(1).split('.').every((c) => n.names.has(c)) : n.tagName === s.trim().toUpperCase())); }
+  querySelectorAll(q) { return this.all().filter((n) => q.split(',').some((s) => s.trim().startsWith('[data-fkey=') ? n.dataset.fkey === s.trim().slice(12, -2) : s.trim().startsWith('.') ? s.trim().slice(1).split('.').every((c) => n.names.has(c)) : n.tagName === s.trim().toUpperCase())); }
   querySelector(q) { return this.querySelectorAll(q)[0]; }
 }
 globalThis.Node = Element;
+globalThis.CSS = { escape: (s) => s };
 const body = new Element('body');
 globalThis.document = { documentElement: new Element('html'), body, activeElement: body, addEventListener() {}, createElement: (t) => new Element(t),
   createElementNS: (_, t) => new Element(t), createTextNode: (text) => ({ text }), querySelector: () => null };
@@ -40,7 +45,8 @@ const ui = module(file('../frontend/ui.js').replace("import { Call, Clipboard, E
   .replace("'./motion.js'", JSON.stringify(new URL('../../../web/motion.js', import.meta.url).href)).replace("export { NoticeQueue } from './notices.js';", ''));
 const cards = module(file('../frontend/exclusive.js').replace("'./ui.js'", JSON.stringify(ui)));
 const { createShop, orderLines, outcome, parseYuan, productLine, yuan } = await import(module(file('../frontend/shop.js')
-  .replace("'./ui.js'", JSON.stringify(ui)).replace("'./exclusive.js'", JSON.stringify(cards))));
+  .replace("'./ui.js'", JSON.stringify(ui)).replace("'./exclusive.js'", JSON.stringify(cards))
+  .replace("'./qr.js'", JSON.stringify(new URL('../../../web/qr.js', import.meta.url).href))));
 
 const NOW = Date.parse('2026-12-23T10:00:00Z'), at = (hours) => new Date(NOW + hours * 3600000).toISOString();
 const plus = (more) => ({ id: 'p1', name: 'Plus 独享账号', effect: 'exclusive', plan: 'plus', days: 28, price: 8800, stock: 1, allowQueue: true, waiting: 0, maxPerUser: 0, version: 3, ...more });
@@ -50,24 +56,24 @@ const shopOf = (more) => ({ products: [plus(), renewal], orders: [], payments: [
 const payment = (no, more) => ({ no, amount: 8800, status: 'pending', expiresAt: at(0.5), ...more });
 const paid = (no, more) => payment(no, { status: 'paid', ...more });
 
-function open(t, answer) {
+function open(t, answer, apis = ['setTimeout']) {
   calls = [];
   body.children = [];
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis });
   respond = answer;
   const root = new Element('main'), actions = new Element('div'), notices = { said: [], info(text, { onShown } = {}) { this.said.push(text); onShown?.(); }, error(text, { until } = {}) { this.said.push('!' + text); this.until = until; } };
   const used = [], state = { shown: true };
   const shop = createShop({ root, actions, notices, now: () => state.now ?? NOW, shown: () => state.shown, useCard: (e) => used.push(e) });
   const dialog = () => body.children.filter((c) => c instanceof Element && c.names.has('scrim') && !c.inert).at(-1)?.children[0];
-  const press = async (label, where = dialog() || root) => {
+  const press = async (label, where = dialog() || root, wait = 500) => {
     const b = [...where.all(), ...(where === root ? actions.all() : [])].find((n) => n.tagName === 'BUTTON' && n.textContent === label && !n.disabled);
     assert.ok(b, 'no button ' + label + ' in ' + where.textContent);
-    for (const fn of b.listeners.click) fn({ timeStamp: performance.now() + 500 }); // nobody is faster on purpose
+    for (const fn of b.listeners.click) fn({ timeStamp: performance.now() + wait }); // nobody is faster on purpose
     await flush();
   };
   const tick = async (ms) => { t.mock.timers.tick(ms); await flush(); };
   t.after(() => shop.reset());
-  return { shop, root, notices, dialog, press, tick, used, state, input: () => dialog()?.querySelector('input'), sent: (m) => calls.filter(([x]) => x === m).map(([, p]) => p) };
+  return { shop, root, actions, notices, dialog, press, tick, used, state, input: () => dialog()?.querySelector('input'), sent: (m) => calls.filter(([x]) => x === m).map(([, p]) => p) };
 }
 
 test('amounts stay whole cents', () => {
@@ -211,8 +217,9 @@ test('what is missing is topped up first, and then the user buys', async (t) => 
   await p.tick(60000);
   assert.equal(calls.length, asked, 'it goes on asking');
   assert.equal(p.sent('shop_buy').length, 1, 'nothing is bought by itself');
-  await p.press('完成');
-  await p.press('购买');
+  await p.press('继续购买');
+  assert.match(p.dialog().textContent, /确认购买Plus 独享账号Plus · 28 天/);
+  assert.equal(p.sent('shop_buy').length, 1);
   await p.press('付款 ¥88.00');
   assert.deepEqual(p.sent('shop_buy')[1].buy, { productId: 'p1', parentId: '', price: 8800, seen: { after: 'ord_0', version: 3 } });
   assert.deepEqual(p.notices.said, [], 'told twice');
@@ -237,7 +244,7 @@ test('what the window suggests can be topped up', async (t) => {
 });
 
 test('only the payment that was agreed to is opened', async (t) => {
-  for (const other of [{ amount: 7600 }, { status: 'expired' }, { status: 'paid' }]) {
+  for (const other of [{ amount: 7600 }, { status: 'expired' }]) {
     const p = open(t, (m) => m === 'shop_get' ? shopOf() : m === 'shop_buy' ? { payment: payment('8622', other), confirmed: true } : {});
     p.shop.open();
     await flush();
@@ -248,6 +255,309 @@ test('only the payment that was agreed to is opened', async (t) => {
     p.shop.reset();
     t.mock.timers.reset();
   }
+});
+
+/** A shop that offers codes, with a clock that goes on with the timers. */
+function scan(t, more) {
+  const w = { balance: 0, buy: () => ({ payment: w.pay }), ask: () => ({ payment: { ...w.pay, code: undefined, codeSeconds: undefined } }), ...more };
+  w.make = (no, more) => (w.pay = payment(no, { byCode: true, code: 'https://qr.alipay.com/' + no, codeSeconds: 180, ...more }));
+  w.make('8611');
+  const p = open(t, (m, q) => m === 'shop_get' ? shopOf({ codes: true, balance: w.balance }) : m === 'shop_buy' ? w.buy(q) : m === 'shop_payment' ? w.ask(q) : {}, ['setTimeout', 'Date']);
+  p.w = w;
+  p.code = () => p.dialog()?.all().some((n) => n.attrs['aria-label'] === '付款二维码');
+  p.start = async () => {
+    p.shop.open();
+    await flush();
+    await p.press('购买');
+    await p.press('生成付款码');
+  };
+  p.sleep = async (ms) => { t.mock.timers.setTime(Date.now() + ms); await p.tick(3000); };
+  return p;
+}
+
+test('a code is there for three minutes, and its money after that too', async (t) => {
+  let answer;
+  const p = scan(t, { buy: () => new Promise((r) => { answer = r; }) });
+  await p.start();
+  assert.match(p.dialog().textContent, /^正在生成付款码¥88.00/);
+  answer({ payment: p.w.pay });
+  await flush();
+  assert.deepEqual(p.sent('shop_buy'), [{ amount: 8800, way: 'code', password: '' }]);
+  assert.match(p.dialog().textContent, /^用支付宝扫码¥88.00剩余 3:00关闭$/);
+  assert.ok(p.code());
+  await p.tick(61000);
+  assert.match(p.dialog().textContent, /剩余 1:59/);
+  await p.tick(118000);
+  assert.match(p.dialog().textContent, /剩余 0:01/);
+  await p.tick(1100);
+  assert.match(p.dialog().textContent, /^重新生成付款码¥88.00重新生成.关闭$/);
+  assert.ok(!p.code());
+  p.w.pay = { ...p.w.pay, status: 'paid' };
+  p.w.balance = 8800;
+  await p.tick(3000);
+  assert.match(p.dialog().textContent, /^充值成功余额 ¥88.00完成继续购买$/);
+  assert.deepEqual(p.sent('shop_pay_in_browser'), []);
+});
+
+test('a computer that slept shows no old code', async (t) => {
+  for (const answer of [undefined, () => ({ error: { text: 'offline' } })]) {
+    const p = scan(t, answer && { ask: answer });
+    await p.start();
+    await p.sleep(200000);
+    assert.match(p.dialog().textContent, /^重新生成付款码/);
+    assert.ok(!p.code());
+    p.shop.reset();
+    t.mock.timers.reset();
+  }
+});
+
+test('the time of the server does not make the countdown jump', async (t) => {
+  const p = scan(t);
+  await p.start();
+  p.state.now = NOW + 600000;
+  await p.tick(3000);
+  assert.match(p.dialog().textContent, /剩余 2:57/);
+});
+
+test('another code is asked for in the place of the old one', async (t) => {
+  const p = scan(t);
+  await p.start();
+  await p.tick(181000);
+  // Nobody knows whether the old one was paid: it stays, and there is no other.
+  p.w.buy = () => ({ error: { code: 'payment_unclear', text: '上一笔付款暂时无法核对，请稍后再试' } });
+  await p.press('重新生成');
+  assert.deepEqual(p.sent('shop_buy')[1], { amount: 8800, way: 'code', instead: '8611', password: '' });
+  assert.match(p.dialog().textContent, /^重新生成付款码¥88.00重新生成.上一笔付款暂时无法核对，请稍后再试关闭$/);
+  assert.ok(!p.code());
+  await p.tick(3000);
+  assert.equal(p.sent('shop_payment').at(-1).no, '8611');
+  p.w.buy = () => ({ payment: p.w.make('8622') });
+  await p.press('重新生成');
+  assert.match(p.dialog().textContent, /用支付宝扫码¥88.00剩余 3:00/);
+  await p.tick(181000);
+  // This one was paid after all.
+  p.w.buy = () => ({ payment: paid('8622', { byCode: true }) });
+  p.w.balance = 8800;
+  await p.press('重新生成');
+  assert.equal(p.sent('shop_buy')[3].instead, '8622');
+  assert.match(p.dialog().textContent, /^充值成功余额 ¥88.00/);
+  assert.deepEqual(p.sent('shop_seen'), [{ no: '8622' }]);
+});
+
+test('a reason stays until the next click, and only a lost network goes by itself', async (t) => {
+  const p = scan(t);
+  await p.start();
+  await p.tick(181000);
+  p.w.buy = () => ({ error: { code: 'payment_unclear', text: '上一笔付款暂时无法核对，请稍后再试' } });
+  await p.press('重新生成');
+  const asked = p.sent('shop_payment').length;
+  for (let i = 0; i < 3; i++) await p.tick(3000);
+  assert.match(p.dialog().textContent, /上一笔付款暂时无法核对/);
+  assert.equal(p.sent('shop_payment').length, asked + 3);
+  let answer;
+  p.w.buy = () => new Promise((r) => { answer = r; });
+  await p.press('重新生成');
+  assert.doesNotMatch(p.dialog().textContent, /无法核对/);
+  answer({ payment: p.w.make('8622') });
+  await flush();
+  assert.match(p.dialog().textContent, /^用支付宝扫码¥88.00剩余 3:00关闭$/);
+  // Of the network: gone with the first answer, and that asks the provider.
+  const ask = p.w.ask;
+  p.w.ask = () => { throw new Error('offline'); };
+  await p.tick(3000);
+  assert.match(p.dialog().textContent, /网络已断开/);
+  p.w.ask = ask;
+  await p.tick(3000);
+  assert.equal(p.sent('shop_payment').at(-1).check, true);
+  assert.doesNotMatch(p.dialog().textContent, /网络已断开/);
+});
+
+test('nobody hears that nothing was paid while an earlier code may have been', async (t) => {
+  let shop = () => shopOf({ codes: true });
+  const w = { balance: 0 };
+  const p = scan(t, w), answer = respond;
+  respond = (m, q) => m === 'shop_get' ? shop() : answer(m, q);
+  await p.start();
+  await p.tick(181000);
+  // Offline: the request for another code never gets through.
+  p.w.buy = () => ({ checking: true, topupOnly: true });
+  p.w.ask = () => { throw new Error('offline'); };
+  shop = () => ({ checking: true, topupOnly: true, error: { text: 'offline' } });
+  await p.press('重新生成');
+  assert.match(p.dialog().textContent, /^重新生成付款码¥88.00重新生成.网络已断开，恢复后自动核对关闭$/);
+  await p.tick(5000);
+  await p.press('重新生成');
+  assert.equal(p.sent('shop_buy').length, 3);
+  assert.match(p.dialog().textContent, /网络已断开/);
+  // Back again. The new request is ended, and the old code turns out to be paid.
+  shop = () => { const r = shopOf({ codes: true, ended: true, topupOnly: true, others: true, again: true }); shop = () => shopOf({ codes: true, balance: 8800 }); return r; };
+  p.w.ask = () => ({ payment: paid('8611', { byCode: true }) });
+  await p.tick(5000);
+  assert.match(p.dialog().textContent, /^充值成功/);
+  assert.deepEqual(p.notices.said, []);
+});
+
+test('a lost top-up is told, and of money only if nothing else may have been paid', async (t) => {
+  for (const [more, said] of [[{}, ['上次充值没有完成，没有扣款']], [{ others: true }, ['上次充值没有完成']], [{ others: true, again: true }, []]]) {
+    const p = open(t, (m) => m === 'shop_get' ? shopOf({ ended: true, topupOnly: true, ...more }) : {});
+    p.shop.open();
+    await flush();
+    assert.deepEqual(p.notices.said, said);
+    p.shop.reset();
+    t.mock.timers.reset();
+  }
+});
+
+test('what a question was answered goes with the next answer', async (t) => {
+  const p = scan(t), ask = p.w.ask;
+  await p.start();
+  p.w.ask = () => ({ error: { code: 'busy', text: '请求过于频繁' } });
+  await p.tick(3000);
+  assert.match(p.dialog().textContent, /请求过于频繁/);
+  p.w.ask = ask;
+  await p.tick(3000);
+  assert.match(p.dialog().textContent, /剩余 2:54关闭$/);
+});
+
+test('money that is found on the way to another code is told once', async (t) => {
+  let shop = { checking: true, topupOnly: true, error: { text: 'offline' } };
+  const p = scan(t), answer = respond;
+  await p.start();
+  await p.tick(181000);
+  respond = (m, q) => m === 'shop_get' ? shop : answer(m, q);
+  p.w.buy = () => ({ checking: true, topupOnly: true });
+  p.w.ask = () => { throw new Error('offline'); };
+  await p.press('重新生成');
+  // Back, and the user is quicker than the next question.
+  shop = shopOf({ codes: true, balance: 8800, ended: true, topupOnly: true, others: true, again: true, results: [paid('8611', { byCode: true })] });
+  p.w.buy = () => ({ payment: paid('8611', { byCode: true }) });
+  await p.press('重新生成');
+  assert.match(p.dialog().textContent, /^充值成功/);
+  assert.deepEqual(p.notices.said, []);
+  assert.deepEqual(p.sent('shop_seen')[0], { no: '8611' });
+});
+
+test('a button that waited has the focus again when its window closes', async (t) => {
+  let answer;
+  const p = scan(t), before = respond;
+  p.shop.open();
+  await flush();
+  const button = () => p.actions.all().find((n) => n.dataset.fkey === 'shop:topup');
+  button().focus();
+  respond = (m, q) => m === 'shop_get' ? new Promise((r) => { answer = r; }) : before(m, q);
+  await p.press('充值');
+  await p.tick(300);
+  assert.equal(document.activeElement, body);
+  let back;
+  const focus = Element.prototype.focus;
+  Element.prototype.focus = function () { if (this === button()) back = this; focus.call(this); };
+  t.after(() => { Element.prototype.focus = focus; });
+  answer(shopOf({ codes: true }));
+  await flush();
+  assert.equal(back, button());
+  assert.equal(document.activeElement, p.input());
+});
+
+test('what was paid for is offered although the shop could not be read when the money came', async (t) => {
+  const p = scan(t), answer = respond;
+  await p.start();
+  respond = (m, q) => m === 'shop_get' ? { error: { text: 'offline' } } : answer(m, q);
+  p.w.pay = { ...p.w.pay, status: 'paid' };
+  await p.tick(3000);
+  assert.match(p.dialog().textContent, /充值成功¥88.00/);
+  respond = answer;
+  p.w.balance = 8800;
+  await p.press('继续购买');
+  assert.match(p.dialog().textContent, /^确认购买Plus 独享账号Plus · 28 天/);
+});
+
+test('a second press of the key that sent the form closes nothing', async (t) => {
+  let answer;
+  const p = scan(t, { buy: () => new Promise((r) => { answer = r; }) });
+  await p.start();
+  await p.press('关闭', undefined, 0);
+  assert.match(p.dialog().textContent, /^正在生成付款码/);
+  answer({ payment: p.w.pay });
+  await flush();
+  await p.press('关闭', undefined, 0);
+  assert.ok(p.code());
+  await p.press('关闭');
+  assert.equal(p.dialog(), undefined);
+});
+
+test('a button says that it waits when the shop is slow to answer', async (t) => {
+  let answer;
+  const p = scan(t), before = respond;
+  p.shop.open();
+  await flush();
+  respond = (m, q) => m === 'shop_get' ? new Promise((r) => { answer = r; }) : before(m, q);
+  await p.press('充值');
+  const text = () => p.actions.textContent + p.root.textContent;
+  assert.doesNotMatch(text(), /请稍候/);
+  await p.tick(300);
+  assert.match(p.actions.textContent, /请稍候…/);
+  answer(shopOf({ codes: true }));
+  await flush();
+  assert.match(p.dialog().textContent, /^充值/);
+  assert.doesNotMatch(text(), /请稍候/);
+});
+
+test('a clock that is put back leaves the code no longer than its time', async (t) => {
+  const p = scan(t);
+  await p.start();
+  const clock = Date.now;
+  Date.now = () => clock() - 3600000;
+  t.after(() => { Date.now = clock; });
+  await p.tick(250);
+  assert.match(p.dialog().textContent, /剩余 [23]:\d\d/);
+  // Whatever the clock says: once nobody asks any more, there is no code.
+  p.state.now = NOW + 32 * 60000;
+  await p.tick(3000);
+  assert.ok(!p.code());
+  assert.match(p.dialog().textContent, /^重新生成付款码/);
+});
+
+test('the first try is unclear before there is a code', async (t) => {
+  const p = scan(t, { buy: () => ({ error: { code: 'payment_unclear', text: '上一笔付款暂时无法核对，请稍后再试' } }) });
+  await p.start();
+  assert.equal(p.dialog(), undefined);
+  assert.deepEqual(p.notices.said, ['!上一笔付款暂时无法核对，请稍后再试']);
+});
+
+test('without a code the browser opens', async (t) => {
+  const p = scan(t);
+  p.w.pay = payment('8611');
+  await p.start();
+  assert.deepEqual(p.sent('shop_pay_in_browser'), [{ no: '8611' }]);
+  assert.match(p.dialog().textContent, /^在浏览器里付款¥88.00关闭打开付款页$/);
+});
+
+test('a window that was closed gets no code, and a new one is not disturbed', async (t) => {
+  let answer;
+  const p = scan(t, { buy: () => new Promise((r) => { answer = r; }) });
+  await p.start();
+  await p.press('关闭');
+  assert.equal(p.dialog(), undefined);
+  await p.press('购买');
+  answer({ payment: p.w.pay });
+  await flush();
+  assert.match(p.dialog().textContent, /^充值/);
+  assert.ok(!p.code());
+});
+
+test('offline keeps the code, and nothing speaks of a failure', async (t) => {
+  const p = scan(t, { ask: () => ({ error: { text: 'offline' } }) });
+  await p.start();
+  await p.tick(3000);
+  assert.ok(p.code());
+  assert.match(p.dialog().textContent, /剩余 2:57网络已断开，恢复后自动核对关闭$/);
+  // It gives up when nobody can pay any more. The page goes on then.
+  p.state.now = NOW + 32 * 60000;
+  await p.tick(3000);
+  const asked = calls.length;
+  await p.tick(60000);
+  assert.equal(calls.length, asked);
+  assert.doesNotMatch(p.dialog().textContent, /失败|超时/);
 });
 
 test('a payment that is over can only be closed', async (t) => {

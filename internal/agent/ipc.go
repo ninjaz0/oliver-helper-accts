@@ -130,6 +130,7 @@ type LocalSnapshot struct {
 	// can be renewed.
 	Shop             bool                       `json:"shop,omitempty"`
 	RenewOrders      map[string]string          `json:"renewOrders,omitempty"`
+	SigninWaits      []string                   `json:"signinWaits,omitempty"` // cards that somebody has signed in to, and the server has not heard of it
 	Usage            *agentusage.StatusSnapshot `json:"usage,omitempty"`
 	Budgets          []RemoteBudget             `json:"budgets,omitempty"`
 	Lifecycle        LifecycleSnapshot          `json:"lifecycle"`
@@ -165,6 +166,8 @@ type LocalSnapshot struct {
 	// Address is nil while nothing recent is known.
 	Address *AddressQuality `json:"address,omitempty"`
 	Pause   *AddressPause   `json:"pause,omitempty"`
+	// SigninPause is why the server refuses a sign-in here. Nothing is paused.
+	SigninPause *AddressPause `json:"signinPause,omitempty"`
 	// AddressUntil is a local deadline in Unix milliseconds, also for cached windows.
 	AddressUntil int64 `json:"addressUntil,omitempty"`
 	// PauseOver: the login may come back and has not yet.
@@ -513,6 +516,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			}
 			if !retry {
 				c.followExclusive(ctx)
+				c.followMoved(ctx)
 				c.resumeBudget(ctx)
 				c.acknowledgeBudgetCleanup(ctx)
 				c.postUpdateOutcome(ctx)
@@ -692,9 +696,10 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	}
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState) || c.shopOpen != remote.Shop || !maps.Equal(c.renewOrders, remote.RenewOrders)
 	c.shopOpen, c.renewOrders = remote.Shop, remote.RenewOrders
-	c.exclusive, c.quotaWanted, c.cardsAsked = remote.ExclusiveState, remote.QuotaWanted, asked
+	c.exclusive, c.quotaWanted, c.cardsAsked, c.cardsSeq = remote.ExclusiveState, remote.QuotaWanted, asked, reqSeq
 	c.cards.nudge()
 	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
+	addressChanged = c.hearSigninLocked(remote.SigninPause, reqSent) || addressChanged
 	if at, err := time.Parse(time.RFC3339Nano, remote.ServerTime); err == nil {
 		c.serverSkew, c.serverSkewKnown = time.Until(at), true
 		c.listServerTime, c.listSent = at, reqSent
@@ -1006,7 +1011,7 @@ func (c *Core) stopDaemonLocked() {
 // ProbeDesktopComponents bypasses the ten-minute cache without making
 // regular snapshots wait behind a user-requested CLI probe.
 func ProbeDesktopComponents() ([]ComponentView, string) {
-	version, status := probeCodexCLI("codex")
+	version, status := probeCodex()
 	info := store.AppInfo{CodexCLIVersion: version, DesktopAppRunning: IsDesktopAppRunning()}
 	known := detectDesktop(&info)
 	return components(LocalSnapshot{AppInfo: info, CLIProbeStatus: status, DesktopUnknown: !known, InventoryStatus: "probed"}), time.Now().UTC().Format(time.RFC3339Nano)
@@ -1120,7 +1125,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 	}
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
 	shopOpen, renewOrders := c.shopOpen, c.renewOrders
-	exclusive, address, pause := c.exclusive, c.addressLocked(), c.pauseLocked()
+	exclusive, address, pause, signinPause := c.exclusive, c.addressLocked(), c.pauseLocked(), c.signinPauseLocked()
 	if activeRef.Source == "cloud" {
 		c.pauseOver = false
 	}
@@ -1141,6 +1146,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		ExclusiveState:   exclusive,
 		Shop:             shopOpen,
 		RenewOrders:      renewOrders,
+		SigninWaits:      c.cards.waiting(),
 		Lifecycle:        lifecycle,
 		SchemaVersion:    SnapshotSchemaVersion,
 		Enrolled:         enrolled,
@@ -1168,6 +1174,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		ClientUpdate:     clientUpdate,
 		Address:          address,
 		Pause:            pause,
+		SigninPause:      signinPause,
 		PauseOver:        pauseOver,
 		AddressUntil:     addressUntil,
 		UpdateLocked:     updateLocked,
@@ -1381,8 +1388,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	case "login", "logout", "reset_identity", "retry_pending_return", "resolve_conflict", "stop_hosting":
 		c.settleRevoked(ctx)
 	}
+	switch method {
+	case "login", "logout", "reset_identity":
+		c.awaitDesktop(ctx)
+	}
 	if err := c.allowChange(method); err != nil {
-		return nil, err
+		return nil, signOutError(method, err)
 	}
 	switch method {
 	case "login", "logout", "reset_identity":
@@ -1538,12 +1549,15 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			if err != nil {
 				return nil, err
 			}
+			if !result.LocalCleaned && c.desktopWaits() {
+				return result, signOutError(method, errDesktopBusy)
+			}
 			if !result.LocalCleaned || result.PendingReturn != nil {
 				return result, errors.New("清理或归还尚未完成")
 			}
 		}
 		if err := c.clearChoice(true); err != nil {
-			return nil, err
+			return nil, signOutError(method, err)
 		}
 		return c.handleLogoutOrResetLocked(ctx, true)
 
@@ -1580,6 +1594,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if err := c.finishDesktop(ctx); err != nil {
 			return nil, err
 		}
+		c.leaveSession()
 		snap := c.Snapshot()
 		c.emit("snapshot", snap)
 		return snap, nil
@@ -1909,7 +1924,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	case "reset_identity":
 		if err := c.clearChoice(true); err != nil {
-			return nil, err
+			return nil, signOutError(method, err)
 		}
 		return c.handleLogoutOrResetLocked(ctx, false)
 
@@ -2004,6 +2019,10 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	}
 	c.mu.Unlock()
 	c.forgetStopReceipt()
+	c.lifeMu.Lock()
+	c.desk.follow = false // No other card takes over any more.
+	c.reopenSoonLocked()
+	c.lifeMu.Unlock()
 	snap := c.Snapshot()
 	snap.Exit = &ExitStatus{true, cloudStatus, "unknown"}
 	c.emit("snapshot", snap)

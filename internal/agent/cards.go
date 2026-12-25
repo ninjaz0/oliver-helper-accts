@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/codexlogin"
@@ -36,6 +37,7 @@ const (
 	cardWordAge    = time.Minute        // how long the server's last word counts
 	cardTellAgain  = time.Second        // after the server refused a report, twice as long each time
 	cardTellRetry  = 5 * time.Minute    // but no longer than this
+	cardTellSoon   = 30 * time.Second   // nor than this if the server only has trouble
 
 	cardQuotaUsual = 10 * time.Minute // the current card
 	cardQuotaIdle  = 30 * time.Minute // the others
@@ -66,8 +68,8 @@ type cardLogin struct {
 	Owed            string `json:"owed,omitempty"`
 	PasswordRefused bool   `json:"passwordRefused,omitempty"`
 	Flow            string `json:"flow,omitempty"` // the server's name for the sign-in
-	// AgreedAt is when the server last accepted it. What the server said about
-	// the card before that is outdated.
+	// AgreedAt is when the server last accepted it, or at first when OpenAI gave
+	// it. What the server said about the card before that is outdated.
 	AgreedAt time.Time `json:"agreedAt"`
 }
 
@@ -142,12 +144,19 @@ type cardKeeper struct {
 	// work lets one change of a login happen at a time. It is held during
 	// requests, and never taken while one of Core's own locks is held.
 	work sync.Mutex
+	// renewals counts the renewals that OpenAI may have carried out, but whose
+	// result is not saved yet, and new logins that are not. That is lost if the
+	// program ends then.
+	renewals atomic.Int32
 
 	mu     sync.Mutex
 	signin *cardSignin
 	read   map[string]cardReading // the latest of each card's quota
 	pause  map[string]time.Time   // no renewal before this
 	refuse map[string]cardRefusal // what the server did not take
+	// reported is the latest request for the list of cards when the last report was
+	// over, with or without an answer.
+	reported map[string]uint64
 }
 
 // cardRefusal is when a refused report goes out again.
@@ -163,7 +172,7 @@ type cardReading struct {
 
 func newCardKeeper(c *Core) *cardKeeper {
 	return &cardKeeper{c: c, files: cardFiles{filepath.Join(c.stateDir, "logins")}, begin: codexlogin.Start,
-		wake: make(chan struct{}, 1), read: map[string]cardReading{}, pause: map[string]time.Time{}, refuse: map[string]cardRefusal{}}
+		wake: make(chan struct{}, 1), read: map[string]cardReading{}, pause: map[string]time.Time{}, refuse: map[string]cardRefusal{}, reported: map[string]uint64{}}
 }
 
 // newOpenAI reaches OpenAI the way this computer reaches the web, and names the
@@ -186,6 +195,7 @@ func newOpenAI() *oauth.Client {
 type cardView struct {
 	device  string
 	asked   time.Time
+	seq     uint64                // of the request
 	state   *store.ExclusiveState // nil if its user has none
 	wanted  []string
 	hosting bool
@@ -195,7 +205,7 @@ type cardView struct {
 func (c *Core) cardView() (cardView, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online", paused: c.pauseLocked()}
+	v := cardView{device: c.cfg.DeviceID, asked: c.cardsAsked, seq: c.cardsSeq, state: c.exclusive, wanted: c.quotaWanted, hosting: c.connectionState == "online", paused: c.pauseLocked()}
 	age := c.Now().Sub(v.asked)
 	return v, c.canAuthenticateUploadLocked() && c.isEnrolledLocked() && v.device != "" && age >= 0 && age < cardWordAge
 }
@@ -214,6 +224,7 @@ func (c *Core) forgetCardsLocked() {
 	c.shopOpen, c.renewOrders = false, nil
 	c.secretEpoch++
 	c.address, c.pause, c.pauseOver = nil, nil, false
+	c.signinPause, c.signinTold = nil, false
 }
 
 func (v cardView) card(id string) *store.ExclusiveCard {
@@ -263,6 +274,13 @@ func (k *cardKeeper) run(ctx context.Context) {
 }
 
 func (k *cardKeeper) pass(ctx context.Context) {
+	if before := k.waiting(); before != nil {
+		defer func() {
+			if !slices.Equal(before, k.waiting()) {
+				k.c.publishSnapshot() // the pages say that it waits
+			}
+		}()
+	}
 	v, ok := k.c.cardView()
 	if !ok {
 		k.dropRevoked(ctx)
@@ -278,7 +296,7 @@ func (k *cardKeeper) pass(ctx context.Context) {
 			// The view itself can be older than the file list.
 			_ = k.change(l, func(l cardLogin) error {
 				if current, fresh := k.c.cardView(); fresh && current.device == v.device {
-					k.files.drop(l.CardID)
+					k.end(ctx, []cardLogin{l}, true)
 				}
 				return nil
 			})
@@ -288,13 +306,17 @@ func (k *cardKeeper) pass(ctx context.Context) {
 			// that waits for the administrator is listed without its login, but the
 			// server still takes the renewal.
 			_ = k.change(l, func(l cardLogin) error { k.discard(ctx, l); return nil })
+		case l.Owed == owedSignIn && !v.asked.Before(l.AgreedAt) && card == nil:
+			// The account is somebody else's by now, or gone. Only this computer knows
+			// of the login.
+			_ = k.change(l, func(l cardLogin) error { k.discard(ctx, l); return nil })
 		case l.Owed != "" && k.refused(l.CardID):
 		case l.Owed != "":
 			_ = k.change(l, func(l cardLogin) error { _, err := k.settle(ctx, l); return err })
 		case v.asked.Before(l.AgreedAt):
 		case card == nil || card.Login != store.LoginDevice:
 			// The server has ended it and revokes it.
-			_ = k.change(l, func(l cardLogin) error { k.files.drop(l.CardID); return nil })
+			_ = k.change(l, func(l cardLogin) error { k.drop(l.CardID); return nil })
 		case card.LoginVersion > l.Version:
 			_ = k.change(l, func(l cardLogin) error { return k.fetch(ctx, l.CardID, l.Version) })
 		case v.paused == nil && l.expires().Sub(k.c.Now()) < cardRenewLead:
@@ -346,7 +368,29 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 	// The computer may have been off since it renewed the login. The server takes
 	// no access token that has ended, and its refusal would throw the login away.
 	// Only this computer has the refresh token, and that still works.
-	if l.Owed == owedRenewal && l.expires().Sub(k.c.serverClock()) < time.Minute {
+	ended := l.expires().Sub(k.c.serverClock()) < time.Minute
+	if l.Owed == owedSignIn && ended {
+		v, heard := k.c.cardView()
+		if !heard || v.seq <= k.reportedSeq(l.CardID) {
+			// Its answer to the last report may have got lost. Only a newer list says
+			// whether it has the login, and renewing it on a guess would use it up.
+			k.c.triggerGrantsRefresh()
+			return out, errCardTokens
+		}
+		if a := v.card(l.CardID); a != nil && a.Login == store.LoginDevice {
+			if a.LoginVersion > l.Version {
+				// The administrator has renewed it since. The refresh token here has
+				// been used, and must not go to OpenAI again.
+				err := k.fetch(ctx, l.CardID, l.Version)
+				if now, _ := k.files.get(l.CardID); err == nil && now.Owed != "" {
+					err = errCardTokens
+				}
+				return out, err
+			}
+			l.Owed = owedRenewal
+		}
+	}
+	if l.Owed == owedRenewal && ended {
 		v, heard := k.c.cardView()
 		if a := v.card(l.CardID); a != nil && a.Login == store.LoginDevice {
 			if !heard || v.paused != nil || k.paused(l.CardID) {
@@ -355,6 +399,15 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 			return out, k.renewNow(ctx, l)
 		}
 	}
+	if l.Owed == owedSignIn && ended {
+		return k.renewUnreported(ctx, l)
+	}
+	return k.tell(ctx, l)
+}
+
+// tell is the report itself, with tokens that still work. Called with work held.
+func (k *cardKeeper) tell(ctx context.Context, l cardLogin) (cardAnswer, error) {
+	var out cardAnswer
 	body := map[string]any{"id": l.CardID, "version": l.Version}
 	if l.Owed != owedEnd {
 		body["accessToken"], body["refreshToken"], body["idToken"] = l.Tokens.AccessToken, l.Tokens.RefreshToken, l.Tokens.IDToken
@@ -366,6 +419,12 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 	defer cancel()
 	begun := k.c.clock().wall
 	err := k.c.exclusiveRequest(rctx, http.MethodPost, "login/"+l.Owed, body, &out)
+	k.c.mu.Lock()
+	asked := k.c.stateRefreshSeq
+	k.c.mu.Unlock()
+	k.mu.Lock()
+	k.reported[l.CardID] = asked
+	k.mu.Unlock()
 	var no *refusal
 	switch {
 	case errors.As(err, &no) && k.c.clock().wall.Sub(begun) > time.Minute:
@@ -373,7 +432,7 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 		// had not come when they were sent, so ask again.
 		return out, err
 	case err == nil && l.Owed == owedEnd:
-		k.files.drop(l.CardID)
+		k.drop(l.CardID)
 	case err == nil && out.OK:
 		l.Owed, l.PasswordRefused, l.AgreedAt = "", false, k.c.Now()
 		err = k.files.put(l)
@@ -381,31 +440,58 @@ func (k *cardKeeper) settle(ctx context.Context, l cardLogin) (cardAnswer, error
 		k.discard(ctx, l)
 	case errors.As(err, &no) && no.code == "login_outdated":
 		err = k.fetch(ctx, l.CardID, 0)
-	case errors.As(err, &no) && no.final() && (l.Owed != owedRenewal || no.endsLogin()):
+	case errors.As(err, &no) && no.final() && (l.Owed == owedEnd || l.Owed == owedRenewal && no.endsLogin() || l.Owed == owedSignIn && no.endsSignin()):
 		k.discard(ctx, l)
 	default:
 		if no != nil {
-			k.tellLater(l.CardID)
+			k.tellLater(l.CardID, err)
 		}
 		return out, err // again with the server's next word
 	}
 	if now, ok := k.files.get(l.CardID); ok && now.Owed != "" {
-		k.tellLater(l.CardID) // its newer version did not arrive, or the disk is full
+		k.tellLater(l.CardID, err) // its newer version did not arrive, or the disk is full
 		return out, err
 	}
-	k.mu.Lock()
-	delete(k.refuse, l.CardID)
-	k.mu.Unlock()
+	k.forgetRefusal(l.CardID)
 	k.c.triggerGrantsRefresh()
 	return out, err
 }
 
+// drop removes a login. What the server refused about it says nothing about the
+// next one for the same card. Called with work held.
+func (k *cardKeeper) drop(card string) {
+	k.files.drop(card)
+	k.forgetRefusal(card)
+}
+
+func (k *cardKeeper) forgetRefusal(card string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.refuse, card)
+}
+
 // discard ends a login that the server does not want. Called with work held.
 func (k *cardKeeper) discard(ctx context.Context, l cardLogin) {
-	k.files.drop(l.CardID)
+	k.drop(l.CardID)
 	if l.Owed != owedEnd {
 		k.revoke(ctx, l)
 	}
+}
+
+func (k *cardKeeper) reportedSeq(card string) uint64 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.reported[card]
+}
+
+// waiting lists the cards whose sign-in the server has not heard of yet.
+func (k *cardKeeper) waiting() (cards []string) {
+	for _, l := range k.files.list() {
+		if l.Owed == owedSignIn {
+			cards = append(cards, l.CardID)
+		}
+	}
+	return cards
 }
 
 func (k *cardKeeper) revoke(ctx context.Context, l cardLogin) {
@@ -470,10 +556,14 @@ func (k *cardKeeper) refused(card string) bool {
 	return left > 0 && left <= r.wait // not after the clock was set back
 }
 
-func (k *cardKeeper) tellLater(card string) {
+func (k *cardKeeper) tellLater(card string, err error) {
+	limit := cardTellRetry
+	if no := (*refusal)(nil); errors.As(err, &no) && no.status >= 500 {
+		limit = cardTellSoon
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	wait := min(max(2*k.refuse[card].wait, cardTellAgain), cardTellRetry)
+	wait := min(max(2*k.refuse[card].wait, cardTellAgain), limit)
 	k.refuse[card] = cardRefusal{k.c.Now().Add(wait), wait}
 }
 
@@ -486,6 +576,12 @@ func (k *cardKeeper) hold(card string, d time.Duration) {
 // renewNow is called with work held.
 func (k *cardKeeper) renewNow(ctx context.Context, l cardLogin) error {
 	// OpenAI replaces the refresh token. Leaving now would lose the new one.
+	k.renewals.Add(1)
+	saved := sync.OnceFunc(func() { k.renewals.Add(-1) })
+	defer saved()
+	if ctx.Err() != nil || k.c.handoff.Load() {
+		return errCardTokens // The program is about to end. The next one does it.
+	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 	defer cancel()
 	res, err := k.c.OpenAI.Refresh(rctx, l.Tokens.RefreshToken, "")
@@ -508,10 +604,20 @@ func (k *cardKeeper) renewNow(ctx context.Context, l cardLogin) error {
 		l.Tokens.IDToken = res.Bundle.IDToken
 	}
 	// Without the network it goes out later. With a full disk, the server's
-	// copy saves the login.
-	err = k.files.put(l)
-	_, _ = k.settle(rctx, l)
-	return err
+	// copy saves the login: then it is not safe before the server has answered.
+	// Without an answer the server may have it all the same, so nothing but a
+	// clear refusal revokes it, see settle.
+	if err = k.files.put(l); err != nil {
+		_, _ = k.settle(rctx, l)
+		return err
+	}
+	saved()
+	// The end of the program does not wait for this report: it is on the disk, and
+	// a new login for another card may wait to be saved behind it.
+	if ctx.Err() == nil {
+		_, _ = k.settle(ctx, l)
+	}
+	return nil
 }
 
 // fill adds the tokens to a push for a card that this computer signed in to.
@@ -594,16 +700,23 @@ func (k *cardKeeper) readQuotas(ctx context.Context, v cardView) {
 
 // readQuota asks OpenAI and tells the server.
 func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
-	// What the server asked for before it had the answer is done with it.
+	// What the server asked for before it had the answer is done with it. A reading
+	// that never began is no failure: it is still due at the server's next word.
+	asked := false
 	defer func() {
 		k.mu.Lock()
-		k.read[l.CardID] = cardReading{k.c.Now(), err != nil}
-		k.mu.Unlock()
+		defer k.mu.Unlock()
+		if asked {
+			k.read[l.CardID] = cardReading{k.c.Now(), err != nil}
+		} else {
+			delete(k.read, l.CardID)
+		}
 	}()
 	ask := func() (oauth.UsageResult, error) {
 		if !k.mayUse(l) {
 			return oauth.UsageResult{}, errCardChanged
 		}
+		asked = true
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		return k.c.OpenAI.FetchUsageResult(rctx, l.Tokens.AccessToken, l.Tokens.AccountID, "")
@@ -649,18 +762,46 @@ func (k *cardKeeper) refresh(ctx context.Context, id string) (bool, error) {
 	return true, k.readQuota(ctx, l)
 }
 
-// forget ends every login of this computer when its user signs out. If the
-// server does not know, nobody else would revoke them.
+// settled reports whether an update may end the program. No renewal begins during
+// a handoff. An update that cannot wait any longer still gives one under way a
+// moment.
+func (k *cardKeeper) settled(force bool) bool {
+	for until := time.Now().Add(updateRenewal); k.renewals.Load() > 0; time.Sleep(50 * time.Millisecond) {
+		if !force {
+			return false
+		}
+		if time.Now().After(until) {
+			break
+		}
+	}
+	return true
+}
+
+// Renewing reports that ending the program now would lose a login.
+func (c *Core) Renewing() bool { return c.cards.renewals.Load() > 0 }
+
+// forget ends every login of this computer when its user signs out.
 func (k *cardKeeper) forget(ctx context.Context, told bool) {
-	k.cancelSignin()
+	k.cancelSignin(false)
 	k.work.Lock()
 	defer k.work.Unlock()
+	k.end(ctx, k.files.list(), told)
+}
+
+// end removes logins of a computer that is signed out. told says that the server
+// knows, then it revokes what it has. Nobody else would revoke the others: all
+// if it does not know, and those that it has not been told of yet. The files go
+// last, so that an interruption leaves something to go on with. Called with work
+// held.
+func (k *cardKeeper) end(ctx context.Context, list []cardLogin, told bool) {
 	var wg sync.WaitGroup
-	for _, l := range k.files.list() {
-		k.files.drop(l.CardID)
-		if !told {
+	for _, l := range list {
+		if l.Owed != owedEnd && (!told || l.Owed != "") {
 			wg.Go(func() { k.revoke(ctx, l) })
 		}
 	}
 	wg.Wait()
+	for _, l := range list {
+		k.drop(l.CardID)
+	}
 }

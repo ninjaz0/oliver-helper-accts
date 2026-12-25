@@ -431,7 +431,7 @@ func TestShutdownFreezesLargeFileAcrossRestart(t *testing.T) {
 	f.write("large", meta+strings.Repeat("x", MaxRoundBytes+1000)+"\n"+f.event("inside", 2))
 	f.step(15)
 	f.PublishEvidence(Evidence{RunID: "run", Revision: 2})
-	f.finishIdle()
+	f.finishIdle(t.Context())
 	if f.settle == nil || !f.settle.Frozen || f.Snapshot().CoverageGapReason != "closing_incomplete" {
 		t.Fatal(f.Snapshot())
 	}
@@ -444,6 +444,88 @@ func TestShutdownFreezesLargeFileAcrossRestart(t *testing.T) {
 	f.step(2)
 	if f.settle != nil || len(f.batches) != 1 || len(f.batches[0].Events) != 1 || f.batches[0].Events[0].LoggedMs != f.evidence.StartedAt.Add(2*time.Second).UnixMilli() {
 		t.Fatal(f.batches, f.Snapshot())
+	}
+}
+
+// endsAt is a context that expires when it is asked for the nth time.
+type endsAt struct {
+	context.Context
+	cancel context.CancelFunc
+	n      int
+}
+
+func (c *endsAt) Err() error {
+	if c.n--; c.n < 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+// The time for the last pass can be over at any moment. What was used until
+// then arrives once all the same: right after the next start if the work was
+// frozen by then, otherwise as soon as this computer hosts an account again.
+func TestShutdownRunsOutOfTime(t *testing.T) {
+	for _, next := range []string{"idle", "same account", "other account"} {
+		t.Run(next, func(t *testing.T) {
+			var frozen, late, done bool
+			for n := 0; !done; n++ {
+				f := newFixture(t)
+				f.cfg.ScanInterval = time.Minute
+				f.step(0)
+				for _, name := range []string{"a", "b"} {
+					f.write(name, meta+f.event(name+" first", 2)+f.event(name+" second", 3))
+				}
+				f.step(15)
+				f.PublishEvidence(Evidence{RunID: "run", Revision: 2})
+				inner, cancel := context.WithCancel(t.Context())
+				ctx := &endsAt{inner, cancel, n}
+				f.finishIdle(ctx)
+				done = ctx.n >= 0
+				cancel()
+				check(t, f.db.QueryRow("SELECT EXISTS(SELECT 1 FROM meta WHERE k='closing')").Scan(&frozen))
+				if gap := f.Snapshot().CoverageGapReason; done != (gap == "") {
+					t.Fatal(n, "not told", gap)
+				}
+				f.write("a", f.event("after the end", 1))
+				f.close()
+
+				f.session = &session{Runtime: f.Runtime, status: f.initial()}
+				ev := Evidence{RunID: "next", Revision: 1}
+				if next != "idle" {
+					ev = f.evidence
+					ev.RunID = "next"
+				}
+				if next == "other account" {
+					ev.GrantID, ev.AccountID, ev.ChatGPTAccountID, ev.ChatGPTUserID = "grant 2", "acct 2", "cg 2", "user 2"
+				}
+				f.now = f.now.Add(10 * time.Second)
+				f.PublishEvidence(ev)
+				check(t, f.open())
+				for range 10 {
+					f.step(15)
+				}
+				want := 4
+				if next == "idle" && !done && !frozen {
+					want, late = 0, true // nobody can tell whose it is before that
+				}
+				seen := map[string]bool{}
+				for _, b := range f.batches {
+					for _, e := range b.Events {
+						if seen[e.EID] || e.GrantID != "grant" || e.LoggedMs > f.evidence.StartedAt.Add(3*time.Second).UnixMilli() {
+							t.Fatal(n, "twice, or not from before the end", e)
+						}
+						seen[e.EID] = true
+					}
+				}
+				if len(seen) != want {
+					t.Fatalf("%d (frozen %v): %d of %d", n, frozen, len(seen), want)
+				}
+				f.close()
+			}
+			if late != (next == "idle") {
+				t.Fatal("never too late to freeze")
+			}
+		})
 	}
 }
 

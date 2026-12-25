@@ -111,11 +111,23 @@ type inventoryProbe struct {
 var lastInventoryProbe atomic.Pointer[inventoryProbe]
 
 func probeAppInfo() store.AppInfo {
-	version, status := probeCodexCLI("codex")
+	version, status := probeCodex()
 	info := store.AppInfo{CodexCLIVersion: version}
 	known := detectDesktop(&info)
 	lastInventoryProbe.Store(&inventoryProbe{status, !known, time.Now().UTC()})
 	return info
+}
+
+// probeCodex asks the Codex command line for its version, wherever it was
+// installed.
+func probeCodex() (version, status string) {
+	switch f := appinstall.FindCodex(); f.State {
+	case appinstall.Installed:
+		return probeCodexCLI(f.Path)
+	case appinstall.Missing:
+		return "", "not_found"
+	}
+	return "", "failed"
 }
 
 func probeCodexVersion(bin string) string { version, _ := probeCodexCLI(bin); return version }
@@ -131,6 +143,9 @@ func probeCodexCLI(bin string) (string, string) {
 	defer cancel()
 	cmd := newHiddenCommand(ctx, bin, "--version")
 	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home)
+	if filepath.IsAbs(bin) { // The one of npm needs the node next to it.
+		cmd.Env = append(cmd.Env, "PATH="+filepath.Dir(bin)+string(filepath.ListSeparator)+os.Getenv("PATH"))
+	}
 	out, err := cmd.Output()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return "", "timeout"

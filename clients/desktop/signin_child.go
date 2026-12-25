@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,7 +28,17 @@ type signinChild struct {
 	mu    sync.Mutex
 	calls map[uint64]chan signinMessage
 	n     uint64
+	heard bool // a page has answered since the last one was opened
 }
+
+// A script gets lost if there is no page yet. One that only looks can be sent
+// again, so that nobody has to wait until it is given up. Nothing else is ever
+// sent twice: it could fill in or press something a second time.
+const signinAsk = 500 * time.Millisecond
+
+// onlyLooks reads the order that page.js gets. Quotes inside of values are
+// escaped there, so no password can look like it.
+func onlyLooks(script string) bool { return strings.Contains(script, `{"do":"look"`) }
 
 // signinMessage is one line between the two processes, in either direction.
 type signinMessage struct {
@@ -101,6 +112,7 @@ func (w *signinChild) read(out io.Reader, ready func()) {
 			w.mu.Lock()
 			ch := w.calls[m.ID]
 			delete(w.calls, m.ID)
+			w.heard = w.heard || ch != nil
 			w.mu.Unlock()
 			if ch != nil {
 				ch <- m
@@ -139,25 +151,42 @@ func (w *signinChild) Eval(ctx context.Context, script string) (string, string, 
 	w.n++
 	id := w.n
 	w.calls[id] = ch
+	first := !w.heard && onlyLooks(script)
 	w.mu.Unlock()
 	w.send(signinMessage{Do: "eval", ID: id, Text: script})
-	select {
-	case m := <-ch:
-		if m.Problem != "" {
-			return "", "", errors.New(m.Problem)
+	var again <-chan time.Time
+	if first {
+		tick := time.NewTicker(signinAsk)
+		defer tick.Stop()
+		again = tick.C
+	}
+	for {
+		select {
+		case m := <-ch:
+			if m.Problem != "" {
+				return "", "", errors.New(m.Problem)
+			}
+			return m.Text, m.Origin, nil
+		case <-again:
+			w.send(signinMessage{Do: "eval", ID: id, Text: script})
+		case <-w.gone:
+			return "", "", errors.New("the window is closed")
+		case <-ctx.Done():
+			w.mu.Lock()
+			delete(w.calls, id)
+			w.mu.Unlock()
+			return "", "", ctx.Err()
 		}
-		return m.Text, m.Origin, nil
-	case <-w.gone:
-		return "", "", errors.New("the window is closed")
-	case <-ctx.Done():
-		w.mu.Lock()
-		delete(w.calls, id)
-		w.mu.Unlock()
-		return "", "", ctx.Err()
 	}
 }
 
-func (w *signinChild) load(link string)      { w.send(signinMessage{Do: "load", Text: link}) }
+func (w *signinChild) load(link string) {
+	w.mu.Lock()
+	w.heard = false
+	w.mu.Unlock()
+	w.send(signinMessage{Do: "load", Text: link})
+}
+
 func (w *signinChild) say(s signin.Status)   { w.send(signinMessage{Do: "say", Status: s}) }
 func (w *signinChild) show()                 { w.send(signinMessage{Do: "show"}) }
 func (w *signinChild) events() <-chan string { return w.happen }

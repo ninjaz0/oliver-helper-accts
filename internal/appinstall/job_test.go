@@ -31,7 +31,7 @@ func newDesk(t *testing.T, system string, o *origin) *desk {
 	d := &desk{app: Found{State: Missing}, clock: time.Now()}
 	d.placing = func(context.Context) (Found, error) { d.with(func() { d.app = there }); return there, nil }
 	d.Job = &Job{
-		system: system, silicon: func() bool { return true }, sweep: func() {}, firstRun: time.Minute,
+		name: "ChatGPT", system: system, direct: system == "darwin", page: macImage, general: downloadPage, other: otherBrowser, fits: func() bool { return true }, sweep: func() {}, firstRun: time.Minute,
 		find:    func() (f Found) { d.with(func() { f = d.app }); return },
 		another: func() (b bool) { d.with(func() { b = d.codex }); return },
 		Running: func() (b bool) { d.with(func() { b = d.open }); return },
@@ -45,7 +45,7 @@ func newDesk(t *testing.T, system string, o *origin) *desk {
 	if o != nil {
 		d.image = o.download(dir)
 	} else {
-		d.image = &download{url: "https://example.invalid/", dir: dir}
+		d.image = &download{url: "https://example.invalid/", dir: dir, name: imageName}
 	}
 	t.Cleanup(d.Close)
 	return d
@@ -211,6 +211,28 @@ func TestBrokenConnection(t *testing.T) {
 	}
 }
 
+// However fast the download is, it is not over before the program ends.
+func TestClosedOnTheWay(t *testing.T) {
+	o := newOrigin(t, 5_000_000)
+	d := newDesk(t, "darwin", o)
+	d.image.most = 10_000_000
+	closeOnTheWay(t, d.Job, 2_300_000)
+	next := newDesk(t, "darwin", o)
+	next.image.dir, next.image.most = d.image.dir, 10_000_000
+	next.Prepare()
+	if s := next.phase(t, Failed); s.Retry != "继续下载" || s.Text != "已下载 2 MB，会接着下。" {
+		t.Fatalf("%+v", s)
+	}
+	o.ranges = nil
+	if err := next.Start(); err != nil {
+		t.Fatal(err)
+	}
+	next.phase(t, Done)
+	if o.ranges[0] != "bytes=2300000-" {
+		t.Fatal(o.ranges)
+	}
+}
+
 func TestPrepareRemovesOldImages(t *testing.T) {
 	for name, set := range map[string]func(*desk){
 		"installed by now": func(d *desk) { d.app = there },
@@ -291,7 +313,7 @@ func TestMakeWay(t *testing.T) {
 
 func TestIntelGetsThePage(t *testing.T) {
 	d := newDesk(t, "darwin", nil)
-	d.silicon = func() bool { return false }
+	d.fits = func() bool { return false }
 	if err := d.Start(); err != nil || d.opened[0] != downloadPage || d.State().Phase != "" {
 		t.Fatal(err, d.opened)
 	}
@@ -522,7 +544,7 @@ func TestNothingBeginsAfterClose(t *testing.T) {
 		o := newOrigin(t, 50_000)
 		d := newDesk(t, system, o)
 		if system == "intel" {
-			d.system, d.silicon = "darwin", func() bool { return false }
+			d.system, d.direct, d.fits = "darwin", true, func() bool { return false }
 		}
 		d.Prepare()
 		looking, goOn := make(chan struct{}), make(chan struct{})
@@ -553,5 +575,37 @@ func TestStartPreparesFirst(t *testing.T) {
 	d.phase(t, Done)
 	if swept != 1 {
 		t.Fatal(swept)
+	}
+}
+
+// An update that can wait does not cost a sign-in that waits for ChatGPT.
+func TestUpdateWaitsForASignIn(t *testing.T) {
+	d := newDesk(t, "windows", nil)
+	_ = d.Start()
+	d.with(func() { d.app = there })
+	d.Look()
+	got := make(chan error, 1)
+	go func() { got <- d.Settle(t.Context()) }()
+	for end := time.Now().Add(5 * time.Second); d.MakeWay(false); time.Sleep(time.Millisecond) {
+		d.GoOn()
+		if time.Now().After(end) {
+			t.Fatal("never waits")
+		}
+	}
+	select {
+	case err := <-got:
+		// It may have been asked before it began to wait.
+		if !errors.Is(err, errLeaving) {
+			t.Fatal(err)
+		}
+		return
+	default:
+	}
+	d.with(func() { d.open = true })
+	if err := <-got; err != nil {
+		t.Fatal("given up:", err)
+	}
+	if !d.MakeWay(false) {
+		t.Fatal("nobody waits any more")
 	}
 }

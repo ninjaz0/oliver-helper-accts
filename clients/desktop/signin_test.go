@@ -32,11 +32,19 @@ type signinCore struct {
 	hold   chan struct{} // no answer before this is closed
 	paused string        // why this computer may not use an account
 	refuse error         // to use the card in the end
+
+	secretErr error // for the password, the code and the website
 }
 
 func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
-	var p struct{ ID, Flow, Field, Fault, Visit string }
+	var p struct {
+		ID, Flow, Field, Fault, Visit string
+		Leaving                       bool
+	}
 	_ = json.Unmarshal(raw, &p)
+	if p.Leaving {
+		p.ID = "leaving"
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if hold := c.hold; hold != nil {
@@ -54,6 +62,9 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 	case "exclusive_login_start":
 		c.now = agent.CardSignin{Flow: "f", CardID: p.ID, Phase: agent.SigninPreparing, Mail: c.mail}
 	case "exclusive_login_secret":
+		if p.Field == "visit" && c.secretErr != nil {
+			return nil, c.secretErr
+		}
 		if p.Field == "visit" {
 			return store.ExclusiveSecret{Value: `{"site":{"url":"https://codes.example.test/","email":"#e","submit":"#s","code":"#c"},"email":"a@example.test"}`}, nil
 		}
@@ -67,8 +78,14 @@ func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage)
 		if p.Field == "mail" {
 			return store.ExclusiveSecret{ExpiresInMs: 700}, nil // and then its time is over
 		}
+		if c.secretErr != nil {
+			return nil, c.secretErr
+		}
 		return store.ExclusiveSecret{Value: "secret-" + p.Field, ExpiresInMs: 20000}, nil
 	case "exclusive_login_cancel":
+		if p.Leaving && c.now.Phase == agent.SigninSaving {
+			break // it saves the login all the same
+		}
 		c.now.Phase, c.now.Error = agent.SigninFailed, "你取消了登录"
 	case "exclusive_login_fail":
 		if p.Fault == signin.FaultMail {
@@ -155,6 +172,7 @@ type signinFixture struct {
 	mu      sync.Mutex
 	browsed string
 	copied  string
+	opened  []string
 	phases  []string
 	ends    int
 }
@@ -163,7 +181,10 @@ func newSigninFixture(t *testing.T) *signinFixture {
 	f := &signinFixture{t: t, core: &signinCore{}, window: &fakeSignin{happen: make(chan string, 4)}}
 	f.signinController = &signinController{core: f.core,
 		open: func(link string) (signinWindow, error) {
-			if link != "https://auth.openai.com/x" {
+			f.mu.Lock()
+			f.opened = append(f.opened, link)
+			f.mu.Unlock()
+			if link != "https://auth.openai.com/x" && link != blankPage {
 				t.Error("wrong link", link)
 			}
 			return f.window, f.refuse
@@ -218,6 +239,7 @@ func (f *signinFixture) opens(id string) {
 // An update that is pushed while the window is open waits for it.
 func TestUpdateDoesNotInterruptASignIn(t *testing.T) {
 	f := newSigninFixture(t)
+	signinRemoved(10 * time.Second) // what the tests before have left
 	if !f.makeWay(false) {
 		t.Fatal("waits for nothing")
 	}
@@ -231,7 +253,7 @@ func TestUpdateDoesNotInterruptASignIn(t *testing.T) {
 	}
 	signinFolders.Add(1) // the other process on Windows has not ended yet
 	time.AfterFunc(100*time.Millisecond, func() { signinFolders.Add(-1) })
-	if !f.makeWay(true) || f.running() || f.window.count(&f.window.closed) == 0 || !f.core.called("exclusive_login_cancel") {
+	if !f.makeWay(true) || f.running() || f.window.count(&f.window.closed) == 0 || !f.core.called("exclusive_login_cancel leaving") {
 		t.Fatal("the window is still there")
 	}
 	signinFolders.Add(1)
@@ -239,6 +261,51 @@ func TestUpdateDoesNotInterruptASignIn(t *testing.T) {
 	signinFolders.Add(-1)
 	if !waits || !f.makeWay(false) {
 		t.Fatal("does not wait for the other process")
+	}
+}
+
+// Quitting and an update that cannot wait say that nobody has cancelled. Only the
+// first reason counts. See TestSigninIsNotCancelledByTheEnd for the whole way.
+func TestSigninSaysWhyItEnds(t *testing.T) {
+	stop, leave := (*signinController).stop, (*signinController).leave
+	force := func(c *signinController) { c.makeWay(true) }
+	for name, tc := range map[string]struct {
+		ends []func(*signinController)
+		says string
+	}{
+		"cancels":                    {[]func(*signinController){stop}, "exclusive_login_cancel"},
+		"quits":                      {[]func(*signinController){leave}, "exclusive_login_cancel leaving"},
+		"an update that cannot wait": {[]func(*signinController){force}, "exclusive_login_cancel leaving"},
+		"cancels and quits":          {[]func(*signinController){stop, leave}, "exclusive_login_cancel"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSigninFixture(t)
+			f.begin()
+			f.wait("window")
+			f.core.phase(agent.SigninSaving)
+			f.wait("saving")
+			for _, end := range tc.ends {
+				end(f.signinController)
+			}
+			f.core.said(t, tc.says)
+		})
+	}
+}
+
+// said checks what the core was told about the end, and that it goes on saving if
+// nobody has cancelled.
+func (c *signinCore) said(t *testing.T, want string) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var said []string
+	for _, call := range c.calls {
+		if strings.HasPrefix(call, "exclusive_login_cancel") {
+			said = append(said, call)
+		}
+	}
+	if saves := c.now.Phase == agent.SigninSaving; saves != strings.HasSuffix(want, " leaving") || !slices.Equal(said, []string{want}) {
+		t.Fatal("saves:", saves, "said:", said)
 	}
 }
 
@@ -702,6 +769,37 @@ func TestSigninWithoutTheWebsite(t *testing.T) {
 	}
 }
 
+// The address is bad just when the website shall be opened. That is no failure of
+// the website: it is asked once the address is good again.
+func TestSigninAsksForTheWebsiteAgain(t *testing.T) {
+	f := newSigninFixture(t)
+	f.window.page = mailPageJSON
+	site := &fakeSignin{happen: make(chan string, 4), origin: "https://codes.example.test", page: `{"state":"complete","fields":["email"],"submit":true,"text":"您的代码为 482913"}`}
+	f.open = func(link string) (signinWindow, error) {
+		if link == "https://codes.example.test/" {
+			return site, nil
+		}
+		return f.window, nil
+	}
+	f.core.mail, f.core.visits = true, true
+	f.core.secretErr = errors.New("当前 IP 在中国大陆，换到支持的地区后自动继续登录")
+	f.begin()
+	f.eventually("does not ask", func() bool { return f.core.called("exclusive_login_secret visit") })
+	f.eventually("does not ask often enough", func() bool {
+		f.core.mu.Lock()
+		defer f.core.mu.Unlock()
+		return f.core.called2("exclusive_login_secret visit", maxVisits+1)
+	})
+	f.core.mu.Lock()
+	f.core.secretErr = nil
+	said := slices.Clone(f.core.visit)
+	f.core.mu.Unlock()
+	if slices.Contains(said, "failed") {
+		t.Fatal("blames the website", said)
+	}
+	f.eventually("no code filled in", func() bool { return f.window.count(&f.window.fills) > 0 })
+}
+
 // Once the second window is gone, nobody is asked to click in it any more.
 func TestSigninForgetsTheCheckOfTheWebsite(t *testing.T) {
 	f, site := visitFixture(t, `{"state":"complete","check":{"hole":{"x":9,"y":9,"w":300,"h":65},"whole":true}}`)
@@ -915,6 +1013,142 @@ func TestSigninAgreedLateWhilePaused(t *testing.T) {
 	})
 }
 
+// The proxy goes away right when OpenAI has agreed. The card is used as soon as
+// the address is good again, and any other refusal counts at once.
+func TestSigninWaitsForAGoodAddress(t *testing.T) {
+	const place = "当前 IP 在中国大陆，换到支持的地区后再试"
+	tick, soon, late := blinkTick, chooseSoon, chooseLate
+	blinkTick, chooseSoon, chooseLate = 20*time.Millisecond, 100*time.Millisecond, 900*time.Millisecond
+	defer func() { blinkTick, chooseSoon, chooseLate = tick, soon, late }()
+	agreed := func(err error) *signinFixture {
+		t.Helper()
+		f := newSigninFixture(t)
+		f.begin()
+		f.wait("window")
+		f.core.mu.Lock()
+		f.core.refuse = err
+		f.core.mu.Unlock()
+		f.core.phase(agent.SigninDone)
+		return f
+	}
+	f := agreed(errors.New(place))
+	f.eventually("does not say why", func() bool {
+		s := f.current()
+		return s.Phase == "installing" && s.Step == "等待换 IP" && s.Note == "当前 IP 在中国大陆，换到支持的地区后自动上号" && s.Ask
+	})
+	// Every refusal is slow. It says the same all the time.
+	for range 3 {
+		release := f.core.holdUp()
+		for from := time.Now(); time.Since(from) < 400*time.Millisecond; time.Sleep(5 * time.Millisecond) {
+			if s := f.current(); s.Step != "等待换 IP" || !s.Ask {
+				t.Fatalf("changes its mind: %+v", s)
+			}
+		}
+		release()
+		time.Sleep(50 * time.Millisecond)
+	}
+	// The answer to the good address takes its time, as with a restart of ChatGPT.
+	hold := make(chan struct{})
+	f.core.mu.Lock()
+	f.core.refuse, f.core.hold = nil, hold
+	f.core.mu.Unlock()
+	f.eventually("still waits", func() bool {
+		s := f.current()
+		return s.Step == "登录成功，正在上号" && s.Note == "" && !s.Ask
+	})
+	f.core.mu.Lock()
+	f.core.hold = nil
+	f.core.mu.Unlock()
+	close(hold)
+	if s := f.wait("done"); s.Error != "" || s.Note != "" {
+		t.Fatalf("%+v", s)
+	}
+	for _, other := range []string{"当前 IP 评分低于 60，换 IP 后再试", "账号已移除"} {
+		f = agreed(errors.New(other))
+		if s := f.wait("failed"); s.Error != "账号已登录好，还没有上号。"+other {
+			t.Fatalf("%+v", s)
+		}
+		f.core.mu.Lock()
+		if f.core.called2("set_exclusive_current card", 2) {
+			t.Fatal("asks again", f.core.calls)
+		}
+		f.core.mu.Unlock()
+	}
+	// Somebody who has seen enough can stop it, also while the server is asked.
+	for _, asking := range []bool{false, true} {
+		f = agreed(errors.New(place))
+		f.eventually("does not wait", func() bool { return f.current().Ask })
+		if asking {
+			defer f.core.holdUp()()
+			time.Sleep(50 * time.Millisecond)
+		}
+		from := time.Now()
+		f.stop()
+		if f.running() || f.current() != (signinState{}) || time.Since(from) > time.Second {
+			t.Fatal("goes on", asking, f.current(), time.Since(from))
+		}
+	}
+}
+
+// The window says the same while the server gives nothing for the address, and
+// goes on as soon as it does. Somebody at work on the page is left alone.
+func TestSigninWindowWaitsForAGoodAddress(t *testing.T) {
+	const why = "当前 IP 在中国大陆，换到支持的地区后自动继续登录"
+	f := newSigninFixture(t)
+	f.window.page = `{"url":"https://auth.openai.com/log-in/password","state":"complete","fields":[{"type":"password","name":"current-password"}],"buttons":[{"tag":"button","type":"submit","text":"继续"}]}`
+	f.core.secretErr = errors.New(why)
+	f.begin()
+	f.eventually("does not say what it waits for", func() bool {
+		s := f.current()
+		return s.Phase == "window" && s.Step == "等待换 IP" && s.Note == why && s.Ask && s.Show == signin.ShowPause
+	})
+	f.core.mu.Lock()
+	f.core.secretErr = nil
+	f.core.mu.Unlock()
+	f.eventually("does not go on", func() bool {
+		s := f.current()
+		return s.Phase == "window" && s.Show == signin.ShowCover && !s.Ask && s.Note == ""
+	})
+	for _, s := range []signin.Status{{Step: "x", Note: why, Show: signin.ShowPage}, {Step: "x", Note: why, Ask: true}, {Step: "x", Note: "网络连接失败"}} {
+		if waitsForPlace(s) != s {
+			t.Fatal("changes", s)
+		}
+	}
+}
+
+// The other cards are only signed in to. If one is refused, whoever goes on with
+// it must not find it in use.
+func TestSigninKnowsASpareCard(t *testing.T) {
+	f := newSigninFixture(t)
+	f.core.cards = store.ExclusiveState{ExclusiveAutoSwitch: true, ExclusiveAccounts: []store.ExclusiveCard{{ID: "other", Status: "assigned", Login: store.LoginRequired}}}
+	f.begin()
+	if f.current().Spare {
+		t.Fatal("the chosen card is none")
+	}
+	f.core.phase(agent.SigninDone)
+	refused := func() {
+		t.Helper()
+		f.eventually("not the other card", func() bool { return f.current().ID == "other" })
+		f.core.mu.Lock()
+		f.core.now.Phase, f.core.now.Error = agent.SigninFailed, "当前 IP 评分 41，低于 60。换 IP 后再上号。"
+		f.core.mu.Unlock()
+		if s := f.wait("failed"); !s.Spare || s.ID != "other" {
+			t.Fatalf("%+v", s)
+		}
+	}
+	refused()
+	// This is how the page goes on.
+	if err := f.start(""); err != nil {
+		t.Fatal(err)
+	}
+	refused()
+	f.core.mu.Lock()
+	defer f.core.mu.Unlock()
+	if f.core.called2("set_exclusive_current other", 1) || !f.core.called2("set_exclusive_current card", 1) {
+		t.Fatal(f.core.calls)
+	}
+}
+
 // Each pause counts from its own beginning. Several short ones do not add up.
 func TestSigninOverSeveralPauses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -1002,4 +1236,126 @@ func TestSigninBelongsToOneUser(t *testing.T) {
 	if _, err := bcall(t, b, "logout_if_match", `{"expectedVersion":"v"}`); err == nil || b.signin.current().Phase != "window" {
 		t.Fatal(err, b.signin.current())
 	}
+}
+
+func (c *signinCore) change(do func(*agent.CardSignin)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	do(&c.now)
+}
+
+func (f *signinFixture) links() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.opened)
+}
+
+// Preparing OpenAI's page takes seconds on some computers. The window is there
+// meanwhile, and can be closed.
+func TestSigninWindowComesBeforeThePage(t *testing.T) {
+	prepare := func() *signinFixture {
+		t.Helper()
+		f := newSigninFixture(t)
+		if err := f.start("card"); err != nil {
+			t.Fatal(err)
+		}
+		f.eventually("not started", func() bool { return f.core.called("exclusive_login_start card") })
+		return f
+	}
+	f := prepare()
+	time.Sleep(3 * signinTick)
+	if len(f.links()) != 0 {
+		t.Fatal("before the server agrees")
+	}
+	f.core.change(func(s *agent.CardSignin) { s.Accepted = true })
+	f.eventually("no window", func() bool { return f.current().Phase == "window" })
+	if got := f.links(); !slices.Equal(got, []string{blankPage}) || f.window.count(&f.window.loads) != 0 {
+		t.Fatal(got)
+	}
+	f.core.phase(agent.SigninOpen)
+	f.eventually("the page does not open", func() bool { return f.window.count(&f.window.loads) == 1 })
+	if got := f.links(); len(got) != 1 || f.window.count(&f.window.closed) != 0 {
+		t.Fatal("another window", got)
+	}
+
+	f = prepare()
+	f.core.change(func(s *agent.CardSignin) { s.Accepted = true })
+	f.eventually("no window", func() bool { return f.current().Phase == "window" })
+	f.window.happen <- signinClosed
+	if s := f.wait("failed"); !strings.Contains(s.Error, "关闭") {
+		t.Fatalf("%+v", s)
+	}
+	f.eventually("goes on", func() bool { return f.core.called("exclusive_login_cancel") })
+
+	// No page after all: the window goes, and the card says why.
+	f = prepare()
+	f.core.change(func(s *agent.CardSignin) { s.Accepted = true })
+	f.eventually("no window", func() bool { return f.current().Phase == "window" })
+	f.core.change(func(s *agent.CardSignin) { s.Phase, s.Error = agent.SigninFailed, "本机 1455 端口被占用" })
+	if s := f.wait("failed"); s.Error != "本机 1455 端口被占用" || f.window.count(&f.window.closed) != 1 {
+		t.Fatalf("%+v", s)
+	}
+
+	// Without a window the browser takes over, and nobody tries twice.
+	f = newSigninFixture(t)
+	f.refuse = errNoSigninWindow
+	if err := f.start("card"); err != nil {
+		t.Fatal(err)
+	}
+	f.eventually("not started", func() bool { return f.core.called("exclusive_login_start card") })
+	f.core.change(func(s *agent.CardSignin) { s.Accepted = true })
+	f.eventually("no try", func() bool { return len(f.links()) == 1 })
+	time.Sleep(3 * signinTick)
+	f.core.phase(agent.SigninOpen)
+	f.wait("browser")
+	if got := f.links(); len(got) != 1 {
+		t.Fatal(got)
+	}
+}
+
+// The server has not heard of the login yet. That is not a failure of the
+// account, and a click later on needs no window.
+func TestSigninThatIsKept(t *testing.T) {
+	const kept = "登录成功了，但暂时连不上服务器。联网后会自动完成，不用重新登录"
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.core.change(func(s *agent.CardSignin) { s.Phase, s.Error, s.Kept = agent.SigninFailed, kept, true })
+	if s := f.wait("failed"); !s.Kept || s.Error != kept || f.core.called("set_exclusive_current card") {
+		t.Fatalf("%+v", s)
+	}
+	// Now the server takes it. OpenAI's page does not open again.
+	opened := len(f.links())
+	f.core.mu.Lock()
+	f.core.calls = nil
+	f.core.mu.Unlock()
+	if err := f.start("card"); err != nil {
+		t.Fatal(err)
+	}
+	f.eventually("not started", func() bool { return f.core.called("exclusive_login_start card") })
+	f.core.change(func(s *agent.CardSignin) { s.Phase, s.Error, s.Kept = agent.SigninDone, "", false })
+	if s := f.wait("done"); s.Kept || !f.core.called("set_exclusive_current card") || len(f.links()) != opened {
+		t.Fatalf("%+v %v", s, f.links())
+	}
+}
+
+// In the browser nobody sees how far a sign-in is, unless this program gets the
+// answer itself.
+func TestSigninAgreedInTheBrowser(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.refuse = errNoSigninWindow
+		f.begin()
+		f.wait("browser")
+		f.core.change(func(s *agent.CardSignin) { s.Agreed = true })
+		f.core.pause(pausedText)
+		time.Sleep(25 * time.Second)
+		if s := f.current(); s.Phase != "browser" || f.core.called("exclusive_login_cancel") {
+			t.Fatalf("gave up: %+v", s)
+		}
+		f.core.phase(agent.SigninSaving)
+		f.wait("saving")
+		f.core.phase(agent.SigninDone)
+		f.wait("done")
+	})
 }

@@ -412,6 +412,9 @@ type ShopSettings struct {
 	AutoReissueDaily int64 `json:"autoReissueDaily"`
 	// ClientShop says who may buy in the desktop client, see ClientShopOff.
 	ClientShop int64 `json:"clientShop"`
+	// ClientCodes lets clients top up by scanning a code. It counts only for those
+	// who have the client shop.
+	ClientCodes bool `json:"clientCodes"`
 }
 
 func shopSettings(q interface {
@@ -446,6 +449,8 @@ func shopSettings(q interface {
 			v.AutoReissueDaily = n
 		case "client_shop":
 			v.ClientShop = n
+		case "client_codes":
+			v.ClientCodes = n != 0
 		}
 	}
 	return v, rows.Err()
@@ -473,7 +478,7 @@ func (s *Store) SaveShopSettings(v ShopSettings, actor string) error {
 		return err
 	}
 	for k, n := range map[string]int64{"paused": int64(boolToInt(v.Paused)), "rebate_bp": v.RebateBP, "rebate_days": v.RebateDays, "topup_min": v.TopupMin, "topup_max": v.TopupMax,
-		"auto_reissue": int64(boolToInt(v.AutoReissue)), "auto_reissue_daily": v.AutoReissueDaily, "client_shop": v.ClientShop} {
+		"auto_reissue": int64(boolToInt(v.AutoReissue)), "auto_reissue_daily": v.AutoReissueDaily, "client_shop": v.ClientShop, "client_codes": int64(boolToInt(v.ClientCodes))} {
 		if _, err = tx.Exec(`INSERT INTO shop_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, n); err != nil {
 			return err
 		}

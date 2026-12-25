@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -234,6 +235,8 @@ func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 			}
 		}))
 		defer ts.Close()
+		open := sync.OnceFunc(func() { close(releaseState) })
+		defer open()
 		caPath := writeCertPEM(t, ts)
 
 		baseDir, err := os.MkdirTemp("/tmp", "accts-igen-*")
@@ -282,7 +285,7 @@ func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 		cl.drainSnapshots()
 
 		// Release the stale in-flight response; identityGen must reject it cleanly.
-		close(releaseState)
+		open()
 		cl.expectNoSnapshot(t, 300*time.Millisecond, "stale response after logout must be discarded")
 
 		ok, raw, errMsg := cl.call(t, "get_snapshot", nil)
@@ -338,6 +341,8 @@ func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 			}
 		}))
 		defer ts.Close()
+		open := sync.OnceFunc(func() { close(releaseFirst) })
+		defer open()
 		caPath := writeCertPEM(t, ts)
 
 		baseDir, err := os.MkdirTemp("/tmp", "accts-ooo-*")
@@ -391,7 +396,7 @@ func TestProfileSyncIdentityGenAndOutOfOrderProtection(t *testing.T) {
 		cl.drainSnapshots()
 
 		// Now release stale request #1 -> must be ignored and must never revert newer profile.
-		close(releaseFirst)
+		open()
 		cl.expectNoSnapshot(t, 300*time.Millisecond, "older out-of-order response must not revert newer state")
 
 		diskCfg := readUIConfig(t, stateDir)

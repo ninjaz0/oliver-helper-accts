@@ -12,8 +12,20 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/update"
 )
 
+// A test removes its directories as soon as the Core has ended. However busy the
+// computer is, the usage worker must have stopped writing there by then.
+func init() { usageWait = 30 * time.Second }
+
 // TriggerGrantsRefresh stands in for the idle presence tick in tests.
 func (c *Core) TriggerGrantsRefresh() { c.triggerGrantsRefresh() }
+
+// FinishCards returns when the work on the cards that is under way is done. A
+// test that moves the clocks before would have a reading end in the future.
+func FinishCards(c *Core) {
+	for range 3 { // one waits in the channel, the last is taken after a whole pass
+		c.cards.wake <- struct{}{}
+	}
+}
 
 // AttachSessionParent marks the shell connection that a session process needs.
 func AttachSessionParent(c *Core) { c.parent.Store(true) }
@@ -47,6 +59,12 @@ func SaveWait(d time.Duration) (undo func()) {
 	saveWait = d
 	return func() { saveWait = was }
 }
+
+// SessionInterrupted is InterruptedSession with the clocks of a core.
+func SessionInterrupted(c *Core) bool { return interruptedSession(c.stateDir, c.bootTime()) }
+
+// LoseSessionParent is what follows when the shell of a session has gone.
+func LoseSessionParent(c *Core) { c.lostParent(); c.parent.Store(false) }
 
 // ContinueResumed is what follows when the shell of a session has connected.
 func ContinueResumed(c *Core) { c.continueResumed() }
@@ -104,10 +122,20 @@ var SteadyClock = steadyClock
 // ReadShared reads a file like the program does.
 func ReadShared(path string) ([]byte, error) { return readShared(path) }
 
+// AwakeClock replaces the clock that does not count sleep.
+func AwakeClock(c *Core, f func() time.Duration) { c.awake = f }
+
 // MonoSleeps chooses whether the clock that Go calls monotonic goes on during
 // sleep, like on Windows.
 func MonoSleeps(on bool) (undo func()) {
 	was := monoSleeps
 	monoSleeps = on
 	return func() { monoSleeps = was }
+}
+
+// HoldLogins keeps every change of a login waiting, like a slow request for
+// another card does.
+func HoldLogins(c *Core) (release func()) {
+	c.cards.work.Lock()
+	return c.cards.work.Unlock
 }
