@@ -296,6 +296,71 @@ test('a payment that settled during a refresh is noticed by the next poll', asyn
   shop.reset();
 });
 
+test('the payment that was opened last stays on screen, and one with a code is not paid here', async t => {
+  const kept = {};
+  globalThis.sessionStorage = { getItem: k => kept[k] ?? null, setItem(k, v) { kept[k] = v; }, removeItem(k) { delete kept[k]; } };
+  t.after(() => { delete globalThis.sessionStorage; });
+  const { shop, slot, wallet, pending, paid, said, went } = await walletPage(t);
+  const read = async () => { shop.hide(); shop.show('wallet'); await drain(); };
+  wallet.topups = [{ ...pending, no: 'code', byCode: true }, { ...pending, no: 'b' }, pending];
+  await read();
+  assert.match(slot.innerHTML, /data-check-topup="b"/);
+  kept['accts-topup'] = 'a';
+  await read();
+  assert.match(slot.innerHTML, /data-check-topup="a"/);
+  // It arrives while another one is unpaid.
+  wallet.topups = [{ ...pending, no: 'b' }, { ...paid, purchase: { status: 'waiting', name: 'Plus' } }];
+  await read();
+  assert.match(slot.innerHTML, /正在购买「Plus」/);
+  assert.doesNotMatch(slot.innerHTML, /付款页/);
+  wallet.topups = [{ ...pending, no: 'b' }, paid];
+  await read();
+  assert.deepEqual([went, said], [['orders'], ['付款成功，已购买「Plus」']]);
+  await read();
+  assert.equal(said.length, 1, 'told once');
+  assert.match(slot.innerHTML, /data-check-topup="b"/);
+  kept['accts-topup'] = 'b';
+  shop.reset();
+  assert.deepEqual(kept, {});
+});
+
+test('a payment that is given back while it waits is over', async t => {
+  const { shop, slot, poll, wallet, pending, advance, said } = await walletPage(t);
+  poll.mock.mockImplementation(async () => ({ ...pending, status: 'paid', purchase: { status: 'waiting', name: 'Plus' } }));
+  await advance(3000);
+  assert.match(slot.innerHTML, /正在购买「Plus」/);
+  const back = { ...pending, status: 'refunded', purchase: { status: 'failed', name: 'Plus', reason: '这笔充值已退款' } };
+  poll.mock.mockImplementation(async () => back);
+  wallet.topups = [back];
+  await advance(3000);
+  assert.deepEqual(said, ['充值 ¥1.00 已退款']);
+  const asked = poll.mock.callCount();
+  await advance(60000);
+  assert.equal(poll.mock.callCount(), asked);
+  shop.reset();
+});
+
+test('what is missing for a product is counted anew, and nothing missing leads back to it', async t => {
+  const { shop, wallet, went, load } = await walletPage(t);
+  const field = { value: '', focus() {} };
+  api.shop.mock.mockImplementation(async () => ({ products: [{ id: 'p', price: 5000 }], wallet: wallet.wallet, canTopup: true, topupMin: 100, topupMax: 200000 }));
+  const root = { dataset: {}, childElementCount: 0, addEventListener() {}, replaceChildren() {}, querySelector: sel => sel === '#topup-amount' ? field : null };
+  const page = createShop({ root, toast() {}, now: () => now, go: (...to) => went.push(to), refresh() {} });
+  shop.hide();
+  wallet.topups = [];
+  wallet.wallet = { cash: 3000, bonus: 500 };
+  page.show('wallet', { id: 'p', parent: 'ord_1', short: 4000, price: 5000 });
+  await drain();
+  assert.equal(field.value, '15.00');
+  wallet.wallet = { cash: 5000, bonus: 0 };
+  page.show('wallet', { id: 'p', parent: 'ord_1', short: 4000, price: 5000 });
+  await drain();
+  assert.deepEqual(went, [['shop', { id: 'p', parent: 'ord_1' }]]);
+  assert.ok(load.mock.callCount() > 2);
+  page.reset();
+  shop.reset();
+});
+
 test('the description of a product fills the comparison, and nothing is made up', () => {
   assert.deepEqual(describe('日常写代码\n代码审查：有\n说明见 https://a.test/x\n每人一份'), { rows: [['代码审查', '有']], line: '日常写代码', more: '说明见 https://a.test/x\n每人一份' });
   assert.deepEqual(describe(''), { rows: [], line: '', more: '' });

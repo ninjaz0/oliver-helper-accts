@@ -3,10 +3,13 @@
 // page keeps nothing: what is paid or under way is asked for each time.
 import { h, fill, btn, icon, spinner, brand, call, openModal, preserveFocus } from './ui.js';
 import { termLeft } from './exclusive.js';
+import { qrMatrix } from './qr.js';
 
 const POLL_MS = 3000;
 const CHECK_EVERY = 10; // of these, ask the provider as well
 const CHECKING_MS = 5000;
+const OFFLINE = '网络已断开，恢复后自动核对';
+const SETTLE_MS = 60000; // somebody may still be paying when the time is over
 const DAY = 86400000;
 
 export function yuan(cents) {
@@ -69,7 +72,9 @@ export function outcome(o) {
 
 /** Why what the user has clicked on is not there any more, or ''. */
 function changed(product, order, was, now) {
-  const p = now.products.find((x) => x.id === product), old = was.products.find((x) => x.id === product);
+  const p = now.products.find((x) => x.id === product);
+  // Without a page to compare with, the window that opens is the first to say it.
+  const old = was ? was.products.find((x) => x.id === product) : p;
   if (!p || !old || p.version !== old.version || p.price !== old.price) return '商品有变动，请重新选择';
   if (order) {
     const o = now.orders.find((x) => x.id === order);
@@ -91,7 +96,7 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
   const told = new Set(); // payments whose money was on screen, in case the core does not hear of it
 
   /** Why a try led nowhere. The next one makes that old news. */
-  let tries = 0;
+  let tries = 0, opening = ''; // the button that waits for its window
   const refuse = (text) => { const mine = tries; notices.error(text, { until: () => tries !== mine, first: true }); };
 
   // ---------- reading ----------
@@ -108,7 +113,9 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     if (who !== user) return null;
     // The core says what came of a request only once, so that counts even if the
     // page is being read again by now.
-    if (r.ended) notices.info(`上次${r.topupOnly ? '充值' : '购买'}没有完成，没有扣款`, { tone: 'info', wait: true });
+    // An earlier code may have been paid while its successor never got through.
+    // Then nothing is known about money yet, and what is found is told as such.
+    if (r.ended && !r.again) notices.info(`上次${r.topupOnly ? '充值' : '购买'}没有完成${r.others ? '' : '，没有扣款'}`, { tone: 'info', wait: true });
     else if (r.order) notices.info(`已购买「${r.order.name}」`, { wait: true });
     if (mine !== turn) return null;
     loading = false;
@@ -142,15 +149,27 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
    * window opens. next gets what was just read, and what was on screen when the
    * user clicked. The page can be clicked while it is being read: this read takes
    * the place of that one. */
-  async function start(next) {
+  async function start(key, next) {
     if (checking || modal) return;
     tries++;
     notices.onChange?.(); // what the last try has said goes at once
+    // The core may still wait for the answer to a request whose window was closed.
+    const held = document.activeElement?.dataset?.fkey === key;
+    const mine = tries, slow = setTimeout(() => { if (mine === tries && loading) { opening = key; draw(); } }, 300);
     const was = shop, fresh = await load();
+    clearTimeout(slow);
+    if (opening && mine === tries) {
+      opening = '';
+      draw();
+      // While it waited it could not have the focus, and that comes back to it
+      // when the window closes.
+      const lost = !document.activeElement || document.activeElement === document.body;
+      if (held && lost) for (const part of [actions, root]) part.querySelector(`[data-fkey="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+    }
     if (fresh && !modal && shown() && !checking && !fresh.paused) next(fresh, was);
   }
 
-  const choose = (product, order) => start((fresh, was) => {
+  const choose = (product, order) => start(order ? 'renew:' + order : 'buy:' + product, (fresh, was) => {
     const reason = changed(product, order, was, fresh);
     if (reason) { refuse(reason); return; }
     buy(fresh, fresh.products.find((x) => x.id === product), order && fresh.orders.find((x) => x.id === order));
@@ -168,10 +187,12 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
   const section = (title, items, cls = 'card') => h('div', { class: 'section' }, h('div', { class: 'section-h' }, h('span', null, title)),
     h('div', { class: cls, role: 'list', 'aria-label': title }, ...items));
 
+  const waiting = (fkey) => ({ fkey, busy: opening === fkey, busyLabel: '请稍候…' });
+
   function header() {
     preserveFocus(actions, () => fill(actions, shop ? [
       h('span', { class: 'shop-balance' }, '余额', h('strong', null, yuan(shop.balance))),
-      shop.canTopup ? btn({ label: '充值', variant: 'secondary', size: 'sm', fkey: 'shop:topup', disabled: shop.paused || checking, onClick: () => start((fresh) => topup(fresh)) }) : null,
+      shop.canTopup ? btn({ label: '充值', variant: 'secondary', size: 'sm', ...waiting('shop:topup'), disabled: shop.paused || checking, onClick: () => start('shop:topup', (fresh) => topup(fresh)) }) : null,
     ] : null));
   }
 
@@ -196,7 +217,7 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     if (lines.length) {
       nodes.push(section('我的账号', lines.map((l) => row(l.order.id, l.title, l.text,
         l.left ? h('span', { class: 'shop-left num' + (l.soon ? ' is-warn' : '') }, l.left) : null,
-        l.renew ? btn({ label: '续费', variant: l.soon ? 'primary' : 'secondary', size: 'sm', fkey: 'renew:' + l.order.id, disabled: locked,
+        l.renew ? btn({ label: '续费', variant: l.soon ? 'primary' : 'secondary', size: 'sm', ...waiting('renew:' + l.order.id), disabled: locked,
           onClick: () => choose(l.renew.id, l.order.id) }) : null))));
     }
     const products = shop.products.filter((p) => p.effect !== 'exclusive_renew');
@@ -204,7 +225,7 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
       nodes.push(section('购买', products.map((p) => {
         const l = productLine(p);
         return tile(p.id, p.name, l.text, yuan(p.price),
-          btn({ label: '购买', variant: 'secondary', size: 'sm', fkey: 'buy:' + p.id, disabled: locked || !l.can, onClick: () => choose(p.id) }));
+          btn({ label: '购买', variant: 'secondary', size: 'sm', ...waiting('buy:' + p.id), disabled: locked || !l.can, onClick: () => choose(p.id) }));
       }), 'shop-tiles'));
     } else if (!lines.length) nodes.push(h('div', { class: 'card empty-state' }, h('div', { class: 'empty-state__title' }, '暂无商品')));
     return nodes;
@@ -283,8 +304,8 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
    * they may have bought it elsewhere, and need not have read the page or a notice. */
   function buy(now, p, o) {
     const left = now.balance - p.price;
-    if (left < 0) { topup(now, -left); return; }
-    const detail = o ? `${planName(o.plan)} · ${when(o.endsAt)} 到期` : p.effect === 'manual' ? '' : `${p.days} 天`;
+    if (left < 0) { topup(now, -left, () => choose(p.id, o?.id)); return; }
+    const detail = o ? `${planName(o.plan)} · ${when(o.endsAt)} 到期` : p.effect === 'manual' ? '' : `${planName(p.plan)} · ${p.days} 天`;
     const pass = now.confirmed ? null : h('input', { class: 'input', id: 'shop-pass', type: 'password', autocomplete: 'off', maxlength: 256, spellcheck: 'false' });
     form('', [title(o ? '续费' : '确认购买'),
       h('div', { class: 'shop-what' }, h('strong', null, o ? o.cardEmail || o.name : p.name), detail ? h('small', { class: 'num' }, detail) : null,
@@ -299,7 +320,8 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     }, pass);
   }
 
-  function topup(now, short) {
+  /** then: what the money is for. It is offered again once that is here. */
+  function topup(now, short, then) {
     if (!now.canTopup) { refuse(short ? `余额不足，还差 ${yuan(short)}，请联系管理员` : '暂未开通在线充值，请联系管理员'); return; }
     const input = h('input', { class: 'input num', id: 'shop-amount', inputmode: 'decimal', autocomplete: 'off', maxlength: 10,
       placeholder: `${yuan(now.topupMin)} 至 ${yuan(now.topupMax)}` });
@@ -308,28 +330,41 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     form('', [title('充值'),
       h('div', { class: 'field' }, h('label', { class: 'field__label', for: 'shop-amount' }, '金额（元）'), input),
       quick.length ? h('div', { class: 'shop-quick' }, ...quick.map((n) => btn({ label: '¥' + n / 100, variant: 'tonal', size: 'sm', onClick: () => { input.value = String(n / 100); input.focus(); } }))) : null,
-    ].filter(Boolean), '支付宝支付', '请稍候…', async (say) => {
+    ].filter(Boolean), now.codes ? '生成付款码' : '支付宝支付', '请稍候…', async (say) => {
       const amount = parseYuan(input.value);
       if (!(amount >= now.topupMin && amount <= now.topupMax)) { say(`请输入 ${yuan(now.topupMin)} 至 ${yuan(now.topupMax)} 之间的金额`, input); return; }
-      await send({ amount }, '', (text) => say(text, input));
+      await send({ amount, ...now.codes && { way: 'code' } }, '', (text) => say(text, input), then);
     }, input);
   }
 
   /** Sends a purchase or a top-up. Whatever comes back that is not just what was
    * agreed to closes the window, and the shop is read again. */
-  async function send(ask, password, say) {
+  async function send(ask, password, say, then, before) {
+    // A code takes some seconds, so its window is there before it. The server looks
+    // first whether the one before was paid.
+    if (ask.way) making(ask.amount, before?.no);
+    if (before) ask = { ...ask, instead: before.no };
     const m = modal;
+    // The core sends nothing new before it knows what came of the last request.
+    if (before && checking) { await load(); if (modal !== m) return; }
     const back = (text) => { m.busy = false; close(true); if (text) refuse(text); };
     let r;
     try { r = await call('shop_buy', { ...ask, password }); } catch (e) { r = { checking: true, error: { text: e.message } }; }
     if (modal !== m) return; // closed meanwhile; the page tells what came of it
     const { code, text } = r.error || {};
-    if (r.checking) back(text); // nobody knows, the page asks
+    if (r.checking && before) {
+      // Nobody knows about the new one, but the one before may have been paid.
+      pay({ ...before, code: '' }, then, text || OFFLINE);
+      load(); // the page behind asks, until that is clear
+    } else if (r.checking) back(text); // nobody knows, the page asks
     else if (r.order) await bought(r.order);
     else if (r.payment) {
-      if (r.payment.amount === ask.amount && r.payment.status === 'pending') pay(r.payment);
+      if (r.payment.amount === ask.amount && r.payment.status === 'pending') pay(r.payment, then);
+      // The one before for the same amount was paid, and nobody knew yet.
+      else if (r.payment.amount === ask.amount && r.payment.status === 'paid') await arrived(r.payment, then);
       else back('付款有变动，请重新选择');
     } else if (code === 'wrong_password') say(text);
+    else if (before) pay({ ...before, code: '' }, then, text || '操作未完成，请稍后重试'); // the one before may still be paid
     else back(code === 'confirm_required' ? '密码确认已过期，请重新选择' : text || '操作未完成，请稍后重试');
   }
 
@@ -351,29 +386,69 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
     return m;
   }
 
-  /** A top-up that was just made, until its money is here. */
-  function pay(p) {
-    const state = h('div', { class: 'shop-state', role: 'status' });
-    const closeBtn = btn({ label: '关闭', variant: 'secondary', onClick: () => close(true) });
-    let timer, expiry, drawn, n = 0, asking = false;
+  /** While the provider makes the code. The window can be closed: whatever is made
+   * is found again by the same amount. */
+  function making(amount, no) {
+    const closeBtn = closing(), m = dialog('is-pay', [title('正在生成付款码'), h('div', { class: 'shop-amount num' }, yuan(amount)), noCode(spinner()), h('div', { class: 'modal__btns' }, closeBtn)], { no });
+    m.api.presses.opened();
+    closeBtn.focus();
+  }
+
+  /** It gets the focus while a key may still be down that sent the form. */
+  const closing = () => btn({ label: '关闭', variant: 'secondary', onClick: (e) => { if (modal?.api.presses.deliberate(e)) close(true); } });
+
+  /** What stands in the place of a code, and is just as high with its line below:
+   * the window must not jump when the code comes or goes. */
+  const noCode = (what) => [h('div', { class: 'shop-code is-empty' }, what), h('div', { class: 'shop-left is-blank' }, '\u00a0')];
+
+  /** A top-up that was just made, until its money is here. It has a code, or a page
+   * in the browser, and never both: they would be two payments. */
+  function pay(p, then, note = '') {
+    const { code, byCode } = p, lasts = (p.codeSeconds || 0) * 1000, ends = Date.now() + lasts, began = performance.now();
+    // By the clock of the computer, so that it is right after a sleep, but never
+    // more than has really been left: somebody may put that clock back. The time of
+    // the server is corrected now and then and would make this jump.
+    const rest = () => Math.min(ends - Date.now(), lasts - (performance.now() - began));
+    // The code leaves the window long before it stops working for the provider. So
+    // the window goes on asking for as long as the payment itself is open.
+    const until = Date.parse(p.expiresAt) + SETTLE_MS;
+    const state = h('div', { class: 'shop-state', role: 'status' }), left = h('div', { class: 'shop-left num', role: 'timer' });
+    const closeBtn = closing();
+    let timer, second, drawn, n = 0, asking = false, offline = note === OFFLINE, answer = '';
+    if (offline) note = '';
     awaited = true;
-    const m = dialog('is-pay', [], { no: p.no, end: () => { clearTimeout(timer); clearTimeout(expiry); window.removeEventListener('focus', check); } });
+    const m = dialog('is-pay', [], { no: p.no, end: () => { clearTimeout(timer); clearTimeout(second); window.removeEventListener('focus', check); } });
     const alive = () => modal === m;
-    const out = () => p.status !== 'pending' || !(Date.parse(p.expiresAt) > now());
+    const phase = () => p.status !== 'pending' && p.status !== 'expired' ? p.status : byCode ? code && rest() > 0 && now() < until ? 'code' : 'again' : now() < Date.parse(p.expiresAt) && p.status === 'pending' ? 'page' : 'over';
     const openPage = async () => {
-      try { await call('shop_pay_in_browser', { no: p.no }); } catch (e) { if (alive()) { state.textContent = e.message; ask(false); } }
+      try { await call('shop_pay_in_browser', { no: p.no }); } catch (e) { if (alive()) { note = e.message; say(); ask(false); } }
     };
+    // What a click has led to stays until the next one or until something changes.
+    // What a question has led to goes with the next answer.
+    const say = () => { state.textContent = note || answer || (offline ? OFFLINE : ''); };
 
     function show() {
-      clearTimeout(expiry);
-      // The clock keeps going even if the server stops answering.
-      const left = Date.parse(p.expiresAt) - now();
-      if (p.status === 'pending' && left > 0) expiry = setTimeout(() => { if (alive()) show(); }, Math.ceil(left));
-      drawn = JSON.stringify([p, out()]);
-      fill(m.api.dialog, title(!out() ? '在浏览器里付款' : { refunding: '退款处理中', refunded: '付款已退回' }[p.status] || '付款已超时'), h('div', { class: 'shop-amount num' }, yuan(p.amount)), state,
-        h('div', { class: 'modal__btns' }, closeBtn, out() ? null : btn({ label: '打开付款页', variant: 'primary', ext: true, onClick: openPage })));
-      closeBtn.focus();
+      const at = drawn = phase();
+      const renew = at === 'again' && btn({ label: '重新生成', variant: 'primary', onClick: (e) => { if (m.api.presses.deliberate(e)) again().catch(() => {}); } });
+      fill(m.api.dialog, title({ code: '用支付宝扫码', again: '重新生成付款码', page: '在浏览器里付款', over: '付款已超时', refunding: '退款处理中', refunded: '付款已退回' }[at]),
+        h('div', { class: 'shop-amount num' }, yuan(p.amount)), ...at === 'code' ? [drawCode(code), left] : at === 'again' ? noCode(renew) : [], state,
+        h('div', { class: 'modal__btns' }, closeBtn,
+          at === 'page' ? btn({ label: '打开付款页', variant: 'primary', ext: true, onClick: () => { note = ''; say(); openPage(); } }) : null));
+      (m.api.dialog.querySelector('.btn--primary') || closeBtn).focus();
     }
+
+    const moved = () => { if (phase() !== drawn) { note = ''; say(); show(); } };
+    function countDown() {
+      clearTimeout(second);
+      if (!alive()) return;
+      moved();
+      if (drawn !== 'code') return;
+      const s = Math.ceil(rest() / 1000);
+      left.textContent = `剩余 ${Math.floor(s / 60)}:${pad2(s % 60)}`;
+      second = setTimeout(countDown, 250);
+    }
+
+    const again = () => send({ amount: p.amount, way: 'code' }, '', null, then, p);
 
     async function ask(checkNow) {
       clearTimeout(timer);
@@ -384,29 +459,39 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
       asking = false;
       if (!alive()) return;
       if (r.payment?.no === p.no) {
-        p = r.payment;
-        state.textContent = '';
-        if (p.status === 'paid') { arrived(p); return; }
-      } else state.textContent = r.error?.code ? r.error.text : '网络已断开，恢复后自动核对';
-      // Compared with what is drawn: the computer may have slept meanwhile.
-      if (JSON.stringify([p, out()]) !== drawn) show();
-      if (!out()) timer = setTimeout(tick, POLL_MS);
+        p = { ...r.payment, byCode };
+        offline = false;
+        answer = '';
+        if (p.status === 'paid') { arrived(p, then); return; }
+      } else {
+        offline = !r.error?.code;
+        answer = offline ? '' : r.error.text;
+      }
+      say();
+      moved();
+      if (waits()) timer = setTimeout(tick, POLL_MS);
     }
-    const tick = () => { if (shown()) ask(++n % CHECK_EVERY === 0); else timer = setTimeout(tick, POLL_MS); };
-    const check = () => { if (!out()) ask(true); };
+    const waits = () => ['code', 'again', 'page'].includes(phase()) && now() < until;
+    const tick = () => { if (shown()) ask(++n % CHECK_EVERY === 0 || offline); // once back, the provider is asked at once
+    else timer = setTimeout(tick, POLL_MS); };
+    const check = () => { if (waits()) ask(true); };
 
     show();
+    countDown();
     window.addEventListener('focus', check);
     timer = setTimeout(tick, POLL_MS);
-    openPage();
+    say();
+    if (!byCode) openPage();
   }
 
-  /** The money is there. */
-  async function arrived(p) {
+  /** The money is there. Whoever came for a product goes on with it. */
+  async function arrived(p, then) {
     heard(p.no);
-    const say = (text) => done('充值成功', h('div', { class: 'shop-what' }, h('strong', { class: 'num' }, text)));
+    const say = (text) => done('充值成功', h('div', { class: 'shop-what' }, h('strong', { class: 'num' }, text)), false,
+      then ? btn({ label: '继续购买', variant: 'primary', onClick: () => { close(); then(); } }) : null);
     const m = say(yuan(p.amount)), fresh = await load();
     if (modal === m && fresh) say(`余额 ${yuan(fresh.balance)}`);
+    if (then) modal?.api.dialog.querySelector('.btn--primary')?.focus();
   }
 
   return {
@@ -425,7 +510,7 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
       user++;
       awaited = false;
       clearTimeout(later);
-      wanted = '';
+      wanted = opening = '';
       if (modal) modal.busy = false;
       close();
       shop = null;
@@ -438,6 +523,21 @@ export function createShop({ root, actions, notices, now, shown, useCard }) {
       if (wanted && shown() && !loading && !checking && !modal) load();
     },
   };
+}
+
+function drawCode(text) {
+  const m = qrMatrix(text);
+  if (!m) return null;
+  const size = m.length + 8; // with the quiet zone that scanners need
+  const el = (tag, attrs, ...kids) => {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    n.append(...kids);
+    return n;
+  };
+  const dark = m.map((row, y) => row.map((on, x) => (on ? `M${x + 4} ${y + 4}h1v1h-1z` : '')).join('')).join('');
+  return h('div', { class: 'shop-code' }, el('svg', { viewBox: `0 0 ${size} ${size}`, role: 'img', 'aria-label': '付款二维码', 'shape-rendering': 'crispEdges' },
+    el('path', { fill: '#fff', d: `M0 0h${size}v${size}H0z` }), el('path', { fill: '#000', d: dark })));
 }
 
 /** What a user without any account sees. */

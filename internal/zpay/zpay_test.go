@@ -144,3 +144,49 @@ func TestConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestCode(t *testing.T) {
+	answer := ""
+	c := client(t, func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil || r.Method != "POST" || r.URL.Path != "/mapi.php" || r.URL.RawQuery != "" {
+			t.Error(r.Method, r.URL, err)
+		}
+		v := map[string]string{}
+		for k, s := range r.MultipartForm.Value {
+			v[k] = s[0]
+		}
+		if v["sign"] != (&Client{cfg: Config{Key: "secret-key"}}).sign(v) || v["money"] != "10.05" || v["clientip"] != "2001:db8::7" || v["out_trade_no"] != "86" || v["key"] != "" || v["type"] != "alipay" {
+			t.Error(v)
+		}
+		io.WriteString(w, answer)
+	})
+	get := func() (string, error) { return c.Code(context.Background(), "86", "账户充值", 1005, "2001:db8::7") }
+	long := "https://qr.alipay.com/" + strings.Repeat("x", maxCode-len("https://qr.alipay.com/"))
+	for a, want := range map[string]string{
+		`{"code":1,"qrcode":"https://qr.alipay.com/abc","img":"https://img.test/x"}`: "https://qr.alipay.com/abc",
+		`{"code":"1","qrcode":"https://QR.alipay.com/abc"}`:                          "https://QR.alipay.com/abc",
+		`{"code":1,"qrcode":"` + long + `"}`:                                         long,
+		`{"code":1,"qrcode":"` + long + `x"}`:                                        "",
+		`{"code":1,"payurl":"https://qr.alipay.com/abc"}`:                            "",
+		`{"code":0,"qrcode":"https://qr.alipay.com/abc"}`:                            "",
+		`{"code":"error","msg":"no"}`:                                                "",
+		`{"code":1,"qrcode":"http://qr.alipay.com/abc"}`:                             "",
+		`{"code":1,"qrcode":"https://qr.alipay.com.evil.test/abc"}`:                  "",
+		`{"code":1,"qrcode":"https://qr.alipay.com@evil.test/abc"}`:                  "",
+		`{"code":1,"qrcode":"https://qr.alipay.com:8443/abc"}`:                       "",
+		`{"code":1,"qrcode":"alipays://pay"}`:                                        "",
+		`<html>`:                                                                     "",
+	} {
+		answer = a
+		got, err := get()
+		if got != want || (err == nil) != (want != "") || err != nil && !errors.Is(err, ErrNoCode) && !errors.Is(err, ErrUnclear) {
+			t.Error(a, got, err)
+		}
+	}
+	// The answer comes when nobody waits for it any more.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.Code(ctx, "86", "账户充值", 1005, "2001:db8::7"); !errors.Is(err, ErrUnclear) {
+		t.Error(err)
+	}
+}

@@ -160,7 +160,11 @@ function released() {
     for (const fn of list) fn();
   });
 }
+// Windows that open by themselves set the focus. Some webviews draw its ring then
+// even if the user has only used the mouse, so app.css goes by this.
+document.addEventListener('keydown', () => { delete root.dataset.pointer; }, true);
 document.addEventListener('pointerdown', e => {
+  root.dataset.pointer = '';
   if (e.isPrimary === false) return;
   released();
   const button = e.target.closest?.('button');

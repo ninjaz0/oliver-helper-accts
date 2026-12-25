@@ -23,6 +23,7 @@ import (
 type testPay struct {
 	mu   sync.Mutex
 	paid map[string]zpay.Payment
+	made map[string]int64 // got a code: known, and not paid
 }
 
 func (p *testPay) Form(no, _ string, _ int64) (string, map[string]string) {
@@ -31,12 +32,21 @@ func (p *testPay) Form(no, _ string, _ int64) (string, map[string]string) {
 func (p *testPay) Verify(url.Values) (zpay.Payment, error) {
 	return zpay.Payment{}, zpay.ErrSignature
 }
+func (p *testPay) Code(_ context.Context, no, _ string, amount int64, _ string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.made[no] = amount
+	return "https://qr.alipay.com/" + no, nil
+}
 func (p *testPay) Refund(context.Context, string, int64) error { return zpay.ErrRefused }
 func (p *testPay) Query(_ context.Context, no string) (zpay.Payment, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if v, ok := p.paid[no]; ok {
 		return v, nil
+	}
+	if n, ok := p.made[no]; ok {
+		return zpay.Payment{No: no, Amount: n}, nil
 	}
 	return zpay.Payment{}, zpay.ErrUnknown
 }
@@ -56,7 +66,7 @@ type shopGateway struct {
 }
 
 func newShopGateway(t *testing.T) *shopGateway {
-	g := &shopGateway{t: t, pay: &testPay{paid: map[string]zpay.Payment{}}, password: "password-managed-1"}
+	g := &shopGateway{t: t, pay: &testPay{paid: map[string]zpay.Payment{}, made: map[string]int64{}}, password: "password-managed-1"}
 	gatewayConfig = func(c *server.Config) { c.Payments = g.pay }
 	defer func() { gatewayConfig = nil }()
 	g.exclusiveGateway, _ = newIdleGateway(t)
@@ -649,4 +659,84 @@ func TestShopRefusesAnEditedProduct(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	g.books(0, 5000)
+}
+
+func TestShopShowsCode(t *testing.T) {
+	g := newShopGateway(t)
+	g.login()
+	if g.shop("shop_get", nil).Codes {
+		t.Fatal("offered while switched off")
+	}
+	set, err := g.db.ShopSettings()
+	g.ok(err)
+	set.ClientCodes = true
+	g.ok(g.db.SaveShopSettings(set, "platform"))
+	if !g.shop("shop_get", nil).Codes {
+		t.Fatal("not offered")
+	}
+	// Nothing was made here before: then it is known that nothing was paid.
+	g.during(func(w http.ResponseWriter, _ *http.Request, _ http.Handler) { cut(w) }, func() { g.topup(4000) })
+	if r := g.shop("shop_get", nil); !r.Ended || !r.TopupOnly || r.Others || r.Again {
+		t.Fatalf("%+v", r)
+	}
+	ask := func(instead string) agent.ShopReply {
+		t.Helper()
+		return g.shop("shop_buy", map[string]any{"amount": 5000, "way": "code", "instead": instead})
+	}
+	a := ask("").Payment
+	if a == nil || a.Code != "https://qr.alipay.com/"+a.No || a.CodeSeconds < 170 || a.Path != "" {
+		t.Fatalf("%+v", a)
+	}
+	if _, err := g.link(a.No); err == nil {
+		t.Fatal("a page beside the code")
+	}
+	if p := g.shop("shop_payment", map[string]any{"no": a.No}).Payment; p.Code != "" || p.Status != "pending" {
+		t.Fatalf("%+v", p)
+	}
+	g.noSecrets("qr.alipay.com")
+
+	// The answer is lost: the window learns nothing, asks again and gets the same.
+	g.during(func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		next.ServeHTTP(httptest.NewRecorder(), r)
+		cut(w)
+	}, func() {
+		if r := ask(""); !r.Checking || !r.TopupOnly || r.Payment != nil {
+			t.Fatalf("%+v", r)
+		}
+	})
+	g.noSecrets("qr.alipay.com")
+	if r := g.shop("shop_get", nil); r.Checking || !r.Pending {
+		t.Fatalf("%+v", r)
+	}
+	if b := ask("").Payment; b.No != a.No || b.Code != a.Code {
+		t.Fatalf("%+v", b)
+	}
+
+	// A request for another code never arrives. That says nothing about the first.
+	g.during(func(w http.ResponseWriter, _ *http.Request, _ http.Handler) { cut(w) }, func() {
+		if r := ask(a.No); !r.Checking {
+			t.Fatalf("%+v", r)
+		}
+	})
+	if r := g.shop("shop_get", nil); !r.Ended || !r.TopupOnly || !r.Others || !r.Again {
+		t.Fatalf("%+v", r)
+	}
+
+	// Paid, but nobody has said so when the next code is wanted, after a restart.
+	g.restart()
+	g.pay.pay(a.No, 5000)
+	if b := ask(a.No).Payment; b == nil || b.No != a.No {
+		t.Fatalf("%+v", b)
+	}
+	if r := g.shop("shop_payment", map[string]any{"no": a.No, "check": true}); r.Payment.Status != "paid" {
+		t.Fatalf("%+v", r.Payment)
+	}
+	if b := ask(a.No).Payment; b.No != a.No || b.Status != "paid" || b.Code != "" {
+		t.Fatalf("%+v", b)
+	}
+	g.books(0, 5000)
+	if r := g.shop("shop_get", nil); len(r.Results) != 1 || r.Balance != 5000 {
+		t.Fatalf("%+v", r)
+	}
+	g.noSecrets("qr.alipay.com")
 }
