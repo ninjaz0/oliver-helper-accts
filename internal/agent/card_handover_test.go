@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -157,6 +158,73 @@ func TestRenewalUnderWay(t *testing.T) {
 			t.Fatal("not the new login", v, g.issued())
 		}
 	})
+}
+
+// Ending the program in the middle of a renewal would lose the login: OpenAI has
+// replaced it already. So whoever ends it waits, for longer than usual, and the
+// report to the server is left for the next time.
+func TestProgramEndsDuringARenewal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes ten seconds")
+	}
+	g := newRestingGateway(t)
+	answer := g.halfway()
+	if !g.core.Renewing() {
+		t.Fatal("not renewing")
+	}
+	timer := time.AfterFunc(7*time.Second, answer)
+	defer timer.Stop()
+	from := time.Now()
+	if err := g.core.ShutdownLocal(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(from); took < 6*time.Second || took > 9*time.Second || g.core.Renewing() {
+		t.Fatal("ended after", took, g.core.Renewing())
+	}
+	if v, _ := g.file(g.id); v != 2 {
+		t.Fatal("lost the renewed login", v)
+	}
+	g.restart()
+	g.until("the server does not get it", g.version2)
+	if g.issued() != 2 || g.openai.open() != 1 {
+		t.Fatal("not one good login", g.issued(), g.openai.open())
+	}
+}
+
+// An update ends the program too. It comes again later, and nothing is renewed
+// once it has begun.
+func TestUpdateWaitsForARenewal(t *testing.T) {
+	old := agent.Build
+	t.Cleanup(func() { agent.Build = old })
+	agent.Build = "730"
+	g := newRestingGateway(t)
+	app := filepath.Join(g.dir, "Test.app")
+	update := func(force bool) error {
+		raw, _ := json.Marshal(map[string]any{"force": force, "record": agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 740),
+			Kept: agent.StagePath(app, 740), FromBuild: 730, Build: 740, FromVersion: "0.7.3", Version: "0.7.4", Nonce: "nonce", Phase: agent.UpdatePrepared}})
+		_, err := g.core.Call(t.Context(), "prepare_update", raw)
+		return err
+	}
+	answer := g.halfway()
+	if err := update(false); err == nil || err.Error() != agent.ErrUpdateBusy.Error() {
+		t.Fatal("does not wait", err)
+	}
+	time.AfterFunc(time.Second, answer)
+	from := time.Now()
+	g.must(update(true))
+	if took := time.Since(from); took < 800*time.Millisecond || took > 5*time.Second {
+		t.Fatal("waited for", took)
+	}
+	if v, _ := g.file(g.id); v != 2 {
+		t.Fatal("lost the renewed login", v)
+	}
+	g.later(3 * renewalDue)
+	g.core.TriggerGrantsRefresh()
+	time.Sleep(time.Second)
+	if g.issued() != 2 {
+		t.Fatal("renewed a login during the update")
+	}
+	g.must(g.core.ShutdownLocal(context.Background()))
 }
 
 // The computer renewed its login, could not tell the server, and was off until

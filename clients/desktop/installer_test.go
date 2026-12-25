@@ -360,7 +360,7 @@ func TestUpdateTimesFitTogether(t *testing.T) {
 	for name, ok := range map[string]bool{
 		"the helper has time to take a login back":             updateHandOver > takeBack,
 		"the helper does not give up before the shell":         agent.HandoffPatience > updateHandOver,
-		"the shell has time to end":                            updateExitWait > 35*time.Second && updateExitWait > coreStopTimeout+3*time.Second,
+		"the shell has time to end":                            updateExitWait > 35*time.Second && updateExitWait > max(coreStopTimeout, agent.RenewalPatience)+3*time.Second,
 		"a record is good until the installer is through":      updateLongest > updateHandOver+updateExitWait+15*time.Second+10*time.Second+updateHealthWait+updateCoreWait+15*time.Second,
 		"the question before it installs is short":             updateAskWait < agent.HandoffPatience/10,
 		"a crash is seen long before a slow start is given up": updateNoShow*3 < updateHealthWait,

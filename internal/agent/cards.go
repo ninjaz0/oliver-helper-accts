@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/codexlogin"
@@ -143,6 +144,9 @@ type cardKeeper struct {
 	// work lets one change of a login happen at a time. It is held during
 	// requests, and never taken while one of Core's own locks is held.
 	work sync.Mutex
+	// renewals counts the renewals that OpenAI may have carried out, but whose
+	// result is not saved yet. It is lost if the program ends then.
+	renewals atomic.Int32
 
 	mu     sync.Mutex
 	signin *cardSignin
@@ -502,6 +506,12 @@ func (k *cardKeeper) hold(card string, d time.Duration) {
 // renewNow is called with work held.
 func (k *cardKeeper) renewNow(ctx context.Context, l cardLogin) error {
 	// OpenAI replaces the refresh token. Leaving now would lose the new one.
+	k.renewals.Add(1)
+	saved := sync.OnceFunc(func() { k.renewals.Add(-1) })
+	defer saved()
+	if ctx.Err() != nil || k.c.handoff.Load() {
+		return errCardTokens // The program is about to end. The next one does it.
+	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
 	defer cancel()
 	res, err := k.c.OpenAI.Refresh(rctx, l.Tokens.RefreshToken, "")
@@ -526,6 +536,10 @@ func (k *cardKeeper) renewNow(ctx context.Context, l cardLogin) error {
 	// Without the network it goes out later. With a full disk, the server's
 	// copy saves the login.
 	err = k.files.put(l)
+	saved()
+	if err == nil && ctx.Err() != nil {
+		return nil // The program ends. The report is on the disk.
+	}
 	if answer, _ := k.settle(rctx, l); err != nil && !answer.OK {
 		k.revoke(ctx, l) // Neither this computer nor the server has it.
 	}
@@ -666,6 +680,24 @@ func (k *cardKeeper) refresh(ctx context.Context, id string) (bool, error) {
 	}
 	return true, k.readQuota(ctx, l)
 }
+
+// settled reports whether an update may end the program. No renewal begins during
+// a handoff. An update that cannot wait any longer still gives one under way a
+// moment.
+func (k *cardKeeper) settled(force bool) bool {
+	for until := time.Now().Add(updateRenewal); k.renewals.Load() > 0; time.Sleep(50 * time.Millisecond) {
+		if !force {
+			return false
+		}
+		if time.Now().After(until) {
+			break
+		}
+	}
+	return true
+}
+
+// Renewing reports that ending the program now would lose a login.
+func (c *Core) Renewing() bool { return c.cards.renewals.Load() > 0 }
 
 // forget ends every login of this computer when its user signs out.
 func (k *cardKeeper) forget(ctx context.Context, told bool) {
