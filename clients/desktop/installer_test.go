@@ -287,6 +287,22 @@ func (f *updateFixture) run(args ...string) int {
 	return pid
 }
 
+// crash runs a program that ends by itself. One that starts before the last one
+// is gone counts as a second click and not as a crash, however slow the machine is.
+func (f *updateFixture) crash() {
+	f.t.Helper()
+	for until := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if release, err := f.in.hold(f.dir); err == nil {
+			release()
+			break
+		}
+		if time.Now().After(until) {
+			f.t.Fatal("still runs", f.events())
+		}
+	}
+	_ = exec.Command(f.app).Run()
+}
+
 // leave ends the program that runs now, but not the one that comes next.
 func (f *updateFixture) leave() {
 	f.t.Helper()
@@ -531,8 +547,7 @@ func TestNewProgramGoesBackWhileTheServiceRuns(t *testing.T) {
 	f.run("service")
 	f.until("service of 701")
 	for range updateMaxStarts {
-		f.run()
-		time.Sleep(700 * time.Millisecond)
+		f.crash()
 	}
 	f.until("700 starts trial=false report=false last=undone")
 	f.installed(700)
