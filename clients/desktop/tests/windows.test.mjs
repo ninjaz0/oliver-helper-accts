@@ -869,6 +869,17 @@ test('a pause does not hide an installation that runs', async () => {
   assert.ok(key('install:cancel'));
 });
 
+test('a pause takes the place of a sign-in that failed before', async () => {
+  const p = await page('popover');
+  p.emit('core:push', { event: 'card_signin', data: { id: 'a', phase: 'failed', error: '没有登录成功' } });
+  p.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
+  assert.match(text(p), /没有登录成功/);
+  p.emit('core:push', { event: 'snapshot', data: { ...exclusiveUser({ pause: { rule: 'region', text: 'x' } }), hostRevision: 3 } });
+  assert.doesNotMatch(text(p), /没有登录成功/, 'one of the two is enough');
+  p.emit('core:push', { event: 'snapshot', data: { ...exclusiveUser(), hostRevision: 4 } });
+  assert.match(text(p), /没有登录成功/, 'and it is still to be answered');
+});
+
 test('a failed click says why and can be repeated', async () => {
   const p = await page('popover', m => { if (m === 'install_chatgpt') throw new Error('无法打开浏览器'); });
   p.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
@@ -906,4 +917,49 @@ test('the environment page installs ChatGPT and looks again afterwards', async (
   assert.equal(probes, before + 1);
   assert.match(app.componentsCard.textContent, /已安装/);
   assert.equal(buttons().length, 0);
+});
+
+test('the environment page installs the Codex command line, and only there', async () => {
+  let state = 'missing', probes = 0;
+  const rows = () => ({ components: [{ id: 'codex_cli', title: 'Codex CLI', state, stateText: { ok: '已安装', missing: '未检测到', warn: '探测失败' }[state] },
+    { id: 'desktop_app', title: 'ChatGPT 桌面端', state: 'ok', stateText: '已安装' }], inventoryAt: new Date().toISOString() });
+  const p = await page('settings', m => m === 'probe_components' ? (probes++, rows()) : undefined);
+  const { app } = p;
+  const say = data => p.emit('core:push', { event: 'codex_state', data });
+  const buttons = () => app.componentsCard.all().filter(n => /^(codex|install):/.test(n.dataset.fkey || ''));
+  p.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
+  p.emit('core:push', { event: 'install_state', data: { percent: 0 } });
+  say({ wanted: true, percent: 0 });
+  app.setTab('env');
+  p.emit('ui:shown', { window: 'settings' });
+  await flush();
+  assert.deepEqual(buttons().map(b => [b.dataset.fkey, b.textContent]), [['codex:start', '安装']]);
+  buttons()[0].emit('click');
+  await flush();
+  assert.deepEqual(p.calls.at(-1), ['install_codex', { action: 'start' }]);
+  say({ phase: 'downloading', title: '正在下载 Codex CLI', text: '88 / 177 MB', percent: 50 });
+  assert.match(app.componentsCard.textContent, /正在下载 Codex CLI50%88 \/ 177 MB/);
+  assert.deepEqual(buttons().map(b => b.textContent), ['取消']);
+  say({ phase: 'failed', title: '下载断了', retry: '继续下载', other: '打开官方说明', percent: 0 });
+  assert.deepEqual(buttons().map(b => b.textContent), ['继续下载', '打开官方说明']);
+  // The page looks again before it says anything, and offers nothing meanwhile.
+  const before = probes;
+  say({ phase: 'done', title: 'Codex CLI 已装好', percent: 0 });
+  assert.equal(buttons().length, 0);
+  state = 'ok';
+  p.emit('ui:shown', { window: 'settings' });
+  await flush();
+  assert.ok(probes > before);
+  assert.match(app.componentsCard.textContent, /已安装/);
+  // One that is there and does not answer is not installed a second time.
+  state = 'warn';
+  say({ percent: 0 });
+  await flush();
+  assert.match(app.componentsCard.textContent, /探测失败/);
+  assert.equal(buttons().length, 0);
+
+  const pop = await page('popover');
+  pop.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
+  pop.emit('core:push', { event: 'codex_state', data: { wanted: true, percent: 0 } });
+  assert.doesNotMatch(text(pop), /Codex/, 'nobody is asked in the panel');
 });

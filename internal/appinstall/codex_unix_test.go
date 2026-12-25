@@ -1,0 +1,238 @@
+//go:build unix
+
+package appinstall
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func benchPlan(home, bin string) (*pathEdit, error) { return planFile(home, bin, "zsh", "", true) }
+
+func benchPath(home string) string {
+	raw, _ := os.ReadFile(filepath.Join(home, ".zprofile"))
+	return string(raw)
+}
+
+func write(t *testing.T, p, text string, mode os.FileMode) string {
+	t.Helper()
+	if err := errors.Join(os.MkdirAll(filepath.Dir(p), 0755), os.WriteFile(p, []byte(text), mode)); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func read(t *testing.T, p string) string {
+	t.Helper()
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestPathGoesAndLeavesNoTrace(t *testing.T) {
+	for _, old := range []string{"", "export A=1\n", "no newline at the end", "a\n\n\n", "Umlaute äöü\r\n"} {
+		home := t.TempDir()
+		file := write(t, filepath.Join(home, ".zprofile"), old, 0600)
+		e, err := planFile(home, filepath.Join(home, ".local", "bin"), "zsh", "", true)
+		if err != nil || e.File != file || e.New {
+			t.Fatal(e, err)
+		}
+		if err := e.apply(); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(t, file); got != old+"\n# >>> Codex installer >>>\nexport PATH=\"$PATH:$HOME/.local/bin\"\n# <<< Codex installer <<<\n" {
+			t.Fatalf("%q", got)
+		}
+		applied := read(t, file)
+		if err := e.undo(); err != nil || read(t, file) != old {
+			t.Fatalf("%q %v", read(t, file), err)
+		}
+		// Somebody has written more below in the meantime.
+		write(t, file, applied+"alias x=y\n", 0600)
+		if err := e.undo(); err != nil || read(t, file) != old+"alias x=y\n" {
+			t.Fatalf("%q %v", read(t, file), err)
+		}
+		// The power went in the middle.
+		write(t, file, applied[:len(applied)-9], 0600)
+		if err := e.undo(); err != nil || read(t, file) != old {
+			t.Fatalf("%q %v", read(t, file), err)
+		}
+		if err := e.undo(); err != nil || read(t, file) != old {
+			t.Fatal("twice", err)
+		}
+		if st, _ := os.Stat(file); st.Mode().Perm() != 0600 {
+			t.Fatal(st.Mode())
+		}
+	}
+}
+
+func TestPathFile(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, ".local", "bin")
+	plan := func(shell, zdotdir string) *pathEdit {
+		t.Helper()
+		e, err := planFile(home, bin, shell, zdotdir, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	// A file that is not there yet goes again as well.
+	e := plan("zsh", "")
+	if err := e.apply(); err != nil || !e.New || !exists(e.File) {
+		t.Fatal(err)
+	}
+	if err := e.undo(); err != nil || exists(e.File) {
+		t.Fatal(err)
+	}
+	other := filepath.Join(home, "zsh")
+	write(t, filepath.Join(other, ".zshrc"), "", 0644)
+	if e := plan("zsh", other); e.File != filepath.Join(other, ".zprofile") {
+		t.Fatal(e.File)
+	}
+	// A new .bash_profile would hide what bash reads now.
+	if e := plan("bash", ""); filepath.Base(e.File) != ".bash_profile" || !e.New {
+		t.Fatal(e)
+	}
+	write(t, filepath.Join(home, ".profile"), "x\n", 0644)
+	if e := plan("bash", ""); filepath.Base(e.File) != ".profile" {
+		t.Fatal(e.File)
+	}
+	// Settings that are kept elsewhere stay a link.
+	real := write(t, filepath.Join(home, "dotfiles", "zprofile"), "mine\n", 0644)
+	if err := os.Symlink(real, filepath.Join(home, ".zprofile")); err != nil {
+		t.Fatal(err)
+	}
+	e = plan("zsh", "")
+	if err := e.apply(); err != nil || !strings.Contains(read(t, real), "Codex installer") {
+		t.Fatal(err)
+	}
+	write(t, real, read(t, real)+"more\n", 0644)
+	if err := e.undo(); err != nil || read(t, real) != "mine\nmore\n" {
+		t.Fatal(err, read(t, real))
+	}
+	if _, err := os.Readlink(e.File); err != nil {
+		t.Fatal("no link any more")
+	}
+}
+
+func TestNoRights(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root may do everything")
+	}
+	home := t.TempDir()
+	file := write(t, filepath.Join(home, ".zprofile"), "mine", 0400)
+	if _, err := planFile(home, filepath.Join(home, "bin"), "zsh", "", true); !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+	if read(t, file) != "mine" {
+		t.Fatal("changed")
+	}
+	// The folders are looked at before anybody waits for the download.
+	b := newBench(t, goodPackage(t))
+	if err := os.MkdirAll(filepath.Dir(b.bin), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Dir(b.bin), b.codexPlacer.home} {
+		if err := b.ready(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		err := b.ready(t.Context())
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatal(dir, err)
+		}
+		var s State
+		if (&Job{name: codexName}).explain(&s, err); s.Title != "Codex CLI 没有装好" || s.Text != "没有权限写入 "+dir {
+			t.Fatalf("%+v", s)
+		}
+		before := b.tree()
+		if _, err := b.install(t.Context(), b.archive); !errors.Is(err, os.ErrPermission) {
+			t.Fatal(dir, err)
+		}
+		b.same(before, dir)
+		if err := os.Chmod(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAskShell(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	own := write(t, filepath.Join(home, "own", "codex"), "#!/bin/sh\n", 0755)
+	write(t, filepath.Join(home, ".bash_profile"), "echo hello; export PATH=\"$HOME/own:$PATH\"\n", 0644)
+	said, ok := askShell(t.Context(), bash)
+	if !ok || said.codex != own || !strings.HasPrefix(said.path, filepath.Dir(own)+":") {
+		t.Fatal(said, ok)
+	}
+	// One that waits for an answer must not hold everything up, nor stay behind.
+	write(t, filepath.Join(home, ".bash_profile"), "sleep 321 & sleep 321\n", 0644)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, ok := askShell(ctx, bash); ok || time.Since(start) > 3*time.Second {
+		t.Fatal(ok, time.Since(start))
+	}
+	if out, _ := exec.Command("pgrep", "-f", "^sleep 321$").Output(); len(out) > 0 {
+		t.Fatalf("still running: %s", out)
+	}
+}
+
+// In a real shell: the command is found afterwards, and one that somebody has
+// already still comes first.
+func TestNewTerminalFindsIt(t *testing.T) {
+	for _, shell := range []string{"zsh", "bash"} {
+		path, err := exec.LookPath(shell)
+		if err != nil {
+			t.Log("no", shell)
+			continue
+		}
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("ZDOTDIR", "")
+		if err := os.Unsetenv("ZDOTDIR"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SHELL", path)
+		t.Setenv("PATH", "/usr/bin:/bin")
+		inShell.Store(nil)
+		bin := filepath.Join(home, ".local", "bin")
+		ours := write(t, filepath.Join(bin, "codex"), "#!/bin/sh\n", 0755)
+		e, err := planPath(t.Context(), bin)
+		if err != nil || e == nil {
+			t.Fatal(shell, e, err)
+		}
+		if err := e.apply(); err != nil {
+			t.Fatal(err)
+		}
+		if said, _ := askShell(t.Context(), path); said.codex != ours {
+			t.Fatalf("%s: %+v", shell, said)
+		}
+		if again, err := planPath(t.Context(), bin); err != nil || again != nil {
+			t.Fatal(shell, "twice", again, err)
+		}
+		theirs := write(t, filepath.Join(home, "theirs", "codex"), "#!/bin/sh\n", 0755)
+		rc := map[string]string{"zsh": ".zshrc", "bash": ".bash_profile"}[shell]
+		old, _ := os.ReadFile(filepath.Join(home, rc))
+		write(t, filepath.Join(home, rc), string(old)+"export PATH=\"$HOME/theirs:$PATH\"\n", 0644)
+		if said, _ := askShell(t.Context(), path); said.codex != theirs {
+			t.Fatalf("%s: %+v", shell, said)
+		}
+	}
+	inShell.Store(nil)
+}

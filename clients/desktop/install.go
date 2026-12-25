@@ -11,8 +11,8 @@ import (
 
 const installLook = 3 * time.Second
 
-// chatgptJob is an *appinstall.Job, or a fake in tests.
-type chatgptJob interface {
+// installJob is an *appinstall.Job, or a fake in tests.
+type installJob interface {
 	State() appinstall.State
 	Start() error
 	Cancel() error
@@ -24,13 +24,13 @@ type chatgptJob interface {
 	Close()
 }
 
-// installCall serves the button 安装 ChatGPT and what follows from it. Nothing is
-// downloaded or installed without it.
-func (b *Bridge) installCall(params json.RawMessage) (any, error) {
+// installCall serves the buttons that install ChatGPT and the Codex command line,
+// and what follows from them. Nothing is downloaded or installed without them.
+func (b *Bridge) installCall(job installJob, params json.RawMessage) (any, error) {
 	var p struct {
 		Action string `json:"action"`
 	}
-	if decodeParams(params, &p) != nil || b.install == nil {
+	if decodeParams(params, &p) != nil || job == nil {
 		return nil, errors.New("参数格式无效")
 	}
 	var err error
@@ -39,20 +39,40 @@ func (b *Bridge) installCall(params json.RawMessage) (any, error) {
 		if b.updates.busyUpdating() {
 			return nil, errors.New("更新正在进行中")
 		}
-		err = b.install.Start()
+		err = job.Start()
 	case "cancel":
-		err = b.install.Cancel()
+		err = job.Cancel()
 	case "elsewhere":
-		err = b.install.Elsewhere()
+		err = job.Elsewhere()
 	case "open":
-		err = b.install.OpenApp()
+		err = job.OpenApp()
 	default:
 		err = errors.New("未知操作")
 	}
 	if err != nil {
 		return nil, err
 	}
-	return b.install.State(), nil
+	return job.State(), nil
+}
+
+// installsMakeWay reports whether an update may replace this program, see
+// appinstall.Job.
+func (b *Bridge) installsMakeWay(force bool) bool {
+	if !b.install.MakeWay(force) {
+		return false
+	}
+	if !b.codex.MakeWay(force) {
+		if !force {
+			b.install.GoOn()
+		}
+		return false
+	}
+	return true
+}
+
+func (b *Bridge) installsGoOn() {
+	b.install.GoOn()
+	b.codex.GoOn()
 }
 
 // settle waits before a login changes if ChatGPT is about to open for the first
@@ -77,7 +97,7 @@ func (c settledCore) Call(ctx context.Context, method string, params json.RawMes
 	return c.coreCaller.Call(ctx, method, params)
 }
 
-// followInstall keeps an eye on whether ChatGPT is there while somebody can see it.
+// followInstall keeps an eye on whether a program is there while somebody can see it.
 func followInstall(ctx context.Context, job *appinstall.Job, visible func() bool) {
 	job.Prepare()
 	job.Look()

@@ -45,7 +45,7 @@ const (
 )
 
 var (
-	errRunning = errors.New("正在安装 ChatGPT")
+	errRunning = errors.New("安装还没有停下，请稍后再试")
 	errLeaving = errors.New("Oliver ACCTS 正在更新或退出")
 )
 
@@ -58,13 +58,19 @@ type Job struct {
 	Changed func(State)
 	Log     func(string)
 
-	system   string // GOOS
+	name     string                      // what the texts call it
+	system   string                      // GOOS
+	direct   bool                        // this program downloads and installs it itself
+	page     string                      // where people get it without this program
+	general  string                      // the same for a computer that it is not offered for
+	other    string                      // the button that goes there
+	ready    func(context.Context) error // before a download, may be nil
 	image    *download
 	place    func(ctx context.Context, image string) (Found, error)
 	sweep    func()
 	find     func() Found
 	another  func() bool // Codex without ChatGPT, see otherCodex
-	silicon  func() bool
+	fits     func() bool // whether it is offered for this computer
 	launch   func(path string) error
 	now      func() time.Time
 	firstRun time.Duration
@@ -83,6 +89,7 @@ type Job struct {
 	cancel  context.CancelFunc
 	ended   chan struct{}
 	placing bool
+	waits   int           // logins that wait in Settle
 	held    bool          // an update or the end of this program is near
 	left    chan struct{} // closed as soon as that is so, a new one afterwards
 }
@@ -90,9 +97,9 @@ type Job struct {
 // NewJob keeps unfinished downloads in dir, which belongs to it alone.
 func NewJob(dir string) *Job {
 	p := newPlacer(dir)
-	j := &Job{system: runtime.GOOS, place: p.install, sweep: p.sweep, find: Find, another: otherCodex, silicon: appleSilicon,
-		launch: launchApp, now: time.Now, firstRun: firstStart}
-	j.image = &download{url: macImage, dir: dir, client: downloadClient(), least: leastImage, most: mostImage,
+	j := &Job{system: runtime.GOOS, place: p.install, sweep: p.sweep, find: Find, another: otherCodex, fits: appleSilicon,
+		name: "ChatGPT", direct: runtime.GOOS == "darwin", page: macImage, general: downloadPage, other: otherBrowser, launch: launchApp, now: time.Now, firstRun: firstStart}
+	j.image = &download{url: macImage, dir: dir, name: imageName, client: downloadClient(), least: leastImage, most: mostImage,
 		stall: downloadStall, pause: time.Second, room: func(remaining int64) error { return enoughSpace(dir, remaining+unpacked) }}
 	return j
 }
@@ -134,11 +141,11 @@ func (j *Job) log(format string, args ...any) {
 func (j *Job) Prepare() { j.first.Do(j.prepare) }
 
 func (j *Job) prepare() {
-	if j.system != "darwin" {
+	if !j.direct {
 		return
 	}
 	j.sweep()
-	n, at := j.image.have()
+	_, at := j.image.have()
 	st, err := os.Stat(j.image.image())
 	if at == 0 || err != nil || j.now().Sub(st.ModTime()) > keepImage || j.find().State == Installed {
 		if err := j.image.remove(); err != nil {
@@ -146,11 +153,11 @@ func (j *Job) prepare() {
 		}
 		return
 	}
-	j.set(func(s *State) { s.interrupted(at, n.Size) })
+	j.set(func(s *State) { s.interrupted(at, j.other) })
 }
 
-func (s *State) interrupted(at, size int64) {
-	s.failed("下载断了", "", "继续下载", otherBrowser)
+func (s *State) interrupted(at int64, other string) {
+	s.failed("下载断了", "", "继续下载", other)
 	if at > 0 {
 		s.Text = "已下载 " + megabytes(at) + " MB，会接着下。"
 	}
@@ -200,7 +207,7 @@ func (j *Job) seen(f Found, mine bool) {
 				s.clear()
 			}
 		case arrived && !running:
-			*s = State{Phase: Done, Title: "ChatGPT 已装好"}
+			*s = State{Phase: Done, Title: j.name + " 已装好"}
 		case running || s.Phase != Done:
 			s.clear()
 		}
@@ -225,7 +232,7 @@ func (j *Job) Start() error {
 	}
 	f := j.find()
 	if f.State == Unknown {
-		return errors.New("暂时无法确认这台电脑有没有 ChatGPT，请稍后再试")
+		return errors.New("暂时无法确认这台电脑有没有 " + j.name + "，请稍后再试")
 	}
 	j.turn.Lock()
 	j.seen(f, false)
@@ -237,7 +244,7 @@ func (j *Job) Start() error {
 		return errLeaving
 	}
 	switch {
-	case j.system == "windows":
+	case !j.direct:
 		if err := j.Open(windowsInstaller); err != nil {
 			return errors.New("无法打开浏览器")
 		}
@@ -248,8 +255,8 @@ func (j *Job) Start() error {
 			*s = State{Wanted: s.Wanted, Phase: Waiting, Title: "正在安装 ChatGPT", Text: "请打开浏览器下载的 ChatGPT Installer", Other: otherStore}
 		})
 		return nil
-	case !j.silicon():
-		return j.browse(downloadPage)
+	case !j.fits():
+		return j.browse(j.general)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ended = make(chan struct{})
@@ -262,7 +269,7 @@ func (j *Job) Start() error {
 	}
 	j.cancel, j.ended = cancel, ended
 	j.mu.Unlock()
-	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Downloading, Title: "正在下载 ChatGPT"} })
+	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Downloading, Title: "正在下载 " + j.name} })
 	go func() {
 		defer close(ended)
 		defer cancel()
@@ -273,6 +280,12 @@ func (j *Job) Start() error {
 			j.mu.Unlock()
 		}()
 		found, err := j.install(ctx)
+		if errors.Is(err, errTaken) {
+			// Somebody else has installed it. That one stays.
+			if f := j.find(); f.State == Installed {
+				found, err = f, j.image.remove()
+			}
+		}
 		if err == nil {
 			j.turn.Lock()
 			j.seen(found, true)
@@ -286,6 +299,11 @@ func (j *Job) Start() error {
 }
 
 func (j *Job) install(ctx context.Context) (Found, error) {
+	if j.ready != nil {
+		if err := j.ready(ctx); err != nil {
+			return Found{}, err
+		}
+	}
 	var speed meter
 	var told time.Time
 	image, err := j.image.run(ctx, func(done, total int64) {
@@ -307,7 +325,7 @@ func (j *Job) install(ctx context.Context) (Found, error) {
 	if err := j.beginPlacing(ctx); err != nil {
 		return Found{}, err
 	}
-	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Installing, Title: "正在安装 ChatGPT"} })
+	j.set(func(s *State) { *s = State{Wanted: s.Wanted, Phase: Installing, Title: "正在安装 " + j.name} })
 	found, err := j.place(ctx, image)
 	if err == nil || errors.Is(err, errBroken) {
 		if err := j.image.remove(); err != nil {
@@ -338,22 +356,25 @@ func (j *Job) beginPlacing(ctx context.Context) error {
 // explain says what went wrong and what can be done now.
 func (j *Job) explain(s *State, err error) {
 	var space errSpace
+	var locked errLocked
 	switch {
 	case errors.Is(err, context.Canceled):
 		s.clear()
 	case errors.Is(err, errOffline):
-		n, at := j.image.have()
-		s.interrupted(at, n.Size)
+		_, at := j.image.have()
+		s.interrupted(at, j.other)
 	case errors.As(err, &space):
 		s.failed("磁盘空间不够", fmt.Sprintf("还差 %.1f GB，清理后再试。", max(0.1, float64(space.missing)/1e9)), "重试", "")
+	case errors.As(err, &locked):
+		s.failed(j.name+" 没有装好", "没有权限写入 "+locked.path, "重试", j.other)
 	case errors.Is(err, errBroken):
-		s.failed("安装包有问题，已删除", "", "重新下载", otherBrowser)
+		s.failed("安装包有问题，已删除", "", "重新下载", j.other)
 	case errors.Is(err, errPolicy):
 		s.failed("这台 Mac 只允许安装 App Store 里的应用", "可以在系统设置的「隐私与安全性」里更改。", "重试", "")
 	case errors.Is(err, errRefused):
-		s.failed("暂时下载不了 ChatGPT", "", "重试", otherBrowser)
+		s.failed("暂时下载不了 "+j.name, "", "重试", j.other)
 	default:
-		s.failed("ChatGPT 没有装好", "", "重试", otherBrowser)
+		s.failed(j.name+" 没有装好", "", "重试", j.other)
 	}
 }
 
@@ -371,7 +392,7 @@ func (j *Job) Cancel() error {
 			s.clear()
 		}
 	})
-	if j.system != "darwin" {
+	if !j.direct {
 		return nil
 	}
 	return j.image.remove()
@@ -436,12 +457,16 @@ func (j *Job) leaving() <-chan struct{} {
 	return j.left
 }
 
-// MakeWay reports whether an update may replace this program. Only the copy is
-// worth waiting for, a download goes on later. With force it ends the copy. After
-// it has agreed, nothing new begins until GoOn.
+// MakeWay reports whether an update may replace this program. Worth waiting for
+// are the copy and a login that waits in Settle, a download goes on later. With
+// force it ends them. After it has agreed, nothing new begins until GoOn.
 func (j *Job) MakeWay(force bool) bool {
 	j.mu.Lock()
 	placing := j.placing
+	if j.waits > 0 && !force {
+		j.mu.Unlock()
+		return false
+	}
 	j.holdLocked(!placing || force)
 	j.mu.Unlock()
 	if placing && force {
@@ -456,16 +481,16 @@ func (j *Job) GoOn() { j.hold(false) }
 
 // Elsewhere opens the way that the second button offers.
 func (j *Job) Elsewhere() error {
-	if j.system == "windows" {
+	if !j.direct {
 		return j.browse(windowsStore)
 	}
 	if err := j.Cancel(); err != nil {
 		return err
 	}
-	if !j.silicon() {
-		return j.browse(downloadPage)
+	if !j.fits() {
+		return j.browse(j.general)
 	}
-	return j.browse(macImage)
+	return j.browse(j.page)
 }
 
 func (j *Job) browse(address string) error {
@@ -501,6 +526,8 @@ func (j *Job) Settle(ctx context.Context) error {
 		return nil
 	}
 	leaving := j.leaving()
+	j.wait(1)
+	defer j.wait(-1)
 	if j.State().Phase == Waiting {
 		j.Look()
 	}
@@ -524,6 +551,12 @@ func (j *Job) Settle(ctx context.Context) error {
 	}
 }
 
+func (j *Job) wait(n int) {
+	j.mu.Lock()
+	j.waits += n
+	j.mu.Unlock()
+}
+
 // Busy says that Look is worth calling without a window.
 func (j *Job) Busy() bool { return j.State().Phase == Waiting }
 
@@ -531,22 +564,17 @@ func (j *Job) Busy() bool { return j.State().Phase == Waiting }
 // Whoever has one of them may not need ChatGPT.
 func otherCodex() bool {
 	home, _ := os.UserHomeDir()
-	local, roaming := os.Getenv("LOCALAPPDATA"), os.Getenv("APPDATA")
 	if home == "" {
 		return false
+	}
+	if FindCodex().State != Missing {
+		return true
 	}
 	places := []string{
 		filepath.Join(home, ".vscode", "extensions", "openai.chatgpt-*"),
 		filepath.Join(home, ".vscode-insiders", "extensions", "openai.chatgpt-*"),
 		filepath.Join(home, ".cursor", "extensions", "openai.chatgpt-*"),
 		filepath.Join(home, ".windsurf", "extensions", "openai.chatgpt-*"),
-	}
-	if runtime.GOOS == "windows" {
-		places = append(places, filepath.Join(local, "Programs", "OpenAI", "Codex", "bin", "codex.exe"), filepath.Join(roaming, "npm", "codex.cmd"))
-	} else {
-		places = append(places, "/opt/homebrew/bin/codex", "/usr/local/bin/codex", filepath.Join(home, ".local", "bin", "codex"),
-			filepath.Join(home, ".bun", "bin", "codex"), filepath.Join(home, ".npm-global", "bin", "codex"),
-			filepath.Join(home, ".nvm", "versions", "node", "*", "bin", "codex"))
 	}
 	for _, p := range places {
 		if found, _ := filepath.Glob(p); len(found) > 0 {
