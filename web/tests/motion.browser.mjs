@@ -1728,7 +1728,7 @@ test('IP rules lock the whole preview, require a fresh click after 409 and block
 
 test('IP continuation follows the displayed card and retires a superseded pause after a lost reply', async () => {
   const state = exclusiveCustomer();
-  const pause = { text: '评分低', title: '评分', notice: '确认', canContinue: true, cardId: 'b', heldAt: 17 };
+  const pause = { text: '评分低', title: '评分', notice: '确认', canContinue: true, cardId: 'b', heldAt: 17, line: 60 };
   state.ipPaused = { d: pause };
   await openPortal(state);
   const launch = page.locator('[data-ip-continue]');
@@ -1745,7 +1745,7 @@ test('IP continuation follows the displayed card and retires a superseded pause 
   await page.locator('#ip-go-on').click();
   await page.locator('#portal-modal .modal__check').click();
   await page.locator('#portal-modal').waitFor({ state: 'hidden' });
-  assert.deepEqual(sent, [{ deviceId: 'd', cardId: 'a', heldAt: 17 }]);
+  assert.deepEqual(sent, [{ deviceId: 'd', cardId: 'a', heldAt: 17, line: 60 }]);
   await launch.click();
   pause.cardId = 'b';
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
