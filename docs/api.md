@@ -310,6 +310,8 @@
 
 独享录入 `POST /api/admin/exclusive` 的 `validDays` 是分配后的有效天数，1 到 28 的整数，省略或 `null` 时为 28，超出范围返回 400。分配前可用 `PATCH /api/admin/exclusive/{id}/profile` 的 `validDays` 修改，分配后返回 409 `days_fixed`。到期时间从分配时算起。天数少于 28 的账号只能手动分配，商店接口的 `stock` 不计入，自动交付、补发和续费换新也不使用。
 
+独享账号的备注是可选字段 `note`：录入时提交，用上面的 `PATCH` 修改，空字符串表示删除，超过 64 个字返回 400。只出现在管理员的 `GET /api/state` 里（`exclusiveAccounts[].note`），用户的 `/api/state` 和 `/agent/v1` 的所有接口都不返回。
+
 独享分配提交 `POST /api/admin/exclusive/{id}/assign`，正文为 `{tenantId}`，可加 `validDays`（管理员确认时看到的天数），和现在不同时返回 409 `days_changed`。409 的 `tenant_ineligible` 表示用户不符合条件，`client_login_only` 表示这张卡还没有登录过，只能给在自己电脑上登录的用户，`already_assigned` 需核对归属，`not_assignable` 表示卡片未授权、需重新授权或正在续签。
 
 以下三种方式新增账号时，`label` 去除首尾空白后最多 64 个字符。旧备注超长但未修改时，仍可编辑其他字段。

@@ -41,7 +41,10 @@ var columnsAdded070 = strings.Fields(`
 	exclusive_accounts.verified_at exclusive_accounts.fault exclusive_accounts.fault_at
 	exclusive_accounts.fault_count exclusive_accounts.login_note exclusive_accounts.has_inbox
 	exclusive_accounts.quota_due_at exclusive_accounts.quota_read_ms exclusive_accounts.signin_turn
+	exclusive_accounts.note
 `)
+
+const addNoteColumn = `ALTER TABLE exclusive_accounts ADD COLUMN note TEXT NOT NULL DEFAULT '';`
 
 func installSchema(tx *sql.Tx) error {
 	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, clientUpdateSchema, shopSchema, authSchema, clientShopSchema, ipPauseSchema} {
@@ -114,6 +117,14 @@ func checkLayout(tx *sql.Tx) (int, error) {
 	actual, err := columns(tx)
 	if err != nil {
 		return 0, err
+	}
+	// Added after 0.7.3 without a new version: earlier servers name the columns
+	// that they read and write, so they neither mind it nor lose what is in it.
+	if version == schemaVersion && actual["exclusive_accounts.id"] && !actual["exclusive_accounts.note"] {
+		if _, err := tx.Exec(addNoteColumn); err != nil {
+			return 0, err
+		}
+		actual["exclusive_accounts.note"] = true
 	}
 	// 0.6.0 adds these retired columns back without resetting user_version.
 	if version == schemaVersion && actual["tenants.exclusive_current_id"] && actual["exclusive_accounts.login_verified"] {
@@ -215,6 +226,7 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
         ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN quota_read_ms INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN signin_turn INTEGER NOT NULL DEFAULT 0;
+        ` + addNoteColumn + `
         UPDATE exclusive_accounts SET verified_at=authorized_at WHERE generation>0;
     `); err != nil {
 		return err

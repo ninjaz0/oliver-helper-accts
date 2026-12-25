@@ -39,6 +39,12 @@ export const daysError = `有效天数请填 1 到 ${fullDays} 的整数。`;
 export const daysField = (id, value = fullDays) => `<div class="field"><label class="field__label" for="${id}">有效天数</label>
   <input class="input num" id="${id}" inputmode="numeric" autocomplete="off" value="${esc(value)}"></div>`;
 
+/** The note as the server keeps it, on one line. */
+export const cleanNote = text => text.replace(/\r\n|[\p{Cc}\u2028\u2029]/gu, ' ').trim();
+export const noteError = text => ([...cleanNote(text)].length > 64 ? '备注最多 64 个字。' : '');
+export const noteField = (id, value = '') => `<div class="field"><label class="field__label" for="${id}">备注</label>
+  <input class="input" id="${id}" autocomplete="off" value="${esc(value)}"></div>`;
+
 /** What changed in the form, or why it cannot be saved. */
 export function editPayload(card, values) {
   const body = {};
@@ -58,6 +64,10 @@ export function editPayload(card, values) {
   if (values.days !== undefined && values.days.trim() !== String(card.serviceDays)) {
     body.validDays = enteredDays(values.days);
     if (!body.validDays) return { problem: daysError };
+  }
+  if (values.note !== undefined && cleanNote(values.note) !== (card.note || '')) {
+    body.note = cleanNote(values.note);
+    if (noteError(body.note)) return { problem: noteError(body.note) };
   }
   return !Object.keys(body).length && card.status !== 'fault' ? { problem: '没有要保存的修改。' } : { body };
 }
@@ -91,7 +101,8 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
           <select class="select" id="card-plan" ${planFixed ? 'disabled' : ''}>${card.planType ? '' : '<option value="">未选择</option>'}
             ${[['plus', 'Plus'], ['pro', 'Pro']].map(([id, name]) => `<option value="${id}" ${card.planType === id ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
         ${card.tenantId ? '' : daysField('card-days', card.serviceDays)}
-        ${card.status === 'fault' ? '<div class="banner banner--info"><div class="banner__body">保存后会清除异常。已经从用户那里换下来的账号，要换新密码才能重新入库。</div></div>' : ''}
+        ${noteField('card-note', card.note)}
+        ${card.status === 'fault' ? '<div class="banner banner--info" id="card-clears"><div class="banner__body">保存后会清除异常。已经从用户那里换下来的账号，要换新密码才能重新入库。</div></div>' : ''}
         <div class="form-error" role="alert" id="card-error" hidden></div></form></div>`,
     '<button type="button" class="btn" id="card-close">关闭</button><button type="submit" form="card-edit" class="btn btn--primary" id="card-save">保存修改</button>',
     { accountId: card.id });
@@ -102,14 +113,20 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
     hint();
     const fail = (text) => { err.textContent = text; err.hidden = false; };
     $('#card-close').onclick = closeModal;
-    form.oninput = () => { err.hidden = true; };
+    // The days and the note on this page are the ones from when it was opened.
+    const edited = () => editPayload({ ...(find(card.id) || card), serviceDays: card.serviceDays, note: card.note }, {
+      password: $('#card-password').value, seed: $('#card-seed').value, inbox: address.value, source: choice.value,
+      plan: planFixed ? '' : $('#card-plan').value, days: $('#card-days')?.value, note: $('#card-note').value });
+    const clears = $('#card-clears');
+    form.oninput = () => {
+      err.hidden = true;
+      // A note alone leaves the fault as it is.
+      if (clears) clears.hidden = Object.keys(edited().body || {}).join() === 'note';
+    };
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (save.disabled) return;
-      // The days on this page are the ones from when it was opened.
-      const latest = { ...(find(card.id) || card), serviceDays: card.serviceDays };
-      const { body, problem } = editPayload(latest, { password: $('#card-password').value, seed: $('#card-seed').value, inbox: address.value, source: choice.value,
-        plan: planFixed ? '' : $('#card-plan').value, days: $('#card-days')?.value });
+      const { body, problem } = edited();
       if (problem) { fail(problem); return; }
       setBusy(save, true, '保存中…');
       setModalLocked(true);

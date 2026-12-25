@@ -14,7 +14,7 @@
 ### 录入
 
 1. 在「登录方式」里选「仅内测用户」，或选「所有用户」。内测用户在用户管理里打开，他们也会先收到客户端测试版。对话框会显示现有电脑中有几台已经是新版客户端。
-2. 点「添加账号 → 独享账号」，粘贴 `账号----密码----2FA密钥`，需要时在后面加 `----取信链接`。分隔符是三个短横线的也能直接粘贴。多一栏或认不准时会提示改用分栏填写。「取码渠道」会跟着选好，也可以自己选。
+2. 点「添加账号 → 独享账号」，粘贴 `账号----密码----2FA密钥`，需要时在后面加 `----取信链接`。分隔符是三个短横线的也能直接粘贴。多一栏或认不准时会提示改用分栏填写。「取码渠道」会跟着选好，也可以自己选。「备注」可以不填，见[备注](#备注)。
 3. 选 Plus 或 Pro，点「保存入库」。账号立即可以分配或在商店出售，窗口留着继续录入下一个。仍想先验号时，选「我现在授权」，按下一节操作。
 
 取码渠道决定 OpenAI 要求邮箱验证码时怎么办。渠道和地址都不会发给用户：
@@ -54,6 +54,12 @@
 - **修改资料**　密码、两步验证密钥、取码渠道随时可改。套餐只有还没登录过，或登录后发现套餐不符时才能改。有效天数只有还没分配时能改。
 
 「刷新额度」会请正在使用的电脑马上查一次。电脑不在线时，服务器用它上传的登录查。
+
+### 备注
+
+最多 64 个字，录入时填，以后在「资料与登录」里修改或清空。显示在账号列表的邮箱下面和右侧详情里，搜索框能搜到。只有管理员能看到，用户的网页和客户端都收不到。只改备注不影响登录、验证状态、订单和有效期，也不清除登录异常。操作记录只写「已修改备注」，不写内容。
+
+备注跟着账号走。续期换新或补发后，新账号没有原来的备注。异常账号换密码回到库存时，旧备注会留着。删除账号时备注一起删除。已到期的账号没有「资料与登录」按钮，备注要在到期前改。
 
 ### 登录页识别规则
 
@@ -137,8 +143,8 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `POST /api/admin/exclusive` | 提交 `line`，或同时提交 `email`、`password` 和 `totpSecret`。`validDays` 是 1 到 28 的整数，省略或 `null` 时为 28，其他值返回 400。`line` 可以有第四段取信链接，分栏时用 `inboxUrl`。`mailSource` 是取码渠道（`link`、`site`、`visit`、`manual`），`inboxUrl` 是它的地址，不带时有地址算 `link`，没有算 `manual`。带 `plan`（`plus` 或 `pro`）时直接入库，不需要授权。成功返回 201 和 `id`。 |
-| `PATCH /api/admin/exclusive/{id}/profile` | HTTPS。提交要改的 `password`、`totpSecret`、`mailSource`、`inboxUrl`（空字符串表示删除）、`plan`、`validDays`（1 到 28，分配前可改），同时清除登录异常。`{}` 只清除异常。409 的 `code` 为 `plan_fixed`（登录过，套餐不能改）、`days_fixed`（已经分配，天数不能改）、`password_seen`（交付过，要换新密码）或 `card_over`（服务已结束）。 |
+| `POST /api/admin/exclusive` | 提交 `line`，或同时提交 `email`、`password` 和 `totpSecret`。`validDays` 是 1 到 28 的整数，省略或 `null` 时为 28，其他值返回 400。`line` 可以有第四段取信链接，分栏时用 `inboxUrl`。`mailSource` 是取码渠道（`link`、`site`、`visit`、`manual`），`inboxUrl` 是它的地址，不带时有地址算 `link`，没有算 `manual`。带 `plan`（`plus` 或 `pro`）时直接入库，不需要授权。可选 `note` 是备注，去掉首尾空白，换行变成空格，超过 64 个字返回 400。成功返回 201 和 `id`。 |
+| `PATCH /api/admin/exclusive/{id}/profile` | HTTPS。提交要改的 `password`、`totpSecret`、`mailSource`、`inboxUrl`（空字符串表示删除）、`plan`、`validDays`（1 到 28，分配前可改）、`note`（空字符串表示删除），同时清除登录异常。`{}` 只清除异常，只有 `note` 时只改备注，不清除异常，也不打断正在进行的登录。409 的 `code` 为 `plan_fixed`（登录过，套餐不能改）、`days_fixed`（已经分配，天数不能改）、`password_seen`（交付过，要换新密码）或 `card_over`（服务已结束）。 |
 | `POST /api/admin/exclusive/{id}/logins/{login}/renew` | 代为续签一台电脑的登录。电脑在线或登录还没过期时返回 409。 |
 | `DELETE /api/admin/exclusive/{id}/logins/{login}` | 撤销一台电脑的登录。 |
 | `GET /api/admin/client-login` | 返回 `mode`（`off`、`test`、`on`）、`insiders`（独享内测用户数）、`rules`、`builtinRules` 和 `unverified`（库存中没人登录过的数量）。 |
@@ -153,6 +159,6 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 | `POST /api/admin/exclusive/{id}/assign` | 提交 `tenantId`，可选 `validDays`（管理员确认时看到的天数，和现在不同时拒绝分配）。重复提交给同一仍合格的有效归属返回 `{ok:true}`。409 的 `code` 为 `tenant_ineligible`（改选用户）、`already_assigned`（核对归属）、`days_changed`（天数改过，重新确认）或 `not_assignable`（未授权、需重新授权或正在续签）。 |
 | `GET /api/accounts/{id}/deletion`、`POST /api/accounts/{id}/deletion` | [预览和确认删除](../api.md#删除托管账号)，也可处理正在使用的卡。 |
 
-`GET /api/state` 的可选数组 `exclusiveAccounts` 包含 `id`、`email`、`planType`、`tenantId`、`endsAt`、`status` 等字段。可选 `quota` 按窗口提供 `seconds`、`remaining` 和可选 `resetAt`。缺失时不能推断剩余额度。`quotaUpdatedAt` 是最后一次成功取数的时间。`quotaError` 表示当前读数的问题。`lastQuota` 是最后一次完整读数的原样，包括已经过了重置时间的窗口，只用于显示。`quotaFailed` 表示一直读取失败：由服务器读取的账号失败一次就算，由客户电脑读取的要连续失败满 1 小时，而且还在继续尝试，所以电脑关机不算。电脑自己知道失败时每 2 分钟重试，10 分钟没有下一次就算停了。上游有回答但缺少额度窗口时，电脑以为成功，要隔 10 到 30 分钟才再读，所以等 45 分钟。换客户或重新登录后重新计算。窗口过了重置时间也不算。连续失败的时间只记在内存里，服务器重启后重新计算。`signinLost` 表示已交付的账号没有任何可用的登录，而且是被 OpenAI 拒绝的：客户电脑上最后一份登录失效，或者客户没在电脑上登录过、服务器保存的登录失效。从来没有过登录、主动退出或被管理员撤销的不算。读数超过 45 分钟或读取失败时，网页把 `lastQuota` 变淡显示并写上多久以前，过了重置时间的窗口只写「已重置」。自动换号不看这两个字段。`createdAt`、`canDiscard`、`canAssign`、`sampleId` 仅提供给管理员。`endsAt` 为空表示库存中的卡尚未计时，或已交付的卡暂停计时。`serviceDays` 是交付后的天数。管理员另收到 `verifiedAt`（首次登录成功时间）、`fault`、`faultAt`、`loginNote`（异常原因）、`hasInbox`、`serverLogin`（`active`、`expired`、`broken` 或省略）和 `logins`（各台电脑的登录，不含任何令牌），快照顶层有 `clientLogin`。用户只能看到 `status` 为 `fault`，看不到原因。门户按 `tenants[].userKind` 区分用户类型。`hasExclusiveHistory` 仅保留历史标记。两种会话均可使用[当前账号与自动换号接口](../api.md#独享当前账号与自动换号)。
+`GET /api/state` 的可选数组 `exclusiveAccounts` 包含 `id`、`email`、`planType`、`tenantId`、`endsAt`、`status` 等字段。可选 `quota` 按窗口提供 `seconds`、`remaining` 和可选 `resetAt`。缺失时不能推断剩余额度。`quotaUpdatedAt` 是最后一次成功取数的时间。`quotaError` 表示当前读数的问题。`lastQuota` 是最后一次完整读数的原样，包括已经过了重置时间的窗口，只用于显示。`quotaFailed` 表示一直读取失败：由服务器读取的账号失败一次就算，由客户电脑读取的要连续失败满 1 小时，而且还在继续尝试，所以电脑关机不算。电脑自己知道失败时每 2 分钟重试，10 分钟没有下一次就算停了。上游有回答但缺少额度窗口时，电脑以为成功，要隔 10 到 30 分钟才再读，所以等 45 分钟。换客户或重新登录后重新计算。窗口过了重置时间也不算。连续失败的时间只记在内存里，服务器重启后重新计算。`signinLost` 表示已交付的账号没有任何可用的登录，而且是被 OpenAI 拒绝的：客户电脑上最后一份登录失效，或者客户没在电脑上登录过、服务器保存的登录失效。从来没有过登录、主动退出或被管理员撤销的不算。读数超过 45 分钟或读取失败时，网页把 `lastQuota` 变淡显示并写上多久以前，过了重置时间的窗口只写「已重置」。自动换号不看这两个字段。`createdAt`、`canDiscard`、`canAssign`、`sampleId` 仅提供给管理员。`endsAt` 为空表示库存中的卡尚未计时，或已交付的卡暂停计时。`serviceDays` 是交付后的天数。管理员另收到 `verifiedAt`（首次登录成功时间）、`fault`、`faultAt`、`loginNote`（异常原因）、`hasInbox`、`serverLogin`（`active`、`expired`、`broken` 或省略）、`logins`（各台电脑的登录，不含任何令牌）和 `note`（备注，没有时省略），快照顶层有 `clientLogin`。用户只能看到 `status` 为 `fault`，看不到原因。门户按 `tenants[].userKind` 区分用户类型。`hasExclusiveHistory` 仅保留历史标记。两种会话均可使用[当前账号与自动换号接口](../api.md#独享当前账号与自动换号)。
 
 桌面端通过 `GET /agent/v1/state` 读取摘要，通过 `/agent/v1/exclusive/` 下的接口选择账号、读取登录资料和刷新额度。详见[接口文档](../api.md#独享当前账号与自动换号)。本轮未接入邀请码。macOS 和 Windows 的 ChatGPT 桌面端与 Codex CLI 待实机验收，见[验证记录](verification.md)。
