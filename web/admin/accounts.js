@@ -24,13 +24,13 @@ function sold(a, ctx) {
   const readable = !!a.serverLogin || openLogins(a).length > 0;
   const action = ctx.checks.has(a.id) ? ['disabled', '读取中…'] : a.status === 'needs_relogin' ? [act('authorize', a.id), '重新授权'] : a.status === 'pending' ? [act('authorize', a.id), '继续授权']
     : a.status === 'fault' ? [act('manage', a.id), '修改资料'] : a.signinLost ? [act('manage', a.id), '资料与登录'] : wrong && readable ? [act('check', a.id), '重试'] : null;
-  return { key: 'exclusive:' + a.id, id: a.id, kind: 'exclusive', raw: a, email: a.email, note: '', plan: exclusivePlan(a), wrong, action,
+  return { key: 'exclusive:' + a.id, id: a.id, kind: 'exclusive', raw: a, email: a.email, note: a.note || '', plan: exclusivePlan(a), wrong, action,
     state: a.status, group: a.status === 'ready' ? 'ready' : a.status === 'assigned' ? 'assigned' : a.status,
     who: a.tenantId ? user?.name || user?.username || '已分配' : '', assign: !!a.canAssign && a.status !== 'expired', checking: ctx.checks.has(a.id),
     windows, told: wrong === '读不到额度' && windows.some(w => w.old), quiet: ['assigned', 'ready'].includes(a.status) ? '' : exclusiveStatusLabel(a.status),
     term: a.status === 'expired' ? '已到期' : a.endsAt ? remains(a.endsAt, ctx.clock, '剩 ') : a.tenantId ? '已暂停计时' : `交付后 ${a.serviceDays} 天`, soon: a.status !== 'expired' && urgent(a.endsAt, ctx.clock),
     ends: Date.parse(a.endsAt) || Infinity, created: a.createdAt || '', using, readable,
-    words: [a.email, a.planType, '独享', exclusiveStatusLabel(a.status), wrong, user?.name, user?.username] };
+    words: [a.email, a.note, a.planType, '独享', exclusiveStatusLabel(a.status), wrong, user?.name, user?.username] };
 }
 
 function pooled(a, ctx) {
@@ -71,7 +71,7 @@ function row(i, chosen) {
           return `<td>${window ? small(window) : ''}</td>`;
         }).join('');
   return `<tr data-key="${esc(i.key)}" data-account-row="${esc(i.id)}" class="acc-row${chosen ? ' is-chosen' : ''}">
-    <td><button type="button" class="acc-open" data-account-open="${esc(i.key)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(i.email)}</span></button>${i.told ? `<span class="acc-note is-warn">${esc(i.wrong)}</span>` : i.note ? `<span class="acc-note">${esc(i.note)}</span>` : ''}</td>
+    <td><button type="button" class="acc-open" data-account-open="${esc(i.key)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(i.email)}</span></button>${i.told ? `<span class="acc-note is-warn">${esc(i.wrong)}${i.note ? `<span class="muted"> · ${esc(i.note)}</span>` : ''}</span>` : i.note ? `<span class="acc-note">${esc(i.note)}</span>` : ''}</td>
     <td class="acc-plan">${esc(i.plan)}</td><td class="acc-who">${i.who ? esc(i.who) : i.assign ? button(act('assign', i.id) + off(i.checking), '分配', 'btn--sm') : '—'}</td>
     ${middle}<td class="acc-term${i.soon ? ' is-warn' : ''}">${esc(i.term)}</td></tr>`;
 }
@@ -94,7 +94,7 @@ function soldDetail(i, { clock, busy, chart }) {
   const note = a.loginNote || (i.wrong === '读不到额度' ? a.quotaError : '');
   return `${i.wrong || a.status === 'pending' ? `<div class="detail__wrong"><strong><span class="dot ${i.wrong ? 'dot--revoked' : 'dot--offline'}"></span>${esc(i.wrong || i.quiet)}</strong>${note ? `<p>${esc(note)}</p>` : ''}${main}</div>` : main ? `<div class="detail__main">${main}</div>` : ''}
     ${i.wrong && !i.told ? '' : chart(i) || reading(i, a.quotaUpdatedAt, now)}${!i.wrong && a.quotaFailed ? `<p class="is-warn">${esc(a.quotaError)}</p>` : ''}${!i.wrong && a.loginNote && a.status !== 'pending' ? `<p class="row-note">${esc(a.loginNote)}</p>` : ''}
-    <div class="facts">${fact('状态', i.wrong ? '' : esc(exclusiveStatusLabel(a.status)) + (a.status === 'ready' && !a.verifiedAt ? '，未登录过' : ''))}
+    <div class="facts">${fact('备注', esc(i.note))}${fact('状态', i.wrong ? '' : esc(exclusiveStatusLabel(a.status)) + (a.status === 'ready' && !a.verifiedAt ? '，未登录过' : ''))}
       ${fact('用户', a.tenantId ? esc(i.who) : '还没分配', a.tenantId ? `data-tenant-edit="${esc(a.tenantId)}"` : '')}
       ${fact('有效期', a.endsAt ? `${esc(fmtDay(a.endsAt, now))}，${over ? '已到期' : remains(a.endsAt, clock, '剩 ')}` : esc(i.term))}
       ${fact('正在使用', i.using ? `${i.using} 台电脑` : '没有电脑')}

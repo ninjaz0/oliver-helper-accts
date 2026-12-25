@@ -48,6 +48,7 @@ type ExclusiveInput struct {
 	// Without it the card waits for the administrator's authorization.
 	Plan      string `json:"plan"`
 	ValidDays int64  `json:"validDays"`
+	Note      string `json:"note"` // see cleanNote
 }
 
 func (ExclusiveInput) String() string   { return "[REDACTED ExclusiveInput]" }
@@ -85,6 +86,9 @@ func (in *ExclusiveInput) validate() error {
 		return err
 	}
 	if in.TOTPSecret, err = cleanSeed(in.TOTPSecret); err != nil {
+		return err
+	}
+	if in.Note, err = cleanNote(in.Note); err != nil {
 		return err
 	}
 	in.MailSource, in.InboxURL, err = cleanMailSource(in.MailSource, in.InboxURL)
@@ -201,8 +205,8 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 	if err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,has_inbox,plan_type,created_at,ends_at,service_days) VALUES(?,?,?,?,?,?,?,?)`,
-		id, in.Email, sealed, profile.Inbox != "", in.Plan, now, int64(stockEndsAt), in.ValidDays)
+	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,has_inbox,plan_type,created_at,ends_at,service_days,note) VALUES(?,?,?,?,?,?,?,?,?)`,
+		id, in.Email, sealed, profile.Inbox != "", in.Plan, now, int64(stockEndsAt), in.ValidDays, in.Note)
 	if err != nil {
 		return "", exclusiveWriteErr(err)
 	}
@@ -272,6 +276,7 @@ type ExclusiveCard struct {
 	MailSource   string            `json:"mailSource,omitempty"`  // only for an administrator
 	ServerLogin  string            `json:"serverLogin,omitempty"` // '' | active | expired | broken
 	Logins       []DeviceLoginView `json:"logins,omitempty"`
+	Note         string            `json:"note,omitempty"` // only in an administrator's snapshot, see addNotesTx
 	Generation   int64             `json:"-"`
 	AccountID    string            `json:"-"`
 	UserID       string            `json:"-"`
