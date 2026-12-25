@@ -203,7 +203,14 @@ func TestPathOfThisProgramIsOld(t *testing.T) {
 // is running.
 func hinder(t *testing.T, dir string) (free func()) {
 	t.Helper()
-	name, err := windows.UTF16PtrFromString(filepath.Join(dir, "bin", "codex"))
+	var file string
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			file = p
+		}
+		return err
+	})
+	name, err := windows.UTF16PtrFromString(file)
 	if err != nil {
 		t.Fatal(err)
 	}

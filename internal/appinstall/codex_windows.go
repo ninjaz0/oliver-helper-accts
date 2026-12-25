@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,6 +42,10 @@ func codexLinks(bin, current string) []link {
 	return []link{{bin, filepath.Join(current, "bin")}}
 }
 
+// oldTargets are where the folder of the command led with an older version of
+// OpenAI's installer.
+func oldTargets(current string) []string { return []string{current} }
+
 // Here OpenAI's installer adds nothing to what is in the archive.
 func completeRelease(string) error { return nil }
 
@@ -48,20 +53,20 @@ const keepsHistory = false
 
 func selection(string, string, string) (string, error) { return "", errors.ErrUnsupported }
 
-func fileNumbers(p string) (uint64, uint64, error) {
+func fileNumber(p string) (string, error) {
 	name, err := windows.UTF16PtrFromString(p)
 	if err != nil {
-		return 0, 0, err
+		return "", err
 	}
 	h, err := windows.CreateFile(name, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if err != nil {
-		return 0, 0, err
+		return "", err
 	}
 	defer windows.CloseHandle(h)
 	var info windows.ByHandleFileInformation
 	err = windows.GetFileInformationByHandle(h, &info)
-	return uint64(info.VolumeSerialNumber), uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow), err
+	return fmt.Sprintf("%x-%x-%x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), err
 }
 
 // tryLock opens the file for itself alone, like OpenAI's installer. isNew says that

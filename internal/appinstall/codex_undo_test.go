@@ -126,12 +126,42 @@ func TestLeavesTheOfficialOneAfterwards(t *testing.T) {
 					before := b.installed(version)
 					b.placer().sweep()
 					b.sameInstalled(before, version, at)
-					if all := strings.Join(b.tree(), "\n"); !leftovers && strings.Contains(all, ".accts") {
+					if all := strings.Join(b.tree(), "\n"); strings.Contains(all, ".accts") {
 						t.Fatal("not tidy:\n" + all)
 					}
 				})
 			}
 		}
+	}
+}
+
+// The first try does not get to the end. By the second one, much of what has shown
+// that somebody else was here is gone.
+func TestLeavesTheOfficialOneInTwoGoes(t *testing.T) {
+	b := newBench(t, goodPackage(t))
+	b.leftovers()
+	b.killAt("marker")
+	b.official("1.2.3")
+	before := b.installed("1.2.3")
+	raw, err := os.ReadFile(b.journal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var j journal
+	if err := json.Unmarshal(raw, &j); err != nil {
+		t.Fatal(err)
+	}
+	free := hinder(t, j.saved(j.Release))
+	if err := b.placer().tidy(t.Context(), 0); !errors.Is(err, errUnfinished) {
+		t.Fatal(err)
+	}
+	free()
+	if err := b.placer().tidy(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	b.sameInstalled(before, "1.2.3", "two goes")
+	if all := strings.Join(b.tree(), "\n"); strings.Contains(all, ".accts") {
+		t.Fatal("not tidy:\n" + all)
 	}
 }
 

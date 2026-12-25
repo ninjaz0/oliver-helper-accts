@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func benchPlan(home, bin string) (*pathEdit, error) { return planFile(home, bin, "zsh", "") }
@@ -290,6 +292,7 @@ func TestFindsNoCodexInDeadLink(t *testing.T) {
 	}
 	for target, want := range map[string]string{
 		filepath.Join(home, ".codex", "packages", "standalone", "current", "bin", "codex"): Missing,
+		filepath.Join(home, ".codex", "packages", "standalone", "current", "codex"):        Missing,
 		filepath.Join(home, "mine", "codex"):                                               Unknown,
 	} {
 		p := filepath.Join(bin, "codex")
@@ -346,4 +349,40 @@ func inTerminal(ctx context.Context, how, line string) (string, error) {
 
 func newTerminal(ctx context.Context, line string) (string, error) {
 	return inTerminal(ctx, terminals["Terminal"], line)
+}
+
+func TestFileNumberIsWithoutTheDisk(t *testing.T) {
+	p := write(t, filepath.Join(t.TempDir(), "file"), "x", 0644)
+	var st unix.Stat_t
+	if err := unix.Lstat(p, &st); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := fileNumber(p); err != nil || n != fmt.Sprintf("%x", uint64(st.Ino)) {
+		t.Fatal(n, err)
+	}
+}
+
+// The lines for PATH cannot be taken back, so nobody may forget them.
+func TestLinesThatStayAreNotForgotten(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root may do everything")
+	}
+	b := newBench(t, goodPackage(t))
+	b.killAt("done")
+	file := filepath.Join(b.home, ".zprofile")
+	ours := read(t, file)
+	write(t, file, ours+"export B=2\n", 0644)
+	if err := os.Chmod(b.home, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(b.home, 0755) })
+	if err := b.placer().tidy(t.Context(), 0); !errors.Is(err, errUnfinished) {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(b.home, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.placer().tidy(t.Context(), 0); err != nil || read(t, file) != "export A=1export B=2\n" {
+		t.Fatalf("%v %q", err, read(t, file))
+	}
 }

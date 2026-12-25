@@ -216,8 +216,20 @@ func (b *bench) leftovers() {
 }
 
 func TestCodexTakesOverLeftovers(t *testing.T) {
+	t.Run("new", func(t *testing.T) { takesOver(t, false) })
+	t.Run("old", func(t *testing.T) { takesOver(t, true) })
+}
+
+func takesOver(t *testing.T, oldLayout bool) {
 	b := newBench(t, goodPackage(t))
 	b.leftovers()
+	if oldLayout {
+		current := filepath.Join(b.root(), "current")
+		command := codexLinks(b.bin, current)[0].Path
+		if err := errors.Join(os.Remove(command), b.link(oldTargets(current)[0], command)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := b.ready(t.Context()); err != nil {
 		t.Fatal(err)
 	}

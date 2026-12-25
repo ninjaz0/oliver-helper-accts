@@ -44,6 +44,9 @@ func codexLinks(bin, current string) []link {
 	}
 }
 
+// oldTargets are where its command led with an older version of that installer.
+func oldTargets(current string) []string { return []string{filepath.Join(current, "codex")} }
+
 // OpenAI's installer adds this link to what is in the archive, and takes a release
 // without it for a broken one.
 func completeRelease(dir string) error { return os.Symlink("bin/codex", filepath.Join(dir, "codex")) }
@@ -63,10 +66,11 @@ func selection(release, previous, current string) (string, error) {
 
 func linkFolderOrFile(target, path string) error { return os.Symlink(target, path) }
 
-func fileNumbers(p string) (uint64, uint64, error) {
+// fileNumber leaves out the disk: its number can be another one after a restart.
+func fileNumber(p string) (string, error) {
 	var st unix.Stat_t
 	err := unix.Lstat(p, &st)
-	return uint64(st.Dev), uint64(st.Ino), err
+	return fmt.Sprintf("%x", uint64(st.Ino)), err
 }
 
 // tryLock is what lockf and flock do. isNew says that the file was not there.
@@ -185,7 +189,8 @@ func (e *pathEdit) undo() error {
 	}
 	next := file + ".accts"
 	if err := writeSynced(next, []byte(before+after), st.Mode().Perm()); err != nil {
-		return errors.Join(err, os.Remove(next))
+		_ = os.Remove(next)
+		return err
 	}
 	return os.Rename(next, file)
 }

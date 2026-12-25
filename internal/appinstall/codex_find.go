@@ -27,7 +27,8 @@ func FindCodex() Found {
 			continue
 		}
 		st, err := os.Stat(p)
-		if err != nil && leadsTo(p, filepath.Join(standalone(codexHome()), "current", "bin", filepath.Base(p))) {
+		if current := filepath.Join(standalone(codexHome()), "current"); err != nil &&
+			(leadsTo(p, filepath.Join(current, "bin", filepath.Base(p))) || leadsTo(p, filepath.Join(current, filepath.Base(p)))) {
 			continue // Somebody has deleted the folder of Codex, and this link to it has stayed.
 		}
 		if err != nil || st.IsDir() {

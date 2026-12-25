@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,11 +17,13 @@ import (
 // names, targets and contents, so those prove nothing. What does:
 //   - a release has our random mark in it, and got it before it got its name;
 //   - a link or a small file is the very object that the journal has noted before
-//     it got its name (see identity);
+//     it got its name (see fileNumber);
 //   - everything that has not got its name yet carries the mark in its own.
 //
 // If only one of the names belongs to something else, somebody has installed Codex
-// in another way since. That may use what is ours, so all of it stays.
+// in another way since. That may use what is ours, so all of it stays. The
+// leftovers that have been put aside go in that case, as OpenAI's installer would
+// have replaced them, but for the folder of a release whose place is still free.
 
 // link is one of ours.
 type link struct{ Path, Target string }
@@ -42,6 +43,7 @@ type journal struct {
 	Made     map[string]string // the identities of links and files
 	Dirs     []string          // new folders
 	Path     *pathEdit
+	Others   bool // somebody has installed Codex in another way since, so ours stays
 }
 
 const (
@@ -78,7 +80,7 @@ func (j *journal) names() []string {
 
 // note remembers what is at a path now and will be at p.
 func (j *journal) note(p, now string) error {
-	id, err := identity(now)
+	id, err := fileNumber(now)
 	if err != nil {
 		return err
 	}
@@ -142,7 +144,9 @@ func (c *codexPlacer) prepare(j *journal) error {
 		return err == nil && sameTarget(filepath.Dir(plainTarget(to)), releases)
 	}}}
 	for _, l := range j.Links[1:] {
-		places = append(places, place{l.Path, func(p string, _ os.FileInfo) bool { return leadsTo(p, l.Target) }})
+		places = append(places, place{l.Path, func(p string, _ os.FileInfo) bool {
+			return leadsTo(p, l.Target) || slices.ContainsFunc(oldTargets(current), func(old string) bool { return leadsTo(p, old) })
+		}})
 	}
 	if j.History != "" {
 		places = append(places, place{j.History, file})
@@ -198,7 +202,8 @@ func (c *codexPlacer) write(j *journal) error {
 	}
 	next := c.journal() + ".new"
 	if err := writeSynced(next, raw, 0600); err != nil {
-		return errors.Join(err, os.Remove(next))
+		_ = os.Remove(next)
+		return err
 	}
 	if err := os.Rename(next, c.journal()); err != nil {
 		return err
@@ -298,7 +303,7 @@ func (j *journal) untouched(p string) bool {
 }
 
 func (j *journal) made(p string) bool {
-	id, err := identity(p)
+	id, err := fileNumber(p)
 	return err == nil && id == j.Made[p]
 }
 
@@ -313,9 +318,17 @@ func (c *codexPlacer) undo(j *journal, unlock func(), patience time.Duration) {
 	}
 	remove := func(p string) { keep(patiently(patience, func() error { return os.RemoveAll(p) })) }
 	names, marked := j.names(), j.marked(j.Release)
-	others := occupied(j.Release) && !marked && !j.untouched(j.Release)
+	others := j.Others || occupied(j.Release) && !marked && !j.untouched(j.Release)
 	for _, p := range names {
 		others = others || occupied(p) && !j.made(p) && !j.untouched(p)
+	}
+	if others && !j.Others {
+		// Further down the proof for this goes, and somebody may have to try again.
+		j.Others = true
+		if err := c.write(j); err != nil {
+			unlock()
+			return
+		}
 	}
 	switch {
 	case !others:
@@ -339,8 +352,12 @@ func (c *codexPlacer) undo(j *journal, unlock func(), patience time.Duration) {
 		remove(j.spare(p))
 	}
 	for _, p := range j.Aside {
-		if (p == j.Release || !others) && occupied(j.saved(p)) && !occupied(p) {
+		switch {
+		case !occupied(j.saved(p)):
+		case !occupied(p) && (p == j.Release || !others):
 			keep(move(patience, j.saved(p), p))
+		case others:
+			remove(j.saved(p))
 		}
 	}
 	unlock() // Windows does not remove it before that.
@@ -353,10 +370,4 @@ func (c *codexPlacer) undo(j *journal, unlock func(), patience time.Duration) {
 	if failed == nil {
 		_ = os.Remove(c.journal())
 	}
-}
-
-// identity tells one file from another that has the same name and content.
-func identity(p string) (string, error) {
-	a, b, err := fileNumbers(p)
-	return fmt.Sprintf("%x-%x", a, b), err
 }
