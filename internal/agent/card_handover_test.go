@@ -38,7 +38,9 @@ func (g *restingGateway) holdRenewal() (used <-chan struct{}, answer func()) {
 		_, _ = w.Write(rec.Body.Bytes())
 	}
 	g.openai.between.Store(&hold)
-	return begun, func() { close(gate) }
+	answer = sync.OnceFunc(func() { close(gate) })
+	g.t.Cleanup(answer) // or the server never closes when a test ends before that
+	return begun, answer
 }
 
 func (g *restingGateway) later(d time.Duration) {
@@ -192,12 +194,17 @@ func TestProgramEndsDuringARenewal(t *testing.T) {
 	}
 }
 
+// needsFullDisk goes first in a test that uses fullDisk.
+func needsFullDisk(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs a folder that nobody can write to")
+	}
+}
+
 // fullDisk keeps the program from saving a login.
 func (g *restingGateway) fullDisk() (undo func()) {
 	g.t.Helper()
-	if runtime.GOOS == "windows" || os.Getuid() == 0 {
-		g.t.Skip("needs a folder that nobody can write to")
-	}
 	dir := filepath.Join(g.dir, "logins")
 	g.must(os.Chmod(dir, 0o500))
 	undo = func() { _ = os.Chmod(dir, 0o700) }
@@ -208,6 +215,7 @@ func (g *restingGateway) fullDisk() (undo func()) {
 // The renewed login cannot be saved here, and the answer of the server gets lost.
 // That does not say that the server has not got it: it may be the only copy.
 func TestRenewedLoginThatOnlyTheServerHas(t *testing.T) {
+	needsFullDisk(t)
 	g := newRestingGateway(t)
 	answer := g.halfway()
 	undo := g.fullDisk()
@@ -240,6 +248,7 @@ func TestRenewedLoginThatOnlyTheServerHas(t *testing.T) {
 
 // Without a copy on the disk the login is only safe once the server has it.
 func TestProgramEndsWhileOnlyTheServerCanSaveALogin(t *testing.T) {
+	needsFullDisk(t)
 	if testing.Short() {
 		t.Skip("takes ten seconds")
 	}
