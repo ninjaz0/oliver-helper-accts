@@ -55,7 +55,17 @@ func TestEndFinishesAReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.send(hub.AgentMessage{Type: "rt_upload", ReqID: "r", GrantID: g.ID, AccountID: a.ID, Generation: a.Generation + 1, AccessToken: makeTestJWT("test@example.test", time.Now().Add(time.Hour).Unix()), RefreshToken: "rotated"})
-	time.Sleep(200 * time.Millisecond) // until the server is at it
+	// The server is at it once the computer stays locked: it waits for the database.
+	for held, until := 0, time.Now().Add(10*time.Second); held < 10; time.Sleep(5 * time.Millisecond) {
+		held++
+		if unlock, free := f.tryLockDevice(f.device.ID); free {
+			unlock()
+			held = 0
+		}
+		if time.Now().After(until) {
+			t.Fatal("the report did not arrive")
+		}
+	}
 	time.AfterFunc(3*streamPatience, func() { _ = hold.Rollback() })
 	if took := f.end(); took < 2*streamPatience {
 		t.Fatal("did not wait for the report", took)
