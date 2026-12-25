@@ -236,6 +236,7 @@ func (h *macHost) Run(ctx context.Context) error {
 			h.op.Lock()
 			h.closed = true
 			h.followEgress(time.Now())
+			h.leaveSession()
 			h.detach()
 			wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = h.waitChild(wait)
@@ -337,6 +338,17 @@ func (h *macHost) reconnect(ctx context.Context) {
 	}
 	h.continueSession(ctx, time.Now())
 	h.refresh()
+}
+
+// leaveSession tells the process of this session that it ends with this program,
+// and not because that has crashed.
+func (h *macHost) leaveSession() {
+	if !h.ownsSession() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, _ = h.parent.request(ctx, agent.LeaveSession, nil)
 }
 
 // sessionPatience is how long the process of the last session may take to end.

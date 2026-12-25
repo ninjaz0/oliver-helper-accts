@@ -154,6 +154,17 @@ func interruptedSession(dir string, boot int64) bool {
 	return l.SessionLost || left && l.Op == nil
 }
 
+// LeaveSession is what the shell sends on its lifetime connection before it ends
+// in order, also when its user logs out of the computer. Without it the shell has
+// crashed.
+const LeaveSession = "leave_session"
+
+func (c *Core) leaveSession() {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	c.leaving = true
+}
+
 // lostParent notes that the shell of this session has gone without quitting. The
 // session ends all the same, but the next one goes on with its account.
 func (c *Core) lostParent() {
