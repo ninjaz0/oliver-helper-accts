@@ -291,10 +291,15 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 	}
 	k.work.Lock()
 	defer k.work.Unlock()
-	if ctx.Err() != nil { // its user signed out of ACCTS
+	k.mu.Lock()
+	over := s.ended
+	k.mu.Unlock()
+	if over { // cancelled, or its user signed out of ACCTS
 		k.revoke(ctx, l)
-		return ctx.Err()
+		return context.Canceled
 	}
+	// The program may be about to end, or the time is up. The login is there all
+	// the same, and goes out later.
 	if err = k.files.put(l); err != nil {
 		k.revoke(ctx, l)
 		return errors.New("登录成功了，但无法保存到本机，请检查磁盘空间后重试")
@@ -322,19 +327,24 @@ func (k *cardKeeper) report(ctx context.Context, s *cardSignin, l cardLogin, tri
 			break
 		}
 	}
-	if now, kept := k.files.get(l.CardID); err == nil && kept && now.Owed == "" {
-		return nil
+	now, kept := k.files.get(l.CardID)
+	if err == nil && kept && (now.Owed == "" || now.Owed == owedRenewal) {
+		return nil // the server has it, and at most hears of a newer version later
 	}
-	if err == nil && !answer.OK {
+	if err == nil && answer.Fault != "" {
 		k.mu.Lock()
 		s.Fault, s.Outcome, s.NewID = answer.Fault, answer.Outcome, answer.NewID
 		k.mu.Unlock()
 		return errors.New(refusedAccount(answer))
 	}
-	if now, kept := k.files.get(l.CardID); err != nil && kept && now.Owed == owedSignIn {
+	if err == nil {
+		return errors.New("这次登录已经失效，请重新点「一键上号」")
+	}
+	if kept && now.Owed == owedSignIn {
 		k.mu.Lock()
 		s.Kept = true
 		k.mu.Unlock()
+		k.c.publishSnapshot()
 		return errors.New("登录成功了，但暂时连不上服务器。联网后会自动完成，不用重新登录")
 	}
 	return err
@@ -344,14 +354,21 @@ func (k *cardKeeper) report(ctx context.Context, s *cardSignin, l cardLogin, tri
 // not heard of. Nobody has to sign in again for that. done is false if there is
 // none, or if the server does not take it any more.
 func (k *cardKeeper) reportEarlier(ctx context.Context, s *cardSignin) (done bool, err error) {
+	if l, ok := k.files.get(s.CardID); !ok || l.Owed != owedSignIn {
+		return false, nil
+	}
+	_, _ = k.c.refreshCloudGrants(ctx) // what the server has by now
 	k.c.mu.Lock()
 	device := k.c.cfg.DeviceID
 	k.c.mu.Unlock()
 	k.work.Lock()
 	defer k.work.Unlock()
 	l, ok := k.files.get(s.CardID)
-	if !ok || l.Owed != owedSignIn || l.DeviceID != device {
+	if !ok || l.DeviceID != device || l.Owed == owedEnd {
 		return false, nil
+	}
+	if l.Owed != owedSignIn {
+		return true, nil // it has just gone out
 	}
 	err = k.report(ctx, s, l, 1)
 	_, kept := k.files.get(s.CardID)

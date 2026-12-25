@@ -603,9 +603,11 @@ test('switching by itself signs in to the other cards as well', async () => {
   assert.ok(!calls.some(c => c[0] === 'start_card_signin'), 'nothing to sign in to, or no card in use yet');
 });
 
-test('a login that waited for the server stops being an error once it has arrived', () => {
+test('a login that waited for the server stops being an error once that is settled', () => {
   const signin = { id: 'a', phase: 'failed', error: '登录成功了，但暂时连不上服务器。', kept: true };
-  assert.ok(mount({ exclusiveAccounts: [unseen()] }, { signin }).text().includes('暂时连不上服务器'));
+  assert.ok(mount({ exclusiveAccounts: [unseen()], signinWaits: ['a'] }, { signin }).text().includes('暂时连不上服务器'));
+  const gone = mount({ exclusiveAccounts: [unseen()] }, { signin }); // the administrator has changed the account since
+  assert.ok(!gone.text().includes('暂时连不上服务器') && gone.text().includes('一键上号'));
   const there = { ...unseen(), login: 'device' };
   const m = mount({ exclusiveAccounts: [there] }, { signin });
   assert.ok(!m.text().includes('暂时连不上服务器') && m.text().includes('一键上号'));

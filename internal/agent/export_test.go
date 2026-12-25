@@ -111,3 +111,10 @@ func MonoSleeps(on bool) (undo func()) {
 	monoSleeps = on
 	return func() { monoSleeps = was }
 }
+
+// HoldLogins keeps every change of a login waiting, like a slow request for
+// another card does.
+func HoldLogins(c *Core) (release func()) {
+	c.cards.work.Lock()
+	return c.cards.work.Unlock
+}

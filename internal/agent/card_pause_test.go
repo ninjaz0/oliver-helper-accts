@@ -3,6 +3,7 @@ package agent
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,6 +88,41 @@ func TestSignInOutlivesAnOlderList(t *testing.T) {
 			c.cards.pass(t.Context())
 			if _, kept := c.cards.files.get("exc_one"); kept != tc.kept {
 				t.Fatal("kept:", kept)
+			}
+		})
+	}
+}
+
+// A login whose access token is about to end was reported, and no answer came.
+// The server may have it. A list from before says nothing about that, and
+// renewing on a guess would use up what the server has.
+func TestSignInIsNotRenewedOnAGuess(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reported time.Duration // before now
+		renews   bool
+	}{"older list": {time.Second, false}, "newer list": {time.Minute, true}, "the clock was set back": {-time.Hour, true}} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := newTestCore(t)
+			var asked atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/oauth/token" {
+					asked.Add(1)
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			configureLife(t, c, srv.URL)
+			c.OpenAI.ChatGPTBaseURL, c.OpenAI.AuthBaseURL = srv.URL, srv.URL
+			c.exclusive = &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: "exc_one"}}}
+			c.cardsAsked = c.Now().Add(-10 * time.Second)
+			c.cards.reported["exc_one"] = c.Now().Add(-tc.reported)
+			if err := c.cards.files.put(cardLogin{DeviceID: c.cfg.DeviceID, CardID: "exc_one", Version: 1, Owed: owedSignIn, Flow: "flow", AgreedAt: c.Now().Add(-time.Hour),
+				Tokens: CodexAuthTokens{AccessToken: "fixture", RefreshToken: "fixture"}}); err != nil {
+				t.Fatal(err)
+			}
+			c.cards.pass(t.Context())
+			if _, kept := c.cards.files.get("exc_one"); !kept || asked.Load() > 0 != tc.renews {
+				t.Fatal("kept:", kept, "renewals:", asked.Load())
 			}
 		})
 	}

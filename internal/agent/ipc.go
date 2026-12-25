@@ -130,6 +130,7 @@ type LocalSnapshot struct {
 	// can be renewed.
 	Shop             bool                       `json:"shop,omitempty"`
 	RenewOrders      map[string]string          `json:"renewOrders,omitempty"`
+	SigninWaits      []string                   `json:"signinWaits,omitempty"` // cards that somebody has signed in to, and the server has not heard of it
 	Usage            *agentusage.StatusSnapshot `json:"usage,omitempty"`
 	Budgets          []RemoteBudget             `json:"budgets,omitempty"`
 	Lifecycle        LifecycleSnapshot          `json:"lifecycle"`
@@ -1141,6 +1142,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		ExclusiveState:   exclusive,
 		Shop:             shopOpen,
 		RenewOrders:      renewOrders,
+		SigninWaits:      c.cards.waiting(),
 		Lifecycle:        lifecycle,
 		SchemaVersion:    SnapshotSchemaVersion,
 		Enrolled:         enrolled,

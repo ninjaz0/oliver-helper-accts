@@ -23,6 +23,7 @@ type SnapshotView struct {
 	InstalledEmail    string                `json:"installedEmail,omitempty"`
 	Shop              bool                  `json:"shop,omitempty"`
 	RenewOrders       map[string]string     `json:"renewOrders,omitempty"`
+	SigninWaits       []string              `json:"signinWaits,omitempty"`
 	Lifecycle         LifecycleView         `json:"lifecycle"`
 	StatusText        string                `json:"statusText"`
 	StatusTone        string                `json:"statusTone"`
@@ -111,6 +112,7 @@ func BuildSnapshotView(s LocalSnapshot, now time.Time) SnapshotView {
 		SwapControl:       swapControl(s),
 		Shop:              s.Shop && s.Enrolled,
 		RenewOrders:       s.RenewOrders,
+		SigninWaits:       s.SigninWaits,
 		Pause:             s.shownPause(),
 		SecretsPaused:     s.Enrolled && s.Pause != nil,
 		PauseOver:         s.returnsAfterPause(),
