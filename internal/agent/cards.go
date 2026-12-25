@@ -628,16 +628,23 @@ func (k *cardKeeper) readQuotas(ctx context.Context, v cardView) {
 
 // readQuota asks OpenAI and tells the server.
 func (k *cardKeeper) readQuota(ctx context.Context, l cardLogin) (err error) {
-	// What the server asked for before it had the answer is done with it.
+	// What the server asked for before it had the answer is done with it. A reading
+	// that never began is no failure: it is still due at the server's next word.
+	asked := false
 	defer func() {
 		k.mu.Lock()
-		k.read[l.CardID] = cardReading{k.c.Now(), err != nil}
-		k.mu.Unlock()
+		defer k.mu.Unlock()
+		if asked {
+			k.read[l.CardID] = cardReading{k.c.Now(), err != nil}
+		} else {
+			delete(k.read, l.CardID)
+		}
 	}()
 	ask := func() (oauth.UsageResult, error) {
 		if !k.mayUse(l) {
 			return oauth.UsageResult{}, errCardChanged
 		}
+		asked = true
 		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		return k.c.OpenAI.FetchUsageResult(rctx, l.Tokens.AccessToken, l.Tokens.AccountID, "")
