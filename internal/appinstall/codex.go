@@ -52,6 +52,7 @@ type journal struct {
 	Release string
 	Links   []link
 	Marker  string // says that updates follow the newest version
+	History string // which release was chosen, empty on Windows
 	Dirs    []string
 	Path    *pathEdit
 }
@@ -213,7 +214,12 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 		Marker:  filepath.Join(c.root(), "auto-update-version"),
 		Path:    path,
 	}
-	for _, p := range append([]string{j.Release, j.Marker}, linkPaths(j.Links)...) {
+	taken := append([]string{j.Release, j.Marker}, linkPaths(j.Links)...)
+	if keepsHistory {
+		j.History = filepath.Join(c.root(), "selection-history")
+		taken = append(taken, j.History)
+	}
+	for _, p := range taken {
 		if _, err := os.Lstat(p); err == nil {
 			return Found{}, fmt.Errorf("%w: %s", errTaken, p)
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -241,6 +247,9 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 	if err := c.check(ctx, j.Staging); err != nil {
 		return Found{}, err
 	}
+	if err := completeRelease(j.Staging); err != nil {
+		return Found{}, err
+	}
 	// Somebody may have installed it in the meantime.
 	if f := c.find(); f.State != Missing {
 		return Found{}, errTaken
@@ -259,6 +268,18 @@ func (c *codexPlacer) install(ctx context.Context, archive string) (found Found,
 			return Found{}, err
 		}
 		if err := c.link(l.Target, l.Path); err != nil {
+			return Found{}, err
+		}
+	}
+	if j.History != "" {
+		if err := c.before("history"); err != nil {
+			return Found{}, err
+		}
+		text, err := selection(name, current)
+		if err != nil {
+			return Found{}, err
+		}
+		if err := os.WriteFile(j.History, []byte(text), 0644); err != nil {
 			return Found{}, err
 		}
 	}
@@ -328,6 +349,12 @@ func (c *codexPlacer) undo(j *journal) {
 	name := filepath.Base(j.Release)
 	if raw, err := os.ReadFile(j.Marker); err == nil && string(raw) == name {
 		keep(os.Remove(j.Marker))
+	}
+	// It names the link, so it goes before that. A power cut may have left a part.
+	if raw, err := os.ReadFile(j.History); err == nil {
+		if ours, err := selection(name, j.Links[0].Path); err == nil && strings.HasPrefix(ours, string(raw)) {
+			keep(os.Remove(j.History))
+		}
 	}
 	for i := len(j.Links) - 1; i >= 0; i-- {
 		if to, err := os.Readlink(j.Links[i].Path); err == nil && sameTarget(to, j.Links[i].Target) {

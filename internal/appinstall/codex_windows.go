@@ -41,6 +41,13 @@ func codexLinks(bin, current string) []link {
 	return []link{{bin, filepath.Join(current, "bin")}}
 }
 
+// Here OpenAI's installer adds nothing to what is in the archive.
+func completeRelease(string) error { return nil }
+
+const keepsHistory = false
+
+func selection(string, string) (string, error) { return "", errors.ErrUnsupported }
+
 func sameTarget(a, b string) bool {
 	return strings.EqualFold(strings.TrimSuffix(strings.TrimPrefix(a, `\??\`), `\`), b)
 }

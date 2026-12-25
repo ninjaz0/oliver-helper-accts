@@ -10,6 +10,19 @@ import (
 	"testing"
 )
 
+// newUser is somebody who has just begun to use a Mac. The one of the machine in
+// CI has ~/.local/bin in PATH already, so nothing would change there.
+func newUser(t *testing.T) {
+	t.Helper()
+	home, err := os.MkdirTemp("", "new-user-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/bin/zsh")
+	t.Log("the home folder is", home)
+}
+
 // pathOfUser is all that a shell reads about the PATH.
 func pathOfUser(t *testing.T) string {
 	t.Helper()

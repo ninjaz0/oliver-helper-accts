@@ -12,6 +12,9 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+// newUser: the one of the machine in CI is new enough.
+func newUser(*testing.T) {}
+
 // pathOfUser is the value as it is stored, with its type.
 func pathOfUser(t *testing.T) string {
 	t.Helper()

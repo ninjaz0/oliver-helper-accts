@@ -19,6 +19,7 @@ func TestCodexForReal(t *testing.T) {
 	if os.Getenv("ACCTS_DISPOSABLE_COMPUTER") != "yes" {
 		t.Skip("this is somebody's computer")
 	}
+	newUser(t)
 	if f := FindCodex(); f.State != Missing {
 		t.Fatalf("not a new computer: %+v", f)
 	}
@@ -93,8 +94,11 @@ func TestCodexForReal(t *testing.T) {
 		if step != "done" {
 			return nil
 		}
-		if len(folders()) != 3 || pathOfUser(t) == pathBefore {
-			t.Error("nothing to take back")
+		if there := folders(); len(there) != 3 {
+			t.Error("nothing to take back but", there)
+		}
+		if pathOfUser(t) == pathBefore {
+			t.Error("PATH has not changed")
 		}
 		return errors.New("a failure on purpose")
 	}
@@ -159,6 +163,9 @@ func TestCodexForReal(t *testing.T) {
 	t.Logf("codex update: %v\n%s", err, said)
 	if err != nil {
 		t.Error("it cannot be updated")
+	}
+	if strings.Contains(said, "incomplete existing release") || strings.Contains(said, "selection-history") {
+		t.Error("its installer misses something")
 	}
 	if version, err := newTerminal(t.Context(), "codex --version"); err != nil || !strings.HasPrefix(version, "codex-cli ") {
 		t.Errorf("after the update: %q %v", version, err)

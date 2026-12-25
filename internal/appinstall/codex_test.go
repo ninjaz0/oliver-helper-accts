@@ -184,6 +184,9 @@ var errHere = errors.New("it went wrong here")
 // Fails, is cancelled, and is killed before each change.
 func TestCodexEveryStep(t *testing.T) {
 	steps := []string{"release", "link", "marker", "path", "done"}
+	if keepsHistory {
+		steps = append(steps, "history")
+	}
 	for _, how := range []string{"fails", "cancelled", "killed"} {
 		for _, at := range steps {
 			t.Run(how+" "+at, func(t *testing.T) {

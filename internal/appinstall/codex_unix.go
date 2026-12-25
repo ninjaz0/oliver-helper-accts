@@ -44,6 +44,23 @@ func codexLinks(bin, current string) []link {
 	}
 }
 
+// OpenAI's installer adds this link to what is in the archive, and takes a release
+// without it for a broken one.
+func completeRelease(dir string) error { return os.Symlink("bin/codex", filepath.Join(dir, "codex")) }
+
+// keepsHistory: without this file the installer does not remove old releases.
+const keepsHistory = true
+
+// selection is what the installer writes about the first release that current
+// leads to: its name, no earlier one, and which link it was.
+func selection(release, current string) (string, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(current, &st); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s\n\n%d %d %d.%09d\n", release, st.Dev, st.Ino, st.Ctim.Sec, st.Ctim.Nsec), nil
+}
+
 func linkFolderOrFile(target, path string) error { return os.Symlink(target, path) }
 
 func sameTarget(a, b string) bool { return a == b }

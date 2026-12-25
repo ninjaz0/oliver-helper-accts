@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -235,4 +236,39 @@ func TestNewTerminalFindsIt(t *testing.T) {
 		}
 	}
 	inShell.Store(nil)
+}
+
+// What OpenAI's installer looks for before it takes a release for a complete one,
+// and before it removes old ones.
+func TestLikeTheInstaller(t *testing.T) {
+	b := newBench(t, goodPackage(t))
+	if _, err := b.install(t.Context(), b.archive); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Join(b.root(), "current")
+	if to, err := os.Readlink(filepath.Join(current, "codex")); err != nil || to != "bin/codex" {
+		t.Fatal(to, err)
+	}
+	args := []string{"-c", "%d %i %.9Z", current}
+	if runtime.GOOS == "darwin" {
+		args = []string{"-f", "%d %i %Fc", current}
+	}
+	cmd := exec.Command("/usr/bin/stat", args...)
+	cmd.Env = []string{"LC_ALL=C"}
+	id, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := filepath.Join(b.root(), "selection-history")
+	if got, want := read(t, history), "1.2.3-here\n\n"+string(id); got != want {
+		t.Fatalf("%q, not %q", got, want)
+	}
+	// One that somebody has left there is not replaced.
+	b = newBench(t, goodPackage(t))
+	write(t, filepath.Join(b.root(), "selection-history"), "theirs", 0644)
+	before := b.tree()
+	if _, err := b.install(t.Context(), b.archive); !errors.Is(err, errTaken) {
+		t.Fatal(err)
+	}
+	b.same(before, "theirs")
 }
