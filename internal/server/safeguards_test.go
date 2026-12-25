@@ -159,11 +159,14 @@ func TestRevokedUsageDevice(t *testing.T) {
 	if code, _, _ := agentDo(t, e, e.client, "POST", "/agent/v1/usage/status", []byte(`{"state":"active"}`), nil); code != 200 {
 		t.Fatal(code)
 	}
+	if rows := rowsOf(t, e.call(t, "/api/usage/devices", nil, 200), "devices"); len(rows) != 1 {
+		t.Fatal(rows)
+	}
 	if _, err := e.store.RevokeDevice(e.device.ID, "", "test", "platform_key"); err != nil {
 		t.Fatal(err)
 	}
-	rows := rowsOf(t, e.call(t, "/api/usage/devices", nil, 200), "devices")
-	if len(rows) != 1 || rows[0]["collectionState"] != "revoked" || rows[0]["statusReportedAt"] == "" {
+	// Its usage stays in the reports, the computer leaves the list.
+	if rows := rowsOf(t, e.call(t, "/api/usage/devices", nil, 200), "devices"); len(rows) != 0 {
 		t.Fatal(rows)
 	}
 }

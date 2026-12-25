@@ -152,6 +152,26 @@ func (s *Store) BudgetDeviceReport(device, state string) error {
 	return err
 }
 
+// UsageIncompleteSince tells since when each computer has been reporting that
+// its usage is incomplete, in unix seconds. It has no others.
+func (s *Store) UsageIncompleteSince() (map[string]int64, error) {
+	rows, err := s.db.Query("SELECT device_id,reported_at FROM budget_devices WHERE health IN ('partial','degraded')")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	since := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var at int64
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		since[id] = at
+	}
+	return since, rows.Err()
+}
+
 type BudgetStartupFailure struct {
 	TenantID string `json:"tenantId"`
 	DeviceID string `json:"deviceId"`

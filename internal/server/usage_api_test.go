@@ -446,7 +446,7 @@ func TestAgentUsageStatusAndRateLimit(t *testing.T) {
 	devices := rowsOf(t, e.web(t, e.tenantSession(t, e.tenant), http.MethodGet, "/api/usage/devices", http.StatusOK), "devices")
 	if len(devices) != 1 || devices[0]["deviceId"] != a.dev.ID || devices[0]["collectionState"] != "partial" ||
 		devices[0]["collectorVersion"] != "1.2.3" || num(devices[0]["coveredSeconds24h"]) != 3600 || devices[0]["deviceName"] != "dev-a" ||
-		devices[0]["tenantName"] != "UsageT1" || devices[0]["deleted"] != false || devices[0]["lastSyncAt"] != "" || devices[0]["updatedAt"] == "" {
+		devices[0]["tenantName"] != "UsageT1" || devices[0]["status"] != "idle" || devices[0]["current"] != true || devices[0]["createdAt"] == "" || devices[0]["lastSyncAt"] != "" || devices[0]["updatedAt"] == "" {
 		t.Fatalf("devices: %v", devices)
 	}
 
@@ -739,22 +739,11 @@ func TestUsageBreakdownDeletedEntitiesAndTenantLabels(t *testing.T) {
 			t.Fatalf("%s: live device row: %v", sess, devRows)
 		}
 		// Both devices synced a batch, so both have a status row (a first
-		// batch records last_sync_at even before any status report).
+		// batch records last_sync_at even before any status report). Only the
+		// computer that still exists is listed.
 		devs := rowsOf(t, e.web(t, sess, http.MethodGet, "/api/usage/devices", http.StatusOK), "devices")
-		var goneDev, liveDev map[string]any
-		for _, d := range devs {
-			switch d["deviceId"] {
-			case b.dev.ID:
-				goneDev = d
-			case a.dev.ID:
-				liveDev = d
-			}
-		}
-		if len(devs) != 2 || goneDev == nil || goneDev["deleted"] != true || goneDev["deviceName"] != "已删除设备 ("+b.dev.ID[:8]+")" {
-			t.Fatalf("%s: deleted device status: %v", sess, devs)
-		}
-		if liveDev == nil || liveDev["deleted"] != false || liveDev["deviceName"] != "dev-a" || liveDev["lastSyncAt"] == "" {
-			t.Fatalf("%s: live device status: %v", sess, devs)
+		if len(devs) != 1 || devs[0]["deviceId"] != a.dev.ID || devs[0]["deviceName"] != "dev-a" || devs[0]["lastSyncAt"] == "" {
+			t.Fatalf("%s: device status: %v", sess, devs)
 		}
 	}
 }

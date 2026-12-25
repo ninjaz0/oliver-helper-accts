@@ -169,6 +169,7 @@ type connEntry struct {
 	acceptsChanges bool
 	offer          *ServerMessage
 	offerUntil     time.Time
+	activatedAt    time.Time
 }
 
 // Hub tracks online Agent WebSocket connections and delivers real-time server commands.
@@ -228,6 +229,16 @@ func (h *Hub) Current(deviceID string) Session {
 }
 
 func (h *Hub) IsOnline(deviceID string) bool { return h.Current(deviceID).Activated }
+
+// HostingFor is how long a grant has been active on this connection, 0 if none is.
+func (h *Hub) HostingFor(deviceID string) time.Duration {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if e := h.conns[deviceID]; e != nil && !e.closing && e.Activated {
+		return max(1, time.Since(e.activatedAt))
+	}
+	return 0
+}
 
 // Hosting lists the devices that a grant is active on.
 func (h *Hub) Hosting() []string {
@@ -346,6 +357,7 @@ func (h *Hub) Activate(deviceID string, id uint64, ack ServerMessage) bool {
 	case e.send <- ack:
 		e.offer = nil
 		e.GrantID, e.Seq, e.Activated = ack.GrantID, ack.DeviceSeq, true
+		e.activatedAt = time.Now()
 		return true
 	default:
 		if h.OnPushFailure != nil {
