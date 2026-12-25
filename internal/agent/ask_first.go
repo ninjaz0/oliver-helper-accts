@@ -178,9 +178,11 @@ func (c *Core) lostParent() {
 }
 
 // askFirstInSession is askFirstAtStart after a crash in a session. An operation
-// that was not finished, like the end of the program, is no reason to go on. In a
-// process of its own the shell has yet to connect, see continueResumed. Called
-// with lifeMu held.
+// that was not finished, like the end of the program, is no reason to go on. Only
+// if the shell had crashed, the process has begun to end by itself: as long as
+// that has changed nothing, for ChatGPT was open, it is given up. In a process of
+// its own the shell has yet to connect, see continueResumed. Called with lifeMu
+// held.
 func (c *Core) askFirstInSession(d *Daemon) bool {
 	st, l := d.CurrentState(), &c.life
 	if end, ok := ParseISO8601(st.EndsAt); ok && !c.Now().Before(end) {
@@ -189,11 +191,11 @@ func (c *Core) askFirstInSession(d *Daemon) bool {
 	c.mu.Lock()
 	cfg, enrolled := c.cfg, c.isEnrolledLocked()
 	c.mu.Unlock()
-	if !enrolled || c.updateLocked || l.Op != nil || !l.TargetGrant.belongs(cfg) || !c.loginInPlaceLocked(d) || l.CheckSpent < 0 || l.CheckSpent >= askWakes*c.AskFirst {
+	if !enrolled || c.updateLocked || l.Op != nil && !c.sessionLost || !l.TargetGrant.belongs(cfg) || !c.loginInPlaceLocked(d) || l.CheckSpent < 0 || l.CheckSpent >= askWakes*c.AskFirst {
 		return false
 	}
 	spent := l.CheckSpent
-	l.CheckSpent = askWakes * c.AskFirst // saved together with RecoveryCheck
+	l.Op, l.CheckSpent = nil, askWakes*c.AskFirst // saved together with RecoveryCheck
 	c.beginAskingLocked(nil, spent)
 	c.resumed = true
 	return true

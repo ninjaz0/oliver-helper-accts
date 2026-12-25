@@ -365,7 +365,8 @@ func (h *macHost) continueSession(ctx context.Context, now time.Time) {
 		h.sessionUntil = time.Time{}
 		return
 	}
-	if err := h.startSession(ctx); err != nil {
+	// If the login has to go back after all, ChatGPT may take a while to quit.
+	if err := h.startSessionWithin(ctx, updatedSessionWait); err != nil {
 		if !errors.Is(err, agent.ErrCoreLocked) { // The last one still ends.
 			_ = agent.ProcessLog(h.dir, "desktop").Line("WARN", "session", "after a crash "+err.Error())
 			h.sessionUntil = time.Time{}

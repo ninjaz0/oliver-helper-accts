@@ -356,6 +356,61 @@ func TestSessionAfterItsShellIsGone(t *testing.T) {
 	}
 }
 
+// The same while ChatGPT is open. Nobody asks it to quit when the shell is gone,
+// so the login is still in place, and the next session simply goes on with it.
+func TestSessionGoesOnWhileChatGPTIsOpen(t *testing.T) {
+	begin := func(t *testing.T) *updating {
+		u := newUpdating(t, "embedded")
+		u.crash()
+		u.mode = "session"
+		u.boot("700")
+		u.connect()
+		u.online()
+		agent.LoseSessionParent(u.core)
+		u.end()
+		if !u.installed("one") || !agent.SessionInterrupted(u.core) {
+			t.Fatal("not left as it was")
+		}
+		u.app.cannotAsk.Store(false) // like ChatGPT on a Mac, the only system with such a process
+		u.app.quits.Store(0)
+		u.app.opens.Store(0)
+		return u
+	}
+	t.Run("goes on", func(t *testing.T) {
+		u := begin(t)
+		u.boot("700")
+		u.connect()
+		u.online()
+		time.Sleep(700 * time.Millisecond)
+		if quits, opens := u.app.quits.Load(), u.app.opens.Load(); !u.installed("one") || quits != 0 || opens != 0 {
+			t.Fatal("ChatGPT was closed and opened", quits, opens)
+		}
+	})
+	t.Run("ended meanwhile", func(t *testing.T) {
+		u := begin(t)
+		own, err := u.db.OwnLogins(u.card)
+		u.must(err)
+		u.must(u.db.EndDeviceLogin(u.card, own[0].ID, "platform"))
+		u.boot("700")
+		u.connect()
+		u.until("keeps the login", func() bool { raw, _ := readLive(u.path); return string(raw) == u.personal })
+	})
+	t.Run("the login was being changed", func(t *testing.T) {
+		u := begin(t)
+		path := filepath.Join(u.dir, "lifecycle.json")
+		raw, err := readLive(path)
+		u.must(err)
+		touched := strings.Replace(string(raw), `"phase": "restoring",`, `"phase": "restoring_files",`, 2)
+		if touched == string(raw) {
+			t.Fatal("no operation is left", string(raw))
+		}
+		u.must(os.WriteFile(path, []byte(touched), 0o600))
+		u.boot("700")
+		u.connect()
+		u.until("goes on in the middle of a change", func() bool { return u.app.quits.Load() > 0 })
+	})
+}
+
 // Whatever does not match the ticket leads to the recovery after a crash: hosting
 // continues only after the server has agreed, or else the login goes back. If the
 // computer was started again as well, it goes back at once.
