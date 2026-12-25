@@ -178,7 +178,8 @@ func TestLastReadingOutlivesItsWindows(t *testing.T) {
 	}
 	_, err = s.db.Exec(`UPDATE exclusive_accounts SET quota_error='no answer',sample_id='' WHERE id=?`, id)
 	exclusiveOK(t, err)
-	s.noteCheck(id, true, true)
+	lost := loadExclusiveTest(t, s, id)
+	s.noteFailure(&lost, failedServer, true)
 	if c := card(); !c.QuotaFailed || len(c.LastQuota) != 2 {
 		t.Fatal(c)
 	}
@@ -414,5 +415,166 @@ func TestServerFailuresCountAtOnce(t *testing.T) {
 	f.sample(id, 1, 2)
 	if failed() {
 		t.Fatal("it works again")
+	}
+}
+
+// ownReader is a card that its owner's computer reads.
+type ownReader struct {
+	*poolFixture
+	user, device, card string
+}
+
+func newOwnReader(t *testing.T) *ownReader {
+	t.Helper()
+	f := newPoolFixture(t)
+	f.signsIn(ClientLoginOn)
+	r := &ownReader{poolFixture: f, user: exclusiveUser(t, f.st, "owner")}
+	r.device, r.card = f.laptop(r.user), f.unseen("own", "plus")
+	exclusiveOK(t, f.st.AssignExclusive(r.card, r.user, "platform"))
+	_, err := f.st.db.Exec("UPDATE exclusive_accounts SET ends_at=? WHERE id=?", f.unix(1000*time.Hour), r.card)
+	exclusiveOK(t, err)
+	f.signIn(r.user, r.device, r.card, "own")
+	return r
+}
+
+// both returns the card as the console and as its owner see it.
+func (r *ownReader) both() (cards [2]ExclusiveCard) {
+	r.t.Helper()
+	cards[0] = mustSnap(r.t, r.st, "platform", "").ExclusiveAccounts[0]
+	cards[1] = mustSnap(r.t, r.st, "tenant", r.user).ExclusiveAccounts[0]
+	return cards
+}
+
+func (r *ownReader) failed(want bool, why string) {
+	r.t.Helper()
+	for _, c := range r.both() {
+		if c.QuotaFailed != want {
+			r.t.Fatal(why, c.QuotaFailed)
+		}
+	}
+}
+
+func (r *ownReader) read(q QuotaSnapshot, problem string, every, total time.Duration) {
+	r.t.Helper()
+	for end := r.now.Add(total); r.now.Before(end); r.now = r.now.Add(every) {
+		_, err := r.st.SaveDeviceQuota(r.user, r.device, r.card, "plus", q, problem)
+		exclusiveOK(r.t, err)
+	}
+}
+
+// OpenAI answers, but a limit is missing. The computer takes that for a success
+// and asks again as usual, which is not often.
+func TestIncompleteAnswersAreFailures(t *testing.T) {
+	half := QuotaSnapshot{HasSecondaryWindow: true, SecondaryWindowSeconds: 604800, SecondaryUsedPercent: 5}
+	for _, every := range []time.Duration{10*time.Minute + 20*time.Second, 31 * time.Minute} {
+		r := newOwnReader(t)
+		r.read(half, "", every, 30*time.Minute)
+		r.failed(false, "not yet an hour")
+		r.read(half, "", every, time.Hour)
+		r.failed(true, "an hour of them")
+		r.now = r.now.Add(time.Hour)
+		r.failed(false, "switched off")
+	}
+}
+
+// The order of checks in memory is that of the database.
+func TestOwnQuotaWaitsForOtherChecks(t *testing.T) {
+	r := newOwnReader(t)
+	own, err := r.st.OwnLogins(r.card)
+	exclusiveOK(t, err)
+	r.st.exclusiveMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- r.st.SaveOwnQuota(own[0], QuotaSnapshot{}, "no answer") }()
+	select {
+	case <-done:
+		r.st.exclusiveMu.Unlock()
+		t.Fatal("did not wait")
+	case <-time.After(100 * time.Millisecond):
+	}
+	r.st.exclusiveMu.Unlock()
+	exclusiveOK(t, <-done)
+}
+
+func TestFailuresBelongToOneOwnerAndSignIn(t *testing.T) {
+	r := newOwnReader(t)
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 70*time.Minute)
+	r.failed(true, "failing")
+	r.signIn(r.user, r.device, r.card, "again")
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 6*time.Minute)
+	r.failed(false, "just signed in again")
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 70*time.Minute)
+	r.failed(true, "failing with the new sign-in")
+	// Delivered anew, to the same user even.
+	_, err := r.st.db.Exec("UPDATE exclusive_accounts SET service_started_at=? WHERE id=?", r.unix(0), r.card)
+	exclusiveOK(t, err)
+	r.failed(false, "of the delivery before")
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 6*time.Minute)
+	r.failed(false, "just delivered")
+}
+
+func TestFailuresAndTheClock(t *testing.T) {
+	r := newOwnReader(t)
+	r.read(QuotaSnapshot{}, "no answer", 2*time.Minute, 70*time.Minute)
+	r.failed(true, "failing")
+	r.now = r.now.Add(-3 * time.Hour) // it was wrong
+	r.failed(false, "before the first failure")
+	card := loadExclusiveTest(t, r.st, r.card)
+	for i := range 36 {
+		if got := r.st.unreadable(&card, r.unix(0)); got != (i >= 30) {
+			t.Fatal("by the right clock", i, got)
+		}
+		r.st.noteFailure(&card, failedKnown, false)
+		r.now = r.now.Add(2 * time.Minute)
+	}
+
+	// Nothing is kept of cards that nobody reads any more.
+	for i := range 50 {
+		r.st.noteFailure(&ExclusiveCard{ID: fmt.Sprint("gone", i)}, failedKnown, false)
+	}
+	r.now = r.now.Add(time.Hour)
+	r.st.noteFailure(&ExclusiveCard{ID: "next"}, failedKnown, false)
+	if n := len(r.st.failed); n != 1 {
+		t.Fatal("kept", n)
+	}
+}
+
+// OpenAI ends the only sign-in. The computer stops reading, so that is what has
+// to be said, and not only until its last failure is forgotten.
+func TestLostSignInIsTold(t *testing.T) {
+	r := newOwnReader(t)
+	s := r.st
+	lost := func(want bool, why string) {
+		t.Helper()
+		for _, c := range r.both() {
+			if c.SigninLost != want || c.Status != "assigned" {
+				t.Fatal(why, c.SigninLost, c.Status)
+			}
+		}
+	}
+	lost(false, "signed in")
+	exclusiveOK(t, s.LoseDeviceLogin(r.user, r.device, r.card, 1))
+	lost(true, "refused")
+	r.now = r.now.Add(48 * time.Hour)
+	lost(true, "two days later")
+
+	other := r.laptop(r.user)
+	lost(true, "another computer that has never signed in")
+	r.signIn(r.user, other, r.card, "other")
+	lost(false, "another computer goes on")
+	exclusiveOK(t, s.LoseDeviceLogin(r.user, other, r.card, 1))
+	lost(true, "both are refused")
+	r.signIn(r.user, r.device, r.card, "again")
+	lost(false, "signed in again")
+
+	// Whoever leaves on purpose knows it.
+	_, err := s.db.Exec("UPDATE exclusive_logins SET state='ended',enc_tokens=NULL WHERE card_id=?", r.card)
+	exclusiveOK(t, err)
+	lost(false, "signed out")
+	never := r.unseen("never", "plus")
+	exclusiveOK(t, s.AssignExclusive(never, r.user, "platform"))
+	for _, c := range mustSnap(t, s, "platform", "").ExclusiveAccounts {
+		if c.SigninLost {
+			t.Fatal("never signed in to", c.ID)
+		}
 	}
 }

@@ -247,11 +247,15 @@ type ExclusiveCard struct {
 	// QuotaFailed: the last check did not work. A window that has been reset
 	// also sets QuotaError, but nothing is wrong then. In a snapshot, checks
 	// must have gone on failing, see unreadable.
-	QuotaFailed bool   `json:"quotaFailed,omitempty"`
-	SampleID    string `json:"sampleId,omitempty"`
-	CanAssign   bool   `json:"canAssign,omitempty"`
-	CanDiscard  bool   `json:"canDiscard,omitempty"`
-	IsCurrent   bool   `json:"isCurrent,omitempty"`
+	QuotaFailed bool `json:"quotaFailed,omitempty"`
+	// SigninLost: OpenAI has ended the last sign-in to a card that only its
+	// owner's computers sign in to. Without a new one nothing goes on. Not set
+	// if nobody has signed in yet, or if somebody has signed out.
+	SigninLost bool   `json:"signinLost,omitempty"`
+	SampleID   string `json:"sampleId,omitempty"`
+	CanAssign  bool   `json:"canAssign,omitempty"`
+	CanDiscard bool   `json:"canDiscard,omitempty"`
+	IsCurrent  bool   `json:"isCurrent,omitempty"`
 	// Login says how the card reaches the computer that asks, see reach.
 	Login        string `json:"login,omitempty"`
 	LoginVersion int64  `json:"loginVersion,omitempty"`
@@ -350,7 +354,9 @@ generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at
 checked_at,quota_due_at,quota_read_ms,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
 COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
 EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id
- AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),service_started_at,` + cardRenewalSQL + `,
+ AND exclusive_logins.state='active' AND ` + loginHolderSQL + `),
+EXISTS(SELECT 1 FROM exclusive_logins WHERE exclusive_logins.card_id=exclusive_accounts.id AND exclusive_logins.tenant_id=exclusive_accounts.tenant_id
+ AND exclusive_logins.state='broken' AND ` + loginHolderSQL + `),service_started_at,` + cardRenewalSQL + `,
 COALESCE((SELECT max(o.seq) FROM shop_orders o WHERE o.card_id=exclusive_accounts.id AND o.card_id<>''),0)`
 
 func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCard, error) {
@@ -359,7 +365,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	var raw string
 	var insider bool
 	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
-		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.startedAt, &a.Renewed, &a.orderSeq)
+		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.SigninLost, &a.startedAt, &a.Renewed, &a.orderSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -425,6 +431,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 		a.Status = "ready"
 		a.CanAssign = true
 	}
+	a.SigninLost = a.SigninLost && a.Status == "assigned" && !a.computers && !a.serverReady()
 	a.judgeQuota()
 	a.CanDiscard = a.Generation == 0 && a.TenantID == ""
 	return a, nil
@@ -617,7 +624,10 @@ func (s *Store) SaveExclusiveLogin(id string, generation int64, in AccountUpsert
 	if _, err = tx.Exec(`UPDATE accounts SET generation=?,at_expires_at=?,updated_at=? WHERE exclusive_id=?`, generation+1, in.ATExpiresAt, now, id); err != nil {
 		return err
 	}
-	return s.commitExclusive(tx, a.TenantID, id, true)
+	if err = s.commitExclusive(tx, a.TenantID, id, true); err == nil && in.SourceKind != "refresh" {
+		s.forgetFailures(id)
+	}
+	return err
 }
 
 // Store only a normalized set of relevant windows. Readings are for display and
@@ -715,10 +725,11 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	if err != nil {
 		return false, err
 	}
-	s.noteCheck(a.ID, sample == "", true)
 	if sample == "" {
+		s.noteFailure(&before, failedServer, true)
 		return false, nil
 	}
+	s.forgetFailures(a.ID)
 	s.tellQuota(a.ID, before.TenantID, readAt, windows)
 	return true, nil
 }

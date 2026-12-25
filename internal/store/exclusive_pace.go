@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -91,50 +92,70 @@ func (s *Store) readTime(q QuotaSnapshot) int64 {
 // failedChecks follows checks of a card that fail one after the other. It is
 // kept in memory only: after a restart it takes a while to know again.
 type failedChecks struct {
-	since, last int64
-	server      bool // the last one was made with the server's own login
+	holder string // whose card it was, see heldBy
+	since  int64
+	until  int64 // the next check should have come by then
+	server bool  // the last one was made with the server's own login
 }
 
 const (
-	failedLong   = 60 * 60 // when a computer's failures are worth a word
-	failedPause  = 10 * 60 // a computer that is on tries again every 2 minutes
-	failedServer = 60 * 60 // the server waits longer after each failure
+	failedLong = 60 * 60 // when a computer's failures are worth a word
+	// How long to wait for the next check. A computer that knows of a failure
+	// tries again every 2 minutes. An answer that only the server finds wanting
+	// is a success for the computer, which asks again after 10 minutes, or 30
+	// for a card that it does not use at the moment.
+	failedKnown  = 10 * 60
+	failedUnseen = 45 * 60
+	failedServer = 60 * 60 // more than the server ever waits
 )
 
-// noteCheck must only be called after the check has been committed.
-func (s *Store) noteCheck(card string, failed, server bool) {
+// heldBy tells one delivery of a card from the next one.
+func (a *ExclusiveCard) heldBy() string {
+	return fmt.Sprint(a.TenantID, " ", a.startedAt, " ", a.orderSeq)
+}
+
+// noteFailure must only be called after the check has been committed, with
+// exclusiveMu held: the order is that of the database.
+func (s *Store) noteFailure(a *ExclusiveCard, wait int64, server bool) {
 	now := s.Now().Unix()
 	s.failedMu.Lock()
 	defer s.failedMu.Unlock()
-	if !failed {
-		delete(s.failed, card)
-		return
-	}
-	f, known := s.failed[card]
-	if !known || now-f.last > failedPause {
+	f, known := s.failed[a.ID]
+	if !known || !f.goesOn(now) || f.holder != a.heldBy() {
 		f.since = now
 	}
-	f.last, f.server = now, server
+	f.holder, f.until, f.server = a.heldBy(), now+wait, server
+	for id, old := range s.failed { // nobody asks for these any more
+		if !old.goesOn(now) {
+			delete(s.failed, id)
+		}
+	}
 	if s.failed == nil {
 		s.failed = map[string]failedChecks{}
 	}
-	s.failed[card] = f
+	s.failed[a.ID] = f
+}
+
+// goesOn is false if the next check is overdue, and if the clock was set back.
+func (f failedChecks) goesOn(now int64) bool {
+	return f.since <= now && now <= f.until && f.until-now <= failedServer
+}
+
+// forgetFailures begins anew: a check has worked, or somebody has signed in.
+func (s *Store) forgetFailures(card string) {
+	s.failedMu.Lock()
+	defer s.failedMu.Unlock()
+	delete(s.failed, card)
 }
 
 // unreadable tells a card that cannot be read from one whose computer is off.
 // Nobody tries to read that one, and its last check may have failed just
 // because the computer was about to go.
-func (s *Store) unreadable(card string, now int64) bool {
+func (s *Store) unreadable(a *ExclusiveCard, now int64) bool {
 	s.failedMu.Lock()
 	defer s.failedMu.Unlock()
-	f, known := s.failed[card]
-	if !known {
-		return false
-	}
-	if f.server {
-		return now-f.last <= failedServer
-	}
-	return now-f.last <= failedPause && now-f.since >= failedLong
+	f, known := s.failed[a.ID]
+	return known && f.goesOn(now) && f.holder == a.heldBy() && (f.server || now-f.since >= failedLong)
 }
 
 // outdated reports that a later check is known already.

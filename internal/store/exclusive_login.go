@@ -403,7 +403,10 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.device_login", "exclusive", card, cmp.Or(note, "已在电脑上登录"), now); err != nil {
 		return err
 	}
-	return s.commitExclusive(tx, tenant, "", true)
+	if err = s.commitExclusive(tx, tenant, "", true); err == nil {
+		s.forgetFailures(card)
+	}
+	return err
 }
 
 // ownLoginTx finds a computer's login. With waiting it also does while the card
@@ -559,7 +562,9 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 	}
 	var windows []ExclusiveWindow
 	problem = strings.TrimSpace(problem)
+	wait := int64(failedKnown)
 	if problem == "" {
+		wait = failedUnseen
 		if plan != "" && ExclusivePlan(plan) != a.PlanType {
 			problem, suspicious = "订阅和购买的不同，正在核对", true
 		} else {
@@ -578,10 +583,12 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 	if err = s.commitExclusive(tx, tenant, "", false); err != nil {
 		return suspicious, err
 	}
-	s.noteCheck(card, problem != "", false)
-	if problem == "" {
-		s.tellQuota(card, tenant, readAt, windows)
+	if problem != "" {
+		s.noteFailure(&a, wait, false)
+		return suspicious, nil
 	}
+	s.forgetFailures(card)
+	s.tellQuota(card, tenant, readAt, windows)
 	return suspicious, nil
 }
 
@@ -1133,6 +1140,8 @@ func (s *Store) OwnLogins(card string) ([]OwnLogin, error) {
 
 // SaveOwnQuota stores a reading that the server made with a computer's login.
 func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error {
+	s.exclusiveMu.Lock()
+	defer s.exclusiveMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -1161,10 +1170,12 @@ func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error 
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	s.noteCheck(l.CardID, problem != "", false)
-	if problem == "" {
-		s.tellQuota(l.CardID, l.TenantID, readAt, windows)
+	if problem != "" {
+		s.noteFailure(&a, failedUnseen, false) // the computer does not know of it
+		return nil
 	}
+	s.forgetFailures(l.CardID)
+	s.tellQuota(l.CardID, l.TenantID, readAt, windows)
 	return nil
 }
 
