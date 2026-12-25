@@ -1525,7 +1525,7 @@ export function renderUsageDevices(devices) {
           <td><div class="cell-main">${esc(d.deviceName)}</div><div class="cell-sub">${esc(about)}</div></td>
           <td>${esc(d.tenantName || shortID(d.tenantId, 12))}</td>
           <td><div><span class="badge ${cls}">${label}</span></div>${lost ? `<div class="cell-sub">${esc(lost)}</div>` : ''}</td>
-          <td class="num"><div>${esc(fmtDurationCompact(d.coveredSeconds24h))}</div>${!d.current && reported ? `<div class="cell-sub">截至 ${esc(fmtRelative(reported))}</div>` : ''}</td>
+          <td class="num"><div>${reported ? esc(fmtDurationCompact(d.coveredSeconds24h)) : '—'}</div>${!d.current && reported ? `<div class="cell-sub">截至 ${esc(fmtRelative(reported))}</div>` : ''}</td>
           <td class="num" ${sync ? `title="${esc(fmtDateTime(sync))}"` : ''}>${sync ? esc(fmtRelative(sync)) : '<span class="muted">还没有</span>'}</td>
         </tr>`;
       }).join('')}

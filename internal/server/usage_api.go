@@ -469,14 +469,18 @@ const (
 	usagePaused = "paused" // an administrator has turned counting off
 )
 
-// A collector is incomplete for a moment whenever hosting starts. It reports
-// every five minutes, so the next report has been here before this is over.
-const usageSettles = 6 * time.Minute
+// A collector is incomplete for a moment whenever hosting starts. After a
+// longer outage up to 15 minutes pass before it tries again, and then it catches
+// up with everything. It reports every five minutes.
+const usageSettles = 20 * time.Minute
 
 // usageStatus judges the last report of a computer. Up to 0.7.2 a client also
 // says "partial" as it quits or gives its account back. That is no loss, so it
 // only counts for a computer that hosts right now. partialSince is when these
 // reports began. One that hosts without any report is not counted either.
+//
+// The numbers of a report do not matter here: what was thrown away adds up for
+// as long as the client is installed, and says nothing about now.
 func usageStatus(r usagestore.DeviceStatusRow, hosting time.Duration, partialSince int64, now time.Time) string {
 	state := time.Duration(0)
 	if r.CollectionState != usage.StateActive {
@@ -492,8 +496,6 @@ func usageStatus(r usagestore.DeviceStatusRow, hosting time.Duration, partialSin
 		return usageIdle
 	case r.CollectionState == usage.StatePausedByServer:
 		return usagePaused
-	case r.DroppedOutbox > 0 || r.OversizeLines > 0 || r.UnknownFormat > 0:
-		return usageMissed
 	case min(hosting, state) >= usageSettles:
 		return usageMissed
 	}
@@ -522,6 +524,21 @@ type usageDeviceRow struct {
 	StatusReportedAt  string `json:"statusReportedAt"`
 }
 
+// silentComputers finds those that have been hosting for long enough without
+// ever having reported anything. The ledger does not know them.
+func silentComputers(known []usagestore.DeviceStatusRow, devices []store.DeviceSnapshot, tenantID string, hosting func(string) time.Duration) (silent []usagestore.DeviceStatusRow) {
+	reported := make(map[string]bool, len(known))
+	for _, r := range known {
+		reported[r.DeviceID] = true
+	}
+	for _, d := range devices {
+		if !reported[d.ID] && (tenantID == "" || d.TenantID == tenantID) && hosting(d.ID) >= usageSettles {
+			silent = append(silent, usagestore.DeviceStatusRow{DeviceID: d.ID, TenantID: d.TenantID})
+		}
+	}
+	return silent
+}
+
 func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a authCtx) {
 	devices := []usageDeviceRow{}
 	if s.usageStore == nil {
@@ -530,10 +547,10 @@ func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a au
 	}
 	var raw []usagestore.DeviceStatusRow
 	var err error
+	tenantID := a.tenantID
 	if a.role == "platform" {
-		tenantID, ferr := usageFilterValue("tenantId", r.URL.Query().Get("tenantId"))
-		if ferr != nil {
-			writeUsageErr(w, ferr)
+		if tenantID, err = usageFilterValue("tenantId", r.URL.Query().Get("tenantId")); err != nil {
+			writeUsageErr(w, err)
 			return
 		}
 		raw, err = s.usageStore.PlatformDeviceStatuses(tenantID)
@@ -553,6 +570,9 @@ func (s *Server) handleUsageDevices(w http.ResponseWriter, r *http.Request, a au
 	if err != nil {
 		writeStoreErr(w, err)
 		return
+	}
+	if s.usageEnabled() {
+		raw = append(raw, silentComputers(raw, snap.Devices, tenantID, s.hub.HostingFor)...)
 	}
 	devicesByID := make(map[string]store.DeviceSnapshot, len(snap.Devices))
 	for _, d := range snap.Devices {

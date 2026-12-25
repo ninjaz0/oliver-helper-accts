@@ -18,6 +18,9 @@ test('only a real loss is marked, and it comes first', () => {
   assert.match(text(html), /有漏记 60 次请求没记上/);
   assert.match(text(html), /没在用 8 小时 6 分 截至 2 天前/);
   assert.match(text(html), /正常 8 小时 6 分 还没有/);
+  assert.match(text(render([pc({ droppedOutbox: 60 })])), /正常 60 次请求没记上/);
+  assert.doesNotMatch(render([pc({ droppedOutbox: 60 })]), /badge--warn/);
+  assert.match(text(render([pc({ status: 'missed', current: false, collectorVersion: '', coveredSeconds24h: 0, statusReportedAt: '' })])), /有漏记 — 还没有/);
 });
 
 test('computers of one name differ by the day they signed in', () => {
