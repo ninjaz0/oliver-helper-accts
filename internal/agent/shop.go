@@ -50,6 +50,9 @@ type ShopReply struct {
 	Checking  bool `json:"checking,omitempty"`
 	Ended     bool `json:"ended,omitempty"`
 	TopupOnly bool `json:"topupOnly,omitempty"` // checking or ending a top-up, not a purchase
+	// Others: a top-up has ended, but an earlier one that was made here may have
+	// been paid. So nothing can be said about money.
+	Others bool `json:"others,omitempty"`
 	// Confirmed: the password need not be entered for a purchase now.
 	Confirmed bool `json:"confirmed"`
 }
@@ -389,7 +392,8 @@ func (c *Core) settleShop(ctx context.Context, u shopUser) (*ShopReply, error) {
 	if err = c.shopAnswered(u, got); err != nil {
 		return nil, err
 	}
-	return &ShopReply{Order: got.Order, Ended: got.Ended, TopupOnly: got.Ended && ask.Buy == nil}, nil
+	topup := got.Ended && ask.Buy == nil
+	return &ShopReply{Order: got.Order, Ended: got.Ended, TopupOnly: topup, Others: topup && (ask.Instead != "" || len(notes[u.key].Watch) > 0)}, nil
 }
 
 // shopAnswered goes from waiting for an answer to watching the payment, if it

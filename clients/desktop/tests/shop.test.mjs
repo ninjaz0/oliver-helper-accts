@@ -60,15 +60,15 @@ function open(t, answer, apis = ['setTimeout']) {
   const used = [], state = { shown: true };
   const shop = createShop({ root, actions, notices, now: () => state.now ?? NOW, shown: () => state.shown, useCard: (e) => used.push(e) });
   const dialog = () => body.children.filter((c) => c instanceof Element && c.names.has('scrim') && !c.inert).at(-1)?.children[0];
-  const press = async (label, where = dialog() || root) => {
+  const press = async (label, where = dialog() || root, wait = 500) => {
     const b = [...where.all(), ...(where === root ? actions.all() : [])].find((n) => n.tagName === 'BUTTON' && n.textContent === label && !n.disabled);
     assert.ok(b, 'no button ' + label + ' in ' + where.textContent);
-    for (const fn of b.listeners.click) fn({ timeStamp: performance.now() + 500 }); // nobody is faster on purpose
+    for (const fn of b.listeners.click) fn({ timeStamp: performance.now() + wait }); // nobody is faster on purpose
     await flush();
   };
   const tick = async (ms) => { t.mock.timers.tick(ms); await flush(); };
   t.after(() => shop.reset());
-  return { shop, root, notices, dialog, press, tick, used, state, input: () => dialog()?.querySelector('input'), sent: (m) => calls.filter(([x]) => x === m).map(([, p]) => p) };
+  return { shop, root, actions, notices, dialog, press, tick, used, state, input: () => dialog()?.querySelector('input'), sent: (m) => calls.filter(([x]) => x === m).map(([, p]) => p) };
 }
 
 test('amounts stay whole cents', () => {
@@ -337,6 +337,118 @@ test('another code is asked for in the place of the old one', async (t) => {
   assert.equal(p.sent('shop_buy')[3].instead, '8622');
   assert.match(p.dialog().textContent, /^充值成功余额 ¥88.00/);
   assert.deepEqual(p.sent('shop_seen'), [{ no: '8622' }]);
+});
+
+test('a reason stays until the next click, and only a lost network goes by itself', async (t) => {
+  const p = scan(t);
+  await p.start();
+  await p.tick(181000);
+  p.w.buy = () => ({ error: { code: 'payment_unclear', text: '上一笔付款暂时无法核对，请稍后再试' } });
+  await p.press('重新生成');
+  const asked = p.sent('shop_payment').length;
+  for (let i = 0; i < 3; i++) await p.tick(3000);
+  assert.match(p.dialog().textContent, /上一笔付款暂时无法核对/);
+  assert.equal(p.sent('shop_payment').length, asked + 3);
+  let answer;
+  p.w.buy = () => new Promise((r) => { answer = r; });
+  await p.press('重新生成');
+  assert.doesNotMatch(p.dialog().textContent, /无法核对/);
+  answer({ payment: p.w.make('8622') });
+  await flush();
+  assert.match(p.dialog().textContent, /^用支付宝扫码¥88.00剩余 3:00关闭$/);
+  // Of the network: gone with the first answer, and that asks the provider.
+  const ask = p.w.ask;
+  p.w.ask = () => { throw new Error('offline'); };
+  await p.tick(3000);
+  assert.match(p.dialog().textContent, /网络已断开/);
+  p.w.ask = ask;
+  await p.tick(3000);
+  assert.equal(p.sent('shop_payment').at(-1).check, true);
+  assert.doesNotMatch(p.dialog().textContent, /网络已断开/);
+});
+
+test('nobody hears that nothing was paid while an earlier code may have been', async (t) => {
+  let shop = () => shopOf({ codes: true });
+  const w = { balance: 0 };
+  const p = scan(t, w), answer = respond;
+  respond = (m, q) => m === 'shop_get' ? shop() : answer(m, q);
+  await p.start();
+  await p.tick(181000);
+  // Offline: the request for another code never gets through.
+  p.w.buy = () => ({ checking: true, topupOnly: true });
+  p.w.ask = () => { throw new Error('offline'); };
+  shop = () => ({ checking: true, topupOnly: true, error: { text: 'offline' } });
+  await p.press('重新生成');
+  assert.match(p.dialog().textContent, /^重新生成付款码¥88.00重新生成.网络已断开，恢复后自动核对关闭$/);
+  await p.tick(5000);
+  await p.press('重新生成');
+  assert.equal(p.sent('shop_buy').length, 3);
+  assert.match(p.dialog().textContent, /网络已断开/);
+  // Back again. The new request is ended, and the old code turns out to be paid.
+  shop = () => { const r = shopOf({ codes: true, ended: true, topupOnly: true, others: true }); shop = () => shopOf({ codes: true, balance: 8800 }); return r; };
+  p.w.ask = () => ({ payment: paid('8611', { byCode: true }) });
+  await p.tick(5000);
+  assert.match(p.dialog().textContent, /^充值成功/);
+  assert.deepEqual(p.notices.said, []);
+});
+
+test('what was paid for is offered although the shop could not be read when the money came', async (t) => {
+  const p = scan(t), answer = respond;
+  await p.start();
+  respond = (m, q) => m === 'shop_get' ? { error: { text: 'offline' } } : answer(m, q);
+  p.w.pay = { ...p.w.pay, status: 'paid' };
+  await p.tick(3000);
+  assert.match(p.dialog().textContent, /充值成功¥88.00/);
+  respond = answer;
+  p.w.balance = 8800;
+  await p.press('继续购买');
+  assert.match(p.dialog().textContent, /^确认购买Plus 独享账号Plus · 28 天/);
+});
+
+test('a second press of the key that sent the form closes nothing', async (t) => {
+  let answer;
+  const p = scan(t, { buy: () => new Promise((r) => { answer = r; }) });
+  await p.start();
+  await p.press('关闭', undefined, 0);
+  assert.match(p.dialog().textContent, /^正在生成付款码/);
+  answer({ payment: p.w.pay });
+  await flush();
+  await p.press('关闭', undefined, 0);
+  assert.ok(p.code());
+  await p.press('关闭');
+  assert.equal(p.dialog(), undefined);
+});
+
+test('a button says that it waits when the shop is slow to answer', async (t) => {
+  let answer;
+  const p = scan(t), before = respond;
+  p.shop.open();
+  await flush();
+  respond = (m, q) => m === 'shop_get' ? new Promise((r) => { answer = r; }) : before(m, q);
+  await p.press('充值');
+  const text = () => p.actions.textContent + p.root.textContent;
+  assert.doesNotMatch(text(), /请稍候/);
+  await p.tick(300);
+  assert.match(p.actions.textContent, /请稍候…/);
+  answer(shopOf({ codes: true }));
+  await flush();
+  assert.match(p.dialog().textContent, /^充值/);
+  assert.doesNotMatch(text(), /请稍候/);
+});
+
+test('a clock that is put back leaves the code no longer than its time', async (t) => {
+  const p = scan(t);
+  await p.start();
+  const clock = Date.now;
+  Date.now = () => clock() - 3600000;
+  t.after(() => { Date.now = clock; });
+  await p.tick(250);
+  assert.match(p.dialog().textContent, /剩余 [23]:\d\d/);
+  // Whatever the clock says: once nobody asks any more, there is no code.
+  p.state.now = NOW + 32 * 60000;
+  await p.tick(3000);
+  assert.ok(!p.code());
+  assert.match(p.dialog().textContent, /^重新生成付款码/);
 });
 
 test('the first try is unclear before there is a code', async (t) => {
