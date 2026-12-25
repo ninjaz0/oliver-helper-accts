@@ -247,6 +247,12 @@ const maxFaults = 2
 // computer gives up after 18 minutes.
 const signinLife = 60 * 60
 
+// signinKept is how long a login counts that somebody has signed in for. The
+// computer may have been without a network since. Until then nobody but that
+// computer has the login, and whatever settles the matter in between, like
+// another sign-in there or the administrator, removes the flow.
+const signinKept = 30 * 24 * 60 * 60
+
 func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart, error) {
 	var out DeviceLoginStart
 	tx, err := s.db.Begin()
@@ -274,7 +280,7 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 	out.Flow, out.Email, out.Plan = NewID("sgn"), a.Email, a.PlanType
 	out.Source, out.SourceURL = mailSource(p)
 	// A computer has one sign-in to a card at a time.
-	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=? OR card_id=? AND device_id=?`, now-signinLife, card, device); err != nil {
+	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=? OR card_id=? AND device_id=?`, now-signinKept, card, device); err != nil {
 		return out, err
 	}
 	if _, err = tx.Exec(`INSERT INTO exclusive_signins(flow,card_id,device_id,turn,began_at) SELECT ?,id,?,signin_turn,? FROM exclusive_accounts WHERE id=?`, out.Flow, device, now, card); err != nil {
@@ -305,10 +311,10 @@ func (s *Store) signinCardTx(tx *sql.Tx, tenant, device, card string) (Exclusive
 
 // endSigninTx takes the result of a sign-in, once. A refusal says nothing any
 // more once the card has worked since the beginning.
-func (s *Store) endSigninTx(tx *sql.Tx, tenant, device, card, flow string, refused bool) (a ExclusiveCard, err error) {
+func (s *Store) endSigninTx(tx *sql.Tx, tenant, device, card, flow string, life int64, refused bool) (a ExclusiveCard, err error) {
 	var turn, current int64
 	err = tx.QueryRow(`DELETE FROM exclusive_signins WHERE flow=? AND card_id=? AND device_id=? AND began_at>?
- RETURNING turn,COALESCE((SELECT signin_turn FROM exclusive_accounts x WHERE x.id=card_id),-1)`, flow, card, device, s.Now().Unix()-signinLife).Scan(&turn, &current)
+ RETURNING turn,COALESCE((SELECT signin_turn FROM exclusive_accounts x WHERE x.id=card_id),-1)`, flow, card, device, s.Now().Unix()-life).Scan(&turn, &current)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && refused && turn != current {
 		return a, conflict("flow_missing", "账号状态已变化，请重新点「一键上号」")
 	}
@@ -363,7 +369,7 @@ func (s *Store) SaveDeviceLogin(tenant, device, card, flow string, in DeviceLogi
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE card_id=? AND device_id=? AND state='active' AND rt_fingerprint=?)`, card, device, s.rtFingerprint(in.Bundle)).Scan(&saved); err != nil || saved {
 		return err
 	}
-	a, err := s.endSigninTx(tx, tenant, device, card, flow, false)
+	a, err := s.endSigninTx(tx, tenant, device, card, flow, signinKept, false)
 	if err != nil {
 		return err
 	}
@@ -626,6 +632,16 @@ var lostFaults = map[string]bool{"blocked": true, "missing": true, "plan": true}
 // unless the switch replaces it, see loseOrderTx. flow names the sign-in, see
 // StartDeviceLogin.
 func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (FaultOutcome, error) {
+	return s.failDeviceLogin(tenant, device, card, flow, fault, signinLife)
+}
+
+// RefusePlan does the same after SaveDeviceLogin found that a login is not for
+// what was sold. The login can come as late as any other.
+func (s *Store) RefusePlan(tenant, device, card, flow string) (FaultOutcome, error) {
+	return s.failDeviceLogin(tenant, device, card, flow, "plan", signinKept)
+}
+
+func (s *Store) failDeviceLogin(tenant, device, card, flow, fault string, life int64) (FaultOutcome, error) {
 	note, known := faultNotes[fault]
 	if !known {
 		return FaultOutcome{}, fmt.Errorf("%w: 不认识的失败原因", ErrInvalid)
@@ -638,7 +654,7 @@ func (s *Store) FailDeviceLogin(tenant, device, card, flow, fault string) (Fault
 	}
 	defer s.rollbackTx(tx)
 	now, actor := s.Now().Unix(), DeviceOwner(device)
-	a, err := s.endSigninTx(tx, tenant, device, card, flow, true)
+	a, err := s.endSigninTx(tx, tenant, device, card, flow, life, true)
 	if err != nil {
 		return FaultOutcome{}, err
 	}
@@ -1010,6 +1026,10 @@ func (s *Store) EndDeviceLogin(card, login, actor string) error {
 		return err
 	}
 	if err = s.endLoginsTx(tx, `id=?`, "管理员撤销", true, now, login); err != nil {
+		return err
+	}
+	// Nor does a login count any more that the computer has not reported yet.
+	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE card_id=?1 AND device_id=(SELECT device_id FROM exclusive_logins WHERE id=?2)`, card, login); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, actor, "exclusive.device_revoke", "exclusive", card, "已撤销「"+name+"」上的登录", now); err != nil {

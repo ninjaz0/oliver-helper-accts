@@ -1,11 +1,16 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,9 +24,8 @@ import (
 // holdRenewal has the next renewal wait after OpenAI has replaced the refresh
 // token, and before the computer hears of the new one.
 func (g *restingGateway) holdRenewal() (used <-chan struct{}, answer func()) {
-	inner := g.openai.Config.Handler
 	begun, gate := make(chan struct{}, 9), make(chan struct{})
-	g.openai.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hold := func(w http.ResponseWriter, r *http.Request, inner http.Handler) {
 		if r.URL.Path != "/oauth/token" {
 			inner.ServeHTTP(w, r)
 			return
@@ -32,7 +36,8 @@ func (g *restingGateway) holdRenewal() (used <-chan struct{}, answer func()) {
 		<-gate
 		w.WriteHeader(rec.Code)
 		_, _ = w.Write(rec.Body.Bytes())
-	})
+	}
+	g.openai.between.Store(&hold)
 	return begun, func() { close(gate) }
 }
 
@@ -143,6 +148,8 @@ func TestRenewalUnderWay(t *testing.T) {
 		g.slow("the own login is not back", func(agent.LocalSnapshot) bool { return g.disk() == g.personal })
 		answer()
 		g.stays(g.personal, 2*time.Second)
+		// The server only knows the login before, which this one has replaced.
+		g.until("nobody revokes the renewed login", func() bool { return g.openai.open() == 0 })
 		g.login()
 		g.until("keeps the login of the revoked computer", func() bool { v, _ := g.file(g.id); return v == 0 })
 		g.signIn(g.id, "one")
@@ -152,6 +159,152 @@ func TestRenewalUnderWay(t *testing.T) {
 			t.Fatal("not the new login", v, g.issued())
 		}
 	})
+}
+
+// Ending the program in the middle of a renewal would lose the login: OpenAI has
+// replaced it already. So whoever ends it waits, for longer than usual, and the
+// report to the server is left for the next time.
+func TestProgramEndsDuringARenewal(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes ten seconds")
+	}
+	g := newRestingGateway(t)
+	answer := g.halfway()
+	if !g.core.Renewing() {
+		t.Fatal("not renewing")
+	}
+	timer := time.AfterFunc(7*time.Second, answer)
+	defer timer.Stop()
+	from := time.Now()
+	if err := g.core.ShutdownLocal(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(from); took < 6*time.Second || took > 14*time.Second || g.core.Renewing() {
+		t.Fatal("ended after", took, g.core.Renewing())
+	}
+	if v, _ := g.file(g.id); v != 2 {
+		t.Fatal("lost the renewed login", v)
+	}
+	g.restart()
+	g.until("the server does not get it", g.version2)
+	if g.issued() != 2 || g.openai.open() != 1 {
+		t.Fatal("not one good login", g.issued(), g.openai.open())
+	}
+}
+
+// fullDisk keeps the program from saving a login.
+func (g *restingGateway) fullDisk() (undo func()) {
+	g.t.Helper()
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		g.t.Skip("needs a folder that nobody can write to")
+	}
+	dir := filepath.Join(g.dir, "logins")
+	g.must(os.Chmod(dir, 0o500))
+	undo = func() { _ = os.Chmod(dir, 0o700) }
+	g.t.Cleanup(undo)
+	return undo
+}
+
+// The renewed login cannot be saved here, and the answer of the server gets lost.
+// That does not say that the server has not got it: it may be the only copy.
+func TestRenewedLoginThatOnlyTheServerHas(t *testing.T) {
+	g := newRestingGateway(t)
+	answer := g.halfway()
+	undo := g.fullDisk()
+	var reports atomic.Int32
+	lose := func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(httptest.NewRecorder(), r)
+		reports.Add(1)
+		panic(http.ErrAbortHandler)
+	}
+	g.tamper.Store(&lose)
+	answer()
+	g.until("not reported", func() bool { return reports.Load() > 0 && !g.core.Renewing() })
+	time.Sleep(300 * time.Millisecond)
+	own, err := g.db.OwnLogins(g.id)
+	g.must(err)
+	if len(own) != 1 || own[0].Version != 2 || g.openai.open() != 1 {
+		t.Fatal("revoked the login that the server has", len(own), g.openai.open())
+	}
+	undo()
+	g.tamper.Store(nil)
+	g.until("the computer does not get it back", g.version2)
+	if g.issued() != 2 || g.openai.open() != 1 {
+		t.Fatal("not one good login", g.issued(), g.openai.open())
+	}
+}
+
+// Without a copy on the disk the login is only safe once the server has it.
+func TestProgramEndsWhileOnlyTheServerCanSaveALogin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes ten seconds")
+	}
+	g := newRestingGateway(t)
+	answer := g.halfway()
+	g.fullDisk()
+	reached, gate := make(chan struct{}, 1), make(chan struct{})
+	hold := func(w http.ResponseWriter, r *http.Request, next http.Handler) {
+		if strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+			reached <- struct{}{}
+			<-gate
+		}
+		next.ServeHTTP(w, r)
+	}
+	g.tamper.Store(&hold)
+	answer()
+	<-reached
+	open := sync.OnceFunc(func() { close(gate) })
+	defer open()
+	time.AfterFunc(7*time.Second, open)
+	if !g.core.Renewing() {
+		t.Error("the program may end")
+	}
+	if err := g.core.ShutdownLocal(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if own, err := g.db.OwnLogins(g.id); err != nil || len(own) != 1 || own[0].Version != 2 {
+		t.Fatal("lost the renewed login", err)
+	}
+}
+
+// An update ends the program too. It comes again later, and nothing is renewed
+// once it has begun.
+func TestUpdateWaitsForARenewal(t *testing.T) {
+	old := agent.Build
+	t.Cleanup(func() { agent.Build = old })
+	agent.Build = "730"
+	g := newRestingGateway(t)
+	app := filepath.Join(g.dir, "Test.app")
+	update := func(force bool) error {
+		raw, _ := json.Marshal(map[string]any{"force": force, "record": agent.UpdateRecord{HostPID: os.Getpid(), HelperPID: os.Getpid(), App: app, Stage: agent.StagePath(app, 740),
+			Kept: agent.StagePath(app, 740), FromBuild: 730, Build: 740, FromVersion: "0.7.3", Version: "0.7.4", Nonce: "nonce", Phase: agent.UpdatePrepared}})
+		_, err := g.core.Call(t.Context(), "prepare_update", raw)
+		return err
+	}
+	answer := g.halfway()
+	if err := update(false); err == nil || err.Error() != agent.ErrUpdateBusy.Error() {
+		t.Fatal("does not wait", err)
+	}
+	time.AfterFunc(time.Second, answer)
+	from := time.Now()
+	g.must(update(true))
+	if took := time.Since(from); took < 800*time.Millisecond || took > 5*time.Second {
+		t.Fatal("waited for", took)
+	}
+	if v, _ := g.file(g.id); v != 2 {
+		t.Fatal("lost the renewed login", v)
+	}
+	g.later(3 * renewalDue)
+	g.core.TriggerGrantsRefresh()
+	time.Sleep(time.Second)
+	if g.issued() != 2 {
+		t.Fatal("renewed a login during the update")
+	}
+	g.must(g.core.ShutdownLocal(context.Background()))
 }
 
 // The computer renewed its login, could not tell the server, and was off until
@@ -359,6 +512,167 @@ func TestRenewalWhileTheCardIsHeldBack(t *testing.T) {
 	if g.issued() != 2 || g.openai.open() != 1 {
 		t.Fatal("revoked the renewed login", g.issued(), g.openai.open())
 	}
+}
+
+// A renewed login that the server does not take is kept, but not for longer than
+// there is a reason to: whatever ends it takes it away.
+func TestKeptRenewalGoesWithItsLogin(t *testing.T) {
+	heldBack := func(g *restingGateway) string {
+		own, err := g.db.OwnLogins(g.id)
+		g.must(err)
+		stands, err := g.db.ConfirmFault(own[0], "plan")
+		g.must(err)
+		if !stands {
+			g.t.Fatal("not held back")
+		}
+		return own[0].ID
+	}
+	refusal := func(code string) func(*restingGateway) string {
+		return func(*restingGateway) string { return `{"error":"x","code":"` + code + `"}` }
+	}
+	ends := func(do func(*restingGateway)) func(*restingGateway) string {
+		return func(g *restingGateway) string { do(g); return "" }
+	}
+	for name, end := range map[string]func(*restingGateway) string{
+		"the service ends": ends(func(g *restingGateway) { g.later(29 * 24 * time.Hour) }),
+		"another user has the card": ends(func(g *restingGateway) {
+			path := filepath.Join(g.data, "gateway.db")
+			other := addUser(g.t, path, "other", "password-managed-2", store.UserKindExclusive)
+			db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+			g.must(err)
+			defer db.Close()
+			_, err = db.Exec(`UPDATE exclusive_accounts SET tenant_id=? WHERE id=?`, other, g.id)
+			g.must(err)
+		}),
+		"the account is deleted": ends(func(g *restingGateway) {
+			p, err := g.db.PreviewAccountDeletion(g.id)
+			g.must(err)
+			_, err = g.db.ConfirmAccountDeletion(g.id, "platform", store.DeletionInput{ImpactVersion: p.ImpactVersion, Reason: "gone", RevokeUpstream: new(bool), OrderAction: "none"})
+			g.must(err)
+		}),
+		"the computer is revoked": ends(func(g *restingGateway) { g.revokeDevice(true) }),
+		"the user is suspended": ends(func(g *restingGateway) {
+			_, err := g.db.UpdateTenantWithSync(g.tenant, store.TenantInput{UserKind: store.UserKindExclusive, Name: "demo", Status: "suspended", MaxDevices: 5}, "platform")
+			g.must(err)
+		}),
+		"held back, and the service ends": ends(func(g *restingGateway) { heldBack(g); g.later(29 * 24 * time.Hour) }),
+		"held back, and revoked":          ends(func(g *restingGateway) { g.must(g.db.EndDeviceLogin(g.id, heldBack(g), "platform")) }),
+		"ended":                           refusal("login_ended"),
+		"used elsewhere":                  refusal("login_reused"),
+		"not this account":                refusal("wrong_account"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRestingGateway(t)
+			says := new(atomic.Pointer[string])
+			vague := `{"error":"x"}`
+			says.Store(&vague)
+			f := func(w http.ResponseWriter, r *http.Request) bool {
+				body := *says.Load()
+				if body == "" || !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+					return false
+				}
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(body))
+				return true
+			}
+			g.instead.Store(&f)
+			answer := g.halfway()
+			answer()
+			g.until("not kept", func() bool { v, _ := g.file(g.id); return v == 2 })
+			body := end(g)
+			_, err := g.db.EndDeviceLogins()
+			g.must(err)
+			says.Store(&body)
+			g.slow("keeps a login that is over", func(agent.LocalSnapshot) bool {
+				g.core.TriggerGrantsRefresh()
+				v, _ := g.file(g.id)
+				// Where only the answer says so, the server still has its copy, and
+				// the computer fetches that right away.
+				return v == 0 || body != "" && v == 1
+			})
+		})
+	}
+}
+
+// The server revokes the logins that it knows of when their user signs out, or
+// the computer is revoked. It has never heard of this one.
+func TestUnreportedLoginIsRevoked(t *testing.T) {
+	for name, leave := range map[string]func(*restingGateway){
+		"signs out":              func(g *restingGateway) { g.call(g.t, "logout", "") },
+		"signs out, no contact":  func(g *restingGateway) { g.unplug(); g.call(g.t, "logout", "") },
+		"revoked by the console": func(g *restingGateway) { g.revokeDevice(true) },
+		"revoked, finds out":     func(g *restingGateway) { g.revokeDevice(false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newRestingGateway(t)
+			f := func(w http.ResponseWriter, r *http.Request) bool {
+				if !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+					return false
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			g.instead.Store(&f)
+			answer := g.halfway()
+			answer()
+			g.until("not kept", func() bool { v, _ := g.file(g.id); return v == 2 })
+			if n := g.openai.open(); n != 1 {
+				t.Fatal("open", n)
+			}
+			leave(g)
+			g.slow("still open", func(agent.LocalSnapshot) bool {
+				g.core.TriggerGrantsRefresh()
+				v, _ := g.file(g.id)
+				return v == 0 && g.openai.open() == 0
+			})
+			g.until("the own login is not back", func() bool { return g.disk() == g.personal })
+		})
+	}
+}
+
+// One card that has to wait holds up neither the others nor, after a restart,
+// itself for good. A restart is no way around the wait either.
+func TestRefusedReportHoldsUpNoOtherCard(t *testing.T) {
+	g := newRestingGateway(t)
+	second := g.sell("two", 28)
+	g.core.TriggerGrantsRefresh()
+	g.until("no second card", func() bool { return len(g.core.Snapshot().ExclusiveAccounts) == 2 })
+	g.signIn(second, "two")
+	var refused atomic.Int32
+	var works atomic.Bool
+	f := func(w http.ResponseWriter, r *http.Request) bool {
+		if works.Load() || !strings.HasSuffix(r.URL.Path, "/exclusive/login/tokens") {
+			return false
+		}
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if !strings.Contains(string(raw), g.id) {
+			return false
+		}
+		refused.Add(1)
+		w.WriteHeader(http.StatusConflict)
+		return true
+	}
+	g.instead.Store(&f)
+	answer := g.halfway()
+	answer()
+	g.until("the other card waits as well", func() bool {
+		own, err := g.db.OwnLogins(second)
+		return refused.Load() > 0 && err == nil && len(own) == 1 && own[0].Version == 2
+	})
+	g.must(g.core.ShutdownLocal(context.Background()))
+	before := refused.Load()
+	g.restart()
+	for range 40 {
+		g.core.TriggerGrantsRefresh()
+		time.Sleep(50 * time.Millisecond)
+	}
+	// At the start, and then after 1 and 2 seconds.
+	if n := refused.Load() - before; n < 1 || n > 3 {
+		t.Fatalf("reported %d times after a restart", n)
+	}
+	works.Store(true)
+	g.slow("the server does not get it", func(agent.LocalSnapshot) bool { g.core.TriggerGrantsRefresh(); return g.version2() })
 }
 
 // The login changes on the server while the computer rests.

@@ -6,6 +6,7 @@ package codexlogin
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -54,7 +55,10 @@ type Command func(ctx context.Context, name string, args ...string) *exec.Cmd
 type Attempt struct {
 	Link string
 	Wait func(context.Context) (vault.TokenBundle, error)
-	End  func()
+	// Agreed is closed once OpenAI has agreed and the login is on its way. Another
+	// version of Codex may not say so. Then nothing is known until Wait returns.
+	Agreed <-chan struct{}
+	End    func()
 }
 
 // Start prepares a sign-in.
@@ -88,7 +92,7 @@ func withoutCodex(oa *oauth.Client) (*Attempt, error) {
 		code string
 		err  error
 	}
-	got := make(chan answer, 1)
+	got, agreed := make(chan answer, 1), make(chan struct{})
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /auth/callback", func(w http.ResponseWriter, r *http.Request) {
 		q, a := r.URL.Query(), answer{}
@@ -127,7 +131,7 @@ func withoutCodex(oa *oauth.Client) (*Attempt, error) {
 		return nil, errors.New("本机 1455 端口被占用，请先关闭其他正在登录的 Codex 再重试")
 	}
 	return &Attempt{Link: ch.AuthorizeURL, End: func() { _ = srv.Close() },
-		Wait: func(ctx context.Context) (vault.TokenBundle, error) {
+		Agreed: agreed, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
 			var none vault.TokenBundle
 			select {
 			case <-ctx.Done():
@@ -136,7 +140,8 @@ func withoutCodex(oa *oauth.Client) (*Attempt, error) {
 				if a.err != nil {
 					return none, a.err
 				}
-				res, err := oa.ExchangeAuthCode(ctx, a.code, ch.CodeVerifier, ch.RedirectURI, "")
+				close(agreed)
+				res, err := exchange(ctx, oa, ch, a.code)
 				if err != nil {
 					return none, errors.New("换取登录失败：" + oauth.SanitizeError(err))
 				}
@@ -144,6 +149,27 @@ func withoutCodex(oa *oauth.Client) (*Attempt, error) {
 			}
 		}}, nil
 }
+
+// exchange turns OpenAI's agreement into the login. The network can be gone for a
+// moment just then, and nobody should have to sign in again for that.
+func exchange(ctx context.Context, oa *oauth.Client, ch *oauth.PKCEChallenge, code string) (res *oauth.AuthResult, err error) {
+	for try := range 4 {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(exchangeAgain):
+			}
+		}
+		var no *oauth.UpstreamError
+		if res, err = oa.ExchangeAuthCode(ctx, code, ch.CodeVerifier, ch.RedirectURI, ""); err == nil || errors.As(err, &no) && no.Status < 500 {
+			break
+		}
+	}
+	return res, err
+}
+
+var exchangeAgain = 3 * time.Second // a variable for tests
 
 // programs lists where Codex may be, the one of the ChatGPT app first.
 func programs(ctx context.Context, command Command) []string {
@@ -206,6 +232,28 @@ func search(dir, exe string) (out []string) {
 	return out
 }
 
+// listener waits for one line of Codex's log. It keeps nothing of the rest.
+type listener struct {
+	tail  []byte
+	found chan struct{}
+	done  bool
+}
+
+const codexAgreed = "starting oauth token exchange"
+
+func (l *listener) Write(p []byte) (int, error) {
+	if !l.done {
+		l.tail = append(l.tail, p...)
+		if l.done = bytes.Contains(l.tail, []byte(codexAgreed)); l.done {
+			close(l.found)
+			l.tail = nil
+		} else {
+			l.tail = l.tail[max(0, len(l.tail)-len(codexAgreed)):]
+		}
+	}
+	return len(p), nil
+}
+
 type message struct {
 	ID     *int            `json:"id"`
 	Method string          `json:"method"`
@@ -242,7 +290,10 @@ func withCodex(ctx context.Context, command Command, path string) (_ *Attempt, e
 		return nil, err
 	}
 	cmd := command(run, path, "app-server")
-	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home)
+	// Codex gets OpenAI's answer itself, and only its log says when.
+	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home, "RUST_LOG=codex_login::server=info", "NO_COLOR=1")
+	heard := &listener{found: make(chan struct{})}
+	cmd.Stderr = heard
 	cmd.WaitDelay = 2 * time.Second
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -326,7 +377,7 @@ func withCodex(ctx context.Context, command Command, path string) (_ *Attempt, e
 	if json.Unmarshal(raw, &start) != nil || !strings.HasPrefix(start.AuthURL, "https://") {
 		return nil, errors.New("Codex 没有返回登录链接")
 	}
-	return &Attempt{Link: start.AuthURL, End: end, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
+	return &Attempt{Link: start.AuthURL, End: end, Agreed: heard.found, Wait: func(ctx context.Context) (vault.TokenBundle, error) {
 		for {
 			select {
 			case <-ctx.Done():

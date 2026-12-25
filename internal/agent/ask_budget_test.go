@@ -18,6 +18,7 @@ func nearlySpent(t *testing.T) (*Core, string) {
 	now := c.clock()
 	c.Steady = func() time.Time { return now.wall }
 	c.NowMono = func() time.Time { return now.mono }
+	c.awake = func() time.Duration { return 0 }
 	if !c.askFirstLocked(c.daemon, &confirmation{grantID: "g", mode: "share", sent: now, last: now, deadlineWall: now.wall, deadlineMono: now.mono}) {
 		t.Fatal("no live check")
 	}

@@ -155,6 +155,7 @@ type signinFixture struct {
 	mu      sync.Mutex
 	browsed string
 	copied  string
+	opened  []string
 	phases  []string
 	ends    int
 }
@@ -163,7 +164,10 @@ func newSigninFixture(t *testing.T) *signinFixture {
 	f := &signinFixture{t: t, core: &signinCore{}, window: &fakeSignin{happen: make(chan string, 4)}}
 	f.signinController = &signinController{core: f.core,
 		open: func(link string) (signinWindow, error) {
-			if link != "https://auth.openai.com/x" {
+			f.mu.Lock()
+			f.opened = append(f.opened, link)
+			f.mu.Unlock()
+			if link != "https://auth.openai.com/x" && link != blankPage {
 				t.Error("wrong link", link)
 			}
 			return f.window, f.refuse
@@ -1002,4 +1006,126 @@ func TestSigninBelongsToOneUser(t *testing.T) {
 	if _, err := bcall(t, b, "logout_if_match", `{"expectedVersion":"v"}`); err == nil || b.signin.current().Phase != "window" {
 		t.Fatal(err, b.signin.current())
 	}
+}
+
+func (c *signinCore) change(do func(*agent.CardSignin)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	do(&c.now)
+}
+
+func (f *signinFixture) links() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.opened)
+}
+
+// Preparing OpenAI's page takes seconds on some computers. The window is there
+// meanwhile, and can be closed.
+func TestSigninWindowComesBeforeThePage(t *testing.T) {
+	prepare := func() *signinFixture {
+		t.Helper()
+		f := newSigninFixture(t)
+		if err := f.start("card"); err != nil {
+			t.Fatal(err)
+		}
+		f.eventually("not started", func() bool { return f.core.called("exclusive_login_start card") })
+		return f
+	}
+	f := prepare()
+	time.Sleep(3 * signinTick)
+	if len(f.links()) != 0 {
+		t.Fatal("before the server agrees")
+	}
+	f.core.change(func(s *agent.CardSignin) { s.Accepted = true })
+	f.eventually("no window", func() bool { return f.current().Phase == "window" })
+	if got := f.links(); !slices.Equal(got, []string{blankPage}) || f.window.count(&f.window.loads) != 0 {
+		t.Fatal(got)
+	}
+	f.core.phase(agent.SigninOpen)
+	f.eventually("the page does not open", func() bool { return f.window.count(&f.window.loads) == 1 })
+	if got := f.links(); len(got) != 1 || f.window.count(&f.window.closed) != 0 {
+		t.Fatal("another window", got)
+	}
+
+	f = prepare()
+	f.core.change(func(s *agent.CardSignin) { s.Accepted = true })
+	f.eventually("no window", func() bool { return f.current().Phase == "window" })
+	f.window.happen <- signinClosed
+	if s := f.wait("failed"); !strings.Contains(s.Error, "关闭") {
+		t.Fatalf("%+v", s)
+	}
+	f.eventually("goes on", func() bool { return f.core.called("exclusive_login_cancel") })
+
+	// No page after all: the window goes, and the card says why.
+	f = prepare()
+	f.core.change(func(s *agent.CardSignin) { s.Accepted = true })
+	f.eventually("no window", func() bool { return f.current().Phase == "window" })
+	f.core.change(func(s *agent.CardSignin) { s.Phase, s.Error = agent.SigninFailed, "本机 1455 端口被占用" })
+	if s := f.wait("failed"); s.Error != "本机 1455 端口被占用" || f.window.count(&f.window.closed) != 1 {
+		t.Fatalf("%+v", s)
+	}
+
+	// Without a window the browser takes over, and nobody tries twice.
+	f = newSigninFixture(t)
+	f.refuse = errNoSigninWindow
+	if err := f.start("card"); err != nil {
+		t.Fatal(err)
+	}
+	f.eventually("not started", func() bool { return f.core.called("exclusive_login_start card") })
+	f.core.change(func(s *agent.CardSignin) { s.Accepted = true })
+	f.eventually("no try", func() bool { return len(f.links()) == 1 })
+	time.Sleep(3 * signinTick)
+	f.core.phase(agent.SigninOpen)
+	f.wait("browser")
+	if got := f.links(); len(got) != 1 {
+		t.Fatal(got)
+	}
+}
+
+// The server has not heard of the login yet. That is not a failure of the
+// account, and a click later on needs no window.
+func TestSigninThatIsKept(t *testing.T) {
+	const kept = "登录成功了，但暂时连不上服务器。联网后会自动完成，不用重新登录"
+	f := newSigninFixture(t)
+	f.begin()
+	f.wait("window")
+	f.core.change(func(s *agent.CardSignin) { s.Phase, s.Error, s.Kept = agent.SigninFailed, kept, true })
+	if s := f.wait("failed"); !s.Kept || s.Error != kept || f.core.called("set_exclusive_current card") {
+		t.Fatalf("%+v", s)
+	}
+	// Now the server takes it. OpenAI's page does not open again.
+	opened := len(f.links())
+	f.core.mu.Lock()
+	f.core.calls = nil
+	f.core.mu.Unlock()
+	if err := f.start("card"); err != nil {
+		t.Fatal(err)
+	}
+	f.eventually("not started", func() bool { return f.core.called("exclusive_login_start card") })
+	f.core.change(func(s *agent.CardSignin) { s.Phase, s.Error, s.Kept = agent.SigninDone, "", false })
+	if s := f.wait("done"); s.Kept || !f.core.called("set_exclusive_current card") || len(f.links()) != opened {
+		t.Fatalf("%+v %v", s, f.links())
+	}
+}
+
+// In the browser nobody sees how far a sign-in is, unless this program gets the
+// answer itself.
+func TestSigninAgreedInTheBrowser(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.refuse = errNoSigninWindow
+		f.begin()
+		f.wait("browser")
+		f.core.change(func(s *agent.CardSignin) { s.Agreed = true })
+		f.core.pause(pausedText)
+		time.Sleep(25 * time.Second)
+		if s := f.current(); s.Phase != "browser" || f.core.called("exclusive_login_cancel") {
+			t.Fatalf("gave up: %+v", s)
+		}
+		f.core.phase(agent.SigninSaving)
+		f.wait("saving")
+		f.core.phase(agent.SigninDone)
+		f.wait("done")
+	})
 }

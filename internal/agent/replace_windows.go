@@ -61,6 +61,28 @@ func replaceFile(src, dst string, check func() error) error {
 	}
 }
 
+// deleteFile removes path if check, which may be nil, still agrees. A virus
+// scanner or a reader that does not share the file may be in the way for a moment.
+// Somebody can sign in while this waits, so it asks check before every attempt.
+func deleteFile(path string, check func() error) error {
+	for delay := 10 * time.Millisecond; ; delay *= 2 {
+		var err error
+		if check != nil {
+			err = check()
+			if err != nil && !fileInUse(err) {
+				return err
+			}
+		}
+		if err == nil {
+			err = os.Remove(path)
+		}
+		if err == nil || !fileInUse(err) || delay > 160*time.Millisecond {
+			return err
+		}
+		time.Sleep(delay)
+	}
+}
+
 // moveOver renames src to dst, also if somebody reads dst and shares it, like
 // ChatGPT does. ReplaceFileW is no choice: it first moves the old file away, so
 // for a moment, and after some of its errors for good, there is no dst.

@@ -188,6 +188,9 @@ type Verdict struct {
 	IPPaused                 bool      // It may not use the account now, see ip_pause.go.
 	IPShort                  bool      // Only for seconds, because it is paused and may still have the login.
 	Rental                   bool      // Nobody else may have the account meanwhile.
+	// Moved: the grant goes on to be none only because the administrator, or the
+	// pool, has given its user another account. The computer may ask for that.
+	Moved bool
 }
 
 // RecordClientPresence is only for display. Reading the account list cannot
@@ -241,6 +244,7 @@ func (s *Store) CheckContact(id string, c Contact) (v Verdict, err error) {
 		v.Decision = "revoked"
 	case status == GrantStatusActive && access != AccessPoolFree && target != v.AccountID:
 		v.Decision = "none"
+		v.Moved = v.Mode == GrantShare && target != "" && d.Enabled && target != d.Excluded
 	case v.OwnLogin && v.Generation == 0:
 		// The sign-in has ended, and its grant is about to.
 	case status == GrantStatusActive && d.Enabled && v.AccountID != d.Excluded:

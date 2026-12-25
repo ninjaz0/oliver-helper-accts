@@ -22,7 +22,8 @@ func TestPracticeSight(t *testing.T) {
 		"appears between the looks": {[]at{{1300, true, true, false}, {1600, true, true, true}}, ""},
 		"no answer":                 {[]at{{300, true, false, false}, {9000, true, false, false}, {9300, true, true, true}}, ""},
 		"hidden in its window":      {[]at{{1300, true, true, false}, {2300, true, true, false}, {3400, true, true, false}}, "窗口已经出现，网页还以为自己看不见"},
-		"notices the cover":         {[]at{{1300, true, true, true}, {1600, true, true, false}}, "窗口还在，网页却以为自己看不见了"},
+		"notices the cover":         {[]at{{1300, true, true, true}, {1600, true, true, false}, {1900, true, true, false}, {2200, true, true, false}}, "窗口还在，网页却以为自己看不见了"},
+		"blinks":                    {[]at{{1300, true, true, true}, {1600, true, true, false}, {1900, true, true, true}, {9000, true, true, false}, {9300, true, true, true}}, ""},
 		"never appears":             {[]at{{1300, false, true, false}, {60100, false, true, false}}, "窗口一直没有出现"},
 		"goes away":                 {[]at{{1300, true, true, true}, {1600, false, true, false}}, "窗口又不见了"},
 	} {

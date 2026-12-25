@@ -146,11 +146,24 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 
 	begin := time.Now()
 	link := site.URL + "/oauth/authorize?state=s&redirect_uri=" + url.QueryEscape("http://"+l.Addr().String()+"/auth/callback")
-	w, err := openSigninWindow(link)
+	// The first window is there before its page is ready, like in the client.
+	first := link
+	if round == 1 {
+		first = blankPage
+	}
+	w, err := openSigninWindow(first)
 	if err != nil {
 		return err
 	}
 	defer w.close()
+	if !practiceShown(w) {
+		return errors.New("窗口没有马上出现")
+	}
+	fmt.Printf("  %5.1f 秒 窗口出现\n", time.Since(begin).Seconds())
+	if round == 1 {
+		time.Sleep(1500 * time.Millisecond)
+		w.load(link)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	n := 0

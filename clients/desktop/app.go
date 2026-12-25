@@ -1094,10 +1094,10 @@ func (s *Shell) shutdownCore() {
 		s.bridge.install.Close()
 		s.bridge.signin.stop() // the core still has to hear about it
 		s.coreCancel()
-		select {
-		case <-s.coreDone:
-		case <-time.After(coreStopTimeout):
-		}
+		agent.AwaitEnd(context.Background(), s.coreDone, coreStopTimeout, agent.RenewalPatience, func() bool {
+			c, ok := s.core.(interface{ Renewing() bool }) // a Core in its own process looks after itself
+			return ok && c.Renewing()
+		})
 		signinRemoved(3 * time.Second)
 		close(s.stopWatch)
 		s.queue.close()

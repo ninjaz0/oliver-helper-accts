@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
@@ -25,9 +26,10 @@ func practiceCheckMain(args []string) int {
 	f := flag.NewFlagSet("practice", flag.ExitOnError)
 	real := f.Bool("cloudflare", false, "use Cloudflare's key for tests, which wants a person to click")
 	shots := f.String("shots", "", "directory for pictures of the window")
+	slow := f.Bool("slow", false, "a part of the page takes long to load, like over a bad connection")
 	_ = f.Parse(args)
 	return practiceLoop(func() int {
-		err := practiceCheck(*real, *shots)
+		err := practiceCheck(*real, *slow, *shots)
 		if !signinRemoved(15*time.Second) && err == nil {
 			err = errors.New("窗口关闭后临时目录没有删除")
 		}
@@ -52,6 +54,9 @@ type practiceSight struct {
 const (
 	practiceAppears = 60 * time.Second // for the window
 	practiceNotices = 2 * time.Second  // for the page, once the window is there
+	// Wails hides a page for a moment and shows it again when the first one in a
+	// window has loaded.
+	practiceBlinks = 500 * time.Millisecond
 )
 
 // look takes whether the window was on the screen, and then whether the page
@@ -72,17 +77,17 @@ func (s *practiceSight) look(now time.Time, shown, answered, visible bool) error
 	case !answered:
 	case visible:
 		s.seen, s.hidden = true, time.Time{}
-	case s.seen:
-		return errors.New("窗口还在，网页却以为自己看不见了")
 	case s.hidden.IsZero():
 		s.hidden = now
+	case s.seen && now.Sub(s.hidden) > practiceBlinks:
+		return errors.New("窗口还在，网页却以为自己看不见了")
 	case now.Sub(s.hidden) > practiceNotices:
 		return errors.New("窗口已经出现，网页还以为自己看不见")
 	}
 	return nil
 }
 
-func practiceCheck(real bool, shots string) error {
+func practiceCheck(real, slow bool, shots string) error {
 	key := ""
 	if real {
 		key = practice.ClickKey
@@ -91,9 +96,17 @@ func practiceCheck(real bool, shots string) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow.png" {
+			time.Sleep(12 * time.Second)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, practice.CheckPage(key, false))
+		page := practice.CheckPage(key, false)
+		if slow {
+			page = strings.Replace(page, "<h2>", `<img src="/slow.png" alt=""><h2>`, 1)
+		}
+		_, _ = io.WriteString(w, page)
 	})}
 	go srv.Serve(l)
 	defer srv.Close()
@@ -103,6 +116,9 @@ func practiceCheck(real bool, shots string) error {
 	}
 	defer w.close()
 	begin := time.Now()
+	if !practiceShown(w) {
+		return errors.New("窗口没有马上出现")
+	}
 	say := func(text string) { fmt.Printf("  %5.1f 秒 %s\n", time.Since(begin).Seconds(), text) }
 	w.say(signin.Status{Step: "正在查邮箱验证码"})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

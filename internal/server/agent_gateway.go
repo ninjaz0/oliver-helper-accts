@@ -515,11 +515,15 @@ func writeAgentFrame(ctx context.Context, conn *websocket.Conn, msg hub.ServerMe
 		if msg.VerifyBy != nil {
 			verifyBy = *msg.VerifyBy
 		}
-		return wsjson.Write(wctx, conn, map[string]any{
+		reply := map[string]any{
 			"type": msg.Type, "reqId": msg.ReqID, "decision": msg.Decision, "deviceId": msg.DeviceID, "tenantId": msg.TenantID,
 			"grantId": msg.GrantID, "accountId": msg.AccountID, "mode": msg.Mode, "deviceSeq": msg.DeviceSeq, "generation": msg.Generation,
 			"serverTime": msg.ServerTime, "endsAt": msg.EndsAt, "verifyBy": verifyBy, "connId": msg.ConnID, "graceSeconds": msg.GraceSeconds,
-		})
+		}
+		if msg.Moved {
+			reply["moved"] = true
+		}
+		return wsjson.Write(wctx, conn, reply)
 	}
 	if msg.Type == "upload_ack" {
 		// ServerMessage omits false/zero values. ACKs must explicitly convey

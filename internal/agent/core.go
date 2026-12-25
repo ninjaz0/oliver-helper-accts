@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -140,11 +141,17 @@ type Core struct {
 	handoff    atomic.Bool
 	keepHosted atomic.Bool
 	resumed    bool // guarded by lifeMu
+	// The last session ended because its shell crashed, see Lifecycle.SessionLost.
+	sessionLost bool // guarded by lifeMu
+	leaving     bool // guarded by lifeMu, the shell quits in order
+	// moved is the Epoch in which the server had another account, see followMoved.
+	moved uint64 // guarded by lifeMu
 	// updateLocked ends hosting until this program has been updated.
 	updateLocked   bool          // guarded by lifeMu
 	updateLockEnds time.Time     // unless the shell renews it, guarded by lifeMu
 	clientUpdate   *UpdatePolicy // guarded by mu
 	uptime         func() time.Duration
+	awake          func() time.Duration // like uptime, without sleep; always 0 where it is not needed or known
 
 	// opMu serializes all state-changing calls across concurrent UI clients.
 	opMu sync.Mutex
@@ -237,6 +244,7 @@ func loadCore(stateDir string, explicitHomes []string) *Core {
 		Steady:                steadyClock(time.Now, steadyUptime),
 		AskFirst:              askFirst,
 		uptime:                computerUptime,
+		awake:                 awakeUptime,
 		stateDir:              stateDir,
 		tokenPath:             filepath.Join(stateDir, "device-token"),
 		personalStash:         NewPersonalStash(stateDir),
@@ -616,6 +624,38 @@ func (c *Core) emit(event string, data any) {
 	}
 }
 
+const (
+	// EndPatience is how long a program waits for its Core to end.
+	EndPatience = 5 * time.Second
+	// RenewalPatience is how long it waits while a login is being renewed. OpenAI
+	// usually answers within two seconds. Whoever quits must not get the
+	// impression that nothing happens, so it is not as long as a renewal may take.
+	RenewalPatience = 15 * time.Second
+)
+
+// AwaitEnd waits for done for the usual time, and for as long as busy, but not
+// for longer than most in all.
+func AwaitEnd(ctx context.Context, done <-chan struct{}, usual, most time.Duration, busy func() bool) bool {
+	limit, enough := time.After(most), time.After(usual)
+	for was := false; ; {
+		select {
+		case <-done:
+			return true
+		case <-ctx.Done():
+			return false
+		case <-limit:
+			return false
+		case <-enough:
+			now := busy()
+			if !now && !was {
+				return false
+			}
+			// It needs a moment to end after that, too.
+			was, enough = now, time.After(time.Second)
+		}
+	}
+}
+
 // ShutdownLocal requests the same local-only exit as process cancellation.
 func (c *Core) ShutdownLocal(ctx context.Context) error {
 	c.mu.Lock()
@@ -627,14 +667,10 @@ func (c *Core) ShutdownLocal(ctx context.Context) error {
 	c.cancelRun()
 	done := c.runDone
 	c.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if !AwaitEnd(ctx, done, EndPatience, RenewalPatience, c.Renewing) {
+		return cmp.Or(ctx.Err(), context.DeadlineExceeded)
 	}
+	return nil
 }
 
 func (c *Core) deliver(sub *coreSubscriber, event string, data any) {

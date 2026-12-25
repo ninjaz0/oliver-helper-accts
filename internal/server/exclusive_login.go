@@ -155,6 +155,9 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 	if !ok || !s.admit(w, "登录过于频繁，请过几分钟再试", usageQuota{"exclusive-result:" + d.ID, 20, 10 * time.Minute}) {
 		return
 	}
+	fail := func() (store.FaultOutcome, error) {
+		return s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
+	}
 	if body.Fault == "" {
 		in := body.input()
 		in.PasswordRefused = body.PasswordRefused
@@ -165,10 +168,13 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !errors.Is(err, store.ErrPlanMismatch) {
-			writeStoreErr(w, err)
+			writeSigninErr(w, err)
 			return
 		}
 		body.Fault = signin.FaultPlan
+		fail = func() (store.FaultOutcome, error) {
+			return s.store.RefusePlan(d.TenantID, d.ID, body.ID, body.Flow)
+		}
 	}
 	if body.Fault == signin.FaultMail && body.PasswordRefused {
 		// The code was only the way around it. But a computer that may not use an
@@ -178,9 +184,9 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 			body.Fault = signin.FaultPassword
 		}
 	}
-	out, err := s.store.FailDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, body.Fault)
+	out, err := fail()
 	if err != nil {
-		writeStoreErr(w, err)
+		writeSigninErr(w, err)
 		return
 	}
 	s.signins.end(func(device string, f signinFlow) bool { return device == d.ID && f.id == body.Flow })
@@ -190,6 +196,18 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "fault": body.Fault, "outcome": out.Outcome, "newId": out.CardID})
+}
+
+// writeSigninErr gives every last word about a login a code. Without one the
+// computer takes the refusal for that of a gateway or a proxy, and keeps the
+// login to report it once more.
+func writeSigninErr(w http.ResponseWriter, err error) {
+	status, text := storeErrorResponse(err)
+	if store.DenialCode(err) == "" && status >= 400 && status < 500 {
+		writeCodedErr(w, status, "signin_refused", text, nil)
+		return
+	}
+	writeStoreErr(w, err)
 }
 
 // handleLoginTokens stores what a computer got when it renewed its login.

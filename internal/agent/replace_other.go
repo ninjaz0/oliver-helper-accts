@@ -14,6 +14,16 @@ func replaceFile(src, dst string, check func() error) error {
 	return os.Rename(src, dst)
 }
 
+// deleteFile removes path if check, which may be nil, still agrees.
+func deleteFile(path string, check func() error) error {
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return os.Remove(path)
+}
+
 func readShared(path string) ([]byte, error) { return os.ReadFile(path) }
 
 // copyAccess lets the same people read and write to as from.

@@ -130,6 +130,7 @@ type LocalSnapshot struct {
 	// can be renewed.
 	Shop             bool                       `json:"shop,omitempty"`
 	RenewOrders      map[string]string          `json:"renewOrders,omitempty"`
+	SigninWaits      []string                   `json:"signinWaits,omitempty"` // cards that somebody has signed in to, and the server has not heard of it
 	Usage            *agentusage.StatusSnapshot `json:"usage,omitempty"`
 	Budgets          []RemoteBudget             `json:"budgets,omitempty"`
 	Lifecycle        LifecycleSnapshot          `json:"lifecycle"`
@@ -513,6 +514,7 @@ func (c *Core) grantsRefreshLoop(ctx context.Context) {
 			}
 			if !retry {
 				c.followExclusive(ctx)
+				c.followMoved(ctx)
 				c.resumeBudget(ctx)
 				c.acknowledgeBudgetCleanup(ctx)
 				c.postUpdateOutcome(ctx)
@@ -1141,6 +1143,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		ExclusiveState:   exclusive,
 		Shop:             shopOpen,
 		RenewOrders:      renewOrders,
+		SigninWaits:      c.cards.waiting(),
 		Lifecycle:        lifecycle,
 		SchemaVersion:    SnapshotSchemaVersion,
 		Enrolled:         enrolled,
@@ -1381,8 +1384,12 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	case "login", "logout", "reset_identity", "retry_pending_return", "resolve_conflict", "stop_hosting":
 		c.settleRevoked(ctx)
 	}
+	switch method {
+	case "login", "logout", "reset_identity":
+		c.awaitDesktop(ctx)
+	}
 	if err := c.allowChange(method); err != nil {
-		return nil, err
+		return nil, signOutError(method, err)
 	}
 	switch method {
 	case "login", "logout", "reset_identity":
@@ -1538,12 +1545,15 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			if err != nil {
 				return nil, err
 			}
+			if !result.LocalCleaned && c.desktopWaits() {
+				return result, signOutError(method, errDesktopBusy)
+			}
 			if !result.LocalCleaned || result.PendingReturn != nil {
 				return result, errors.New("清理或归还尚未完成")
 			}
 		}
 		if err := c.clearChoice(true); err != nil {
-			return nil, err
+			return nil, signOutError(method, err)
 		}
 		return c.handleLogoutOrResetLocked(ctx, true)
 
@@ -1580,6 +1590,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		if err := c.finishDesktop(ctx); err != nil {
 			return nil, err
 		}
+		c.leaveSession()
 		snap := c.Snapshot()
 		c.emit("snapshot", snap)
 		return snap, nil
@@ -1909,7 +1920,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 
 	case "reset_identity":
 		if err := c.clearChoice(true); err != nil {
-			return nil, err
+			return nil, signOutError(method, err)
 		}
 		return c.handleLogoutOrResetLocked(ctx, false)
 
@@ -2004,6 +2015,10 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 	}
 	c.mu.Unlock()
 	c.forgetStopReceipt()
+	c.lifeMu.Lock()
+	c.desk.follow = false // No other card takes over any more.
+	c.reopenSoonLocked()
+	c.lifeMu.Unlock()
 	snap := c.Snapshot()
 	snap.Exit = &ExitStatus{true, cloudStatus, "unknown"}
 	c.emit("snapshot", snap)

@@ -48,6 +48,12 @@ func SaveWait(d time.Duration) (undo func()) {
 	return func() { saveWait = was }
 }
 
+// SessionInterrupted is InterruptedSession with the clocks of a core.
+func SessionInterrupted(c *Core) bool { return interruptedSession(c.stateDir, c.bootTime()) }
+
+// LoseSessionParent is what follows when the shell of a session has gone.
+func LoseSessionParent(c *Core) { c.lostParent(); c.parent.Store(false) }
+
 // ContinueResumed is what follows when the shell of a session has connected.
 func ContinueResumed(c *Core) { c.continueResumed() }
 
@@ -104,10 +110,20 @@ var SteadyClock = steadyClock
 // ReadShared reads a file like the program does.
 func ReadShared(path string) ([]byte, error) { return readShared(path) }
 
+// AwakeClock replaces the clock that does not count sleep.
+func AwakeClock(c *Core, f func() time.Duration) { c.awake = f }
+
 // MonoSleeps chooses whether the clock that Go calls monotonic goes on during
 // sleep, like on Windows.
 func MonoSleeps(on bool) (undo func()) {
 	was := monoSleeps
 	monoSleeps = on
 	return func() { monoSleeps = was }
+}
+
+// HoldLogins keeps every change of a login waiting, like a slow request for
+// another card does.
+func HoldLogins(c *Core) (release func()) {
+	c.cards.work.Lock()
+	return c.cards.work.Unlock
 }

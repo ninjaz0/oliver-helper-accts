@@ -87,11 +87,22 @@ func TestLifecycleSessionParent(t *testing.T) {
 	if request("update_preferences", `{"theme":"dark"}`).OK {
 		t.Fatal("mutation without dedicated session parent")
 	}
+	leaving := func() bool {
+		srv.lifeMu.Lock()
+		defer srv.lifeMu.Unlock()
+		return srv.leaving
+	}
+	if request(LeaveSession, "").OK || leaving() {
+		t.Fatal("somebody else ends the session")
+	}
 	if r := request("hello", `{"protocolVersion":2,"schemaVersion":2,"clientType":"test","clientBuild":1,"sessionParent":true}`); !r.OK || r.Data.(map[string]any)["hostMode"] != "session" {
 		t.Fatal("session negotiation")
 	}
 	if !request("set_hosting_intent", `{"intent":"session"}`).OK {
 		t.Fatal("intent")
+	}
+	if !request(LeaveSession, "").OK || !leaving() {
+		t.Fatal("the shell cannot say that it ends in order")
 	}
 	parent.Close()
 	select {

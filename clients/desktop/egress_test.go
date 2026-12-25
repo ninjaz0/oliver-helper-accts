@@ -23,7 +23,13 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// fakeSession is the process of a session, only on macOS.
+var fakeSession = func(string) int { return 2 }
+
 func fakeAgent(args []string) int {
+	if len(args) == 5 && args[0] == "serve-local" {
+		return fakeSession(args[4])
+	}
 	if len(args) != 3 || args[0] != "observe-egress" || args[1] != "-state-dir" {
 		return 2
 	}

@@ -203,7 +203,7 @@ func TestUpdateGoesOnInASession(t *testing.T) {
 	quits, opened := u.app.quits.Load(), u.app.opens.Load()
 	u.handOver()
 	u.end()
-	if !agent.PendingHosting(u.dir) || agent.PendingSession(u.dir) {
+	if !agent.PendingHosting(u.dir) || agent.PendingSession(u.dir) || agent.SessionInterrupted(u.core) {
 		t.Fatal("the shell does not learn that something is hosted")
 	}
 	u.must(agent.ClearUpdateRecord(u.dir))
@@ -223,8 +223,197 @@ func TestUpdateGoesOnInASession(t *testing.T) {
 	}
 }
 
-// Whatever does not match the ticket leads to the recovery after a crash: the
-// login goes back, and hosting continues only after the server has agreed.
+// crash ends the program without a chance to do anything.
+func (u *updating) crash() {
+	u.t.Helper()
+	keep := u.t.TempDir()
+	copyState(u.t, u.dir, filepath.Join(keep, "dir"))
+	copyState(u.t, u.home, filepath.Join(keep, "home"))
+	running := u.app.running.Swap(false)
+	u.end()
+	copyState(u.t, filepath.Join(keep, "dir"), u.dir)
+	copyState(u.t, filepath.Join(keep, "home"), u.home)
+	u.app.running.Store(running)
+	u.app.quits.Store(0)
+	u.app.opens.Store(0)
+}
+
+// connect has the shell of a session process appear.
+func (u *updating) connect() {
+	if u.mode == "session" {
+		agent.AttachSessionParent(u.core)
+		agent.ContinueResumed(u.core)
+	}
+}
+
+// Somebody hosts for this session, as everybody does on Windows. A crash is not
+// the end of it, but only a crash.
+func TestSessionGoesOnAfterACrash(t *testing.T) {
+	for _, mode := range []string{"embedded", "session"} {
+		begin := func(t *testing.T) *updating {
+			u := newUpdating(t, "embedded")
+			u.mode = mode
+			return u
+		}
+		t.Run(mode+"/crash", func(t *testing.T) {
+			u := begin(t)
+			u.crash()
+			if !agent.SessionInterrupted(u.core) {
+				t.Fatal("the shell does not learn of the session")
+			}
+			u.boot("700")
+			u.connect()
+			u.online()
+			time.Sleep(500 * time.Millisecond)
+			if !u.installed("one") || u.app.quits.Load() != 0 || u.app.opens.Load() != 0 {
+				t.Fatal("ChatGPT was interrupted", u.app.quits.Load(), u.app.opens.Load())
+			}
+			if l := u.core.Snapshot().Lifecycle; l.Intent != "session" {
+				t.Fatal("the choice of the person has changed", l.Intent)
+			}
+		})
+		t.Run(mode+"/no network", func(t *testing.T) {
+			u := begin(t)
+			u.crash()
+			u.app.running.Store(false)
+			u.unplug()
+			u.boot("700")
+			u.connect()
+			u.until("keeps the login without an answer", func() bool { raw, _ := readLive(u.path); return string(raw) == u.personal })
+		})
+		for name, change := range map[string]func(*updating){
+			"computer restarted": func(u *updating) { u.reset.Store(true) },
+			"ended by the administrator": func(u *updating) {
+				own, err := u.db.OwnLogins(u.card)
+				u.must(err)
+				u.must(u.db.EndDeviceLogin(u.card, own[0].ID, "platform"))
+			},
+			"own login since": func(u *updating) { u.must(os.WriteFile(u.path, []byte(u.personal), 0o600)) },
+		} {
+			t.Run(mode+"/"+name, func(t *testing.T) {
+				u := begin(t)
+				u.crash()
+				u.app.running.Store(false)
+				change(u)
+				u.boot("700")
+				u.connect()
+				u.until("the own login is not there", func() bool { raw, _ := readLive(u.path); return string(raw) == u.personal })
+				time.Sleep(700 * time.Millisecond)
+				if raw, _ := readLive(u.path); string(raw) != u.personal || u.core.Snapshot().ConnectionState == "online" {
+					t.Fatal("hosts by itself", u.core.Snapshot().ConnectionState)
+				}
+			})
+		}
+		t.Run(mode+"/quit in order", func(t *testing.T) {
+			u := begin(t)
+			u.app.running.Store(false)
+			u.end()
+			if agent.SessionInterrupted(u.core) {
+				t.Fatal("the shell would start the session again")
+			}
+			u.boot("700")
+			u.connect()
+			time.Sleep(700 * time.Millisecond)
+			if raw, _ := readLive(u.path); string(raw) != u.personal || u.core.Snapshot().ConnectionState != "disconnected" {
+				t.Fatal("hosts by itself", u.core.Snapshot().ConnectionState)
+			}
+		})
+	}
+}
+
+// The process of a session ends together with its shell, also if that crashes.
+// The next one goes on with the same account, unless the person had quit.
+func TestSessionAfterItsShellIsGone(t *testing.T) {
+	for _, quits := range []bool{false, true} {
+		u := newUpdating(t, "embedded")
+		u.app.running.Store(false)
+		u.crash()
+		u.mode = "session"
+		u.boot("700")
+		u.connect()
+		u.online()
+		if quits {
+			u.call(t, "prepare_shutdown", "")
+		}
+		agent.LoseSessionParent(u.core)
+		u.end()
+		if raw, _ := readLive(u.path); string(raw) != u.personal {
+			t.Fatal("the session did not end")
+		}
+		if agent.SessionInterrupted(u.core) == quits {
+			t.Fatal("the shell learns the wrong thing, the person has quit:", quits)
+		}
+		u.boot("700")
+		u.connect()
+		if quits {
+			time.Sleep(700 * time.Millisecond)
+			if raw, _ := readLive(u.path); string(raw) != u.personal {
+				t.Fatal("hosts although the person had quit")
+			}
+			continue
+		}
+		u.until("does not go on", func() bool { return u.installed("one") })
+	}
+}
+
+// The same while ChatGPT is open. Nobody asks it to quit when the shell is gone,
+// so the login is still in place, and the next session simply goes on with it.
+func TestSessionGoesOnWhileChatGPTIsOpen(t *testing.T) {
+	begin := func(t *testing.T) *updating {
+		u := newUpdating(t, "embedded")
+		u.crash()
+		u.mode = "session"
+		u.boot("700")
+		u.connect()
+		u.online()
+		agent.LoseSessionParent(u.core)
+		u.end()
+		if !u.installed("one") || !agent.SessionInterrupted(u.core) {
+			t.Fatal("not left as it was")
+		}
+		u.app.cannotAsk.Store(false) // like ChatGPT on a Mac, the only system with such a process
+		u.app.quits.Store(0)
+		u.app.opens.Store(0)
+		return u
+	}
+	t.Run("goes on", func(t *testing.T) {
+		u := begin(t)
+		u.boot("700")
+		u.connect()
+		u.online()
+		time.Sleep(700 * time.Millisecond)
+		if quits, opens := u.app.quits.Load(), u.app.opens.Load(); !u.installed("one") || quits != 0 || opens != 0 {
+			t.Fatal("ChatGPT was closed and opened", quits, opens)
+		}
+	})
+	t.Run("ended meanwhile", func(t *testing.T) {
+		u := begin(t)
+		own, err := u.db.OwnLogins(u.card)
+		u.must(err)
+		u.must(u.db.EndDeviceLogin(u.card, own[0].ID, "platform"))
+		u.boot("700")
+		u.connect()
+		u.until("keeps the login", func() bool { raw, _ := readLive(u.path); return string(raw) == u.personal })
+	})
+	t.Run("the login was being changed", func(t *testing.T) {
+		u := begin(t)
+		path := filepath.Join(u.dir, "lifecycle.json")
+		raw, err := readLive(path)
+		u.must(err)
+		touched := strings.Replace(string(raw), `"phase": "restoring",`, `"phase": "restoring_files",`, 2)
+		if touched == string(raw) {
+			t.Fatal("no operation is left", string(raw))
+		}
+		u.must(os.WriteFile(path, []byte(touched), 0o600))
+		u.boot("700")
+		u.connect()
+		u.until("goes on in the middle of a change", func() bool { return u.app.quits.Load() > 0 })
+	})
+}
+
+// Whatever does not match the ticket leads to the recovery after a crash: hosting
+// continues only after the server has agreed, or else the login goes back. If the
+// computer was started again as well, it goes back at once.
 func TestUpdateTicketRefused(t *testing.T) {
 	for name, change := range map[string]func(*updating){
 		"computer restarted": func(u *updating) { u.reset.Store(true) },
@@ -250,10 +439,12 @@ func TestUpdateTicketRefused(t *testing.T) {
 			u.end()
 			change(u)
 			u.must(agent.ClearUpdateRecord(u.dir))
+			u.unplug()
 			u.boot("701")
-			if now, _ := readLive(u.path); string(now) != u.personal {
+			if now, _ := readLive(u.path); name == "computer restarted" && string(now) != u.personal {
 				t.Fatalf("the hosted login stayed: %.200s", now)
 			}
+			u.until("the hosted login stays without an answer", func() bool { now, _ := readLive(u.path); return string(now) == u.personal })
 			if _, err := os.Stat(ticket(u.dir)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("the ticket is still there")
 			}

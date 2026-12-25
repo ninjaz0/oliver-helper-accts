@@ -50,6 +50,9 @@ jobs:
           Write-Host '== only the check of a website shows, and a click gets there'
           & "$env:RUNNER_TEMP\practice.exe" --practice-check -shots "$env:RUNNER_TEMP\signin-window"
           if ($LASTEXITCODE -ne 0) { $failed = $true }
+          Write-Host '== the same while a part of the page still loads'
+          & "$env:RUNNER_TEMP\practice.exe" --practice-check -slow
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
           $left = Get-ChildItem $env:TEMP -Filter 'accts-login-*' -ErrorAction SilentlyContinue
           if ($left) { Write-Host 'left behind:' $left.Name; $failed = $true }
           if ($failed) { exit 1 }

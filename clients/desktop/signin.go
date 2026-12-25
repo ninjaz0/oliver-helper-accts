@@ -42,6 +42,7 @@ type signinState struct {
 	signin.Status
 	Error string `json:"error,omitempty"`
 	NewID string `json:"newId,omitempty"` // the card that took the place of a refused one
+	Kept  bool   `json:"kept,omitempty"`  // the login is there, and only the server does not know it yet
 }
 
 const (
@@ -49,6 +50,7 @@ const (
 	finishLimit = 30 * time.Second // to get the login once OpenAI has agreed
 	retryLimit  = 10 * time.Minute // for somebody to start again
 	closeLimit  = 3 * time.Second  // for the core to say how it went once the window is closed
+	blankPage   = "about:blank"    // until OpenAI's is ready
 	pauseGrace  = 10 * time.Second // for what may just have happened in the browser
 	browserNote = "用下面的按钮复制邮箱、密码和两步码。浏览器里如果已经登录了别的账号，请先选择「使用其他账号」。"
 )
@@ -121,7 +123,7 @@ func (c *signinController) start(id string) error {
 		c.set(func(s *signinState) {
 			s.Phase, s.Status, s.NewID = "done", signin.Status{}, newID
 			if err != nil {
-				s.Phase, s.Error = "failed", agent.UserErrorText(err.Error())
+				s.Phase, s.Error, s.Kept = "failed", agent.UserErrorText(err.Error()), errors.As(err, new(*signinKept))
 			}
 		})
 		if c.ended != nil {
@@ -153,6 +155,8 @@ func (c *signinController) use(ctx context.Context, id string) (newID string, er
 		c.next(id, "正在登录其他账号，额度用完时可以自动切换")
 		if _, _, err = c.login(ctx, id); ctx.Err() != nil {
 			return "", nil // the first card is in use, and somebody has seen enough
+		} else if errors.As(err, new(*signinKept)) {
+			return "", err
 		} else if err != nil {
 			return "", errors.New("另一个账号没有登录成功。" + err.Error())
 		}
@@ -423,6 +427,19 @@ func (c *signinController) showPause(ctx context.Context, why *signinPaused) {
 	}
 }
 
+// signinKept: OpenAI has given the login, and the server hears of it later. It
+// takes no other sign-in.
+type signinKept struct{ text string }
+
+func (e *signinKept) Error() string { return e.text }
+
+func signinError(s agent.CardSignin) error {
+	if s.Kept {
+		return &signinKept{s.Error}
+	}
+	return errors.New(s.Error)
+}
+
 // attempt is one sign-in with the core and the server. late says that no code
 // came by email, showing is the page that the window was left with.
 func (c *signinController) attempt(ctx context.Context, id string, leaving float64) (late bool, showing float64, newID string, err error) {
@@ -469,7 +486,19 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	}()
 	tick := time.NewTicker(signinTick)
 	defer tick.Stop()
+	windowless := false
 	for s.Phase == agent.SigninPreparing {
+		// Getting OpenAI's page ready can take seconds, above all on Windows. The
+		// window is there meanwhile, so that everybody sees that something happens.
+		if s.Accepted && w == nil && !windowless {
+			if w, err = c.open(blankPage); err != nil {
+				c.note("打不开登录窗口：" + err.Error())
+				w, windowless = nil, true
+			} else {
+				events = w.events()
+				c.opened(w)
+			}
+		}
 		<-tick.C
 		now, err := c.meanwhile(ctx, events, c.later(ctx, "exclusive_login_status", flow))
 		if err != nil {
@@ -477,9 +506,13 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 		}
 		s = now
 	}
-	if s.Phase == agent.SigninFailed {
+	switch s.Phase {
+	case agent.SigninDone: // the server has only now heard of an earlier sign-in
 		over = true
-		return fail(s.NewID, errors.New(s.Error))
+		return fail("", nil)
+	case agent.SigninFailed:
+		over = true
+		return fail(s.NewID, signinError(s))
 	}
 
 	link, email := s.Link, s.Email
@@ -507,18 +540,19 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	}
 	if w != nil {
 		w.load(link)
-	} else if w, err = c.open(link); err != nil {
-		c.note("打不开登录窗口：" + err.Error())
+	} else if !windowless {
+		if w, err = c.open(link); err != nil {
+			c.note("打不开登录窗口：" + err.Error())
+			w, windowless = nil, true
+		}
+	}
+	if windowless {
 		if err = browse(); err != nil {
 			return fail("", err)
 		}
-		w = nil
 	}
 	if w != nil {
-		c.mu.Lock()
-		c.window = w
-		c.mu.Unlock()
-		c.set(func(s *signinState) { s.Phase, s.Status = "window", signin.Status{Step: "正在打开登录页"} })
+		c.opened(w)
 		events, guided = w.events(), make(chan error, 1)
 		asked := false
 		g = &signin.Guide{Window: w, Rules: signinRules(s.Rules), Email: email, Mail: s.Mail, Mailbox: s.Mailbox, Leaving: leaving, Log: c.note, Again: func() { w.load(link) },
@@ -619,6 +653,10 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 			misses = 0
 			switch s := a.CardSignin; s.Phase {
 			case agent.SigninOpen:
+				if s.Agreed { // also if that happened in the browser
+					agreed.Store(true)
+					near.Store(true)
+				}
 				// The page may have done its work before the window was closed.
 				if !closed.IsZero() && askedAt.After(closed) && !agreed.Load() {
 					return fail("", errSigninClosed)
@@ -661,7 +699,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				return fail("", nil)
 			case agent.SigninFailed:
 				over = true
-				return fail(s.NewID, errors.New(s.Error))
+				return fail(s.NewID, signinError(s))
 			}
 		}
 	}
@@ -671,6 +709,14 @@ var (
 	errSigninStopped = errors.New("已取消登录")
 	errSigninClosed  = errors.New("登录窗口关闭了，还没有登录成功")
 )
+
+// opened takes over a window that is on the screen.
+func (c *signinController) opened(w signinWindow) {
+	c.mu.Lock()
+	c.window = w
+	c.mu.Unlock()
+	c.set(func(s *signinState) { s.Phase, s.Status = "window", signin.Status{Step: "正在打开登录页"} })
+}
 
 func (c *signinController) note(text string) {
 	if c.log != nil {

@@ -720,8 +720,11 @@ func checkUnchanged(path string, before []byte) error {
 	return nil
 }
 
-func removeFile(path string) error {
-	if err := os.Remove(path); err != nil {
+func removeFile(path string) error { return removeUnchanged(path, nil) }
+
+// removeUnchanged removes a file as long as check, which may be nil, agrees.
+func removeUnchanged(path string, check func() error) error {
+	if err := deleteFile(path, check); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}

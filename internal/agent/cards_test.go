@@ -39,6 +39,7 @@ type fakeOpenAI struct {
 	renewed atomic.Int32
 	now     func() time.Time
 	down    atomic.Bool
+	between atomic.Pointer[func(http.ResponseWriter, *http.Request, http.Handler)] // takes the requests first
 }
 
 type fakeLogin struct {
@@ -48,7 +49,7 @@ type fakeLogin struct {
 
 func newFakeOpenAI(t *testing.T, now func() time.Time) *fakeOpenAI {
 	f := &fakeOpenAI{logins: map[string]*fakeLogin{}, access: map[string]*fakeLogin{}, used: map[string]int{}, reads: map[string]int{}, valid: 240 * time.Hour, now: now}
-	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.down.Load() {
@@ -84,6 +85,13 @@ func newFakeOpenAI(t *testing.T, now func() time.Time) *fakeOpenAI {
 			t.Error("unexpected request", r.URL.Path)
 			w.WriteHeader(500)
 		}
+	})
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if between := f.between.Load(); between != nil {
+			(*between)(w, r, inner)
+			return
+		}
+		inner(w, r)
 	}))
 	t.Cleanup(f.Close)
 	return f
