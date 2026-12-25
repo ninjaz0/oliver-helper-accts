@@ -193,7 +193,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         ${actions(button(`data-product="${esc(p.id)}"`, '编辑'))}</tr>`), '还没有商品'),
     orders: ({ orders, next }) => bar(`<select class="select" id="order-filter" aria-label="订单状态">${orderFilters.map(([id, name]) => `<option value="${id}" ${id === orderFilter ? 'selected' : ''}>${name}</option>`).join('')}</select>`) +
       table(['用户', '商品', '状态', '实付', ''], orders.map(orderRow)) + more(next),
-    topups: ({ topups }) => bar(`<label class="checkbox-row"><input type="checkbox" id="topup-attention" ${attention ? 'checked' : ''}><span>只看待核对</span></label>`) + table(['用户', '金额', '状态', ''], topups.map(topupRow)) + more(topups.length === 50 && 50),
+    topups: ({ topups }) => bar(`<label class="checkbox-row"><input type="checkbox" role="switch" id="topup-attention" ${attention ? 'checked' : ''}><span>只看待核对</span></label>`) + table(['用户', '金额', '状态', ''], topups.map(topupRow)) + more(topups.length === 50 && 50),
     entries: ({ entries }) => `<div id="entry-list">${entriesTable(entries, nameOf)}</div>${more(entries.length === 50 && entries.at(-1).id)}`,
     invites: ({ invites, groups }) => bar(button('data-invite=""', '新建邀请码', 'btn--primary')) + table(['邀请码', '归属', '已用', '有效期', '价格组', ''], invites.map(v => `<tr data-key="${esc(v.code)}">
         <td><div class="cell-main mono">${esc(v.code)}</div>${v.status === 'active' ? '' : `<div class="cell-sub">${{ disabled: '已停用', replaced: '已更换' }[v.status] || '未知'}</div>`}</td><td>${esc(v.owner || '官方')}<div class="cell-sub">${esc(v.note || '')}</div></td><td class="num">${v.used}${v.maxUses ? ` / ${v.maxUses}` : ''}</td>
@@ -309,9 +309,9 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         <div class="field" data-card><label class="field__label" for="p-plan">套餐</label><select class="select" id="p-plan"><option value="plus">Plus</option><option value="pro" ${p?.plan === 'pro' ? 'selected' : ''}>Pro</option></select></div>
         ${field('p-rebate', '返利比例（%）', input('p-rebate', p && p.rebateBp >= 0 ? plain(p.rebateBp) : '', 'inputmode="decimal" placeholder="留空用默认值"'))}
         ${field('p-max', '每人限购', input('p-max', p?.maxPerUser || 0, 'type="number" min="0"'), '0 为不限')}${field('p-sort', '排序', input('p-sort', p?.sort || 0, 'type="number"'), '小的在前')}</div>
-      <label class="checkbox-row" data-queue><input type="checkbox" id="p-queue" ${!p || p.allowQueue ? 'checked' : ''}><span>无货时允许付款排队</span></label>
-      <label class="checkbox-row"><input type="checkbox" id="p-listed" ${p?.listed ? 'checked' : ''}><span>上架</span></label>
-      <label class="checkbox-row" id="p-keep-row" hidden><input type="checkbox" id="p-keep" checked><span>现有用户保留原价</span></label>`, {
+      <label class="checkbox-row" data-queue><input type="checkbox" role="switch" id="p-queue" ${!p || p.allowQueue ? 'checked' : ''}><span>无货时允许付款排队</span></label>
+      <label class="checkbox-row"><input type="checkbox" role="switch" id="p-listed" ${p?.listed ? 'checked' : ''}><span>上架</span></label>
+      <label class="checkbox-row" id="p-keep-row" hidden><input type="checkbox" role="switch" id="p-keep" checked><span>现有用户保留原价</span></label>`, {
       message: '商品已保存', send: body => api.shopChange('POST', '/products', body),
       ready(form) {
         const sync = () => {
@@ -387,7 +387,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       ${field('i-note', '备注', input('i-note', v?.note, 'maxlength="100"'))}
       <div class="form-grid">${field('i-max', '人数上限', input('i-max', v?.maxUses || 0, 'type="number" min="0"'), '0 为不限')}${field('i-end', '有效期至', input('i-end', v?.expiresAt ? localDay(v.expiresAt) : '', 'type="date"'), '留空为长期')}</div>
       ${mine ? '' : field('i-group', '注册后加入价格组', `<select class="select" id="i-group"><option value="">不加入</option>${data.groups.map(g => `<option value="${esc(g.id)}" ${g.id === v?.priceGroup ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>`, '绑定价格组时，必须设置人数上限和有效期')}
-      ${v ? `<label class="checkbox-row"><input type="checkbox" id="i-on" ${v.status === 'active' ? 'checked' : ''}><span>启用</span></label>` : ''}`, {
+      ${v ? `<label class="checkbox-row"><input type="checkbox" role="switch" id="i-on" ${v.status === 'active' ? 'checked' : ''}><span>启用</span></label>` : ''}`, {
       message: v ? '邀请码已更新' : r => `已生成邀请码 ${r.code}`,
       build(form) {
         const maxUses = Number(value(form, 'i-max') || 0), day = value(form, 'i-end'), tenantId = v ? '' : value(form, 'i-owner');

@@ -431,6 +431,21 @@ test('whoever has trouble with an account can report it from the first page', ()
     assert.doesNotMatch(page(over), /data-home-renew/);
   }
   assert.equal(trouble({ ...mine, quotaError: '读取失败', quotaFailed: true, quotaUpdatedAt: new Date(now - 60000).toISOString() }, now), '', 'one failed reading is nothing yet');
+  assert.equal(trouble({ ...mine, quotaError: '读取失败', quotaUpdatedAt: old }, now), '', 'the computer is off, nobody goes on trying');
+  const lost = { ...mine, signinLost: true, quotaFailed: true, quotaUpdatedAt: old }, pc = { id: 'd', name: 'Mac', status: 'active', signsIn: true, exclusiveCurrentId: '', exclusiveNeedsLogin: [mine.id] };
+  assert.equal(trouble(lost, now), '', 'signing in again helps, no complaint is needed');
+  const top = exclusivePortal([{ ...mine, id: 'fresh' }, lost], now, user, false, [pc]);
+  assert.match(top, /<h1>example@example.test<[^]*is-wrong">登录失效，先在这台电脑上「一键上号」<[^]*其他账号/, 'the server takes the choice of the computer away');
+  assert.doesNotMatch(top, /选一个账号/);
+  assert.match(exclusivePortal([mine], now, user, false, [pc]), /选一个账号/, 'nothing is lost');
+  assert.match(exclusivePortal([mine, { ...lost, id: 'two' }], now, user, false, [{ ...pc, exclusiveCurrentId: mine.id, exclusiveNeedsLogin: ['two'] }]), /is-wrong">登录失效<[^]*row-why">先在这台电脑上「一键上号」</);
+  assert.doesNotMatch(exclusivePortal([mine], now, user, false, [pc]), /登录失效/, 'never signed in');
+  const [item] = accountItems({ exclusiveAccounts: [{ ...lost, status: 'assigned', canAssign: false }] }, { clock: now });
+  assert.equal(item.wrong, '登录失效');
+  assert.match(accountList([item]), /要处理 1[^]*登录失效[^]*data-exclusive="manage"[^>]*>资料与登录</);
+  const [served] = accountItems({ exclusiveAccounts: [{ ...lost, status: 'assigned', canAssign: false, serverLogin: 'broken' }] }, { clock: now });
+  assert.match(accountList([served]), /登录失效[^]*data-exclusive="manage"[^>]*>资料与登录</);
+  assert.doesNotMatch(accountList([served]), /authorize/, 'the server refuses that for a delivered account');
   const asked = { ...market, orders: [{ ...order, help: '登录不了' }] };
   assert.match(page({ status: 'fault' }, asked), /售后处理中/);
   assert.doesNotMatch(page({ status: 'fault' }, asked), /data-home-help/);
@@ -482,7 +497,7 @@ test('a term that is over says so', () => {
 });
 
 test('the sign-in switch says when nobody could take part', () => {
-  assert.match(loginModeNote({ insiders: 0 }, 'test'), /先在用户管理里勾选/);
+  assert.match(loginModeNote({ insiders: 0 }, 'test'), /先在用户管理里打开/);
   assert.match(loginModeNote({ insiders: 2 }, 'test'), /重新授权/);
   assert.match(loginModeNote({ insiders: 0 }, 'on'), /重新授权/);
 });

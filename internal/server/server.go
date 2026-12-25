@@ -86,6 +86,8 @@ type Server struct {
 	streamMu            sync.Mutex
 	deviceLocks         [256]sync.Mutex
 	closing             bool
+	gone                context.Context // over once the streams of a closing server have to end
+	hangUp              context.CancelFunc
 	requestWG, revokeWG sync.WaitGroup
 	flows               *flowManager
 	signins             signinFlows
@@ -123,7 +125,10 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 			rec.Record(context.Background(), "error", "hub", "设备推送队列已满", map[string]string{"deviceId": id})
 		}
 	}
+	gone, hangUp := context.WithCancel(context.Background())
 	return &Server{
+		gone:           gone,
+		hangUp:         hangUp,
 		errors:         rec,
 		reportSlots:    make(chan struct{}, 8),
 		anonymousSlots: make(chan struct{}, 4),
@@ -154,8 +159,16 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 	}
 }
 
-// Shutdown stops admitting streams and cancels outstanding login pollers.
+// streamPatience is how long the computers may take to answer when the server
+// says that it ends. One that sleeps or is gone never answers. All are told
+// before that, so whoever is slow only finds the connection closed and connects
+// again like the others.
+const streamPatience = 500 * time.Millisecond
+
+// Shutdown stops admitting streams and cancels outstanding login pollers. The
+// streams themselves are told by hub.CloseAll, which should follow at once.
 func (s *Server) Shutdown() {
+	time.AfterFunc(streamPatience, s.hangUp)
 	s.streamMu.Lock()
 	s.closing = true
 	s.streamMu.Unlock()

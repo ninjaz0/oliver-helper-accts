@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -431,6 +433,18 @@ func (s *Server) handleAgentLeaseReturnHTTP(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+// keepConn remembers the connection below a WebSocket.
+type keepConn struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (k *keepConn) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(k.ResponseWriter).Hijack()
+	k.conn = conn
+	return conn, rw, err
+}
+
 func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.requireDevice(w, r)
 	if !ok {
@@ -440,11 +454,14 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 	if s.refuseOutdated(w, r, dev.TenantID, dev.ID) {
 		return
 	}
-	conn, err := websocket.Accept(w, r, nil)
+	keep := &keepConn{ResponseWriter: w}
+	conn, err := websocket.Accept(keep, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
+	// conn.Close waits five seconds for an answer, whatever its caller wants.
+	defer context.AfterFunc(s.gone, func() { _ = keep.conn.Close() })()
 	conn.SetReadLimit(2 << 20)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -587,7 +604,7 @@ func (s *Server) writeAgentStream(ctx context.Context, conn *websocket.Conn, dev
 				msg.EndsAt = store.FormatTime(ends)
 			}
 			if err := writeAgentFrame(ctx, conn, msg, 10*time.Second); err != nil {
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && s.gone.Err() == nil {
 					s.errors.Record(ctx, "error", "hub", "设备消息推送失败", map[string]string{"deviceId": dev.ID, "tenantId": dev.TenantID})
 				}
 				return

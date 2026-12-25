@@ -215,7 +215,6 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
 /* ---------- pools ---------- */
 #portal-budgets, #portal-history { margin-bottom: clamp(44px, 4.6vw, 84px); }
 .pending-swap td { color: var(--warn-ink); }
-:is(#pg-form, .was-pg-form) .grant-term { min-inline-size: 0; }
 .portal-rows td { overflow-wrap: anywhere; }
 
 /* ---------- narrower ---------- */

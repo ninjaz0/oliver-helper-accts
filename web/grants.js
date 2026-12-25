@@ -79,10 +79,9 @@ export function validateGrantDraft(draft) {
 }
 
 export function renderGrantTerm({ name = 'term', followPoolExpiry, covered = true }) {
-  return `<fieldset class="grant-term"><legend>有效期</legend>
-    <label><input type="radio" name="${esc(name)}" value="follow" ${covered ? '' : 'disabled'}
-      ${followPoolExpiry ? 'checked' : ''}>跟随号池到期</label>
-    <label><input type="radio" name="${esc(name)}" value="custom" ${followPoolExpiry ? '' : 'checked'}>自定义时长</label>
+  const option = (value, label, on, off) => `<label class="segmented__item${on ? ' is-active' : ''}"><input type="radio" name="${esc(name)}" value="${value}" ${off ? 'disabled' : ''} ${on ? 'checked' : ''}>${label}</label>`;
+  return `<fieldset class="fieldset-plain grant-term"><legend class="field__label">有效期</legend>
+    <div class="segmented">${option('follow', '跟随号池到期', followPoolExpiry, !covered)}${option('custom', '自定义时长', !followPoolExpiry)}</div>
     ${covered ? '' : '<p>无有效号池覆盖，请选择自定义时长。</p>'}
   </fieldset>`;
 }
