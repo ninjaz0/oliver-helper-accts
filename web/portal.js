@@ -1174,7 +1174,7 @@ function goOn(deviceId, control) {
   const ok = $('#ip-go-on');
   if (ok) ok.onclick = async () => {
     if (!samePause()) { modal.close(task); return; }
-    const result = await modal.runPending(() => api.ipContinue({ deviceId, cardId: p.cardId, heldAt: p.heldAt, ...(p.signin && { signin: true }) }), { verify: async () => {
+    const result = await modal.runPending(() => api.ipContinue({ deviceId, cardId: p.cardId, heldAt: p.heldAt, ...(p.line && { line: p.line }), ...(p.signin && { signin: true }) }), { verify: async () => {
       const { adopted } = await poller.refresh(true);
       // Only the same pause can be retried. Retire a superseded prompt silently.
       return { adopted, committed: !samePause() };
