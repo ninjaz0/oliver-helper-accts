@@ -441,6 +441,16 @@ func crashCases() []crashCase {
 			w.finish(1, 9000, 0)
 			w.couponIs(0, CouponUsed)
 		}},
+		{"balance instead of the payment that has the coupon", couponed(couple, 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.more(9000)
+			_, err = w.submit(Checkout{}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(1, 9000, 0)
+			w.couponIs(0, CouponUsed)
+		}},
 		{"coupon moved to another payment, both paid", couponed(couple, 1), func(w *crashWorld, p []Product) {
 			a, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
 			exclusiveOK(w.t, err)

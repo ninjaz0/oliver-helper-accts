@@ -414,6 +414,9 @@ func (s *Store) orderFromBalanceTx(tx *sql.Tx, b Buyer, c Checkout, now int64) (
 		return v, false, err
 	}
 	for _, no := range open {
+		if err = c.couponIsFree(tx, no); err != nil {
+			return v, false, err
+		}
 		if err = endPaymentTx(tx, no, "已用余额购买"); err != nil {
 			return v, false, err
 		}
@@ -599,7 +602,11 @@ func (s *Store) oneOpenPaymentTx(tx *sql.Tx, tenant, provider string, c Checkout
 				checked = true
 			}
 		}
-		// Those that an older server left open besides are not worth a question.
+		// Those that an older server left open besides are not worth a question,
+		// unless they have the coupon.
+		if err = c.couponIsFree(tx, no); err != nil {
+			return nil, err
+		}
 		if err = endPaymentTx(tx, no, reason); err != nil {
 			return nil, err
 		}
@@ -620,6 +627,19 @@ func (c Checkout) askAbout(tx *sql.Tx, no string) error {
 		return err
 	}
 	return e
+}
+
+// couponIsFree refuses to end a payment that has the coupon of this purchase before
+// the provider was asked about it. Once it is paid, the coupon belongs to it.
+func (c Checkout) couponIsFree(tx *sql.Tx, no string) error {
+	if c.Buy.Coupon == "" || c.asked(no) {
+		return nil
+	}
+	var has bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM price_quotes WHERE ref=? AND coupon_id=?)`, no, c.Buy.Coupon).Scan(&has); err != nil || !has {
+		return err
+	}
+	return c.askAbout(tx, no)
 }
 
 // freeCouponTx ends the other payments that would use the same coupon once their

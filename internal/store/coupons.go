@@ -2,6 +2,7 @@ package store
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -146,27 +147,49 @@ func returnCouponTx(tx *sql.Tx, order string, byUser bool, now int64) error {
 	return err
 }
 
+// catchUpCoupons runs catchUpCouponsTx for all coupons. It is not enough to do that
+// at the start: an older server may still have written something after it.
+func (s *Store) catchUpCoupons() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = catchUpCouponsTx(tx, "", s.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // catchUpCouponsTx notes what an older server has done with orders and payments
-// that have a coupon. It knew nothing of coupons, but it kept to the prices that
-// were agreed, so it may have sold a renewal, and it may have cancelled orders.
-func catchUpCouponsTx(tx *sql.Tx) error {
+// that have a coupon, this one or any. It knew nothing of coupons, but it kept to
+// the prices that were agreed, so it may have sold a renewal, and it may have
+// cancelled orders.
+func catchUpCouponsTx(tx *sql.Tx, coupon string, now int64) error {
 	type sale struct {
 		order, payment, coupon string
-		at                     int64
+		at, cancelled          int64
 	}
 	var sold []sale
-	if err := eachRow(tx, `SELECT p.order_id,p.topup_no,q.coupon_id,u.created_at FROM topup_purchases p JOIN price_quotes q ON q.ref=p.topup_no JOIN topups u ON u.no=p.topup_no
- WHERE q.coupon_id<>'' AND p.status='placed' AND NOT EXISTS(SELECT 1 FROM coupon_uses c WHERE c.order_id=p.order_id) ORDER BY u.created_at,u.no`, func(rows *sql.Rows) error {
+	if err := eachRow(tx, `SELECT p.order_id,p.topup_no,q.coupon_id,u.created_at,CASE WHEN o.status='cancelled' THEN o.closed_at ELSE 0 END
+ FROM price_quotes q JOIN topup_purchases p ON p.topup_no=q.ref JOIN topups u ON u.no=q.ref JOIN shop_orders o ON o.id=p.order_id
+ WHERE q.coupon_id<>'' AND (?1='' OR q.coupon_id=?1) AND p.status='placed' AND NOT EXISTS(SELECT 1 FROM coupon_uses c WHERE c.order_id=p.order_id) ORDER BY u.created_at,u.no`, func(rows *sql.Rows) error {
 		var v sale
-		err := rows.Scan(&v.order, &v.payment, &v.coupon, &v.at)
+		err := rows.Scan(&v.order, &v.payment, &v.coupon, &v.at, &v.cancelled)
 		sold = append(sold, v)
 		return err
-	}); err != nil {
+	}, coupon); err != nil {
 		return err
 	}
 	for _, v := range sold {
-		if _, err := tx.Exec(`INSERT INTO coupon_uses(order_id,coupon_id,used_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`, v.order, v.coupon, v.at); err != nil {
+		res, err := tx.Exec(`INSERT INTO coupon_uses(order_id,coupon_id,used_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`, v.order, v.coupon, v.at)
+		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			if err = usedTwiceTx(tx, v.order, v.coupon, v.at, v.cancelled, now); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(`INSERT INTO price_quotes(ref,list,base,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off)
  SELECT ?,list,base,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off FROM price_quotes WHERE ref=? ON CONFLICT DO NOTHING`, v.order, v.payment); err != nil {
@@ -180,12 +203,12 @@ func catchUpCouponsTx(tx *sql.Tx) error {
 	}
 	var ended []end
 	if err := eachRow(tx, `SELECT o.id,o.closed_at,COALESCE((SELECT e.actor FROM shop_order_events e WHERE e.order_id=o.id AND e.status='cancelled' ORDER BY e.id DESC LIMIT 1),'')='tenant:'||o.tenant_id
- FROM coupon_uses u JOIN shop_orders o ON o.id=u.order_id WHERE u.returned_at=0 AND o.status='cancelled'`, func(rows *sql.Rows) error {
+ FROM coupon_uses u JOIN shop_orders o ON o.id=u.order_id WHERE u.returned_at=0 AND o.status='cancelled' AND (?1='' OR u.coupon_id=?1)`, func(rows *sql.Rows) error {
 		var v end
 		err := rows.Scan(&v.order, &v.at, &v.byUser)
 		ended = append(ended, v)
 		return err
-	}); err != nil {
+	}, coupon); err != nil {
 		return err
 	}
 	for _, v := range ended {
@@ -194,6 +217,21 @@ func catchUpCouponsTx(tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+// usedTwiceTx notes an order whose coupon is in another one already. Both prices
+// stand. The coupon has done more than it should, so it never comes back, and the
+// administrator hears of it.
+func usedTwiceTx(tx *sql.Tx, order, coupon string, at, cancelled, now int64) error {
+	if _, err := tx.Exec(`INSERT INTO coupon_uses(order_id,coupon_id,used_at,returned_at) VALUES(?,?,?,?)`, order, coupon, at, cmp.Or(cancelled, now)); err != nil || cancelled != 0 {
+		return err
+	}
+	var user, name, other string
+	if err := tx.QueryRow(`UPDATE coupons SET taken_at=max(taken_at,?1) WHERE id=?2 RETURNING name,(SELECT t.name FROM tenants t WHERE t.id=tenant_id),(SELECT u.order_id FROM coupon_uses u WHERE u.coupon_id=?2 AND u.returned_at=0)`, now, coupon).
+		Scan(&name, &user, &other); err != nil {
+		return err
+	}
+	return alertTx(tx, "coupon_twice", coupon, clip(fmt.Sprintf("%s的一张%s用在了两个订单：%s、%s。两单都按约定的价格成交", user, name, other, order), 300), now)
 }
 
 // ---------- for the user ----------
@@ -390,13 +428,13 @@ type couponKind struct {
 	total, perUser      int64
 	after, again, every int64
 	active              bool
-	created             int64
+	created, changed    int64
 }
 
-const couponKindColumns = `k.id,k.way,k.name,k.code,k.amount,k.min_own,k.days,k.products,k.total,k.per_user,k.after_days,k.again_days,k.every_days,k.active,k.created_at`
+const couponKindColumns = `k.id,k.way,k.name,k.code,k.amount,k.min_own,k.days,k.products,k.total,k.per_user,k.after_days,k.again_days,k.every_days,k.active,k.created_at,k.changed_at`
 
 func scanCouponKind(row interface{ Scan(...any) error }, extra ...any) (k couponKind, err error) {
-	return k, row.Scan(append([]any{&k.id, &k.way, &k.name, &k.code, &k.amount, &k.min, &k.days, &k.products, &k.total, &k.perUser, &k.after, &k.again, &k.every, &k.active, &k.created}, extra...)...)
+	return k, row.Scan(append([]any{&k.id, &k.way, &k.name, &k.code, &k.amount, &k.min, &k.days, &k.products, &k.total, &k.perUser, &k.after, &k.again, &k.every, &k.active, &k.created, &k.changed}, extra...)...)
 }
 
 // issueTx gives a user a coupon of an activity, once for each reason.
@@ -424,19 +462,43 @@ func welcomeTx(tx *sql.Tx, tenant string, now int64) error {
 
 // service is one order of an account, as long as it lasted.
 type service struct {
-	status                              string
-	paid, started, ends, paused, closed int64
+	status                      string
+	paid, started, ends, closed int64
+	turns                       []turn
 }
 
-func (o service) until(now int64) int64 {
+// turn is when the clock of an order stood still, or went on. Some events only
+// repeat what was so before.
+type turn struct {
+	at   int64
+	runs bool
+}
+
+type span struct{ from, to int64 }
+
+// served lists when an account was there to be used. Whenever the clock of an
+// order goes on, its end moves, so the end alone does not say how much that was.
+func (o service) served(now int64) (out []span) {
+	if o.started == 0 {
+		return nil
+	}
 	end := min(o.ends, now)
 	if o.closed != 0 {
 		end = min(end, o.closed)
 	}
-	if o.status == OrderAftersale {
-		end = min(end, o.paused)
+	from, runs := o.started, true
+	for _, t := range append(slices.Clone(o.turns), turn{end, false}) {
+		switch to := min(t.at, end); {
+		case t.runs == runs:
+			continue
+		case t.runs:
+			from = max(t.at, o.started) // a renewal may be there before its term
+		case to > from:
+			out = append(out, span{from, to})
+		}
+		runs = t.runs
 	}
-	return end
+	return out
 }
 
 // lapsedAt is when a user has lost the last service without buying another, or 0.
@@ -458,16 +520,18 @@ func lapsedAt(orders []service) (last int64) {
 	return last
 }
 
-// milestones lists when a user has had service for every so many days. Days on
-// which two accounts ran count once. Orders are in the order in which they started.
+// milestones lists when a user has had service for every so many days. Time in
+// which two accounts ran counts once.
 func milestones(orders []service, every, now int64) (at []int64) {
+	var spans []span
+	for _, o := range orders {
+		spans = append(spans, o.served(now)...)
+	}
+	slices.SortFunc(spans, func(a, b span) int { return cmp.Compare(a.from, b.from) })
 	var total, covered int64
 	next := every * 86400
-	for _, o := range orders {
-		if o.started == 0 {
-			continue
-		}
-		from, to := max(o.started, covered), o.until(now)
+	for _, v := range spans {
+		from, to := max(v.from, covered), v.to
 		for ; to > from && total+to-from >= next; next += every * 86400 {
 			at = append(at, from+next-total)
 		}
@@ -479,8 +543,9 @@ func milestones(orders []service, every, now int64) (at []int64) {
 }
 
 // issueCoupons gives out what is due by itself. Only what has happened since the
-// activity began and coupons were open to a user counts, so opening them does not
-// send a coupon to everybody who ever left.
+// activity began and coupons were open to a user counts, so neither opening them nor
+// making somebody an insider sends a coupon for what was before. After a change of
+// the rule, only those count who reach it from then on.
 func (s *Store) issueCoupons() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -501,22 +566,36 @@ func (s *Store) issueCoupons() error {
 		return err
 	}
 	since := map[string]int64{}
-	if err = eachRow(tx, `SELECT id,insider FROM tenants WHERE is_admin=0 AND status='active' AND (insider=1 OR ?=2)`, func(rows *sql.Rows) error {
+	// Every change of who is an insider leaves a record, also on an older server.
+	if err = eachRow(tx, `SELECT id,insider,CASE WHEN insider=1 THEN COALESCE((SELECT max(a.at) FROM audit_logs a WHERE a.tenant_id=tenants.id AND a.action='tenant.insider'),0) ELSE 0 END
+ FROM tenants WHERE is_admin=0 AND status='active' AND (insider=1 OR ?=2)`, func(rows *sql.Rows) error {
 		var id string
 		var insider bool
-		err := rows.Scan(&id, &insider)
-		if since[id] = set.allAt; insider {
-			since[id] = set.insidersAt
+		var at int64
+		err := rows.Scan(&id, &insider, &at)
+		from := set.allAt
+		if insider {
+			if at = max(at, set.insidersAt); set.open != FeatureOn || at < from {
+				from = at
+			}
 		}
+		since[id] = from
 		return err
 	}, set.open); err != nil {
 		return err
 	}
+	turns := map[string][]turn{}
+	if slices.ContainsFunc(kinds, func(k couponKind) bool { return k.way == CouponForDays }) {
+		if turns, err = turnsTx(tx); err != nil {
+			return err
+		}
+	}
 	orders := map[string][]service{}
-	if err = eachRow(tx, `SELECT tenant_id,status,paid_at,started_at,ends_at,paused_at,closed_at FROM shop_orders WHERE effect IN ('exclusive','exclusive_renew') ORDER BY started_at,seq`, func(rows *sql.Rows) error {
-		var id string
+	if err = eachRow(tx, `SELECT id,tenant_id,status,paid_at,started_at,ends_at,closed_at FROM shop_orders WHERE effect IN ('exclusive','exclusive_renew')`, func(rows *sql.Rows) error {
+		var order, id string
 		var o service
-		err := rows.Scan(&id, &o.status, &o.paid, &o.started, &o.ends, &o.paused, &o.closed)
+		err := rows.Scan(&order, &id, &o.status, &o.paid, &o.started, &o.ends, &o.closed)
+		o.turns = turns[order]
 		orders[id] = append(orders[id], o)
 		return err
 	}); err != nil {
@@ -530,9 +609,10 @@ func (s *Store) issueCoupons() error {
 				continue
 			}
 			from = max(from, k.created)
+			reached := max(from, k.changed)
 			if k.way == CouponForDays {
 				for i, at := range milestones(list, k.every, now) {
-					if !due(at, from) {
+					if !due(at, reached) {
 						continue
 					}
 					if err = k.issueTx(tx, id, fmt.Sprintf("days:%d", int64(i+1)*k.every), now, 0); err != nil {
@@ -542,7 +622,7 @@ func (s *Store) issueCoupons() error {
 				continue
 			}
 			end := lapsedAt(list)
-			if end < from || !due(end+k.after*86400, from) {
+			if end < from || !due(end+k.after*86400, reached) {
 				continue
 			}
 			// Accounts that were given by hand and pools have no order.
@@ -560,6 +640,23 @@ func (s *Store) issueCoupons() error {
 		}
 	}
 	return tx.Commit()
+}
+
+// turnsTx lists for each order that was ever paused when its clock stood still and
+// went on. An account that was lost but not covered at first is paused as of the
+// moment it was lost, see CoverOrder.
+func turnsTx(q reader) (map[string][]turn, error) {
+	out := map[string][]turn{}
+	err := eachRow(q, `SELECT e.order_id,e.status='active',CASE WHEN e.status='active' THEN e.at ELSE
+ min(e.at,COALESCE((SELECT min(x.closed_at) FROM ip_exclusions x WHERE x.order_id=e.order_id AND x.lifted_at=e.at),e.at)) END
+ FROM shop_order_events e WHERE e.status IN ('active','aftersale') AND e.order_id IN (SELECT order_id FROM shop_order_events WHERE status='aftersale') ORDER BY e.id`, func(rows *sql.Rows) error {
+		var order string
+		var t turn
+		err := rows.Scan(&order, &t.runs, &t.at)
+		out[order] = append(out[order], t)
+		return err
+	})
+	return out, err
 }
 
 // ---------- codes ----------
@@ -592,6 +689,10 @@ func validCouponCode(code string) bool {
 // IsCodeError reports whether a code was wrong, the only failure that counts as
 // guessing.
 func IsCodeError(err error) bool { return errors.Is(err, errCodeUnknown) }
+
+// CodesOpen reports whether there is anything that a code could stand for. If not,
+// every code is wrong, and trying one is no guess.
+func (s *Store) CodesOpen(tenant string) (bool, error) { return featureOpen(s.db, couponsKey, tenant) }
 
 func (s *Store) couponByCodeTx(q reader, tenant, raw string) (k couponKind, err error) {
 	var active bool
@@ -859,7 +960,7 @@ func (s *Store) AddCoupons(in CouponInput, version int64, actor string) error {
 var errNoCouponKind = fmt.Errorf("%w: 活动不存在或已停用，请刷新", ErrNotFound)
 
 // ChangeCoupons changes what an activity gives out from now on. How it does and its
-// password stay.
+// password stay. With another number of days it only looks at who reaches that later.
 func (s *Store) ChangeCoupons(id string, in CouponInput, version int64, actor string) error {
 	return s.changeCoupons(version, func(tx *sql.Tx, _ couponSettings, now int64) error {
 		err := tx.QueryRow(`SELECT way FROM coupon_kinds WHERE id=? AND active=1`, id).Scan(&in.Way)
@@ -876,8 +977,9 @@ func (s *Store) ChangeCoupons(id string, in CouponInput, version int64, actor st
 		if err != nil {
 			return err
 		}
-		if err = requireOne(tx.Exec(`UPDATE coupon_kinds SET name=?,amount=?,min_own=?,days=?,products=?,total=?,per_user=?,after_days=?,again_days=?,every_days=? WHERE id=? AND active=1`,
-			in.Name, in.Amount, in.Min, in.Days, only, in.Total, in.PerUser, in.After, in.Again, in.Every, id)); err != nil {
+		if err = requireOne(tx.Exec(`UPDATE coupon_kinds SET name=?6,amount=?7,min_own=?8,days=?9,products=?10,total=?11,per_user=?12,after_days=?1,again_days=?2,every_days=?3,
+ changed_at=CASE WHEN after_days<>?1 OR again_days<>?2 OR every_days<>?3 THEN ?4 ELSE changed_at END WHERE id=?5 AND active=1`,
+			in.After, in.Again, in.Every, now, id, in.Name, in.Amount, in.Min, in.Days, only, in.Total, in.PerUser)); err != nil {
 			return err
 		}
 		return s.recordAuditTx(tx, "", actor, "coupons.update", "coupon", id, couponDetail(in.Name, in.Amount, in.Min, in.Days), now)
@@ -938,8 +1040,11 @@ func (s *Store) GiveCoupons(in CouponGift, idem string, version int64, actor str
 	case len([]rune(in.Message)) > 60:
 		return fmt.Errorf("%w: 写给客户的话最多 60 个字符", ErrInvalid)
 	}
-	key := "gift:" + idem
-	again, err := s.givenBefore(in, key)
+	key, err := in.key(idem)
+	if err != nil {
+		return err
+	}
+	again, err := s.givenBefore(idem, key)
 	if err != nil || again {
 		return err
 	}
@@ -987,24 +1092,31 @@ func (s *Store) GiveCoupons(in CouponGift, idem string, version int64, actor str
 	})
 }
 
+// key is why these coupons are given: the request with everything it says, so that
+// a number that is used for something else is found out. A coupon alone does not say
+// it all, its end may have moved.
+func (in CouponGift) key(idem string) (string, error) {
+	in.Products = slices.Clone(in.Products)
+	slices.Sort(in.Products)
+	in.Products = append([]string{}, slices.Compact(in.Products)...)
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("gift:%s:%x", idem, sha256.Sum256(raw)), nil
+}
+
 // givenBefore recognizes a request that went through although its answer got lost.
-func (s *Store) givenBefore(in CouponGift, key string) (again bool, err error) {
-	var users []string
-	same := true
-	err = eachRow(s.db, `SELECT tenant_id,amount=? AND min_own=? AND message=? FROM coupons WHERE kind_id='' AND key=? ORDER BY tenant_id`, func(rows *sql.Rows) error {
-		var id string
-		var equal bool
-		err := rows.Scan(&id, &equal)
-		users, same = append(users, id), same && equal
-		return err
-	}, in.Amount, in.Min, in.Message, key)
-	if err != nil || len(users) == 0 {
-		return false, err
+func (s *Store) givenBefore(idem, key string) (bool, error) {
+	var before string
+	err := s.db.QueryRow(`SELECT key FROM coupons WHERE kind_id='' AND key>=? AND key<? LIMIT 1`, "gift:"+idem+":", "gift:"+idem+";").Scan(&before)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	if !same || !slices.Equal(users, in.Users) {
-		return false, conflict("request_reused", "请求编号已用过，请重新打开窗口")
+	if err == nil && before != key {
+		err = conflict("request_reused", "请求编号已用过，请重新打开窗口")
 	}
-	return true, nil
+	return err == nil, err
 }
 
 // TakeCoupon takes a coupon back that has not been used. A payment that was opened

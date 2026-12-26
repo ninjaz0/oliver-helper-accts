@@ -66,6 +66,12 @@ func (s *Server) handleRedeem(w http.ResponseWriter, r *http.Request, a authCtx)
 // place, and by one user from anywhere. Only a wrong code counts.
 func (s *Server) redeem(w http.ResponseWriter, r *http.Request, a authCtx, try func() (store.CouponView, error)) {
 	keys := []string{"invite:" + s.loginSource(r), "redeem:" + a.tenantID}
+	if open, err := s.store.CodesOpen(a.tenantID); err != nil {
+		writeStoreErr(w, err)
+		return
+	} else if !open {
+		keys = nil // no code is right, and sign-ups from here must not suffer
+	}
 	for i, key := range keys {
 		wait, err := s.store.Hit(key, inviteGuesses, time.Hour)
 		if err == nil && wait == 0 {
