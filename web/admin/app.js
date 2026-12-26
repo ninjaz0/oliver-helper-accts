@@ -652,6 +652,7 @@ const AUDIT_ACTIONS = {
   'invite.create': '新建邀请码', 'invite.update': '修改邀请码',
   'price_group.add': '新建价格组', 'price_group.update': '修改价格组', 'price_group.delete': '删除价格组', 'price_group.members': '调整价格组成员', 'price_group.keep_old': '现有用户保留原价',
   'levels.open': '会员开放范围', 'levels.update': '修改会员等级', 'levels.prices': '修改会员价', 'levels.user': '给用户定级',
+  'coupons.open': '优惠券开放范围', 'coupons.add': '新建优惠券活动', 'coupons.update': '修改优惠券活动', 'coupons.stop': '停用优惠券活动', 'coupons.give': '发优惠券', 'coupons.take': '收回优惠券',
 };
 const auditAction = (action) => AUDIT_ACTIONS[action] || action;
 function auditActor(actor) {

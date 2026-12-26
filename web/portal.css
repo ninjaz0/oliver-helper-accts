@@ -323,6 +323,38 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
   .level-up__text strong { font-size: 1.125rem; }
 }
 
+/* ---------- coupons ---------- */
+.shop-top__side { display: flex; align-items: center; gap: 4px 28px; margin-left: auto; }
+.shop-top__side > .link-btn, .tickets > .link-btn { min-height: 44px; }
+.shop-top + .tickets { margin-top: 0; }
+.tickets { display: flex; align-items: stretch; gap: 12px; margin-bottom: 20px; }
+.tickets + .products { margin-top: 0; }
+.tickets > .ticket { flex: 0 1 calc((100% - 24px) / 3); }
+.tickets:has(> .link-btn) > .ticket { flex-basis: calc((100% - 100px) / 3); }
+.tickets > .link-btn { margin-left: auto; }
+.ticket { display: flex; align-items: center; min-width: 0; padding: 14px 20px 14px 0; border-radius: var(--radius-md); background: var(--surface-1); box-shadow: var(--ring-card); }
+.ticket__sum { flex: none; min-width: 92px; padding: 0 16px; text-align: center; font-size: 1.625rem; font-weight: 600; letter-spacing: -.03em; color: var(--accent-ink); }
+.ticket__body { flex: 1; min-width: 0; padding-left: 18px; border-left: 1.5px dashed var(--border-strong); overflow-wrap: anywhere; }
+.ticket__name { font-weight: 600; }
+.ticket__word { margin: 2px 0; }
+.ticket .row-note { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.ticket .is-warn { font-weight: 500; }
+.ticket-list { display: grid; gap: 10px; }
+.ticket-list:empty { display: none; }
+.ticket-list__head { margin: 24px 0 10px; font-size: var(--text-base); font-weight: 500; color: var(--ink-secondary); }
+dialog .ticket { background: var(--accent-container); box-shadow: none; }
+.ticket.is-off { background: none; box-shadow: inset 0 0 0 1px var(--border); }
+.ticket.is-off :is(.ticket__sum, .ticket__name) { color: var(--ink-muted); }
+#redeem-what:empty { display: none; }
+@media (max-width: 720px) {
+  .shop-top__side { flex: 1 1 100%; justify-content: space-between; margin-left: 0; }
+  .shop-top__side > .link-btn:only-child { margin-left: auto; }
+  .tickets { gap: 8px; }
+  .tickets > .ticket, .tickets:has(> .link-btn) > .ticket { flex: 1 1 auto; }
+  .tickets > .ticket ~ .ticket { display: none; }
+  .coupon-news .btn { display: inline-flex; }
+}
+
 /* What a tab showed last fades if the answer takes a moment. The parts fade,
    the page itself is still coming in. */
 #portal-shop.is-stale { opacity: 1; }

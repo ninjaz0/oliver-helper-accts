@@ -2,6 +2,7 @@
 // Amounts are whole cents everywhere, prices always come from the server.
 import { api, createLatestRequest } from './api.js';
 import { copyFrom, esc, fmtDateTime, labelled, setBusy } from './format.js';
+import { costOf, couponList, couponRow, couponSelect, fitOf, redeemLink, ticket, untold } from './coupons.js';
 import { levelLine, levelTable, priceParts } from './levels.js';
 import { menu, menuItem } from './menu.js';
 import { morph } from './motion.js';
@@ -75,13 +76,16 @@ export function describe(text = '', compareRows = true) {
 
 export function productCard(p, shop, orders, compared = false) {
   const [stock, can] = availability(p, orders), big = p.effect === 'exclusive', text = describe(p.description, compared);
+  // With a coupon the price is what is left to pay, and what it was is crossed out.
+  const fit = fitOf(p), cost = costOf(p), kind = [p.special ? '老用户价' : p.priceName ? `${esc(p.priceName)}价` : '', fit && '券后'].filter(Boolean).join('，');
+  const [wasName, was] = p.listPrice > p.price ? [p.listName, p.listPrice] : fit ? [p.ownName, p.price] : [];
   return `<article class="product${p.plan === 'pro' ? ' product--pro' : ''}${big ? '' : ' product--small'}" data-key="${esc(p.id)}">
     <div class="product__top"><span class="product__line">${esc(text.line)}</span>
       ${big && (p.stock > 0 || !p.allowQueue) ? `<span class="product__stock"><span class="dot ${p.stock > 0 ? 'dot--online' : 'dot--offline'}"></span>${p.stock > 0 ? '有货' : '暂时无货'}</span>` : ''}</div>
     <h2 class="product__name">${esc(big && plans[p.plan] || p.name)}</h2>
     ${text.more ? `<p class="product__text">${esc(text.more)}</p>` : ''}
-    <div class="product__foot"><div>${p.special ? '<div class="product__special">老用户价</div>' : p.priceName ? `<div class="product__special">${esc(p.priceName)}价</div>` : ''}<div class="product__give">${esc(big ? facts(p)[1][1] : stock.replace(' · ', '，'))}${p.maxPerUser ? `，每人限购 ${p.maxPerUser} 件` : ''}</div>
-      <div class="product__price"><strong class="num">${price(p.price)}</strong>${p.listPrice > p.price ? `<s class="num"><span class="sr-only">${esc(p.listName)} </span>${price(p.listPrice)}</s>` : ''}${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
+    <div class="product__foot"><div>${kind ? `<div class="product__special">${kind}</div>` : ''}<div class="product__give">${esc(big ? facts(p)[1][1] : stock.replace(' · ', '，'))}${p.maxPerUser ? `，每人限购 ${p.maxPerUser} 件` : ''}</div>
+      <div class="product__price"><strong class="num">${price(cost)}</strong>${was ? `<s class="num"><span class="sr-only">${esc(wasName)} </span>${price(was)}</s>` : ''}${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
       <button type="button" class="btn btn--lg btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button></div></article>`;
 }
 
@@ -118,7 +122,7 @@ function billRow({ key, at, name, about = '', note = '', tone = '', amount, move
 
 export function orderCard(o, canRenew, now) {
   const refunded = o.refundedCash + o.refundedBonus, [note, tone] = orderNote(o, now);
-  const about = [esc(o.cardEmail || ''), refunded && `已退回余额 ${yuan(refunded)}`, o.helpReply && `管理员回复：${esc(o.helpReply)}`].filter(Boolean).join('<br>');
+  const about = [esc(o.cardEmail || ''), o.couponOff && `优惠券减 ${yuan(o.couponOff)}`, refunded && `已退回余额 ${yuan(refunded)}`, o.helpReply && `管理员回复：${esc(o.helpReply)}`].filter(Boolean).join('<br>');
   const cancel = o.status === 'queued' ? `<button type="button" class="btn btn--sm" data-cancel-order="${esc(o.id)}">取消并退款</button>` : '';
   const renew = canRenew ? `<button type="button" class="btn btn--sm${tone && !o.help ? ' btn--primary' : ''}" data-renew="${esc(o.id)}">续费</button>` : '';
   const times = [`${fmtDateTime(o.paidAt)} 付款`, o.startedAt && `${fmtDateTime(o.startedAt)} 开始`, o.endsAt && `${fmtDateTime(o.endsAt)} 到期`, o.renewsAt && `${fmtDateTime(o.renewsAt)} 换新账号`].filter(Boolean);
@@ -279,9 +283,15 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     const o = list[0], product = products.find(p => p.plan === o.plan), days = Math.floor((Date.parse(o.endsAt) - now()) / 86400000);
     const other = list.find(x => x.plan !== o.plan) || list[1];
     return `<div class="renew-line" data-key="renew"><strong>${esc(o.cardEmail || o.name)}</strong><span class="${days < 3 ? 'is-warn' : 'row-note'}">${days >= 1 ? `还剩 ${days} 天` : '今天到期'}</span>
-      <button type="button" class="btn ${days < 3 ? 'btn--primary' : ''}" data-renew="${esc(o.id)}" ${shop.paused ? 'disabled' : ''}>续费 ${price(product.price)}</button>
+      <button type="button" class="btn ${days < 3 ? 'btn--primary' : ''}" data-renew="${esc(o.id)}" ${shop.paused ? 'disabled' : ''}>续费 ${price(costOf(product))}</button>
       ${other ? `<button type="button" class="link-btn" data-renew="${esc(other.id)}" ${shop.paused ? 'disabled' : ''}><span>续费其他账号</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>` : ''}</div>`;
   }
+
+  /** The renewal on the left, what there is besides prices on the right. */
+  const shopTop = renew => shop.redeem ? `<div class="shop-top" data-key="top">${renew}<div class="shop-top__side" data-key="side">${shop.level ? levelLine(shop.level) : ''}${redeemLink}</div></div>`
+    : shop.level ? `<div class="shop-top" data-key="top">${renew}${levelLine(shop.level)}</div>` : renew;
+  /** Where a top-up came from, with the coupon that was chosen there. */
+  const back = w => ({ id: w.id, parent: w.parent, ...('coupon' in w && { coupon: w.coupon }) });
 
   const views = {
     shop: () => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
@@ -292,11 +302,17 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       // The shortcuts cover the first product of each plan. Keep alternate offers for sale.
       const other = shop.products.filter(p => p.effect === 'manual' ||
         (renewals.includes(p) && p !== renewals.find(r => r.plan === p.plan)));
-      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${shop.level ? `<div class="shop-top" data-key="top">${renewLine(renewals)}${levelLine(shop.level)}</div>` : renewLine(renewals)}${own.length || other.length || renewals.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
+      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${shopTop(renewLine(renewals))}${couponRow(shop.coupons, now())}${own.length || other.length || renewals.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
         ${other.length ? `<div class="products products--small">${other.map(p => productCard(p, shop, orders)).join('')}</div>` : ''}${compare(own)}`
         : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>'}</div>`);
+      // Here they are, so there is nothing left to tell about them.
+      const news = untold(shop.coupons).map(c => c.id);
+      if (news.length) {
+        for (const c of shop.coupons) delete c.tell;
+        api.couponsSeen(news).catch(() => {}); // said once more next time then
+      }
       // The requested purchase opens once.
-      const { id, plan, parent } = request || {}, asked = !!request;
+      const { id, plan, parent, coupon } = request || {}, asked = !!request;
       request = null;
       if (!asked || shop.paused || modal?.instanceId) return;
       const product = shop.products.find(p => id ? p.id === id : p.effect === 'exclusive_renew' && p.plan === plan);
@@ -304,7 +320,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         go('orders');
         return;
       }
-      buy(product, parent);
+      buy(product, parent, coupon);
     }),
     wallet: () => load('wallet', (task) => { readOrders(); return Promise.all([api.wallet({}, task), api.shop(task)]); }, ([w, data]) => {
       shop = data;
@@ -322,10 +338,11 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       // unpaid one would take its place on the screen without a word.
       const forProduct = !!wanted, done = [own, w.topups.find(t => t.no === watching?.no)].find(t => t && settle(t, true));
       if (done?.status === 'paid' && (done.purchase || forProduct)) return; // it has led elsewhere
-      const cost = wanted && (data.products?.find(p => p.id === wanted.id)?.price ?? wanted.price);
+      const target = wanted && data.products?.find(p => p.id === wanted.id);
+      const cost = wanted && (target ? 'coupon' in wanted ? costOf(target, wanted.coupon) : target.price : wanted.price);
       if (cost) { // the balance or the price may be another one since the window was open
         wanted.short = cost - w.wallet.cash - w.wallet.bonus;
-        if (wanted.short <= 0) { go('shop', { id: wanted.id, parent: wanted.parent }); return; }
+        if (wanted.short <= 0) { go('shop', back(wanted)); return; }
       }
       const input = $('#topup-amount');
       if (wanted && input && (!input.value || input.value === wanted.filled)) {
@@ -450,7 +467,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   // --- Buying ---
 
   const outdated = ['price_changed', 'amount_changed', 'balance_enough', 'insufficient_balance', 'sold_out', 'renewal_exists', 'not_renewable',
-    'payment_unclear', 'purchase_waiting', 'already_bought', 'product_changed', 'request_ended'];
+    'payment_unclear', 'purchase_waiting', 'already_bought', 'product_changed', 'request_ended',
+    'coupon_used', 'coupon_expired', 'coupon_gone', 'coupon_unfit', 'coupon_no_use', 'payment_arrived'];
   /** The window no longer says what is to be paid: close it and read again. */
   function startOver(error) {
     if (!outdated.includes(error?.code)) return false;
@@ -465,47 +483,61 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   const refused = (err, task) => ({ adopted: clearly(err),
     committed: modal.isCurrent(task) && startOver(err) });
 
-  function buy(p, parent = '') {
+  // couponId: the one to begin with, none for '', the best one if nobody has chosen yet.
+  function buy(p, parent = '', couponId) {
     if (shop.paused) return;
     if (!p) { toast('商品已下架', 'error'); return; }
     if (p.effect === 'exclusive' && !availability(p)[1]) return;
     const choices = p.effect === 'exclusive_renew' ? renewable(orders, p.plan) : [];
     if (p.effect === 'exclusive_renew' && !choices.length) { toast('没有可续费的订单', 'error'); return; }
-    const have = shop.wallet.cash + shop.wallet.bonus, short = p.price - have;
-    const pay = directPay(p.price, shop);
+    const have = shop.wallet.cash + shop.wallet.bonus;
+    let coupon = fitOf(p, couponId), cost, short, pay;
+    const total = () => { cost = coupon ? coupon.price : p.price; short = cost - have; pay = directPay(cost, shop); };
+    total();
     const waits = p.effect === 'exclusive' && !p.stock;
+    const sum = () => `<dl class="shop-sum">${waits ? `<div><dt>交付</dt><dd>补货后交付</dd></div>` : ''}${priceParts(p, coupon).map(([name, n]) => `<div><dt>${esc(name)}</dt><dd class="num${n < 0 ? ' is-off' : ''}">${yuan(n)}</dd></div>`).join('')}<div><dt>价格</dt><dd class="num">${yuan(cost)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
+        <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div>${pay > short && short > 0 ? `<div><dt>多付的进余额</dt><dd class="num">${yuan(pay - short)}</dd></div>` : ''}</dl>`;
+    const foot = () => `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
+      ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">支付宝支付 ${yuan(pay)}</button>` : ''}`
+      : `<button type="submit" form="buy-form" class="btn btn--primary">付款 ${yuan(cost)}</button>`}`;
     const trigger = $(`[data-buy="${CSS.escape(p.id)}"]`) || undefined;
     open(p.effect === 'exclusive_renew' ? '续费' : '确认购买', `<form class="form-stack" id="buy-form" data-pays>
       <div class="shop-what"><strong>${esc(p.name)}</strong>${p.days ? `<span>${[plans[p.plan], `${p.days} 天`].filter(Boolean).join(' · ')}</span>` : ''}</div>
       ${choices.length ? `<div class="field"><label class="field__label" for="buy-parent">续费的账号</label><select class="select" id="buy-parent">${choices.map(o =>
         `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select></div>` : ''}
-      <dl class="shop-sum">${waits ? `<div><dt>交付</dt><dd>补货后交付</dd></div>` : ''}${priceParts(p).map(([name, n]) => `<div><dt>${esc(name)}</dt><dd class="num${n < 0 ? ' is-off' : ''}">${yuan(n)}</dd></div>`).join('')}<div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
-        <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div>${pay > short && short > 0 ? `<div><dt>多付的进余额</dt><dd class="num">${yuan(pay - short)}</dd></div>` : ''}</dl></form>`,
-    `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
-      ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">支付宝支付 ${yuan(pay)}</button>` : ''}`
-      : `<button type="submit" form="buy-form" class="btn btn--primary">付款 ${yuan(p.price)}</button>`}`, trigger);
+      ${couponSelect(p, shop.coupons || [], coupon, now())}${sum()}</form>`, foot(), trigger);
     const form = document.querySelector('#buy-form');
     if (!form) return;
     // What this window goes by, for the server to compare.
     const seen = { after: shop.lastOrder || '', version: p.version || 0 };
-    const body = { productId: p.id, parentId: '', price: p.price, seen, idem: newIdem() };
+    const idem = newIdem(), terms = () => ({ price: cost, seen, ...(coupon && { coupon: coupon.id }) });
     const chosenParent = () => document.querySelector('#buy-parent')?.value || '';
     const topUpFirst = () => {
       if (!shop.canTopup) { toast('余额不足，请联系管理员加款', 'error'); return; }
-      const purchase = { id: p.id, parent: chosenParent(), short, price: p.price };
+      const purchase = { id: p.id, parent: chosenParent(), short, price: cost, ...(p.coupons?.length && { coupon: coupon?.id || '' }) };
       modal.close();
       go('wallet', purchase);
     };
     if (pay) document.querySelector('#buy-topup').onclick = topUpFirst;
+    const choice = p.coupons?.length ? document.querySelector('#buy-coupon') : null;
+    if (choice) choice.onchange = () => {
+      coupon = fitOf(p, choice.value);
+      total();
+      form.querySelector('.shop-sum').outerHTML = sum();
+      const slot = form.closest('dialog').querySelector('.modal__foot');
+      slot.innerHTML = foot();
+      if (pay) slot.querySelector('#buy-topup').onclick = topUpFirst;
+    };
     form.onsubmit = async (event) => {
       event.preventDefault();
       const parentId = chosenParent();
-      if (pay) { await payDirectly({ amount: pay, idem: body.idem, buy: { productId: p.id, parentId, price: p.price, seen } }, p.name); return; }
+      if (pay) { await payDirectly({ amount: pay, idem, buy: { productId: p.id, parentId, ...terms() } }, p.name); return; }
       if (short > 0) { topUpFirst(); return; }
       let placed;
       // Sending the same number again returns the order that exists, so a lost
       // reply can be settled without paying twice.
-      const send = async () => { placed = await api.placeOrder({ ...body, parentId }); };
+      const body = { productId: p.id, parentId, ...terms(), idem };
+      const send = async () => { placed = await api.placeOrder(body); };
       const complete = () => {
         toast(p.effect === 'exclusive_renew' ? '续费成功' : placed.status === 'queued' ? '付款成功，已进入队列' : '购买成功，请在客户端点「一键上号」', 'success');
         go('orders');
@@ -544,7 +576,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     } });
     if (result?.ok && made) {
       const { status, amount, purchase: q } = made.topup;
-      const agreed = amount === body.amount && q?.productId === body.buy.productId && (q?.parentId || '') === body.buy.parentId && q?.price === body.buy.price && q?.name === name;
+      const agreed = amount === body.amount && q?.productId === body.buy.productId && (q?.parentId || '') === body.buy.parentId && q?.price === body.buy.price && (q?.coupon || '') === (body.buy.coupon || '') && q?.name === name;
       if (status !== 'pending' || !agreed) page?.close();
       else if (page && !page.closed) page.location.replace(made.payUrl);
       paid();
@@ -577,7 +609,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   }
 
   function cancelOrder(o) {
-    open('取消订单', `<form id="cancel-form"><p>取消「${esc(o.name)}」，${yuan(o.cash + o.bonus)} 全额退回余额。</p></form>`,
+    open('取消订单', `<form id="cancel-form"><p>取消「${esc(o.name)}」，${yuan(o.cash + o.bonus)} 全额退回余额${o.couponOff ? '，优惠券也退回' : ''}。</p></form>`,
       '<button type="button" class="btn" data-modal-cancel>返回</button><button type="submit" form="cancel-form" class="btn btn--danger">取消订单</button>');
     const form = document.querySelector('#cancel-form');
     if (form) form.onsubmit = async (event) => {
@@ -589,6 +621,63 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       } });
       if (result?.ok) toast('订单已取消，金额已退回余额', 'success');
       if (result?.ok || result?.error?.status === 409) views[view]();
+    };
+  }
+
+  // --- Redeeming a code ---
+
+  // The server tells what a code is for. It is looked at first and taken with a
+  // second press. A wrong one counts as a guess, so nothing is asked while typing.
+  function redeem() {
+    open('兑换', `<form class="form-stack" id="redeem-form" novalidate><div class="field"><label class="field__label" for="redeem-code">兑换码</label>
+        <input class="input" id="redeem-code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="60"></div>
+      <div id="redeem-what" aria-live="polite"></div><div class="form-error" id="redeem-error" role="alert" hidden></div></form>`,
+    '<button type="button" class="btn" data-modal-cancel>取消</button><button type="submit" form="redeem-form" class="btn btn--primary" id="redeem-ok">兑换</button>');
+    const form = document.querySelector('#redeem-form');
+    if (!form) return;
+    const input = form.querySelector('#redeem-code'), what = form.querySelector('#redeem-what'), error = form.querySelector('#redeem-error'), ok = document.querySelector('#redeem-ok');
+    const looks = createLatestRequest(), idem = newIdem();
+    let found = '';
+    const say = (text = '') => { error.textContent = text; error.hidden = !text; };
+    const clear = () => { looks.abort(); found = ''; what.innerHTML = ''; say(); setBusy(ok, false); ok.textContent = '兑换'; };
+    const show = v => v.kind === 'coupon' ? ticket(v.coupon, now()) : '';
+    async function look() {
+      const code = input.value.trim(), task = looks.next('look');
+      if (!code) { say('请输入兑换码'); input.focus(); return; }
+      setBusy(ok, true, '核对中…');
+      try {
+        const v = await api.redeemLook(code);
+        if (!looks.isCurrent(task) || !form.isConnected) return;
+        setBusy(ok, false);
+        if (!(what.innerHTML = show(v))) { say('请刷新页面后再兑换'); return; }
+        found = code;
+        ok.textContent = '领取';
+        ok.focus();
+      } catch (err) {
+        if (!looks.isCurrent(task) || !form.isConnected) return;
+        setBusy(ok, false);
+        say(err.message);
+      }
+    }
+    input.oninput = clear;
+    input.addEventListener('paste', () => setTimeout(look));
+    input.focus();
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (ok.disabled) return;
+      say();
+      if (!found) { look(); return; }
+      let got;
+      const send = async () => { got = await api.redeem(found, idem); };
+      const done = () => { toast(`领到 ${price(got.coupon.amount)} 优惠券`, 'success'); if (view === 'shop') views.shop(); };
+      const result = await modal.runPending(send, { message: '正在领取…', async verify(task) {
+        try {
+          await send();
+          if (modal.isCurrent(task)) done();
+          return { adopted: true, committed: true };
+        } catch (err) { return { adopted: clearly(err), committed: false }; }
+      } });
+      if (result?.ok && got) done();
     };
   }
 
@@ -726,7 +815,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     }
     toast(`充值 ${yuan(t.amount)} 已到账`, 'success');
     // Back to what the money was for. Paying still needs a click.
-    if (wanted) go('shop', { id: wanted.id, parent: wanted.parent });
+    if (wanted) go('shop', back(wanted));
     else if (view === 'wallet' && !read) views.wallet();
     return true;
   }
@@ -744,6 +833,8 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     const d = btn.dataset;
     if (d.go) go(d.go);
     else if ('levels' in d) open('会员等级', levelTable(shop));
+    else if ('coupons' in d) open('优惠券', couponList(shop.coupons, now()), '<button type="button" class="btn" data-modal-cancel>关闭</button>');
+    else if ('redeem' in d) redeem();
     else if (d.bills) { kind = d.bills; drawBills(); }
     else if ('reload' in d) views[view]();
     else if (d.buy) buy(shop.products.find(p => p.id === d.buy));

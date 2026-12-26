@@ -2,6 +2,7 @@ import {
   api, consumeSessionChangeNotice, createLatestRequest, createServerClock,
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
+import { couponNews, untold } from './coupons.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { levelTable, levelUp, moon, newsOf } from './levels.js';
 import { createShop, inviteFrom, yuan } from './shop.js';
@@ -88,6 +89,12 @@ function startPortal() {
   $('#level-up').onclick = (e) => {
     if (e.target.closest('[data-levels]')) showLevels();
     else if (e.target.closest('[data-level-close]')) { reached = null; drawReached(); }
+    else if (e.target.closest('[data-coupon-use]')) setPage('shop'); // which tells the server
+    else if (e.target.closest('[data-coupon-close]')) {
+      api.couponsSeen(untold(coupons).map(c => c.id)).catch(() => {});
+      for (const c of coupons) delete c.tell;
+      drawReached();
+    }
   };
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
   takeInvite();
@@ -628,10 +635,12 @@ function showBalance(wallet, shop) {
 }
 // The level beside the balance, and the news about it. That stays where it is
 // until it is closed or its page is left, and the server is told that it was seen.
-let levelled = null, reached = null;
+// News about a coupon take the same place, after those about a level.
+let levelled = null, reached = null, coupons = [];
 const showLevels = () => { if (levelled) openModal('会员等级', levelTable(levelled)); };
 function showLevel(shop) {
   levelled = shop?.level ? shop : null;
+  coupons = shop?.coupons || [];
   const level = levelled?.level, button = $('#site-level');
   button.hidden = !level?.rank;
   if (level?.rank) {
@@ -645,9 +654,10 @@ function showLevel(shop) {
 function drawReached() {
   const slot = $('#level-up');
   if (reached?.seen && view !== 'service') reached = null;
-  const html = reached ? levelUp(reached.shop) : '';
+  const html = reached ? levelUp(reached.shop) : view === 'service' ? couponNews(coupons, clock.now()) : '';
   slot.hidden = !html;
   if (!html) { slot.innerHTML = ''; return; }
+  if (!reached) { if (slot.innerHTML !== html) slot.innerHTML = html; return; }
   if (reached.seen || view !== 'service') return;
   slot.innerHTML = html;
   reached.seen = true;
