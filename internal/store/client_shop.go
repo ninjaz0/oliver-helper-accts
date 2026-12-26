@@ -67,6 +67,10 @@ type Shop struct {
 	Settings  ShopSettings
 	Wallet    Wallet
 	LastOrder string // see SeenShop
+	// Level is nil while levels are not open to this user.
+	Level *LevelView
+	// Coupons is nil while they are not open to this user.
+	Coupons []CouponView
 }
 
 // ClientShop adds what the page of a client shows besides.
@@ -86,7 +90,7 @@ func (s *Store) Shop(tenant string) (v Shop, err error) {
 }
 
 func (s *Store) shopTx(tx *sql.Tx, tenant string) (v Shop, err error) {
-	if v.Products, err = s.productsFor(tx, tenant); err != nil {
+	if v.Products, v.Level, v.Coupons, err = s.productsFor(tx, tenant); err != nil {
 		return v, err
 	}
 	if v.Settings, err = shopSettings(tx); err != nil {
@@ -110,6 +114,7 @@ func (s *Store) ClientShop(tenant string) (v ClientShop, err error) {
 	}
 	for i := range v.Products {
 		p, last := &v.Products[i], int64(0)
+		p.Coupons, p.OwnName = nil, "" // clients do not know about them yet
 		if err = tx.QueryRow(`SELECT count(*),COALESCE(MAX(paid_at),0) FROM shop_orders WHERE tenant_id=? AND product_id=? AND paid_at>? AND status NOT IN ('cancelled','refunded')`,
 			tenant, p.ID, s.Now().Unix()-30*86400).Scan(&p.Bought, &last); err != nil {
 			return v, err

@@ -2,7 +2,9 @@ import {
   api, consumeSessionChangeNotice, createLatestRequest, createServerClock,
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
+import { couponNews, untold } from './coupons.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
+import { levelTable, levelUp, moon, newsOf } from './levels.js';
 import { createShop, inviteFrom, yuan } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
@@ -83,6 +85,17 @@ function startPortal() {
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
   shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance });
+  $('#site-level').onclick = showLevels;
+  $('#level-up').onclick = (e) => {
+    if (e.target.closest('[data-levels]')) showLevels();
+    else if (e.target.closest('[data-level-close]')) { reached = null; drawReached(); }
+    else if (e.target.closest('[data-coupon-use]')) setPage('shop'); // which tells the server
+    else if (e.target.closest('[data-coupon-close]')) {
+      api.couponsSeen(untold(coupons).map(c => c.id)).catch(() => {});
+      for (const c of coupons) delete c.tell;
+      drawReached();
+    }
+  };
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
   takeInvite();
   window.addEventListener?.('hashchange', () => { if (takeInvite() && !$('#portal-login').hidden) useInvite(); });
@@ -165,6 +178,7 @@ function setPage(page, purchase) {
   for (const id of ['#portal-service', '#portal-usage', '#portal-shop']) $(id).hidden = id !== shown;
   $('#site-money').classList.toggle('is-here', name === 'wallet');
   if (shown !== '#portal-shop') shop.hide(); else shop.show(page, purchase);
+  drawReached();
   if (!other) return;
   window.scrollTo?.(0, 0);
   // The page comes from the side its tab is on.
@@ -609,13 +623,46 @@ async function loadMarket() {
   const market = await shop.market(task);
   if (!marketReads.isCurrent(task) || !market) return;
   state.market = market;
-  if (balanceVersion === previousBalance) showBalance(market.shop.wallet);
+  if (balanceVersion === previousBalance) showBalance(market.shop.wallet, market.shop);
   if (state.scope) drawContent(state.scope);
 }
-function showBalance(wallet) {
+// shop has the level, if there is one.
+function showBalance(wallet, shop) {
   balanceVersion++;
+  showLevel(shop);
   $('#site-money').hidden = !wallet;
   $('#site-balance').textContent = wallet ? yuan(wallet.cash + wallet.bonus) : '';
+}
+// The level beside the balance, and the news about it. That stays where it is
+// until it is closed or its page is left, and the server is told that it was seen.
+// News about a coupon take the same place, after those about a level.
+let levelled = null, reached = null, coupons = [];
+const showLevels = () => { if (levelled) openModal('会员等级', levelTable(levelled)); };
+function showLevel(shop) {
+  levelled = shop?.level ? shop : null;
+  coupons = shop?.coupons || [];
+  const level = levelled?.level, button = $('#site-level');
+  button.hidden = !level?.rank;
+  if (level?.rank) {
+    button.innerHTML = `${moon(level.rank)}<span></span>`;
+    button.lastElementChild.textContent = level.name;
+    button.setAttribute('aria-label', `会员等级：${level.name}`);
+  }
+  reached = newsOf(reached, levelled);
+  drawReached();
+}
+function drawReached() {
+  const slot = $('#level-up');
+  if (reached?.seen && view !== 'service') reached = null;
+  const html = reached ? levelUp(reached.shop) : view === 'service' ? couponNews(coupons, clock.now()) : '';
+  slot.hidden = !html;
+  if (!html) { slot.innerHTML = ''; return; }
+  if (!reached) { if (slot.innerHTML !== html) slot.innerHTML = html; return; }
+  if (reached.seen || view !== 'service') return;
+  slot.innerHTML = html;
+  reached.seen = true;
+  // If this gets lost, it is said once more next time.
+  api.levelSeen(reached.shop.level.rank).catch(() => {});
 }
 function render(snapshot = false) {
   const source = state.snap;

@@ -34,6 +34,12 @@ func (s *Store) DeleteProduct(id string, version int64, actor string) error {
 	if _, err = tx.Exec(`DELETE FROM group_prices WHERE product_id=?`, id); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(`DELETE FROM level_prices WHERE product_id=?`, id); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM product_floors WHERE product_id=?`, id); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(`DELETE FROM shop_products WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM shop_orders WHERE product_id=?1)
  AND NOT EXISTS(SELECT 1 FROM topup_purchases WHERE product_id=?1)`, id); err != nil {
 		return err

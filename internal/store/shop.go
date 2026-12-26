@@ -41,6 +41,17 @@ type Product struct {
 	Waiting int64 `json:"waiting"`
 	// Special marks a price that only this user's group has.
 	Special bool `json:"special,omitempty"`
+	// ListPrice is what this user would pay without their level, if they pay less
+	// for it. PriceName is the name of the level. Somebody with a price of their
+	// group never learns the normal price: ListName does not call it that, and if
+	// the group pays more, there is only the price itself.
+	ListPrice int64  `json:"listPrice,omitempty"`
+	ListName  string `json:"listName,omitempty"`
+	PriceName string `json:"priceName,omitempty"`
+	// Coupons that lower the price for this user, the best one first. OwnName is
+	// what Price is called beside them.
+	Coupons []CouponFit `json:"coupons,omitempty"`
+	OwnName string      `json:"ownName,omitempty"`
 	// Bought counts the orders of this user in the last 30 days, for a client.
 	Bought   int64  `json:"bought,omitempty"`
 	BoughtAt string `json:"boughtAt,omitempty"` // the last of them
@@ -131,23 +142,64 @@ func (s *Store) products(q reader, all bool, tenant string) ([]Product, error) {
 
 // ProductsFor lists what a user can buy at the prices that user pays. Nothing
 // about other prices or the shop's margins is included.
-func (s *Store) ProductsFor(tenant string) ([]Product, error) { return s.productsFor(s.db, tenant) }
+func (s *Store) ProductsFor(tenant string) ([]Product, error) {
+	list, _, _, err := s.productsFor(s.db, tenant)
+	return list, err
+}
 
-func (s *Store) productsFor(q reader, tenant string) ([]Product, error) {
+// productsFor also has the coupons of the user, nil while they are not open.
+func (s *Store) productsFor(q reader, tenant string) ([]Product, *LevelView, []CouponView, error) {
 	list, err := s.products(q, false, tenant)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
+	}
+	v, err := s.pricingTx(q, tenant)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	level, err := levelView(q, tenant, v, list)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	open, err := featureOpen(q, couponsKey, tenant)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var coupons []coupon
+	var views []CouponView
+	now := s.Now().Unix()
+	if open {
+		if coupons, err = couponsOf(q, tenant); err != nil {
+			return nil, nil, nil, err
+		}
+		views = couponViews(coupons, list, now)
 	}
 	for i := range list {
 		p := &list[i]
-		var group string
-		if p.Price, group, _, err = priceFor(q, tenant, p.ID, p.Price); err != nil {
-			return nil, err
+		fits, err := v.couponFits(*p, coupons, now)
+		if err != nil {
+			return nil, nil, nil, err
 		}
-		p.Special = group != ""
+		quote, err := v.quote(*p, offer{})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		bare := v.bare(*p)
+		p.Price, p.Special = quote.Pay, quote.Kind == KindGroup
+		if quote.Kind == KindLevel {
+			p.PriceName = quote.KindName
+			if _, grouped := v.groupPrices[p.ID]; !grouped {
+				p.ListPrice, p.ListName = quote.Base, "普通价"
+			} else if !bare {
+				p.ListPrice, p.ListName = quote.Base, "原价"
+			}
+		}
+		if len(fits) > 0 {
+			p.Coupons, p.OwnName = fits, v.ownName(p.ID, quote)
+		}
 		p.RebateBP, p.Sort = 0, 0
 	}
-	return list, nil
+	return list, level, views, nil
 }
 
 // SaveProduct creates a product, or replaces the version the caller has read.
@@ -232,6 +284,8 @@ type Order struct {
 	Help      string `json:"help,omitempty"`
 	HelpNo    int64  `json:"helpNo,omitempty"`
 	HelpReply string `json:"helpReply,omitempty"`
+	// CouponOff is what a coupon took off the price.
+	CouponOff int64 `json:"couponOff,omitempty"`
 	// Excluded says that the account was closed after its user chose to go on
 	// with a bad address, so that the order is not replaced or refunded.
 	Excluded bool `json:"excluded,omitempty"`
@@ -270,7 +324,7 @@ func (s *Store) orders(q reader, tenant, status string, before int64, limit int)
  CASE WHEN `+orderWaitsSQL("o", "?5")+` THEN (SELECT count(*) FROM shop_orders q WHERE q.plan=o.plan
   AND `+orderWaitsSQL("q", "?5")+` AND (`+orderTurnSQL("q")+`)<(`+orderTurnSQL("o")+`)) ELSE 0 END,
  `+renewalPendingSQL("o", "?5")+`,COALESCE((SELECT p.ends_at FROM shop_orders p WHERE p.id=o.parent_id AND p.status='active'),0),
- COALESCE((SELECT r.id FROM shop_orders r WHERE r.parent_id=o.id AND r.status='queued'),'')
+ COALESCE((SELECT r.id FROM shop_orders r WHERE r.parent_id=o.id AND r.status='queued'),''),COALESCE((SELECT q.coupon_off FROM price_quotes q WHERE q.ref=o.id),0)
  FROM shop_orders o JOIN tenants t ON t.id=o.tenant_id LEFT JOIN exclusive_accounts x ON x.id=o.card_id LEFT JOIN accounts a ON a.id=o.card_id
  WHERE (?1='' OR o.tenant_id=?1) AND (?2='' OR o.status=?2) AND (?3=0 OR o.seq<?3) ORDER BY o.seq DESC LIMIT ?4`, tenant, status, before, limit, s.Now().Unix())
 	if err != nil {
@@ -284,11 +338,12 @@ func (s *Store) orders(q reader, tenant, status string, before int64, limit int)
 		var ahead, renews int64
 		var pending bool
 		var renewal string
-		o, err := scanOrder(rows, &name, &email, &ahead, &pending, &renews, &renewal)
+		var off int64
+		o, err := scanOrder(rows, &name, &email, &ahead, &pending, &renews, &renewal, &off)
 		if err != nil {
 			return nil, 0, err
 		}
-		o.TenantName, o.CardEmail, o.Ahead, o.Pending, o.RenewalID = name, email, ahead, pending, renewal
+		o.TenantName, o.CardEmail, o.Ahead, o.Pending, o.RenewalID, o.CouponOff = name, email, ahead, pending, renewal, off
 		if pending {
 			o.RenewsAt = FormatTime(renews)
 		}
@@ -340,6 +395,8 @@ type OrderRequest struct {
 	ParentID  string `json:"parentId"`
 	Price     int64  `json:"price"`
 	Idem      string `json:"idem"`
+	// Coupon is the one to use. Price is what remains to be paid then.
+	Coupon string `json:"coupon,omitempty"`
 	// Seen is what the shop looked like when the user decided.
 	Seen *SeenShop `json:"seen,omitempty"`
 
@@ -347,8 +404,12 @@ type OrderRequest struct {
 	// its buyer went to pay, and counts from the moment it was paid.
 	terms *purchaseTerms
 	paid  int64
-	// Any other product has to be what its payment was made for.
+	// Any other product has to be what its payment was made for, at the price
+	// that was agreed then as long as the normal price is the same.
 	paidFor *purchaseTerms
+	// When the payment was opened, 0 without one. The time of its coupon has
+	// stood still since.
+	agreed int64
 }
 
 // PlaceOrder charges the wallet, records the order and delivers it in one
@@ -403,9 +464,10 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	}
 	var p Product
 	var groupID, groupName string
+	var quote *Quote // nil for a renewal whose payment an older server has opened
 	if v := in.terms; v != nil {
 		p = Product{ID: in.ProductID, Name: v.name, Price: in.Price, Effect: v.effect, Plan: v.plan, Days: v.days, RebateBP: v.rebateBP}
-		groupID, groupName = v.groupID, v.groupName
+		groupID, groupName, quote = v.groupID, v.groupName, v.quote
 		// Another payment may have used up the limit since checkout. The
 		// product may be deleted by now, this was paid before.
 		if err = tx.QueryRow(`SELECT max_per_user FROM shop_products WHERE id=?`, p.ID).Scan(&p.MaxPerUser); err != nil {
@@ -418,9 +480,17 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		if p, err = scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1 AND p.deleted_at=0`, in.ProductID)); err != nil {
 			return Order{}, false, err
 		}
-		if p.Price, groupID, groupName, err = priceFor(tx, tenant, p.ID, p.Price); err != nil {
-			return Order{}, false, err
+		if v := in.paidFor; v != nil && v.quote != nil && v.quote.List == p.Price {
+			quote = v.quote
+		} else {
+			now, err := s.priceTx(tx, tenant, p, in.Coupon, in.agreed != 0)
+			if err != nil {
+				return Order{}, false, err
+			}
+			quote = &now
 		}
+		p.Price = quote.Pay
+		groupID, groupName = quote.group()
 	}
 	if p.Price != in.Price {
 		return Order{}, false, conflict("price_changed", "商品价格已更新，请确认后重新下单")
@@ -491,6 +561,16 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 			err = errRenewalExists
 		}
 		return Order{}, false, err
+	}
+	if quote != nil {
+		if err = saveQuoteTx(tx, o.ID, *quote); err != nil {
+			return Order{}, false, err
+		}
+		if quote.CouponID != "" {
+			if err = useCouponTx(tx, o.ID, quote.CouponID, cmp.Or(in.agreed, now)); err != nil {
+				return Order{}, false, err
+			}
+		}
 	}
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "order", ref: o.ID, note: p.Name, actor: actor, cash: -o.Cash, bonus: -o.Bonus}, now); err != nil {
 		return Order{}, false, err
@@ -697,6 +777,14 @@ func (s *Store) CancelOrder(id, tenant, actor, note string) error {
 }
 
 func (s *Store) cancelOrderTx(tx *sql.Tx, o Order, note, actor string, now int64) error {
+	if err := s.payBackTx(tx, o, note, actor, now); err != nil {
+		return err
+	}
+	return returnCouponTx(tx, o.ID, actor == "tenant:"+o.TenantID, now)
+}
+
+// payBackTx is all there is to cancelling for a server that knows no coupons.
+func (s *Store) payBackTx(tx *sql.Tx, o Order, note, actor string, now int64) error {
 	if err := requireOne(tx.Exec(`UPDATE shop_orders SET status='cancelled',refunded_cash=cash,refunded_bonus=bonus,closed_at=? WHERE id=? AND status='queued'`, now, o.ID)); err != nil {
 		return err
 	}
@@ -1080,7 +1168,7 @@ func reviseRebateTx(tx *sql.Tx, order, actor string, now int64) error {
 	return err
 }
 
-// ShopPass ends finished orders and pays due rebates. It is safe to repeat.
+// ShopPass ends finished orders, pays due rebates and gives out coupons. It is safe to repeat.
 func (s *Store) ShopPass() error {
 	if err := s.endOrders(); err != nil {
 		return err
@@ -1091,7 +1179,7 @@ func (s *Store) ShopPass() error {
 			return err
 		}
 		if !more {
-			return nil
+			return s.issueCoupons()
 		}
 	}
 }
