@@ -21,15 +21,145 @@ type PriceGroup struct {
 	Missing []string `json:"missing,omitempty"`
 }
 
-// priceFor is the only place that decides what a user pays.
-func priceFor(q queryRower, tenant, product string, base int64) (price int64, groupID, groupName string, err error) {
-	err = q.QueryRow(`SELECT gp.price,g.id,g.name FROM tenants t JOIN price_groups g ON g.id=t.price_group JOIN group_prices gp ON gp.group_id=g.id
- WHERE t.id=? AND gp.product_id=?`, tenant, product).Scan(&price, &groupID, &groupName)
-	if errors.Is(err, sql.ErrNoRows) {
-		return base, "", "", nil
-	}
-	return price, groupID, groupName, err
+// What a price comes from.
+const (
+	KindGroup = "group"
+	KindLevel = "level"
+)
+
+// Quote is what one user pays for one product, and why.
+type Quote struct {
+	List int64 `json:"list"` // the normal price
+	Own  int64 `json:"own"`  // the price of this user
+	Pay  int64 `json:"pay"`  // what is charged
+	// Where Pay comes from: "", KindGroup or KindLevel.
+	Kind       string `json:"kind,omitempty"`
+	KindID     string `json:"kindId,omitempty"`
+	KindName   string `json:"kindName,omitempty"`
+	CouponID   string `json:"couponId,omitempty"`
+	CouponName string `json:"couponName,omitempty"`
+	CouponOff  int64  `json:"couponOff,omitempty"`
 }
+
+// offer is what a purchase claims besides the user's own price. Coupons and
+// teams are not sold yet: whoever adds them says here what they need.
+type offer struct {
+	gift   bool
+	coupon *couponOffer
+	team   *teamOffer
+}
+type couponOffer struct{}
+type teamOffer struct{}
+
+// pricing is what the prices of one user depend on.
+type pricing struct {
+	group, groupName string
+	groupPrices      map[string]int64
+
+	// Levels, their prices and the floors only count while levels are open to
+	// this user. Until then everybody pays exactly what they paid before.
+	open        bool
+	levels      []Level
+	levelPrices map[string]memberPrices
+	floors      map[string]int64
+	spent       int64
+	rank, told  int
+}
+
+// pricingTx reads it, once per request and in the transaction of the caller.
+func (s *Store) pricingTx(q reader, tenant string) (v pricing, err error) {
+	rows, err := q.Query(`SELECT g.id,g.name,gp.product_id,gp.price FROM tenants t JOIN price_groups g ON g.id=t.price_group JOIN group_prices gp ON gp.group_id=g.id WHERE t.id=?`, tenant)
+	if err != nil {
+		return v, err
+	}
+	defer rows.Close()
+	v.groupPrices = map[string]int64{}
+	for rows.Next() {
+		var product string
+		var price int64
+		if err = rows.Scan(&v.group, &v.groupName, &product, &price); err != nil {
+			return v, err
+		}
+		v.groupPrices[product] = price
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return v, err
+	}
+	if v.open, err = featureOpen(q, levelsKey, tenant); err != nil || !v.open {
+		return v, err
+	}
+	if v.levels, _, err = levelsOf(q); err != nil {
+		return v, err
+	}
+	if v.levelPrices, err = levelPricesOf(q); err != nil {
+		return v, err
+	}
+	if v.floors, err = floorsOf(q); err != nil {
+		return v, err
+	}
+	if v.spent, err = spentTx(q, tenant); err != nil {
+		return v, err
+	}
+	var atLeast int
+	err = q.QueryRow(`SELECT at_least,told FROM member_users WHERE tenant_id=?`, tenant).Scan(&atLeast, &v.told)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return v, err
+	}
+	v.rank = rankOf(v.levels, v.spent, atLeast)
+	return v, nil
+}
+
+// quote is the only place that decides what a user pays. p has the normal
+// price. Of prices that are the same the first counts: the normal one, that of
+// the group, that of the level.
+func (v pricing) quote(p Product, o offer) (Quote, error) {
+	if o.coupon != nil || o.team != nil {
+		return Quote{}, conflict("offer_conflict", "这几种优惠不能一起使用")
+	}
+	q := Quote{List: p.Price, Own: p.Price}
+	// While levels are closed the price of the group counts even if it is higher.
+	if price, set := v.groupPrices[p.ID]; set && (!v.open || price < q.Own) {
+		q.Own, q.Kind, q.KindID, q.KindName = price, KindGroup, v.group, v.groupName
+	}
+	if v.open && v.rank > 0 {
+		if price := v.levelPrices[p.ID].upTo(v.rank); price > 0 {
+			if price = max(price, v.floors[p.ID]); price < q.Own {
+				q.Own, q.Kind, q.KindID, q.KindName = price, KindLevel, fmt.Sprint(v.rank), v.levels[v.rank-1].Name
+			}
+		}
+	}
+	q.Pay = q.Own
+	return q, nil
+}
+
+// group is what an order says about it, for older servers too.
+func (q Quote) group() (id, name string) {
+	if q.Kind == KindGroup {
+		return q.KindID, q.KindName
+	}
+	return "", ""
+}
+
+// saveQuoteTx keeps what was agreed, with the order or payment it belongs to.
+func saveQuoteTx(tx *sql.Tx, ref string, q Quote) error {
+	_, err := tx.Exec(`INSERT INTO price_quotes(ref,list,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		ref, q.List, q.Own, q.Pay, q.Kind, q.KindID, q.KindName, q.CouponID, q.CouponName, q.CouponOff)
+	return err
+}
+
+// quoteOf returns nil for what an older server has sold.
+func quoteOf(r queryRower, ref string) (*Quote, error) {
+	var q Quote
+	err := r.QueryRow(`SELECT list,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off FROM price_quotes WHERE ref=?`, ref).
+		Scan(&q.List, &q.Own, &q.Pay, &q.Kind, &q.KindID, &q.KindName, &q.CouponID, &q.CouponName, &q.CouponOff)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &q, err
+}
+
+// OrderQuote is what the price of an order was made of, or nil.
+func (s *Store) OrderQuote(id string) (*Quote, error) { return quoteOf(s.db, id) }
 
 func (s *Store) PriceGroups() ([]PriceGroup, error) {
 	products, err := s.Products(true)

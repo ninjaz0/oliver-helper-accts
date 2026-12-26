@@ -118,6 +118,11 @@ func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider str
 			no, buy.ProductID, buy.ParentID, buy.Name, buy.Price, buy.terms.effect, buy.terms.plan, buy.terms.days, buy.terms.rebateBP, buy.terms.groupID, buy.terms.groupName); err != nil {
 			return Topup{}, err
 		}
+		if q := buy.terms.quote; q != nil {
+			if err = saveQuoteTx(tx, no, *q); err != nil {
+				return Topup{}, err
+			}
+		}
 	}
 	return scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, no))
 }
