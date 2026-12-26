@@ -335,6 +335,14 @@
 - 回填仅接受 16 KiB 内的一个 JSON 对象。回调必须为 HTTP 本机 `localhost:1455` 或 `127.0.0.1:1455` 的 `/auth/callback`，含唯一非空 `code` 和 `state`。格式错误或本次 `state` 不匹配返回 400，不消耗原流程。提交结果未知时只查进度，不自动重交。
 - 保存事务复核原会话、权限和目标版本。登出或失权先提交时不再写入本次授权。已保存的账号不受登出影响。请勿记录链接、回调、设备码或凭据。
 
+### 到期账号转入号池
+
+`POST /api/admin/exclusive/{id}/pool/start`，HTTPS，仅平台管理员。提交 `method`（`pkce` 或 `device`）、`poolId`、`dispatchMode`（`share` 或 `lease`），可带 `requestId` 和 `replaceFlowId`。响应和对应的启动接口相同。先完整演练一遍写入再给授权材料，号池已删除、没到期、在售后中或登录异常时返回 409。
+
+之后和其他独享授权一样：链接用 `/api/admin/exclusive/{id}/pkce/complete` 回填，进度、取消和重试用同一组接口，每张卡同时只有一个授权。`completed` 时 `accountId` 是新的号池账号。`failed` 且 `reason` 为 `not_moved` 表示没有转入，`error` 是原因，独享记录不变，这次得到的登录会撤销。
+
+转入在一个事务里移除独享卡并新建号池账号。`/api/account-deletions` 的记录带 `movedTo`（`accountId`、`poolId`、`poolName`）和可选的 `serviceStartedAt`，`reason` 为「转入号池」。
+
 ### 3.1 设备码登录
 
 - **`POST /api/accounts/login/device/start`**

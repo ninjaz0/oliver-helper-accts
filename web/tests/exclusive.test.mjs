@@ -526,6 +526,23 @@ test('a term that is over says so', () => {
   assert.equal(remains(later, now, '', '后到期'), '1 小时后到期');
 });
 
+test('an expired account can go into a pool, and says once that it expired', () => {
+  const over = { ...card, status: 'expired', tenantId: 'u', endsAt: earlier, canAssign: false };
+  const html = item => accountList([item]) + '|' + accountDetail(item, { clock: now });
+  const [item, kept] = accountItems({ tenants: [{ id: 'u', name: '甲' }], exclusiveAccounts: [{ ...over, canMove: true }, over] }, { clock: now });
+  const [list, detail] = html(item).split('|');
+  assert.equal(list.match(/已到期/g).length, 1);
+  assert.equal(detail.match(/已到期/g).length, 1);
+  for (const part of [list, detail]) assert.match(part, new RegExp(`data-exclusive="move" data-id="${card.id}"[^>]*>转入号池<`));
+  assert.match(list, /正常 1/, 'it is no fault');
+  // In after-sales, or known to be gone: the server does not offer it.
+  assert.doesNotMatch(html(kept), /转入号池/);
+  for (const status of ['assigned', 'fault', 'ready', 'pending']) {
+    const [other] = accountItems({ exclusiveAccounts: [{ ...card, status }] }, { clock: now });
+    assert.doesNotMatch(html(other), /转入号池/, status);
+  }
+});
+
 test('the sign-in switch says when nobody could take part', () => {
   assert.match(loginModeNote({ insiders: 0 }, 'test'), /先在用户管理里打开/);
   assert.match(loginModeNote({ insiders: 2 }, 'test'), /重新授权/);

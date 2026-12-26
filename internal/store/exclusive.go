@@ -259,7 +259,10 @@ type ExclusiveCard struct {
 	SampleID   string `json:"sampleId,omitempty"`
 	CanAssign  bool   `json:"canAssign,omitempty"`
 	CanDiscard bool   `json:"canDiscard,omitempty"`
-	IsCurrent  bool   `json:"isCurrent,omitempty"`
+	// CanMove: the service is over and the card may go into a pool. Only in an
+	// administrator's snapshot, see movableTx.
+	CanMove   bool `json:"canMove,omitempty"`
+	IsCurrent bool `json:"isCurrent,omitempty"`
 	// Login says how the card reaches the computer that asks, see reach.
 	Login        string `json:"login,omitempty"`
 	LoginVersion int64  `json:"loginVersion,omitempty"`

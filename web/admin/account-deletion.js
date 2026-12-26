@@ -92,6 +92,18 @@ export function deletionPreview(p, { reason = '', revokeUpstream = true, orderAc
   </div>`;
 }
 
+const day = (iso) => { const d = new Date(iso), y = d.getFullYear(); return `${y === new Date().getFullYear() ? '' : y + ' 年 '}${d.getMonth() + 1} 月 ${d.getDate()} 日`; };
+
+// An account that went on in a pool. What was left of its service matters here,
+// not what the removal did.
+function moved(p) {
+  const user = p.users.find(u => u.tenantId === p.ownerId);
+  return `<p>转入 · ${esc(p.movedTo.poolName)}</p>
+    ${user ? `<p>用户 · ${esc(user.name || user.tenantId)}</p>` : ''}
+    ${p.serviceEndsAt ? `<p>服务期 · ${p.serviceStartedAt ? day(p.serviceStartedAt) + ' 至 ' : '到 '}${day(p.serviceEndsAt)}</p>` : ''}
+    ${['retry', 'failed'].includes(p.revokeStatus) ? '<p class="deletion-warning">以前的登录还没有撤销。在 ChatGPT 设置里退出所有设备后，要在号池里重新登录这个账号。</p>' : ''}`;
+}
+
 function actorName(actor, tenants) {
   if (actor === 'platform' || actor === 'platform_key') return '管理密钥';
   // 0.5.2 recorded platform:, later versions record admin:.
@@ -115,16 +127,16 @@ export function deletionHistory(page, offset, tenants, attentionOnly = false) {
       </div>
     </div>
     ${page.records.length ? page.records.map(p => {
-      const [label, tone] = revocation[p.revokeStatus] || ['状态未知', 'neutral'];
+      const [label, tone] = p.movedTo && !['retry', 'failed'].includes(p.revokeStatus) ? ['已转入号池', 'neutral'] : revocation[p.revokeStatus] || ['状态未知', 'neutral'];
       return `<details data-deletion-id="${esc(p.id)}">
         <summary><span>${identity(p)}</span>
           <span>${fmtDateTime(p.deletedAt)}<span class="cell-sub">${esc(actorName(p.actor, tenants))}</span></span>
           <span class="badge badge--${tone}">${label}</span></summary>
-        <div class="deletion-detail">
+        <div class="deletion-detail">${p.movedTo ? moved(p) : `
           <p>原因 · ${esc(p.reason || '未填写')}</p>
           ${['retry','failed'].includes(p.revokeStatus) ? '<p class="deletion-warning">请在 ChatGPT 设置中检查会话并退出所有设备。</p>' : ''}
           ${impact(p, true)}
-          <p class="muted">设备回执仅表示客户端报告了清理，无法确认已打开的会话失效。</p>
+          <p class="muted">设备回执仅表示客户端报告了清理，无法确认已打开的会话失效。</p>`}
         </div>
       </details>`;
     }).join('') : `<div class="empty">${attentionOnly ? '没有需要处理的撤销记录' : '暂无已删除账号'}</div>`}

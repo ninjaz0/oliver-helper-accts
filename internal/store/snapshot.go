@@ -251,6 +251,9 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 		if err = addNotesTx(tx, snap.ExclusiveAccounts); err != nil {
 			return snap, err
 		}
+		if err = movableTx(tx, snap.ExclusiveAccounts); err != nil {
+			return snap, err
+		}
 		if err = tx.QueryRow(`SELECT ` + clientLoginModeSQL).Scan(&snap.ClientLogin); err != nil {
 			return snap, err
 		}
@@ -342,6 +345,11 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 	}
 	if err := tRows.Err(); err != nil {
 		return snap, err
+	}
+	if role != "platform" && len(snap.Tenants) == 1 {
+		if err = movedHistoryTx(tx, &snap.Tenants[0]); err != nil {
+			return snap, err
+		}
 	}
 	snap.Summary.TotalTenants = len(snap.Tenants)
 

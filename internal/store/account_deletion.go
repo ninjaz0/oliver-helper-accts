@@ -42,6 +42,16 @@ type DeletionImpact struct {
 	ImpactVersion    string           `json:"impactVersion"`
 	// Order is the paid order this card currently serves.
 	Order *DeletionOrder `json:"order,omitempty"`
+	// MovedTo is set if the card was not deleted but went into a pool. Earlier
+	// servers ignore it and show the reason instead.
+	MovedTo          *DeletionMove `json:"movedTo,omitempty"`
+	ServiceStartedAt string        `json:"serviceStartedAt,omitempty"`
+}
+
+type DeletionMove struct {
+	AccountID string `json:"accountId"`
+	PoolID    string `json:"poolId"`
+	PoolName  string `json:"poolName"`
 }
 
 type DeletionOrder struct {
@@ -427,8 +437,12 @@ func detachAccount(tx *sql.Tx, p DeletionImpact, actor string, now int64) error 
 	if p.Kind == UserKindExclusive {
 		// Keep the historic selection, including a personal-login pause. An
 		// empty selection is interpreted as consent to choose the first card.
-		if _, err := tx.Exec(`UPDATE devices SET dispatch_enabled=0 WHERE exclusive_current_id=? AND tenant_id=?`, p.ID, p.OwnerID); err != nil {
-			return err
+		// A move comes after the end of the service. The computers stay as they
+		// are, so that a renewal which waits for stock still reaches them.
+		if p.MovedTo == nil {
+			if _, err := tx.Exec(`UPDATE devices SET dispatch_enabled=0 WHERE exclusive_current_id=? AND tenant_id=?`, p.ID, p.OwnerID); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(`UPDATE accounts SET exclusive_id=NULL WHERE exclusive_id=?`, p.ID); err != nil {
 			return err
@@ -496,6 +510,10 @@ func (s *Store) recordDeletion(tx *sql.Tx, r *AccountDeletion, src deletionSourc
 	// If they are to be revoked, the queue above has them now.
 	if err = s.endLoginsTx(tx, `card_id=?`, "账号已删除", false, now, r.ID); err != nil {
 		return err
+	}
+	if r.MovedTo != nil {
+		// An entry for administrators, so it names no tenant.
+		return s.recordAuditTx(tx, "", r.Actor, "exclusive.move", "exclusive", r.ID, r.Email+" 已转入号池「"+r.MovedTo.PoolName+"」", now)
 	}
 	detail := cmp.Or(r.Email, r.Label)
 	if r.Reason != "" {
