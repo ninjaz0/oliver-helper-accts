@@ -611,6 +611,9 @@ const (
 // NoteBlocked is what the server found out if OpenAI said so in as many words.
 const NoteBlocked = "OpenAI 已停用这个账号"
 
+// NoteOtherPlan is what the server found out if the subscription is gone.
+const NoteOtherPlan = "额度返回的套餐不是 Plus 或 Pro，请确认订阅后重新授权"
+
 var faultNotes = map[string]string{
 	"password": "OpenAI 不接受密码", "code": "OpenAI 不接受两步码", "blocked": NoteBlocked, "missing": "这个邮箱没有注册 OpenAI 账号",
 	"mail": "必须用邮箱验证码登录，但取不到验证码", "plan": "登录后的套餐和录入的不同",

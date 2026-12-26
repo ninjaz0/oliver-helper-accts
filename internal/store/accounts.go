@@ -428,10 +428,18 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 	if dispatchMode == "" {
 		dispatchMode = GrantShare
 	}
-	accountID = NewID("acc")
+	if accountID, err = s.createAccountTx(tx, in, label, dispatchMode, now); err != nil {
+		return "", "", nil, err
+	}
+	return accountID, "", nil, tx.Commit()
+}
+
+// createAccountTx adds an account whose input has been checked already.
+func (s *Store) createAccountTx(tx *sql.Tx, in AccountUpsertInput, label, dispatchMode string, now int64) (string, error) {
+	accountID := NewID("acc")
 	sealed, err := s.vault.Encrypt(accountID, in.Bundle)
 	if err != nil {
-		return "", "", nil, err
+		return "", err
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO accounts(
@@ -442,9 +450,9 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','',0,?,?,?,?)`,
 		accountID, label, in.Email, in.ChatGPTAccountID, in.ChatGPTUserID, in.OrgID, in.PlanType, dispatchMode,
 		ModeIdle, RefreshOwnerServer, int64(1), strings.TrimSpace(in.ProxyURL), boolToInt(in.Bundle.HasRefreshToken()), in.MaxShared,
-		in.ATExpiresAt, now, sealed, fp, now, now,
+		in.ATExpiresAt, now, sealed, s.rtFingerprint(in.Bundle), now, now,
 	); err != nil {
-		return "", "", nil, accountWriteError(err)
+		return "", accountWriteError(err)
 	}
 	kind := in.SourceKind
 	if kind == "" {
@@ -455,12 +463,9 @@ func (s *Store) UpsertAccount(in AccountUpsertInput) (accountID string, prevRT s
 		detail = fmt.Sprintf("接入成功 (%s)", in.Email)
 	}
 	if err := s.recordTokenEventTx(tx, accountID, 1, "admin", kind, detail, now); err != nil {
-		return "", "", nil, err
+		return "", err
 	}
-	if err := s.recordAuditTx(tx, "", in.Actor, "接入账号", "account", accountID, fmt.Sprintf("%s (%s)", label, in.Email), now); err != nil {
-		return "", "", nil, err
-	}
-	return accountID, "", nil, tx.Commit()
+	return accountID, s.recordAuditTx(tx, "", in.Actor, "接入账号", "account", accountID, fmt.Sprintf("%s (%s)", label, in.Email), now)
 }
 
 // GetAccount loads an account row including encrypted token blob.

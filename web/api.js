@@ -237,6 +237,7 @@ export const api = {
   addExclusive: (body) => request('POST', '/api/admin/exclusive', body),
   authorizeExclusive: (id, body = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/authorize`, body),
   startExclusivePKCE: (id, body) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/pkce/start`, body),
+  startMoveToPool: (id, body) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/pool/start`, body),
   completeExclusivePKCE: (id, body) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/pkce/complete`, body),
   loginProgress: (id, opts) => request('GET', `/api/accounts/login/flows/${encodeURIComponent(id)}`, undefined, opts),
   lookupLogin: (requestId, opts) => request('POST', '/api/accounts/login/flows/lookup', { requestId }, opts),

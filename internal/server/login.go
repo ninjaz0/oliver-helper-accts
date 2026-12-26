@@ -25,6 +25,9 @@ func (s *Server) validateLogin(work loginWork) error {
 	if work.target.exclusiveID == "" {
 		return nil
 	}
+	if work.move != nil {
+		return s.store.CheckMovable(work.target.exclusiveID)
+	}
 	card, err := s.loginCard(work.target.exclusiveID)
 	if err != nil {
 		return err
@@ -49,10 +52,14 @@ func (m *flowManager) fail(f *loginFlow, phase string, reply *loginReply) *login
 func (s *Server) prepareLogin(ctx context.Context, f *loginFlow, pool poolOptions, actor string) *loginReply {
 	m := s.flows
 	defer m.fail(f, "starting", loginError(500, "start_failed", "授权准备中断，请重新发起"))
-	work := loginWork{target: f.target, actor: actor, pool: pool}
+	work := loginWork{target: f.target, actor: actor, pool: pool, move: f.move}
 	deadline := f.expires
 	var original store.Account
-	if f.target.exclusiveID != "" {
+	if f.move != nil {
+		if err := s.store.RehearseMove(f.target.exclusiveID, *f.move); err != nil {
+			return m.fail(f, "starting", loginStoreError(err))
+		}
+	} else if f.target.exclusiveID != "" {
 		card, err := s.loginCard(f.target.exclusiveID)
 		if err != nil {
 			return m.fail(f, "starting", loginStoreError(err))
@@ -119,7 +126,7 @@ func (s *Server) prepareLogin(ctx context.Context, f *loginFlow, pool poolOption
 			var network *oauth.RequestError
 			if errors.As(err, &network) {
 				msg = "服务器无法连接授权服务，请检查服务器网络后重试"
-				if f.target.exclusiveID != "" {
+				if f.target.exclusiveID != "" && f.move == nil {
 					msg += "。资料已保存，无需重新录入"
 				}
 			}
@@ -235,7 +242,20 @@ func (s *Server) exchangeLogin(f *loginFlow, work loginWork, code string) *login
 	var prev string
 	var devices []string
 	reason := ""
-	if id != "" {
+	if work.move != nil {
+		probe, stop := context.WithTimeout(context.Background(), 40*time.Second)
+		defer stop()
+		moved, err := s.coord.MoveExclusive(probe, id, *work.move, res, work.actor, detail, work.guard)
+		if err != nil {
+			reply := moveError(err)
+			if reply.reason != "check_result" {
+				s.noteMoveFailure(id, work.actor, reply.message)
+			}
+			return m.fail(f, "completing", reply)
+		}
+		s.afterMove(moved)
+		id = moved.MovedTo.AccountID
+	} else if id != "" {
 		probe, stop := context.WithTimeout(context.Background(), 25*time.Second)
 		defer stop()
 		saved, err := s.coord.CompleteExclusive(probe, id, work.generation, res, work.actor, work.guard)

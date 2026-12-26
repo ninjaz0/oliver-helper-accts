@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -115,30 +116,98 @@ func (s *Server) loginStart(method string) func(http.ResponseWriter, *http.Reque
 				return
 			}
 		}
-		if opts.RequestID == "" {
-			opts.RequestID = store.NewID("req")
-		}
-		if !validLoginID.MatchString(opts.RequestID) || (opts.ReplaceFlowID != "" && !validLoginID.MatchString(opts.ReplaceFlowID)) {
-			writeErr(w, 400, "请检查授权编号")
-			return
-		}
-		ttl := 15 * time.Minute
-		if method == linkMethod && id == "" {
-			ttl = 30 * time.Minute
-		}
-		params, _ := json.Marshal(pool)
-		f := &loginFlow{id: store.NewID("flow"), method: method, status: "starting", expires: s.store.Now().Add(ttl).Truncate(time.Second),
-			request: loginRequest{a.session, opts.RequestID}, replace: opts.ReplaceFlowID, digest: store.HashSHA256(string(params)),
-			target: loginTarget{exclusiveID: id, reauthID: pool.ReauthAccountID}}
-		ctx, reply := s.reserveLogin(r.Context(), f)
-		if reply == nil {
-			reply = s.prepareLogin(ctx, f, pool, a.actor())
-			if reply.code != 200 && f.replace != "" {
-				reply = s.settleReplaced(f, reply)
-			}
-		}
-		reply.write(w)
+		s.beginLogin(w, r, a, method, id, opts, pool, nil)
 	}
+}
+
+func (s *Server) beginLogin(w http.ResponseWriter, r *http.Request, a authCtx, method, id string, opts startOptions, pool poolOptions, move *store.MoveTarget) {
+	if opts.RequestID == "" {
+		opts.RequestID = store.NewID("req")
+	}
+	if !validLoginID.MatchString(opts.RequestID) || (opts.ReplaceFlowID != "" && !validLoginID.MatchString(opts.ReplaceFlowID)) {
+		writeErr(w, 400, "请检查授权编号")
+		return
+	}
+	ttl := 15 * time.Minute
+	if method == linkMethod && id == "" {
+		ttl = 30 * time.Minute
+	}
+	params, _ := json.Marshal(pool)
+	if move != nil {
+		params, _ = json.Marshal(move)
+	}
+	f := &loginFlow{id: store.NewID("flow"), method: method, status: "starting", expires: s.store.Now().Add(ttl).Truncate(time.Second),
+		request: loginRequest{a.session, opts.RequestID}, replace: opts.ReplaceFlowID, digest: store.HashSHA256(string(params)),
+		target: loginTarget{exclusiveID: id, reauthID: pool.ReauthAccountID}, move: move}
+	ctx, reply := s.reserveLogin(r.Context(), f)
+	if reply == nil {
+		reply = s.prepareLogin(ctx, f, pool, a.actor())
+		if reply.code != 200 && f.replace != "" {
+			reply = s.settleReplaced(f, reply)
+		}
+	}
+	reply.write(w)
+}
+
+// handleMoveStart begins the sign-in that puts an expired card into a pool. The
+// rest goes like any other sign-in to this card, and there is only one at a time.
+func (s *Server) handleMoveStart(w http.ResponseWriter, r *http.Request, a authCtx) {
+	if !s.secureExclusiveIntake(r) {
+		writeErr(w, 403, "请通过 HTTPS 授权独享账号")
+		return
+	}
+	var body struct {
+		startOptions
+		Method       string `json:"method"`
+		PoolID       string `json:"poolId"`
+		DispatchMode string `json:"dispatchMode"`
+	}
+	if !decodeStrict(w, r, &body, "请检查转入号池的参数", 8192) {
+		return
+	}
+	if body.Method != linkMethod && body.Method != deviceMethod {
+		writeErr(w, 400, "请选择授权方式")
+		return
+	}
+	if body.PoolID == "" {
+		writeErr(w, 400, "请选择号池")
+		return
+	}
+	if body.DispatchMode != store.GrantShare && body.DispatchMode != store.GrantLease {
+		writeErr(w, 400, "分发模式仅支持 share 或 lease")
+		return
+	}
+	s.beginLogin(w, r, a, body.Method, r.PathValue("id"), body.startOptions, poolOptions{}, &store.MoveTarget{PoolID: body.PoolID, DispatchMode: body.DispatchMode})
+}
+
+// moveError says why nothing was moved. The page shows that instead of the
+// form, except if the card itself is gone or the session has ended.
+func moveError(err error) *loginReply {
+	reply := loginStoreError(err)
+	if reply.code == 400 || reply.code == 409 {
+		reply.reason = "not_moved"
+	}
+	return reply
+}
+
+func (s *Server) noteMoveFailure(card, actor, why string) {
+	// By the time somebody reads this, the card may be gone.
+	if a, err := s.store.Exclusive(card); err == nil {
+		why = a.Email + "：" + why
+	}
+	if err := s.store.RecordAudit("", actor, "exclusive.move_failed", "exclusive", card, why); err != nil {
+		s.errors.Record(context.Background(), "error", "flows", "未能记录没有转入号池的原因", nil)
+	}
+}
+
+// afterMove follows the commit. Waiting members of the pool may get the account.
+func (s *Server) afterMove(moved store.AccountDeletion) {
+	s.flows.cancelAccount(moved.ID)
+	if moved.OwnerID != "" {
+		s.coord.NotifyTenantDevices(moved.OwnerID)
+	}
+	s.reconcileManagedTenants()
+	s.signalBudget()
 }
 
 func (s *Server) handleLoginLookup(w http.ResponseWriter, r *http.Request, a authCtx) {

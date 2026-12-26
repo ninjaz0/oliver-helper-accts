@@ -266,7 +266,7 @@ func (s *Store) Orders(tenant, status string, before int64, limit int) ([]Order,
 }
 
 func (s *Store) orders(q reader, tenant, status string, before int64, limit int) ([]Order, int64, error) {
-	rows, err := q.Query(`SELECT `+orderColumns+`,t.name,COALESCE(x.email,a.email,''),
+	rows, err := q.Query(`SELECT `+orderColumns+`,t.name,COALESCE(x.email,a.email,(SELECT json_extract(d.impact_json,'$.email') FROM account_deletions d WHERE d.account_id=o.card_id),''),
  CASE WHEN `+orderWaitsSQL("o", "?5")+` THEN (SELECT count(*) FROM shop_orders q WHERE q.plan=o.plan
   AND `+orderWaitsSQL("q", "?5")+` AND (`+orderTurnSQL("q")+`)<(`+orderTurnSQL("o")+`)) ELSE 0 END,
  `+renewalPendingSQL("o", "?5")+`,COALESCE((SELECT p.ends_at FROM shop_orders p WHERE p.id=o.parent_id AND p.status='active'),0),

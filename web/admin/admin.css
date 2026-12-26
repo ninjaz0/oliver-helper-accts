@@ -114,6 +114,9 @@
 .acc-plan { color: var(--ink-muted); }
 .acc-who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acc-term { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.move-mail { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.move-mail strong { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.move-mail .btn { flex: none; }
 .acc-wrong { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .accounts .btn { position: relative; z-index: 1; height: 30px; min-height: 0; padding: 0 12px; border-radius: 9px; }
 .accounts tr.is-chosen .btn { --btn: var(--surface-1); --btn-ring: var(--ring-card); }

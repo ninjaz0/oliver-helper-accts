@@ -41,15 +41,31 @@ export function bindMethods(root, change) {
   return select;
 }
 
-function poolFields(account) {
-  const lease = account?.dispatchMode === 'lease';
+function dispatchField(lease = false) {
   return `<div class="field"><span class="field__label">分发模式</span>
     <div class="segmented" role="group" aria-label="分发模式">
       ${[['share', '共享'], ['lease', '单设备租用']].map(([mode, label]) => {
         const active = (mode === 'lease') === lease;
         return `<button type="button" class="segmented__item${active ? ' is-active' : ''}" aria-pressed="${active}" data-dm="${mode}">${label}</button>`;
       }).join('')}
-    </div></div>
+    </div></div>`;
+}
+
+const poolOptions = (pools = [], chosen = '') => pools.map((p) =>
+  `<option value="${esc(p.id)}"${p.id === chosen ? ' selected' : ''}>${esc(p.name)}</option>`).join('');
+
+function moveFields(pools) {
+  return `<div class="field"><label class="field__label" for="move-pool">号池</label>
+    <select class="select" id="move-pool">${poolOptions(pools)}</select></div>
+    ${dispatchField()}`;
+}
+
+const mailLine = (email) => `<div class="move-mail"><strong>${esc(email)}</strong>
+  <button type="button" class="btn btn--sm" id="move-copy">复制邮箱</button></div>`;
+const bindMail = (email) => { document.querySelector('#move-copy').onclick = (e) => copyFrom(e.currentTarget, email); };
+
+function poolFields(account) {
+  return `${dispatchField(account?.dispatchMode === 'lease')}
     <div class="field"><label class="field__label" for="ob-label">备注</label>
       <input id="ob-label" class="input" ${account ? '' : 'maxlength="64"'} value="${esc(account?.label || '')}" placeholder="留空使用邮箱"></div>
     <div class="field"><label class="field__label" for="ob-proxy">出口代理（可选）</label>
@@ -63,7 +79,8 @@ function poolFields(account) {
     </div>`;
 }
 
-function instructions(card, account) {
+function instructions(card, account, move) {
+  if (move) return mailLine(card.email);
   if (card) {
     const reauth = card.status === 'needs_relogin';
     return `<div class="banner banner--info"><div class="banner__body cell-note">
@@ -106,7 +123,7 @@ const waiting = (flow) => flow?.status === 'pending' || flow?.status === 'starti
 // One controller per modal. Progress reads may be discarded, starts and
 // submissions are reconciled by ID and never automatically replayed.
 export function createAccountLogin({ openModal, closeModal, snapshot, refreshState, toast, onSaved }) {
-  return function openLogin({ card, account, startMethod } = {}) {
+  return function openLogin({ card, account, startMethod, move = false } = {}) {
     if (!snapshot()?.accountLoginFlows) {
       toast('服务端尚未支持新版授权，请升级并刷新页面。', 'error');
       return;
@@ -115,7 +132,11 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       toast('请通过 HTTPS 打开管理后台授权。', 'error');
       return;
     }
-    const title = card ? (card.status === 'needs_relogin' ? '重新授权独享账号' : '授权独享账号')
+    if (move && !snapshot().pools?.length) {
+      toast('还没有号池，请先在「号池」里新建一个。', 'error');
+      return;
+    }
+    const title = move ? '转入号池' : card ? (card.status === 'needs_relogin' ? '重新授权独享账号' : '授权独享账号')
       : account ? `重新登录 · ${account.label}` : '添加号池账号';
     let flow, params, method, timer, controller, lookup, previous;
     let revision = 0, failures = 0, fileSeq = 0, fileReading = false;
@@ -132,14 +153,15 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         ? (snap?.accounts?.some((a) => a.id === account.id) ? account.id : '')
         : '';
     openModal(title, `<div class="form-stack" id="account-login">
-      ${instructions(card, account)}
+      ${instructions(card, account, move)}
       <div id="login-config" class="form-stack">
-        ${methodPicker(!card)}${card ? '' : poolFields(account)}
+        ${move ? moveFields(snap.pools) : ''}${methodPicker(!card)}${card ? '' : poolFields(account)}
       </div>
       <div id="login-status" class="field__hint" role="status" hidden></div>
       <div id="login-stage" class="form-stack" hidden></div>
       <div id="account-login-error" class="form-error" role="alert" hidden></div>
-    </div>`, button('login-close', '关闭') + button('login-start', actions.pkce, true), { accountId: trackedAccountId, onClose: dispose });
+    </div>`, button('login-close', '关闭') + button('login-start', actions.pkce, true), { accountId: trackedAccountId, onClose: dispose, onRemoved: move ? removed : undefined });
+    if (move) bindMail(card.email);
     const root = document.querySelector('#account-login');
     const $ = (sel) => root.querySelector(sel);
     const config = $('#login-config'), stage = $('#login-stage'), status = $('#login-status'), error = $('#account-login-error');
@@ -203,6 +225,12 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
     // Take over only what someone else changed. Anything the operator has
     // typed into the other fields stays, whatever the refresh was for.
     function reloadAccountForm(latest) {
+      if (move) {
+        const pool = $('#move-pool');
+        pool.innerHTML = poolOptions(latest?.pools, pool.value);
+        params = null;
+        return;
+      }
       if (!account || !latest) return;
       const fresh = latest.accounts?.find((a) => a.id === targetId);
       if (!fresh) return;
@@ -226,6 +254,13 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       }
       params = null;
     }
+    // The card goes when the move is done, and the list can know before the
+    // progress is read. Whether it was this move decides what to say.
+    function removed() {
+      if (!busy && !flow && !lookup) return false;
+      if (!busy && !controller) read(); // an answer that is on its way will do
+      return true;
+    }
     async function closeIfTargetDeleted() {
       if (!targetId) return false;
       try {
@@ -247,6 +282,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       return false;
     }
     function options() {
+      if (move) return { poolId: $('#move-pool').value, dispatchMode: $('[data-dm][aria-pressed="true"]').dataset.dm };
       if (card) return {};
       const label = $('#ob-label').value.trim();
       const proxyUrl = $('#ob-proxy').value.trim();
@@ -313,8 +349,8 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (!active() || busy || (!flow && !lookup)) return;
       stopReads();
       const seq = revision;
-      controller = new AbortController();
-      const opts = { signal: controller.signal, timeoutMs: 10000 };
+      const own = controller = new AbortController();
+      const opts = { signal: own.signal, timeoutMs: 10000 };
       try {
         const result = lookup ? await api.lookupLogin(lookup, opts) : await api.loginProgress(flow.flowId, opts);
         if (!active() || seq !== revision) return;
@@ -340,6 +376,8 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         } else if (++failures >= 3 || paused || note) {
           pause('暂时无法查询进度，授权可能仍在继续。');
         } else schedule();
+      } finally {
+        if (controller === own) controller = null;
       }
     }
     function update(result, note = '') {
@@ -347,7 +385,17 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (result.status === 'completed') {
         flow = null;
         saved = true;
-        onSaved({ card, accountId: result.accountId });
+        onSaved(move ? { accountId: result.accountId, moved: true } : { card, accountId: result.accountId });
+        return;
+      }
+      if (result.reason === 'not_moved') {
+        flow = lookup = previous = null;
+        closeModal();
+        openModal('没有转入号池', `<div class="form-stack">${mailLine(card.email)}
+          <div class="banner banner--warn" role="alert"><div class="banner__body">${esc(result.error)}</div></div></div>`,
+        button('move-done', '关闭', true), { accountId: card.id });
+        bindMail(card.email);
+        document.querySelector('#move-done').onclick = closeModal;
         return;
       }
       if (!waiting(result) && result.status !== 'completing') {
@@ -431,7 +479,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       const body = { ...params, requestId: id, replaceFlowId: flow?.flowId || '' };
       lock(next === 'device' ? '正在获取设备码…' : '正在生成授权链接…');
       try {
-        const result = card
+        const result = move ? await api.startMoveToPool(card.id, { ...body, method: next }) : card
           ? await (next === 'device' ? api.authorizeExclusive : api.startExclusivePKCE)(card.id, body)
           : await (next === 'device' ? api.startDeviceLogin : api.startPKCE)(body);
         if (!active()) { if (waiting(result)) cancelOnClose(result.flowId); return; }

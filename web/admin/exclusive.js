@@ -299,7 +299,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     function review() {
       const user = users.find((u) => u.id === owner.value);
       $('#exclusive-review', form).textContent = `${a.email} 将归属 ${user ? `${user.name}（${user.username}）` : '所选用户'}，服务 ${a.serviceDays} 天。` +
-        '分配后归属不可撤回，到期也不能转交他人，重新授权不会更改服务期限。';
+        '分配后归属不可撤回，重新授权不会更改服务期限。';
     }
     function fillUsers(selected = '') {
       owner.replaceChildren(new Option('选择用户', ''), ...users.map((u) => new Option(`${u.name} · ${u.username}`, u.id)));
@@ -378,6 +378,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const a = snapshot().exclusiveAccounts?.find((card) => card.id === id);
     if (!a) return;
     if (action === 'authorize') openLogin({ card: a });
+    if (action === 'move' && a.canMove) openLogin({ card: a, move: true });
     if (action === 'check') check(id);
     if (action === 'manage') logins.manage(a);
     if (action === 'assign' && a.canAssign) assign(a);
