@@ -1298,3 +1298,52 @@ func TestCouponsAfterAnOlderServer(t *testing.T) {
 	exclusiveOK(t, f.exec(`DELETE FROM tenants WHERE id=?`, lone))
 	exclusiveOK(t, f.st.Close())
 }
+
+// A computer that knows nothing of coupons goes on as before and leaves them alone.
+// One that names a coupon uses it, and only one of two computers can.
+func TestCouponsAndComputers(t *testing.T) {
+	f, mac, p := newClientShop(t)
+	u := mac.Tenant
+	pc, _, _, err := f.st.BindDevice(u, "PC", "windows", "amd64", "h2", AppInfo{})
+	exclusiveOK(t, err)
+	other := mac
+	other.Device, other.TokenHash = pc.ID, pc.TokenHash
+	f.fund(u, 100000, 0)
+	f.readyCard("one", "plus")
+	f.openCoupons(FeatureOn)
+	id := f.coupon(u, 1000, 0, 14)
+	v, err := f.st.ClientShop(u)
+	exclusiveOK(t, err)
+	if v.Products[0].Coupons != nil || v.Products[0].OwnName != "" || v.Products[0].Price != p.Price {
+		t.Fatalf("%+v", v.Products[0])
+	}
+	o := f.mustCheckout(mac, Checkout{}.with(p, "")).Order
+	f.wallet(u, 90000, 0)
+	if f.couponState(u, id) != CouponOpen {
+		t.Fatal("a coupon was used without a word")
+	}
+	bought := f.mustCheckout(mac, Checkout{}.with(p, "").using(p, id, 1000)).Order
+	_, err = f.request(other, Checkout{}.with(p, "").using(p, id, 1000))
+	wantCode(t, err, "coupon_used")
+	f.wallet(u, 81000, 0)
+	exclusiveOK(t, f.st.CancelOrder(bought.ID, "", "platform", ""))
+	// A replaced account changes neither the price nor the coupon.
+	exclusiveOK(t, f.st.CancelOrder(f.mustCheckout(other, Checkout{}.with(p, "").using(p, id, 1000)).Order.ID, u, "tenant:"+u, ""))
+	f.fund(u, 9000, 0)
+	f.now = f.now.Add(2 * time.Hour)
+	mac.ConfirmedUntil = f.unix(time.Minute)
+	f.readyCard("two", "plus")
+	last := f.mustCheckout(mac, Checkout{}.with(p, "").using(p, id, 1000)).Order
+	if last.Status != OrderActive {
+		t.Fatalf("%+v", last)
+	}
+	f.readyCard("three", "plus")
+	exclusiveOK(t, f.st.ReissueOrder(last.ID, last.CardID, "", "platform"))
+	f.dispatch()
+	if got := f.order(last.ID); got.Status != OrderActive || got.CardID == last.CardID || got.Cash != 9000 || f.couponState(u, id) != CouponUsed {
+		t.Fatalf("%+v", got)
+	}
+	if f.quoteFor(o.ID).CouponID != "" || f.quoteFor(last.ID).CouponOff != 1000 {
+		t.Fatal("quotes")
+	}
+}
