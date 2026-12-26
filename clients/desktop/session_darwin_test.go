@@ -84,6 +84,44 @@ func TestShellContinuesAnInterruptedSession(t *testing.T) {
 	}
 }
 
+// The last session was lost through a crash, and its user quits before anybody has
+// gone on with it. The next program must hear of that all the same.
+func TestQuittingAnInterruptedSession(t *testing.T) {
+	var up unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &up); err != nil {
+		t.Fatal(err)
+	}
+	dir := stateDir(t)
+	raw, _ := json.Marshal(map[string]any{"version": 1, "intent": "session", "epoch": 1, "sessionBoot": time.Now().Add(-time.Duration(up.Nano())).Unix(), "sessionLost": true,
+		"targetGrant": map[string]string{"serverUrl": "https://127.0.0.1:1", "tenantId": "t", "deviceId": "d", "grantId": "g", "mode": "share"}})
+	if err := os.WriteFile(filepath.Join(dir, "lifecycle.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	h.helper = os.Args[0]
+	if !agent.InterruptedSession(dir) {
+		t.Fatal("the test proves nothing")
+	}
+	if err := h.quitSession("a", numbered(clicked(t.Context()), nil)); err != nil {
+		t.Fatal(err)
+	}
+	h.detach()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if err := h.waitChild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var l struct{ Quit []string }
+	raw, _ = os.ReadFile(filepath.Join(dir, "lifecycle.json"))
+	if err := json.Unmarshal(raw, &l); err != nil || len(l.Quit) != 1 || agent.InterruptedSession(dir) {
+		t.Fatal("goes on", err, string(raw))
+	}
+	// Without anything to go on with, nothing is started for it.
+	if err := h.quitSession("b", nil); err != nil || h.hasSession() || h.childDone != nil {
+		t.Fatal(err)
+	}
+}
+
 // Nobody waits any longer for the process of a session, but then it is there. It
 // would end soon if this program only looked on.
 func TestShellClaimsASessionThatWasSlow(t *testing.T) {

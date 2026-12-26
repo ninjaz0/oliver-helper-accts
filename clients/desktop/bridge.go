@@ -46,6 +46,8 @@ type shellHost interface {
 	openLoginItems() error
 	trustedWindow(context.Context) bool
 	quit()
+	quitSession(name string, at json.RawMessage) error
+	keepSession(name string)
 }
 
 // desktopState is returned by get_desktop_state.
@@ -124,6 +126,7 @@ var shellMethods = map[string]bool{
 	"check_update_now":          true,
 	"apply_update_now":          true,
 	"quit_app":                  true,
+	"stay":                      true,
 }
 
 // isBridgeMethod reports whether the WebView may call method.
@@ -189,6 +192,7 @@ func (b *Bridge) DeleteQueuedReport(ctx context.Context, clientReportID string) 
 // Call is invoked from JavaScript as Call.ByName("main.Bridge.Call", method, params).
 func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage) (result any, err error) {
 	defer b.recoverCall(&result, &err)
+	ctx = clicked(ctx)
 	if !isBridgeMethod(method) {
 		return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 	}
@@ -222,7 +226,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
 		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
-		"install_chatgpt", "install_codex", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
+		"install_chatgpt", "install_codex", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app", "stay":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
 	default:
@@ -236,6 +240,9 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 			return nil, errors.New(agent.UserErrorText(err.Error()))
 		}
 		return res, nil
+	}
+	if endsHosting(method, params) {
+		endedNow(ctx)
 	}
 	seq := b.revision.Add(1)
 	if shellMethods[method] {
@@ -269,6 +276,12 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 	switch method {
 	case "login", "login_at_server", "register", "register_at_server":
 		b.signin.stop()
+	}
+	if err := stillWanted(ctx, method, params); err != nil {
+		return nil, err
+	}
+	if startsHosting(method, params) || endsHosting(method, params) {
+		params = numbered(ctx, params)
 	}
 	res, err := b.core.Call(ctx, method, params)
 	if err == nil && (method == "logout" || method == "logout_if_match" || method == "reset_identity") {
@@ -312,6 +325,9 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if err := b.updates.allowHosting(); err != nil && *p.Enabled {
 			return nil, err
 		}
+		if !*p.Enabled {
+			endedNow(ctx)
+		}
 		return b.host.setBackground(ctx, *p.Enabled)
 	case "open_login_items_settings":
 		if err := b.host.openLoginItems(); err != nil {
@@ -341,7 +357,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if err := b.updates.allowHosting(); err != nil {
 			return nil, err
 		}
-		if err := b.signin.start(p.ID); err != nil {
+		if err := b.signin.startAt(ctx, p.ID); err != nil {
 			return nil, err
 		}
 		return b.signin.current(), nil
@@ -586,6 +602,14 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 
 	case "quit_app":
 		return b.quitApp(ctx, params)
+
+	case "stay":
+		var p struct{ Prompt string }
+		if decodeParams(params, &p) != nil {
+			return nil, errors.New("参数格式无效")
+		}
+		b.host.keepSession(quitName(p.Prompt))
+		return map[string]bool{"ok": true}, nil
 	}
 	return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 }

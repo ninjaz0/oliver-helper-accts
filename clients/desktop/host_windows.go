@@ -26,6 +26,7 @@ func (h embeddedHost) setBackground(context.Context, bool) (backgroundState, err
 }
 func (embeddedHost) openLoginItems() error { return errUnsupported }
 func userQuitEvent() bool                  { return false }
+func systemEndEvent() bool                 { return false } // see systemEnds
 
 // handOver freezes the Core in this process. It keeps the state lock until the
 // process ends, which is what the installer waits for. A Core that never started
@@ -55,6 +56,11 @@ func (h embeddedHost) lockForUpdate(ctx context.Context, on bool) error {
 	return lockCore(ctx, h.Core, on)
 }
 
+func (h embeddedHost) quitSession(name string, at json.RawMessage) error {
+	return h.QuitSession(name, at)
+}
+func (h embeddedHost) keepSession(name string) { _ = h.KeepSession(name) }
+
 func (h embeddedHost) works() error { return readable(h.Snapshot()) }
 
 func (h embeddedHost) Call(ctx context.Context, m string, p json.RawMessage) (any, error) {
@@ -75,12 +81,12 @@ func (h embeddedHost) Call(ctx context.Context, m string, p json.RawMessage) (an
 			if p, err = withHostingIntent(p, "session"); err != nil {
 				return nil, err
 			}
-		} else if _, err := h.Core.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+		} else if _, err := h.Core.Call(ctx, "set_hosting_intent", hostingFor(ctx, "session")); err != nil {
 			return nil, err
 		}
 	}
 	if m == "logout" || m == "reset_identity" {
-		result, err := h.Core.Call(ctx, "stop_hosting", nil)
+		result, err := h.Core.Call(ctx, "stop_hosting", numbered(ctx, nil))
 		if err != nil {
 			return nil, err
 		}

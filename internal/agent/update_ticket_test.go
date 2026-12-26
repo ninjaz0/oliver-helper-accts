@@ -29,6 +29,7 @@ type updating struct {
 	home    string
 	mode    string
 	skipped atomic.Int64 // uptime and clock moved forward
+	wall    atomic.Int64 // the clock alone was set
 	reset   atomic.Bool  // the computer was restarted
 	stop    context.CancelFunc
 	done    chan struct{}
@@ -58,7 +59,7 @@ func (u *updating) boot(build string) {
 	c.DesktopRunning = u.app.running.Load
 	c.Desktop = agent.NewDesktopManager(u.app)
 	c.HostMode = u.mode
-	c.Now, c.NowMono, c.Steady = u.clock, u.clock, u.clock
+	c.Now, c.NowMono, c.Steady = func() time.Time { return u.clock().Add(time.Duration(u.wall.Load())) }, u.clock, u.clock
 	agent.Uptime(c, u.uptime)
 	c.AskFirst = time.Second
 	ctx, stop := context.WithCancel(context.Background())
@@ -115,7 +116,8 @@ func (u *updating) online() {
 	}
 }
 
-func newUpdating(t *testing.T, mode string) *updating {
+// newUnused has signed in to its card, and nobody has used it yet.
+func newUnused(t *testing.T, mode string) *updating {
 	old := agent.Build
 	t.Cleanup(func() { agent.Build = old })
 	u := &updating{signinGateway: newSigninGateway(t), mode: mode}
@@ -125,6 +127,11 @@ func newUpdating(t *testing.T, mode string) *updating {
 	u.card = u.sell("one", 5)
 	u.login()
 	u.signIn(u.card, "one")
+	return u
+}
+
+func newUpdating(t *testing.T, mode string) *updating {
+	u := newUnused(t, mode)
 	u.app.running.Store(true)
 	u.app.cannotAsk.Store(true)
 	intent := "auto"

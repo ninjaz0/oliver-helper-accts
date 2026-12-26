@@ -110,6 +110,11 @@ func (c *signinController) set(change func(*signinState)) {
 // start returns at once. The pages follow the state. Without an id it only signs
 // in to the cards that shall take over by themselves.
 func (c *signinController) start(id string) error {
+	return c.startAt(clicked(context.Background()), id)
+}
+
+// startAt does that for a click. Using the card in the end belongs to it as well.
+func (c *signinController) startAt(click context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	c.mu.Lock()
 	if c.cancel != nil {
@@ -121,7 +126,7 @@ func (c *signinController) start(id string) error {
 		c.show()
 		return nil
 	}
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(context.WithoutCancel(click))
 	done := make(chan struct{})
 	c.cancel, c.done = cancel, done
 	c.mu.Unlock()

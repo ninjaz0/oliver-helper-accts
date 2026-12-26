@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -37,6 +39,10 @@ type desktopCore interface {
 	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
 	abandonHandOver()
 	lockForUpdate(ctx context.Context, on bool) error
+	// quitSession and keepSession tell a session that its user quits, and that they
+	// have thought better of it. They never wait for another operation.
+	quitSession(name string, at json.RawMessage) error
+	keepSession(name string)
 	// works says what is wrong with a Core that is ready: one that cannot read
 	// the state on disk goes on without ever writing.
 	works() error
@@ -102,6 +108,7 @@ func (b *Bridge) snapshot() agent.LocalSnapshot {
 func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		Choice, ExpectedVersion string
+		Prompt                  string // the question that this answers
 		AcceptPending           bool
 	}
 	if err := decodeParams(raw, &p); err != nil {
@@ -143,6 +150,16 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second) // see desktopStart
 	defer cancel()
 	localCore := bg.Kind == "session" || bg.Kind == "embedded"
+	if p.Choice != "ui_only" {
+		endedNow(ctx)
+	}
+	if p.Choice == "quit" || p.Choice == "return_first" {
+		// This comes first. However the program ends from here on, the next one
+		// does not host by itself.
+		if err := b.host.quitSession(quitName(p.Prompt), numbered(ctx, nil)); err != nil && !p.AcceptPending {
+			return pending(quitNotSaved)
+		}
+	}
 	switch p.Choice {
 	case "quit":
 		// After a cleanup that failed the person may leave all the same. The
@@ -155,7 +172,7 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	case "stop_and_quit":
 		exit.SystemStatus = "unconfirmed"
 		params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
-		res, err := b.core.Call(ctx, "stop_hosting_if_match", params)
+		res, err := b.core.Call(ctx, "stop_hosting_if_match", numbered(ctx, params))
 		if err != nil {
 			return nil, errors.New(agent.UserErrorText(err.Error()))
 		}
@@ -193,7 +210,7 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 			}
 		} else {
 			params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
-			if _, err := b.core.Call(ctx, "return_if_match", params); err != nil {
+			if _, err := b.core.Call(ctx, "return_if_match", numbered(ctx, params)); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}
 		}
@@ -211,6 +228,76 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	return map[string]any{"quitting": true, "exit": exit}, nil
 }
 
+const quitNotSaved = "退出没有存上，再打开时可能会自己上号。请检查磁盘空间后重试"
+
+// quitName is what a question about quitting is called in the session. Every
+// window has its own, and keeps it however often that is tried again.
+func quitName(prompt string) string { return "asked " + prompt }
+
+// Everything that somebody clicks on gets its number right then. It goes along to
+// the Core, however long that takes, and there the order of the clicks counts, not
+// that in which they arrive. The numbers of each program begin anew.
+var (
+	clickRun = rand.Text()
+	clicks   atomic.Uint64
+)
+
+// lastEnd is the last one that ends hosting. The Core compares as well, but on a
+// Mac another one may have taken its place since, which has not heard of it.
+var lastEnd atomic.Uint64
+
+func endedNow(ctx context.Context) {
+	n, _ := ctx.Value(clickKey{}).(uint64)
+	for {
+		if was := lastEnd.Load(); n <= was || lastEnd.CompareAndSwap(was, n) {
+			return
+		}
+	}
+}
+
+var errStoppedSince = errors.New("已停止托管，请重新选择账号")
+
+// stillWanted is asked after each wait, before something begins to host.
+func stillWanted(ctx context.Context, method string, raw json.RawMessage) error {
+	if n, ok := ctx.Value(clickKey{}).(uint64); ok && startsHosting(method, raw) && n < lastEnd.Load() {
+		return errStoppedSince
+	}
+	return nil
+}
+
+type clickKey struct{}
+
+func clicked(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clickKey{}, clicks.Add(1))
+}
+
+// numbered adds the number to what the Core is asked for.
+func numbered(ctx context.Context, raw json.RawMessage) json.RawMessage {
+	n, ok := ctx.Value(clickKey{}).(uint64)
+	params := map[string]any{}
+	if !ok || len(raw) > 0 && json.Unmarshal(raw, &params) != nil {
+		return raw
+	}
+	if params == nil {
+		params = map[string]any{}
+	}
+	params["run"], params["n"] = clickRun, n
+	out, _ := json.Marshal(params)
+	return out
+}
+
+// endsHosting are the other clicks whose order counts.
+func endsHosting(method string, raw json.RawMessage) bool {
+	switch method {
+	case "stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity", "restore_personal":
+		return true
+	case "switch_account", "switch_account_if_match":
+		var p struct{ Source string }
+		return json.Unmarshal(raw, &p) == nil && p.Source == "personal"
+	}
+	return false
+}
+
 var errUnsupported = errors.New("当前系统不支持独立后台")
 
 // Only these explicit account actions may start hosting. Login, launching
@@ -224,6 +311,12 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 		return false
 	}
 	return method == "set_exclusive_current" || (method == "switch_account" || method == "switch_account_if_match") && p.Source == "cloud"
+}
+
+// hostingFor asks for hosting ahead of a choice. Both belong to one click.
+func hostingFor(ctx context.Context, intent string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]string{"intent": intent})
+	return numbered(ctx, raw)
 }
 
 // startsHosting covers every way to begin hosting. A program that has to be
@@ -314,4 +407,14 @@ func requiredMethod(m string) string {
 		return m
 	}
 	return ""
+}
+
+const (
+	wmEndSession    = 0x16
+	sessionCloseApp = 0x1 // An installer wants to replace files, and nobody leaves.
+)
+
+// systemEnds reads the message of Windows for that.
+func systemEnds(msg uint32, wParam, lParam uintptr) bool {
+	return msg == wmEndSession && wParam != 0 && lParam&sessionCloseApp == 0
 }

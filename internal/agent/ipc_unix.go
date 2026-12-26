@@ -326,6 +326,21 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 			c.leaveSession() // never behind an operation that is under way
 			_ = peer.writeJSON(ipcResponse{ID: req.ID, OK: true})
 			continue
+		} else if parent && (req.Method == QuitSession || req.Method == KeepSession) {
+			var p struct{ Name string }
+			_ = json.Unmarshal(req.Params, &p)
+			var err error // like above
+			if req.Method == QuitSession {
+				err = c.QuitSession(p.Name, req.Params)
+			} else {
+				err = c.KeepSession(p.Name)
+			}
+			resp := ipcResponse{ID: req.ID, OK: err == nil}
+			if err != nil {
+				resp.Error = UserErrorText(err.Error())
+			}
+			_ = peer.writeJSON(resp)
+			continue
 		} else if !compatible && IsAllowedCoreMethod(req.Method) && req.Method != "get_snapshot" && req.Method != "export_diagnostics" && !(req.Method == "prepare_shutdown" && c.HostMode == "background") {
 			if peer.writeJSON(ipcResponse{ID: req.ID, Error: "请先协商兼容的本地协议"}) != nil {
 				return

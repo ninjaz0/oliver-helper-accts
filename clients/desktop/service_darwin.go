@@ -65,11 +65,16 @@ static int agentService(int op,const char *name) {
  return -1;
  }
 }
-static int userTermination(void){
+static int systemTermination(void){
  NSAppleEventDescriptor *e=NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
  switch([e paramDescriptorForKeyword:kAEQuitReason].enumCodeValue){
- case kAEReallyLogOut:case kAELogOut:case kAEShutDown:case kAERestart:case kAEQuitAll:return 0;
+ case kAEReallyLogOut:case kAELogOut:case kAEShutDown:case kAERestart:case kAEQuitAll:return 1;
  }
+ return 0;
+}
+static int userTermination(void){
+ NSAppleEventDescriptor *e=NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+ if(systemTermination())return 0;
  return e.eventID==kAEQuitApplication || NSApp.currentEvent.type==NSEventTypeKeyDown || NSApp.currentEvent.type==NSEventTypeLeftMouseUp;
 }
 */
@@ -89,7 +94,8 @@ func bundledAgentReady(app string) bool {
 	return C.bundledAgentReady(path, name) != 0
 }
 
-func userQuitEvent() bool { return C.userTermination() != 0 }
+func userQuitEvent() bool  { return C.userTermination() != 0 }
+func systemEndEvent() bool { return C.systemTermination() != 0 }
 func nativeService(op int) int {
 	name := C.CString(agent.BundleID + ".agent")
 	defer C.free(unsafe.Pointer(name))

@@ -25,18 +25,27 @@ type signinCore struct {
 	err   error // of the next calls
 	mail  bool  // codes can be had
 
-	visits bool     // on a website
-	visit  []string // what the shell said about that
-	until  time.Time
-	cards  store.ExclusiveState
-	hold   chan struct{} // no answer before this is closed
-	paused string        // why this computer may not use an account
-	refuse error         // to use the card in the end
+	visits  bool     // on a website
+	visit   []string // what the shell said about that
+	until   time.Time
+	cards   store.ExclusiveState
+	hold    chan struct{}               // no answer before this is closed
+	paused  string                      // why this computer may not use an account
+	refuse  error                       // to use the card in the end
+	settled func(context.Context) error // like settledCore
 
 	secretErr error // for the password, the code and the website
 }
 
-func (c *signinCore) Call(_ context.Context, method string, raw json.RawMessage) (any, error) {
+func (c *signinCore) Call(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	c.mu.Lock()
+	settled := c.settled
+	c.mu.Unlock()
+	if settled != nil && method == "set_exclusive_current" {
+		if err := settled(ctx); err != nil {
+			return nil, err
+		}
+	}
 	var p struct {
 		ID, Flow, Field, Fault, Visit string
 		Leaving                       bool

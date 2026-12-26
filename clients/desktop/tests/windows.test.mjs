@@ -418,6 +418,33 @@ test('pending stop requires a separate explicit choice and keeps the confirmed v
   assert.equal(flow.quitting, true);
 });
 
+test('only a person who closes the question stays after all', async () => {
+  const { shared, calls } = await page('', (method) => {
+    if (method === 'get_quit_options') return { confirm: true, expectedVersion: 'v1', options: [{ choice: 'quit' }] };
+    if (method === 'quit_app') return { pending: true, text: 'ChatGPT 还没有退出', exit: { localCleaned: false } };
+  });
+  const session = shared.createSession(() => {});
+  session.take(snap(1));
+  const stays = () => calls.filter(([m]) => m === 'stay').length;
+  const prompts = () => calls.filter(([m]) => m === 'quit_app' || m === 'stay').map(([, p]) => p.prompt);
+  const flow = shared.createQuitFlow(() => {}, session, () => false);
+  await flow.start();
+  flow.stay();
+  assert.equal(stays(), 0); // nothing has been said yet
+  for (const [close, n] of [['cancel', 0], ['reset', 0], ['stay', 1]]) {
+    await flow.start();
+    await flow.choose('quit');
+    assert.ok(flow.pending);
+    flow[close]();
+    assert.equal(flow.open, false);
+    assert.equal(stays(), n, close);
+  }
+  assert.ok(prompts()[0] && new Set(prompts()).size === 1, 'one question, however often it is asked');
+  await flow.start();
+  await flow.choose('quit');
+  assert.ok(!prompts().slice(0, -1).includes(prompts().at(-1)), 'and the next one is another');
+});
+
 test('a cleanup that failed can be tried again or left behind', async () => {
   for (const [choice, latest, now] of [['stop_and_quit', { confirm: true, options: [{ choice: 'stop_and_quit' }, { choice: 'ui_only' }] }, 'ui_only'], ['quit', { confirm: true, options: [{ choice: 'quit' }] }, 'quit']]) {
     const { shared, calls } = await page('', (method, params) => {

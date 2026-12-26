@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -644,5 +645,90 @@ func TestOldPeerDeclinesIPConsentWithoutDisconnecting(t *testing.T) {
 	c := &ipcClient{hello: agent.Hello{SupportedMethods: []string{"get_snapshot"}}}
 	if _, err := c.Call(t.Context(), "ip_continue", nil); err != errUpgradeHelper || c.seq != 0 {
 		t.Fatalf("missing optional method treated as a broken connection: %v", err)
+	}
+}
+
+// The whole way through this program and the socket. Quitting waits for nothing
+// that the shell or the process of the session has under way, and a click from
+// before it is void although it arrives later.
+func TestQuitOvertakesTheShell(t *testing.T) {
+	dir := stateDir(t)
+	srv, _, _ := localServer(t, dir, "session")
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	h.childPID = os.Getpid()
+	if err := h.attach(t.Context(), h.childPID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.claimSession(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	quit := func() string {
+		raw, err := os.ReadFile(filepath.Join(dir, "lifecycle.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var l struct{ Quit []string }
+		if err := json.Unmarshal(raw, &l); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(l.Quit, " ")
+	}
+	if _, err := h.Call(clicked(t.Context()), "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+		t.Fatal(err)
+	}
+	before := clicked(t.Context())
+	h.op.Lock()
+	err := h.quitSession("a", numbered(clicked(t.Context()), nil))
+	h.op.Unlock()
+	if err != nil || quit() != "a" {
+		t.Fatal(err, quit())
+	}
+	for _, m := range []string{"set_hosting_intent", "set_exclusive_current"} {
+		raw := numbered(before, json.RawMessage(`{"intent":"session","id":"exc_1"}`))
+		if _, err := h.Call(before, m, raw); err == nil || quit() != "a" {
+			t.Fatal("still counts", m, err, quit())
+		}
+	}
+	h.keepSession("b")
+	if quit() != "a" {
+		t.Fatal("takes back another one")
+	}
+	h.keepSession("a")
+	if quit() != "" || srv.Snapshot().Lifecycle.Intent != "session" {
+		t.Fatal(quit())
+	}
+	// The connection comes and goes while its user quits. Whatever was looked at is
+	// what gets used.
+	p, stop, gone := h.session.Load(), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(gone)
+		for {
+			select {
+			case <-stop:
+				h.session.Store(p)
+				return
+			default:
+				h.session.Store(nil)
+				h.session.Store(p)
+			}
+		}
+	}()
+	for range 300 {
+		if err := h.tellSession(agent.KeepSession, "nobody", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	<-gone
+	// This program remembers the last end as well. The process that has heard of it
+	// may be gone, like that of a background that was turned off.
+	before = clicked(t.Context())
+	endedNow(clicked(t.Context()))
+	if _, err := h.Call(before, "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`)); !errors.Is(err, errStoppedSince) {
+		t.Fatal(err)
+	}
+	if err := stillWanted(clicked(t.Context()), "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`)); err != nil {
+		t.Fatal(err)
 	}
 }
