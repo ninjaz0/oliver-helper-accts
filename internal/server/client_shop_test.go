@@ -712,6 +712,8 @@ func TestOldCodePaidWhileTheNextIsMade(t *testing.T) {
 		none, told, again bool
 	}{
 		{"next code, notice", false, true, true},
+		{"next code, nobody says so", false, false, true},
+		{"next code, window closed before, nobody says so", false, false, false},
 		{"no code, notice", true, true, true},
 		{"no code, nobody says so", true, false, true},
 		{"no code, window closed before", true, true, false},

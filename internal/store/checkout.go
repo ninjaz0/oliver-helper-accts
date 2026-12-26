@@ -496,7 +496,7 @@ func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSet
 			return CheckoutResult{Topup: &t}, nil
 		}
 		// It comes first, also if there is a code on another computer.
-		if t.No == c.Instead && c.Made == "" && (c.Checked == nil || c.Checked.No != t.No) {
+		if t.No == c.Instead && (c.Checked == nil || c.Checked.No != t.No) {
 			return v, &OpenPaymentError{No: t.No, ByCode: t.ByCode}
 		}
 		if usable(t) {

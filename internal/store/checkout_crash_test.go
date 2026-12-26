@@ -237,6 +237,7 @@ func (w *crashWorld) serve(c Checkout) (v CheckoutResult, err error, lost bool) 
 		if v.Instead != "" {
 			c.Instead = v.Instead
 		}
+		c.Checked = nil // making a code takes time, so the server asks again
 		if c.NoCode = w.noCode; !c.NoCode {
 			c.Made, w.codes[v.Topup.No] = v.Topup.No, true
 		}
