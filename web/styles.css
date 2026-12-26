@@ -2035,3 +2035,28 @@ label.segmented__item { display: inline-flex; align-items: center; gap: 8px; }
 /* Releases of the desktop client: the status takes what is left. */
 .client-releases .cell-sub { white-space: nowrap; }
 .client-releases td:nth-child(3) { min-width: 10em; }
+
+/* Shared by the portal and the administrator's preview. */
+.bulletin {
+  display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 7px 14px;
+  min-width: 0; border-radius: 12px; font-size: .9375rem; font-weight: 500; line-height: 1.5;
+  text-decoration: none; color: var(--ink-2); background: var(--surface-2); overflow-wrap: anywhere;
+}
+.bulletin--degraded { color: var(--warn-ink); background: var(--warn-container); }
+.bulletin--outage { color: var(--danger-ink); background: var(--danger-container); }
+.bulletin--important { color: var(--on-accent-container); background: var(--accent-container); }
+.bulletin .icon { flex: none; width: 18px; height: 18px; }
+.bulletin > .icon:last-child { margin-left: auto; width: 16px; height: 16px; }
+.bulletin button { display: flex; align-items: center; gap: 8px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; padding: 0; min-width: 0; }
+.bulletin [data-bulletin="dismiss"] { margin-left: auto; padding: 6px; flex: none; }
+a.bulletin:hover { box-shadow: inset 0 0 0 1px currentColor; }
+.bulletin__short { display: none; }
+@media (max-width: 540px) {
+  .bulletin { padding-inline: 11px; gap: 8px; font-size: .875rem; }
+  .bulletin__text { display: none; }
+  .bulletin__short { display: inline; }
+}
+@media (max-width: 350px) {
+  .bulletin { font-size: .8125rem; gap: 6px; padding-inline: 8px; }
+  .bulletin .icon { width: 15px; }
+}

@@ -250,6 +250,8 @@ export const api = {
   revokeExclusiveLogin: (id, login) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/logins/${encodeURIComponent(login)}`),
   clientLogin: () => request('GET', '/api/admin/client-login'),
   saveClientLogin: (body) => request('PUT', '/api/admin/client-login', body),
+  openaiStatus: opts => request('GET', '/api/admin/openai-status', undefined, opts),
+  changeOpenAIStatus: body => request('POST', '/api/admin/openai-status', body),
   clientUpdates: (opts) => request('GET', '/api/admin/client-updates', undefined, opts),
   pushClientUpdate: (build, to, untested = false) => request('POST', '/api/admin/client-updates/push', { build, to, untested }),
   holdClientUpdate: () => request('POST', '/api/admin/client-updates/hold', {}),

@@ -196,6 +196,12 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		"grant":    nil,
 		"grants":   grants,
 	}
+	if v := s.bannersFor(dev.TenantID); len(v.Banners) > 0 {
+		resp["banners"] = v.Banners
+		if v.OpenAIStatus != nil {
+			resp["openaiStatus"] = v.OpenAIStatus
+		}
+	}
 	s.addAgentSwapState(resp, dev)
 	s.sawClient(r, dev.ID)
 	resp["clientUpdate"], _ = s.policyFor(dev.TenantID, clientBuild(r), clientPlatform(r))

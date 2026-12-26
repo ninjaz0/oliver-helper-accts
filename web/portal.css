@@ -290,3 +290,5 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
 #portal-shop.is-stale { opacity: 1; }
 #portal-shop > * { transition: opacity var(--dur-2) var(--ease-standard); }
 #portal-shop.is-stale > * { opacity: 0.55; }
+
+#portal-banners:not(:empty) { display: grid; gap: 8px; padding-top: 10px; background: var(--surface-1); }

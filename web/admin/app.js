@@ -11,6 +11,7 @@ import { createDeletionAdmin } from './account-deletion.js';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createEgressAdmin } from './egress.js';
 import { createIPAdmin } from './ip.js';
+import { createIncidentAdmin } from './openai-status.js';
 import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin } from './exclusive.js';
 import { accountDetail, accountItems, accountList, accountStates, chooseAccounts } from './accounts.js';
@@ -337,6 +338,7 @@ function pageHead(title, back, { mono = false, actions = '' } = {}) {
 }
 $('#page-back').onclick = () => ip.back();
 $('#page-actions').onclick = (e) => { const btn = e.target.closest('[data-ip-lookup]'); if (btn) ip.lookup(btn); };
+const incidentAdmin = createIncidentAdmin({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const clientUpdates = createClientUpdates({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const budgets = createBudgetAdmin({
   workspace: $('#workspace'), openModal, closeModal, setModalLocked, preserveView, dialogs, toast, refreshState, openConfirmDialog, clock,
@@ -369,6 +371,7 @@ function resetWorkspace() {
   $('#page-title').textContent = '';
   egress.reset();
   clientUpdates.close();
+  incidentAdmin.close();
   shopAdmin.reset();
   overview.reset();
   setModalLocked(false);
@@ -622,6 +625,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   if (state.tab === 'errors') $('#error-list')?.resetOrder();
   overview.reload();
   if (state.tab === 'updates') clientUpdates.reload();
+  if (state.tab === 'announcements') incidentAdmin.reload();
   const { adopted } = await refreshState(false);
   setBusy(btn, false);
   if (adopted) ticked(btn);
@@ -630,6 +634,7 @@ $('#btn-refresh').addEventListener('click', async () => {
 // Exclusive account events are stored under stable IDs; older events are
 // already stored in Chinese. Unknown values are shown as stored.
 const AUDIT_ACTIONS = {
+  'openai_status.change': '修改 OpenAI 故障提醒',
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
   'exclusive.move': '转入号池', 'exclusive.move_failed': '没有转入号池',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
@@ -723,7 +728,7 @@ $('#sidebar-nav').addEventListener('click', (e) => {
 // Pages that belong together share one entry in the navigation.
 const families = {
   pools: [['pools', '号池'], ['swaps', '换号申请'], ['budgets', '个人额度']],
-  devices: [['devices', '电脑'], ['grants', '授权'], ['egress', 'IP 观测'], ['updates', '客户端更新']],
+  devices: [['devices', '电脑'], ['grants', '授权'], ['egress', 'IP 观测'], ['updates', '客户端更新'], ['announcements', '公告']],
   audit: [['audit', '操作记录'], ['errors', '错误与反馈']],
 };
 $('#sub-nav').addEventListener('click', (e) => {
@@ -844,7 +849,7 @@ export function preserveView(draw) {
 // Two tabs that share one page. Going between them is a filter, not a new page.
 const pageOf = tab => tab === 'exclusive' ? 'accounts' : tab;
 const navOrder = tab => [...document.querySelectorAll('#sidebar-nav [data-tab]')].findIndex(btn => btn.dataset.tab === navTab(tab));
-const navTab = tab => ({ exclusive: 'accounts', swaps: 'pools', budgets: 'pools', grants: 'devices', egress: 'devices', updates: 'devices', errors: 'audit' }[tab] || tab);
+const navTab = tab => ({ exclusive: 'accounts', swaps: 'pools', budgets: 'pools', grants: 'devices', egress: 'devices', updates: 'devices', announcements: 'devices', errors: 'audit' }[tab] || tab);
 
 function renderAll() {
   if (!state.snap) return;
@@ -882,7 +887,7 @@ function drawPage() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'shop'].includes(state.tab)) {
+  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'announcements', 'shop'].includes(state.tab)) {
     state.tab = 'overview';
   }
 
@@ -918,6 +923,7 @@ function drawPage() {
     devices: ['电脑', ''],
     egress: ['电脑', ''],
     updates: ['电脑', ''],
+    announcements: ['电脑', ''],
     grants: ['电脑', '发放授权'],
     shop: ['商店', ''],
     usage: ['用量', ''],
@@ -951,6 +957,7 @@ function drawPage() {
   if (state.tab !== 'egress') ip.leave();
   if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
   if (state.tab !== 'updates') clientUpdates.close();
+  if (state.tab !== 'announcements') incidentAdmin.close();
   if (state.tab !== 'audit' || !isPlatform) clearExitViews();
   switch (state.tab) {
     case 'overview':
@@ -972,6 +979,9 @@ function drawPage() {
       break;
     case 'egress':
       ip.show();
+      break;
+    case 'announcements':
+      incidentAdmin.show();
       break;
     case 'updates':
       clientUpdates.show();

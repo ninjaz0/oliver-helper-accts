@@ -474,3 +474,11 @@ button.ip-step:hover { background: var(--state-hover); }
   #error-list .error-title { max-width: none; white-space: normal; overflow-wrap: anywhere; }
   #error-list .error-owner { max-width: none; }
 }
+
+.incident-admin { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.incident-admin h2 { font-size: 1.25rem; }
+.incident-row, .incident-meta, .incident-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.incident-row { justify-content: space-between; }
+.incident-meta { gap: 6px 14px; color: var(--ink-secondary); font-size: var(--text-base); }
+.incident-error { color: var(--warn-ink); font-size: var(--text-base); }
+#incident-form .segmented__item { padding-inline: clamp(8px, 2.4vw, 16px); }
