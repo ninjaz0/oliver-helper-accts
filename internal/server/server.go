@@ -76,6 +76,7 @@ func (c Config) releaseKeys() []update.ReleaseKey {
 type Server struct {
 	incidents           *incidentMonitor
 	lastReceiptLog      atomic.Int64
+	visits              visitCache
 	errors              *ErrorRecorder
 	reportSlots         chan struct{}
 	anonymousSlots      chan struct{}
@@ -352,6 +353,8 @@ func (s *Server) Handler() http.Handler {
 
 	// Observed token usage (independent of /api/state polling).
 	s.registerUsageRoutes(mux)
+	mux.HandleFunc("GET /api/admin/churn", s.requireAuth(true, s.handleVisits))
+	mux.HandleFunc("POST /api/admin/churn/{id}", s.requireAuth(true, s.handleVisit))
 	mux.HandleFunc("GET /api/budgets", s.requireAuth(false, s.handleBudgets))
 	mux.HandleFunc("GET /api/budgets/eligibility", s.requireAuth(false, s.handleBudgetEligibility))
 	mux.HandleFunc("POST /api/admin/budgets", s.requireAuth(true, s.handleBudgetChange))

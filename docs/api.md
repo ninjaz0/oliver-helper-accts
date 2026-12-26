@@ -560,6 +560,16 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 - 删除时用查询参数提交 `expectedDigest`。有执行中规则时返回 409 `pool_enforced`。缺少匹配摘要时返回 409 `pool_impact_confirm_required`。
 - 写入时复核摘要不符返回 409 `pool_impact_conflict`。上述号池冲突都附最新 `impact`，须重新核对后确认。
 
+### 待回访
+
+仅平台管理员可用，客户门户和 `/api/state` 不返回回访数据。[筛选规则](churn.md)在服务端固定。
+
+- `GET /api/admin/churn?view=summary` 从内存取最多 3 人。`view=all` 取全部待回访，`view=contacted` 取仍在 14 天内的已联系人。后两者按 `offset` 分页，每次最多 30 人，越界回第一页。首次计算中返回 202 和 `{"loading":true}`，计算失败返回 503。
+- 成功返回 `{items,total,offset,expired,renewed,now}`。人数按客户去重，`expired` 和 `renewed` 为北京时间本月已到期及其中已续的人数。所有时间为 Unix 秒。
+- 每项含 `id,name,kind,version`。待回访类别是 `first`、`idle`、`expired`，按需带 `plan,start,end,seen,last,days,frequency,errors,renewals`，分别为套餐、交付、到期、最近在线、最后使用小时的末秒、使用天数、相邻使用日的中位间隔天数、登录报错次数和连续续费次数。`contacted` 项带 `contacted,until`。
+- `POST /api/admin/churn/{id}` 提交 `{action,version}`，原样传回列表项的版本。服务端复核当前状态，过期操作返回 409，刷新名单后重试。`detail` 与 `copy` 返回当前项。`mark` 暂停提醒 14 天，返回 `{mark,until}`，可立即用该 `mark` 作为 `version` 提交 `undo`。撤销成功返回空标记和 0，重新判断是否应列入名单。
+- 复制请求、标记、撤销分别记录平台审计 `churn.copy`、`churn.mark`、`churn.undo`。话术只在后台网页生成，点击时网页立即发起剪贴板写入，再提交复制请求。服务端对存在的客户记录该请求，即使随后复核返回 409 也保留审计。剪贴板写入结果由浏览器提示。服务端不发送消息。
+
 ---
 
 ## 5. 设备管理（平台 + 租户管理员）

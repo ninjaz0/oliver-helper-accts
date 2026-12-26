@@ -19,6 +19,7 @@ import { accountDetail, accountItems, accountList, accountStates, chooseAccounts
 import { createQuotaChart } from './quota-chart.js';
 import { reportReads } from './report-reads.js';
 import { swapAccount } from './mail-codes.js';
+import { createVisits } from './churn.js';
 import { createOverview } from './overview.js';
 import { gather, names, plainDetail, sourceName, targetName, withRaw } from './words.js';
 import { menu, menuItem, menuTrigger, startMenus } from '../menu.js';
@@ -314,7 +315,10 @@ const exclusive = createExclusiveAdmin({
   },
 });
 const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: () => state.snap, openModal, closeModal, dialogs, toast, changed: () => overview.reload() });
-const overview = createOverview({ checks: exclusive.checks, workspace: () => $('#workspace'), snapshot: () => state.snap, clock, onTitle(title, about, done) {
+const visits = createVisits({ workspace: $('#workspace'), toast, redraw: () => overview.draw(),
+  navigate(tab) { state.tab = tab; renderAll(); },
+});
+const overview = createOverview({ visits: visits.summary, checks: exclusive.checks, workspace: () => $('#workspace'), snapshot: () => state.snap, clock, onTitle(title, about, done) {
   if (state.tab !== 'overview') return;
   $('#page-title').textContent = title;
   $('#page-about').textContent = about;
@@ -338,7 +342,7 @@ function pageHead(title, back, { mono = false, actions = '' } = {}) {
   if (title) $('#sub-nav').hidden = true;
   if (slot.shown !== actions) { slot.innerHTML = actions; slot.shown = actions; }
 }
-$('#page-back').onclick = () => ip.back();
+$('#page-back').onclick = () => state.tab === 'churn' ? visits.back() : ip.back();
 $('#page-actions').onclick = (e) => { const btn = e.target.closest('[data-ip-lookup]'); if (btn) ip.lookup(btn); };
 const announcementAdmin = createAnnouncementAdmin({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast, clock, tenants: () => state.snap.tenants });
 const incidentAdmin = createIncidentAdmin({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
@@ -377,6 +381,7 @@ function resetWorkspace() {
   incidentAdmin.close();
   announcementAdmin.close();
   shopAdmin.reset();
+  visits.enter('');
   overview.reset();
   setModalLocked(false);
   dialogs.forceClose();
@@ -627,6 +632,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   ip.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
   if (state.tab === 'errors') $('#error-list')?.resetOrder();
+  visits.reload();
   overview.reload();
   if (state.tab === 'updates') clientUpdates.reload();
   if (state.tab === 'announcements') { incidentAdmin.reload(); announcementAdmin.reload(); }
@@ -640,6 +646,7 @@ $('#btn-refresh').addEventListener('click', async () => {
 const AUDIT_ACTIONS = {
   'announcement.create': '发布公告', 'announcement.edit': '修改公告', 'announcement.withdraw': '撤回公告',
   'openai_status.change': '修改 OpenAI 故障提醒',
+  'churn.copy': '请求复制回访话术', 'churn.mark': '标记已联系', 'churn.undo': '恢复回访提醒',
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
   'exclusive.move': '转入号池', 'exclusive.move_failed': '没有转入号池',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
@@ -856,12 +863,13 @@ export function preserveView(draw) {
 // Two tabs that share one page. Going between them is a filter, not a new page.
 const pageOf = tab => tab === 'exclusive' ? 'accounts' : tab;
 const navOrder = tab => [...document.querySelectorAll('#sidebar-nav [data-tab]')].findIndex(btn => btn.dataset.tab === navTab(tab));
-const navTab = tab => ({ exclusive: 'accounts', swaps: 'pools', budgets: 'pools', grants: 'devices', egress: 'devices', updates: 'devices', announcements: 'devices', errors: 'audit' }[tab] || tab);
+const navTab = tab => ({ churn: visits.origin(), exclusive: 'accounts', swaps: 'pools', budgets: 'pools', grants: 'devices', egress: 'devices', updates: 'devices', announcements: 'devices', errors: 'audit' }[tab] || tab);
 
 function renderAll() {
   if (!state.snap) return;
   if (renderedTab === pageOf(state.tab)) return preserveView(drawPage);
   const from = renderedTab;
+  if (from === 'churn') pageHead();
   renderedTab = pageOf(state.tab);
   historyRequests.abort();
   detailRequests.abort();
@@ -894,7 +902,7 @@ function drawPage() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'announcements', 'shop'].includes(state.tab)) {
+  if (!isPlatform && ['churn', 'exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'announcements', 'shop'].includes(state.tab)) {
     state.tab = 'overview';
   }
 
@@ -921,6 +929,7 @@ function drawPage() {
   // Topbar title & primary action
   const metaMap = {
     overview: ['总览', '添加账号'],
+    churn: ['客户回访', ''],
     accounts: ['账号', '添加账号'],
     exclusive: ['账号', '添加账号'],
     tenants: ['用户', '新建用户'],
@@ -959,6 +968,8 @@ function drawPage() {
     if (Number.isFinite(delay)) grantTimer = setTimeout(renderAll, Math.min(Math.ceil(delay), 2147483647));
   }
   if (state.tab !== 'overview') overview.render(false);
+  visits.enter(isPlatform && ['overview', 'churn'].includes(state.tab) ? state.tab : '');
+
   if (state.tab !== 'budgets') budgets.reset();
   if (state.tab !== 'shop') shopAdmin.close();
   if (state.tab !== 'egress') ip.leave();
@@ -974,8 +985,12 @@ function drawPage() {
     case 'exclusive':
       renderAccountManagement(snap);
       break;
+    case 'churn':
+      pageHead('客户回访', visits.origin() === 'tenants' ? '用户' : '总览');
+      visits.draw();
+      break;
     case 'tenants':
-      morph(ws, renderTenants(snap));
+      morph(ws, '<div><div class="tools tools--end"><button class="link-btn" data-visit="all">客户回访<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button></div>' + renderTenants(snap) + '</div>');
       break;
     case 'pools':
       morph(ws, renderPools(snap));
@@ -3021,6 +3036,8 @@ $('#workspace').addEventListener('click', async (e) => {
   const snap = state.snap;
   if (!snap) return;
 
+  const visit = e.target.closest('[data-visit]');
+  if (visit && snap.role === 'platform') return visits.click(visit);
   if (ip.click(e)) return;
 
   const page = e.target.closest('[data-deletion-offset], [data-deletion-filter]');
