@@ -348,7 +348,9 @@ dialog .ticket { background: var(--accent-container); box-shadow: none; }
 #redeem-what:empty { display: none; }
 @media (max-width: 720px) {
   .shop-top__side { flex: 1 1 100%; justify-content: space-between; margin-left: 0; }
-  .shop-top__side > .link-btn:only-child { margin-left: auto; }
+  /* Alone it fits beside the button for the renewal. */
+  .shop-top__side:not(:has(.level-line)) { flex: none; align-self: flex-end; margin-left: auto; }
+  .shop-top:not(:has(.level-line)) > .renew-line { flex: 1 1 0; min-width: 0; }
   .tickets { gap: 8px; }
   .tickets > .ticket, .tickets:has(> .link-btn) > .ticket { flex: 1 1 auto; }
   .tickets > .ticket ~ .ticket { display: none; }
