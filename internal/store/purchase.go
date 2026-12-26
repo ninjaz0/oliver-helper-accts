@@ -39,6 +39,7 @@ type purchaseTerms struct {
 	name, effect, plan string
 	days, rebateBP     int64
 	groupID, groupName string
+	quote              *Quote // nil if an older server has opened the payment
 }
 
 // errPurchaseFault says that a payment is fine, but not what it was meant to buy.
@@ -84,6 +85,9 @@ func (s *Store) tryPurchaseTx(tx *sql.Tx, tenant string, amount int64, in OrderR
 	}
 	v = purchaseTerms{name: o.Name, effect: o.Effect, plan: o.Plan, days: o.Days, rebateBP: o.rebateBP, groupName: o.GroupName}
 	if err = tx.QueryRow(`SELECT group_id FROM shop_orders WHERE id=?`, o.ID).Scan(&v.groupID); err != nil {
+		return v, err
+	}
+	if v.quote, err = quoteOf(tx, o.ID); err != nil {
 		return v, err
 	}
 	_, err = tx.Exec(`ROLLBACK TO trial; RELEASE trial`)
@@ -149,6 +153,9 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 	v := purchaseTerms{name: p.Name}
 	if err = tx.QueryRow(`SELECT effect,plan,days,rebate_bp,group_id,group_name FROM topup_purchases WHERE topup_no=?`, t.No).
 		Scan(&v.effect, &v.plan, &v.days, &v.rebateBP, &v.groupID, &v.groupName); err != nil {
+		return false, err
+	}
+	if v.quote, err = quoteOf(tx, t.No); err != nil {
 		return false, err
 	}
 	if done, err := purchaseDoneTx(tx, t); err != nil {

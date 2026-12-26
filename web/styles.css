@@ -2035,3 +2035,10 @@ label.segmented__item { display: inline-flex; align-items: center; gap: 8px; }
 /* Releases of the desktop client: the status takes what is left. */
 .client-releases .cell-sub { white-space: nowrap; }
 .client-releases td:nth-child(3) { min-width: 10em; }
+
+/* ---------- membership levels: a moon that fills up ---------- */
+.moon { flex: none; width: 20px; height: 20px; }
+.moon__dark { fill: color-mix(in srgb, var(--accent-ink) 20%, transparent); }
+.moon__lit { fill: var(--accent-ink); }
+.moon--lg { width: 34px; height: 34px; }
+.moon--xl { width: 52px; height: 52px; }

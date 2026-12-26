@@ -651,6 +651,7 @@ const AUDIT_ACTIONS = {
   'server_error.resolve': '解决服务端错误', 'server_error.reopen': '撤回已解决', 'server_error.delete': '删除服务端错误',
   'invite.create': '新建邀请码', 'invite.update': '修改邀请码',
   'price_group.add': '新建价格组', 'price_group.update': '修改价格组', 'price_group.delete': '删除价格组', 'price_group.members': '调整价格组成员', 'price_group.keep_old': '现有用户保留原价',
+  'levels.open': '会员开放范围', 'levels.update': '修改会员等级', 'levels.prices': '修改会员价', 'levels.user': '给用户定级',
 };
 const auditAction = (action) => AUDIT_ACTIONS[action] || action;
 function auditActor(actor) {

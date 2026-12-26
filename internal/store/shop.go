@@ -41,6 +41,13 @@ type Product struct {
 	Waiting int64 `json:"waiting"`
 	// Special marks a price that only this user's group has.
 	Special bool `json:"special,omitempty"`
+	// ListPrice is what this user would pay without their level, if they pay less
+	// for it. PriceName is the name of the level. Somebody with a price of their
+	// group never learns the normal price: ListName does not call it that, and if
+	// the group pays more, there is only the price itself.
+	ListPrice int64  `json:"listPrice,omitempty"`
+	ListName  string `json:"listName,omitempty"`
+	PriceName string `json:"priceName,omitempty"`
 	// Bought counts the orders of this user in the last 30 days, for a client.
 	Bought   int64  `json:"bought,omitempty"`
 	BoughtAt string `json:"boughtAt,omitempty"` // the last of them
@@ -131,23 +138,43 @@ func (s *Store) products(q reader, all bool, tenant string) ([]Product, error) {
 
 // ProductsFor lists what a user can buy at the prices that user pays. Nothing
 // about other prices or the shop's margins is included.
-func (s *Store) ProductsFor(tenant string) ([]Product, error) { return s.productsFor(s.db, tenant) }
+func (s *Store) ProductsFor(tenant string) ([]Product, error) {
+	list, _, err := s.productsFor(s.db, tenant)
+	return list, err
+}
 
-func (s *Store) productsFor(q reader, tenant string) ([]Product, error) {
+func (s *Store) productsFor(q reader, tenant string) ([]Product, *LevelView, error) {
 	list, err := s.products(q, false, tenant)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	v, err := s.pricingTx(q, tenant)
+	if err != nil {
+		return nil, nil, err
+	}
+	level, err := levelView(q, tenant, v, list)
+	if err != nil {
+		return nil, nil, err
 	}
 	for i := range list {
 		p := &list[i]
-		var group string
-		if p.Price, group, _, err = priceFor(q, tenant, p.ID, p.Price); err != nil {
-			return nil, err
+		quote, err := v.quote(*p, offer{})
+		if err != nil {
+			return nil, nil, err
 		}
-		p.Special = group != ""
+		bare := v.bare(*p)
+		p.Price, p.Special = quote.Pay, quote.Kind == KindGroup
+		if quote.Kind == KindLevel {
+			p.PriceName = quote.KindName
+			if _, grouped := v.groupPrices[p.ID]; !grouped {
+				p.ListPrice, p.ListName = quote.Base, "普通价"
+			} else if !bare {
+				p.ListPrice, p.ListName = quote.Base, "原价"
+			}
+		}
 		p.RebateBP, p.Sort = 0, 0
 	}
-	return list, nil
+	return list, level, nil
 }
 
 // SaveProduct creates a product, or replaces the version the caller has read.
@@ -347,7 +374,8 @@ type OrderRequest struct {
 	// its buyer went to pay, and counts from the moment it was paid.
 	terms *purchaseTerms
 	paid  int64
-	// Any other product has to be what its payment was made for.
+	// Any other product has to be what its payment was made for, at the price
+	// that was agreed then as long as the normal price is the same.
 	paidFor *purchaseTerms
 }
 
@@ -403,9 +431,10 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	}
 	var p Product
 	var groupID, groupName string
+	var quote *Quote // nil for a renewal whose payment an older server has opened
 	if v := in.terms; v != nil {
 		p = Product{ID: in.ProductID, Name: v.name, Price: in.Price, Effect: v.effect, Plan: v.plan, Days: v.days, RebateBP: v.rebateBP}
-		groupID, groupName = v.groupID, v.groupName
+		groupID, groupName, quote = v.groupID, v.groupName, v.quote
 		// Another payment may have used up the limit since checkout. The
 		// product may be deleted by now, this was paid before.
 		if err = tx.QueryRow(`SELECT max_per_user FROM shop_products WHERE id=?`, p.ID).Scan(&p.MaxPerUser); err != nil {
@@ -418,9 +447,21 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		if p, err = scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1 AND p.deleted_at=0`, in.ProductID)); err != nil {
 			return Order{}, false, err
 		}
-		if p.Price, groupID, groupName, err = priceFor(tx, tenant, p.ID, p.Price); err != nil {
-			return Order{}, false, err
+		if v := in.paidFor; v != nil && v.quote != nil && v.quote.List == p.Price {
+			quote = v.quote
+		} else {
+			prices, err := s.pricingTx(tx, tenant)
+			if err != nil {
+				return Order{}, false, err
+			}
+			now, err := prices.quote(p, offer{})
+			if err != nil {
+				return Order{}, false, err
+			}
+			quote = &now
 		}
+		p.Price = quote.Pay
+		groupID, groupName = quote.group()
 	}
 	if p.Price != in.Price {
 		return Order{}, false, conflict("price_changed", "商品价格已更新，请确认后重新下单")
@@ -491,6 +532,11 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 			err = errRenewalExists
 		}
 		return Order{}, false, err
+	}
+	if quote != nil {
+		if err = saveQuoteTx(tx, o.ID, *quote); err != nil {
+			return Order{}, false, err
+		}
 	}
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "order", ref: o.ID, note: p.Name, actor: actor, cash: -o.Cash, bonus: -o.Bonus}, now); err != nil {
 		return Order{}, false, err
