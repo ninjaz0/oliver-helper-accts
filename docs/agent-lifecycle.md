@@ -216,8 +216,8 @@ macOS 复用随应用签名分发的 `accts-agent serve-local`。它独占 [Core
 | 关闭后台托管 | 同上 | `macHost.disable` → `stopWithVersion` | 同上 |
 | 退出程序，包括先归还、先停止 | `Bridge.Call`，`quitApp` 里 `endedNow` | `quitSession`，不等任何锁；没有会话进程而上次被中断时，先启动它 | 后台 `QuitSession` |
 | 注销、关机 | `Shell.userLeaves` | `quitSession` | 后台 `QuitSession` |
-| 取消登录（卡片上的按钮，登录窗口里的按钮） | `Bridge.Call`；窗口按钮在收到时取号 | `cancelled`，`cancelledNow` 按账号记在界面 → `settledCore.Call` | 后台 `dropSignin`、`cancelled`；这个账号更早的点号由 `stillWanted`、`wants`、`set_hosting_intent` 作废 |
-| 取消上号 | `Bridge.Call`，`endedNow` 加 `cancelledNow` | 同停止，带 `cancel` | 后台到达时先记 `cancelled`，再排队停止 |
+| 取消登录（卡片上的按钮，登录窗口里的按钮） | `Bridge.Call`；窗口按钮在收到时取号 | `cancelled`，`cancelledNow` 按账号记在界面 → `settledCore.Call` → Mac 上 `callDirectly`，不等任何锁 | 后台 `dropSignin`、`cancelled`；这个账号更早的点号由 `stillWanted`、`wants`、`set_hosting_intent` 作废 |
+| 取消上号 | `Bridge.Call`，`endedNow` 加 `cancelledNow` | 先 `cancelCard`，再同停止 | 同上两行 |
 | 关掉退出提示 | 不比先后，按提示的名字 | `keepSession` | 后台 `KeepSession` 只删同名的一条 |
 
 不是点击的都不带号，也不解除退出：更新锁、更新交接、崩溃后继续、跟随服务器换号、自动登录备用账号（只登录，不选账号）。

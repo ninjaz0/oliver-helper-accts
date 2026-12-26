@@ -72,8 +72,13 @@ func TestCancellingVoidsTheRest(t *testing.T) {
 	if _, err := bcall(t, b, "stop_hosting", `{"cancel":"two"}`); err != nil {
 		t.Fatal(err)
 	}
-	if at, ok := lastCancel.Load("two"); !ok || !strings.Contains(string(core.last().at), fmt.Sprintf(`"n":%d`, at)) {
-		t.Fatal("the button that gives up an installation does not count", string(core.last().at))
+	core.mu.Lock()
+	calls := slices.Clone(core.calls[len(core.calls)-2:])
+	core.mu.Unlock()
+	at, ok := lastCancel.Load("two")
+	if n := fmt.Sprintf(`"n":%d`, at); !ok || calls[0].method != "exclusive_login_cancel" || !strings.Contains(string(calls[0].at), `"id":"two"`) || !strings.Contains(string(calls[0].at), `"person":true`) ||
+		calls[1].method != "stop_hosting" || !strings.Contains(string(calls[0].at), n) || !strings.Contains(string(calls[1].at), n) {
+		t.Fatal("the button that gives up an installation does not count", calls)
 	}
 
 	f := newSigninFixture(t)
@@ -94,20 +99,58 @@ func TestCancellingVoidsTheRest(t *testing.T) {
 	}
 }
 
-// Only what matters to them is told to whoever has cancelled.
-func TestCancellingSaysWhatIsNotSaved(t *testing.T) {
-	for text, told := range map[string]bool{agent.CancelNotSaved: true, "这次登录已经结束": false} {
-		f := newSigninFixture(t)
-		f.begin()
-		f.wait("window")
-		f.core.mu.Lock()
-		f.core.err = errors.New(text)
-		f.core.mu.Unlock()
-		if err := f.cancelled(clicked(context.Background())); (err != nil) != told {
-			t.Fatal(text, err)
-		}
-		if f.running() {
-			t.Fatal("goes on")
+// Whoever cancels hears of it if the card may come all the same, wherever they have
+// pressed the button.
+func TestCancellingSaysWhatWentWrong(t *testing.T) {
+	was := cancelLimit
+	cancelLimit = 200 * time.Millisecond
+	defer func() { cancelLimit = was }()
+	for name, tc := range map[string]struct {
+		breaks func(*signinCore)
+		says   string
+	}{
+		"not saved":        {func(c *signinCore) { c.err = errors.New(agent.CancelNotSaved) }, agent.CancelNotSaved},
+		"no answer":        {func(c *signinCore) { c.hold = make(chan struct{}) }, errCancelNotHeard.Error()},
+		"nobody is there":  {func(c *signinCore) { c.err = agent.ErrCoreNotReady }, errCancelNotHeard.Error()},
+		"an older program": {func(c *signinCore) { c.err = errors.New("这次登录已经结束") }, ""},
+		"all is well":      {func(*signinCore) {}, ""},
+	} {
+		for _, window := range []bool{false, true} {
+			f := newSigninFixture(t)
+			f.begin()
+			f.wait("window")
+			f.core.mu.Lock()
+			tc.breaks(f.core)
+			hold := f.core.hold
+			f.core.mu.Unlock()
+			said := ""
+			if window {
+				f.window.happen <- signinCancel
+				if tc.says != "" {
+					said = f.wait("failed").Error
+				} else {
+					for until := time.Now().Add(20 * time.Second); f.running() || f.current().Phase != ""; time.Sleep(5 * time.Millisecond) {
+						if time.Now().After(until) {
+							t.Fatal(name, "goes on", f.current())
+						}
+					}
+				}
+			} else if err := f.cancelled(clicked(context.Background())); err != nil {
+				said = err.Error()
+			}
+			if said != tc.says {
+				t.Fatal(name, window, said)
+			}
+			if hold != nil {
+				f.core.mu.Lock()
+				f.core.hold = nil
+				f.core.mu.Unlock()
+				close(hold)
+			}
+			f.stop() // the page has shown it
+			if s := f.current(); s.Phase != "" {
+				t.Fatal(name, s)
+			}
 		}
 	}
 }

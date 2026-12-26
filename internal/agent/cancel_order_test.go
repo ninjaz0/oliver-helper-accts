@@ -250,7 +250,10 @@ func (o *anyOrder) cancels() {
 	if o.r.IntN(4) == 0 && f.done { // the button that gives up an installation
 		at := nextClick()
 		o.say("gives up %s, %s", f.name, at)
-		_, err = o.u.core.Call(o.t.Context(), "stop_hosting", json.RawMessage(`{"cancel":"`+o.ids[f.name]+`",`+at+`}`))
+		_, err = o.u.core.Call(o.t.Context(), "exclusive_login_cancel", json.RawMessage(`{"id":"`+o.ids[f.name]+`","person":true,`+at+`}`))
+		if err == nil {
+			_, err = o.u.core.Call(o.t.Context(), "stop_hosting", json.RawMessage(`{`+at+`}`))
+		}
 		if err == nil {
 			o.mu.Lock()
 			o.idle, o.ended = true, clicksMade.Load()

@@ -246,7 +246,12 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		endedNow(ctx)
 		var p struct{ Cancel string }
 		if json.Unmarshal(params, &p) == nil && p.Cancel != "" {
-			cancelledNow(ctx, p.Cancel)
+			// The installation of this card is given up. It stays away also when they go
+			// on with another one, and the core hears of that before it can stop.
+			if err := b.signin.cancelCard(ctx, "", p.Cancel); err != nil && err.Error() == agent.CancelNotSaved {
+				return nil, err // Anything else goes for stopping as well, which says so.
+			}
+			params = nil
 		}
 	}
 	seq := b.revision.Add(1)

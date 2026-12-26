@@ -138,6 +138,9 @@ func (c *Core) clearChoice(release bool) error {
 	c.life.Epoch++
 	c.life.TargetGrant = nil
 	c.life.ExclusiveHold, c.life.Quit = true, nil // That says more.
+	if release {                                  // they sign out, and the cards are theirs
+		c.life.NotNow = nil
+	}
 	err := c.saveLife()
 	c.lifeMu.Unlock()
 	if err != nil {

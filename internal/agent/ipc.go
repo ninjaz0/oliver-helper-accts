@@ -1331,16 +1331,6 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.endedAt(clickOf(raw))
 		c.lifeMu.Unlock()
 	}
-	if method == "stop_hosting" {
-		// Somebody has cancelled the installation of this card. It stays away also
-		// when they go on with another one.
-		var p struct{ Cancel string }
-		if json.Unmarshal(raw, &p) == nil && p.Cancel != "" {
-			if err := c.cancelled(p.Cancel, clickOf(raw)); err != nil {
-				return nil, err
-			}
-		}
-	}
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	switch method {

@@ -61,8 +61,9 @@ const (
 
 // Shorter in tests.
 var (
-	blinkTick  = 2 * time.Second
-	chooseSoon = 1500 * time.Millisecond
+	blinkTick   = 2 * time.Second
+	cancelLimit = 3 * time.Second // for the core to hear of it
+	chooseSoon  = 1500 * time.Millisecond
 	// After a refusal. The next one may be slow behind a bad proxy, and the window
 	// must not change its mind every few seconds.
 	chooseLate = 5 * time.Second
@@ -310,22 +311,49 @@ func (c *signinController) stop() { c.end(errSigninStopped) }
 // cancelled is what a person does: the card shall not come by itself after that,
 // however far its installation has got. The core hears of it first. Closing a
 // window or a notice is something else, see stop.
-func (c *signinController) cancelled(click context.Context) error {
+func (c *signinController) cancelled(click context.Context) (err error) {
 	c.mu.Lock()
 	flow, card, spare := c.flow, c.card, c.spare
 	c.mu.Unlock()
-	var err error
 	if card != "" && !spare {
-		cancelledNow(click, card)
-		ctx, stop := context.WithTimeout(context.WithoutCancel(click), 3*time.Second)
-		_, err = c.ask(ctx, "exclusive_login_cancel", map[string]any{"flow": flow, "id": card, "person": true})
-		stop()
+		err = c.cancelCard(click, flow, card)
 	}
 	c.stop()
-	if err != nil && err.Error() == agent.CancelNotSaved {
-		return err
+	return err
+}
+
+// cancelledHere is the same for the button in the window. The window is gone then,
+// so that the pages have to say what went wrong.
+func (c *signinController) cancelledHere() {
+	err := c.cancelled(clicked(context.Background()))
+	c.mu.Lock()
+	card, over := c.card, c.cancel == nil
+	c.mu.Unlock()
+	if err == nil || !over {
+		return
 	}
-	return nil // Whatever else it was, the sign-in is over.
+	c.set(func(s *signinState) { *s = signinState{ID: card, Phase: "failed", Error: err.Error()} })
+	if c.ended != nil {
+		c.ended()
+	}
+}
+
+var errCancelNotHeard = errors.New("后台没有回应，取消可能没有生效。如果账号自己上号了，请点「停止托管」")
+
+// cancelCard tells the core. It only is an error if the card may come all the same.
+func (c *signinController) cancelCard(click context.Context, flow, card string) error {
+	cancelledNow(click, card)
+	ctx, stop := context.WithTimeout(context.WithoutCancel(click), cancelLimit)
+	defer stop()
+	_, err := c.ask(ctx, "exclusive_login_cancel", map[string]any{"flow": flow, "id": card, "person": true})
+	switch {
+	case err == nil:
+	case err.Error() == agent.CancelNotSaved:
+		return err
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, agent.ErrCoreNotReady):
+		return errCancelNotHeard
+	}
+	return nil // Older programs do not know what is meant. The sign-in is over anyway.
 }
 
 // leave does the same because this program ends. A login that OpenAI has given by
@@ -421,7 +449,7 @@ func (c *signinController) meanwhile(ctx context.Context, events <-chan string, 
 			case signinClosed:
 				return agent.CardSignin{}, errSigninClosed
 			case signinCancel:
-				go c.cancelled(clicked(ctx))
+				go c.cancelledHere()
 			}
 		}
 	}
@@ -490,7 +518,7 @@ func (c *signinController) offerRetry(ctx context.Context, why string) bool {
 			case signinClosed:
 				return false
 			case signinCancel:
-				go c.cancelled(clicked(ctx))
+				go c.cancelledHere()
 			}
 		}
 	}
@@ -530,7 +558,7 @@ func (c *signinController) showPause(ctx context.Context, why *signinPaused) {
 			case signinClosed:
 				go c.stop()
 			case signinCancel:
-				go c.cancelled(clicked(ctx))
+				go c.cancelledHere()
 			}
 		case <-tick.C:
 			if asked == nil {
@@ -722,7 +750,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				events, closed = nil, time.Now()
 				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
 			case signinCancel:
-				go c.cancelled(clicked(ctx)) // like the button on the card, which leaves nothing behind
+				go c.cancelledHere() // like the button on the card, which leaves nothing behind
 			case signinRetry:
 				w.say(signin.Status{Step: "正在重新打开登录页"})
 				g.Retry()

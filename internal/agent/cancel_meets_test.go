@@ -104,7 +104,10 @@ func TestCancelMeets(t *testing.T) {
 			g.instead.Store(&none)
 			g.must(hosts(g))
 			g.must(choose(g))
-			_, err := g.core.Call(g.ctx, "stop_hosting", json.RawMessage(`{"cancel":"`+g.one+`",`+nextClick()+`}`))
+			at := nextClick()
+			_, err := g.core.Call(g.ctx, "exclusive_login_cancel", json.RawMessage(`{"id":"`+g.one+`","person":true,`+at+`}`))
+			g.must(err)
+			_, err = g.core.Call(g.ctx, "stop_hosting", json.RawMessage(`{`+at+`}`))
 			g.must(err)
 			_, err = g.core.Call(g.ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto","id":"`+g.two+`",`+nextClick()+`}`))
 			g.must(err)
@@ -218,4 +221,20 @@ func TestCancelThatCannotBeSaved(t *testing.T) {
 	g.must(g.db.SetExclusiveCurrent(g.tenant, g.device(), one, "platform"))
 	_, _ = g.core.Call(g.ctx, "set_exclusive_current", json.RawMessage(`{"id":"`+one+`",`+at+`}`))
 	g.quiet("not saved", 4*time.Second)
+}
+
+// Whoever signs out takes along what they have cancelled.
+func TestCancelIsGoneWithItsUser(t *testing.T) {
+	_, g, one := signinTrial(t)
+	s := g.start(one)
+	g.person <- g.openai.signIn("one@example.test")
+	g.phase(s.Flow, agent.SigninDone)
+	g.cancel(s.Flow, one, "")
+	if l := g.lifeOnDisk(); len(l.NotNow) != 1 {
+		t.Fatalf("the test proves nothing: %+v", l)
+	}
+	g.call(t, "logout", "")
+	if l := g.lifeOnDisk(); len(l.NotNow) != 0 || l.HoldsOlder || !l.ExclusiveHold {
+		t.Fatalf("still there: %+v", l)
+	}
 }

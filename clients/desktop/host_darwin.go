@@ -594,6 +594,17 @@ func (h *macHost) callClient(ctx context.Context, method string, raw json.RawMes
 	return result, err
 }
 
+// callDirectly asks on a connection of its own. Everything else has to wait until
+// the last request is over, and whoever cancels means just that one.
+func (h *macHost) callDirectly(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	c, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), false, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { c.conn.Close(); <-c.done }()
+	return c.Call(ctx, method, raw)
+}
+
 // How long a page waits for its turn before it is told that the core is busy.
 const snapshotPatience = 1500 * time.Millisecond
 
@@ -606,6 +617,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if p := (struct{ Person bool }{}); m == "exclusive_login_cancel" && json.Unmarshal(raw, &p) == nil && p.Person {
+		return h.callDirectly(ctx, m, raw)
 	}
 	if m == "get_snapshot" {
 		// The pages show an older state and stop their buttons when this fails.
@@ -839,11 +853,6 @@ func (h *macHost) stopWithVersion(ctx context.Context, method string, raw json.R
 	var p struct {
 		ExpectedVersion string `json:"expectedVersion,omitempty"`
 		OpID            string `json:"opId"`
-		Cancel          string `json:"cancel,omitempty"` // the card whose installation is given up
-	}
-	if method == "stop_hosting" && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &p)
-		p.ExpectedVersion = ""
 	}
 	if method == "stop_hosting_if_match" && (json.Unmarshal(raw, &p) != nil || p.ExpectedVersion == "") {
 		return agent.StopResult{}, errors.New("请刷新后重新确认退出方式")
