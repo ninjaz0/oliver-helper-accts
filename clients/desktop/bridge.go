@@ -46,6 +46,8 @@ type shellHost interface {
 	openLoginItems() error
 	trustedWindow(context.Context) bool
 	quit()
+	quitSession(name string) error
+	keepSession(name string)
 }
 
 // desktopState is returned by get_desktop_state.
@@ -124,6 +126,7 @@ var shellMethods = map[string]bool{
 	"check_update_now":          true,
 	"apply_update_now":          true,
 	"quit_app":                  true,
+	"stay":                      true,
 }
 
 // isBridgeMethod reports whether the WebView may call method.
@@ -158,6 +161,8 @@ type Bridge struct {
 	codex   installJob // the Codex command line
 
 	revision     atomic.Uint64
+	stops        atomic.Uint64 // how often somebody has stopped hosting or quit
+	quitting     string        // the name of the last end that somebody has asked for
 	sessionTheme string
 	mu           sync.Mutex
 	lastExport   string
@@ -169,7 +174,7 @@ type Bridge struct {
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
 	b := &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
 	b.signin = &signinController{core: settledCore{core, b}, open: openSigninWindow, browse: host.openURL,
-		copy: func(text string, ttl time.Duration) error { return b.clip.copy(text, ttl) }}
+		copy: func(text string, ttl time.Duration) error { return b.clip.copy(text, ttl) }, stands: b.stands}
 	return b
 }
 
@@ -222,7 +227,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
 		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
-		"install_chatgpt", "install_codex", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app":
+		"install_chatgpt", "install_codex", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app", "stay":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
 	default:
@@ -236,6 +241,12 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 			return nil, errors.New(agent.UserErrorText(err.Error()))
 		}
 		return res, nil
+	}
+	switch method {
+	case "stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity":
+		b.stops.Add(1)
+	default:
+		ctx = b.stands(ctx)
 	}
 	seq := b.revision.Add(1)
 	if shellMethods[method] {
@@ -269,6 +280,9 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 	switch method {
 	case "login", "login_at_server", "register", "register_at_server":
 		b.signin.stop()
+	}
+	if err := stillWanted(ctx, method, params); err != nil {
+		return nil, err
 	}
 	res, err := b.core.Call(ctx, method, params)
 	if err == nil && (method == "logout" || method == "logout_if_match" || method == "reset_identity") {
@@ -586,6 +600,10 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 
 	case "quit_app":
 		return b.quitApp(ctx, params)
+
+	case "stay":
+		b.keepSession()
+		return map[string]bool{"ok": true}, nil
 	}
 	return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 }

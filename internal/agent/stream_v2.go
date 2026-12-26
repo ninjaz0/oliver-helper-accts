@@ -23,6 +23,9 @@ var errVerdict = errors.New("无法核准当前授权，已暂停托管")
 var errConfirmExpired = errors.New("确认已超时，已暂停托管")
 var errDeviceRevoked = errors.New("设备授权已撤销，请重新登录")
 
+// errSessionQuit ends a connection because the user has quit. It is no failure.
+var errSessionQuit = errors.New("已退出")
+
 // errNoGrant ends an interactive start without a chosen account when the
 // server has nothing to assign automatically (e.g. a pool_free tenant).
 var errNoGrant = errors.New("这台设备暂无可用的云端账号，请在门户查看分配情况或联系管理员")
@@ -372,7 +375,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 					return ctx.Err()
 				}
 			}
+			quit := c.life.Quit != ""
 			c.lifeMu.Unlock()
+			if quit {
+				return errSessionQuit
+			}
 			return errVerdict
 		}
 		c.mu.Lock()
@@ -444,6 +451,10 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if c.life.Epoch != epoch {
 			c.lifeMu.Unlock()
 			return errVerdict
+		}
+		if c.life.Quit != "" {
+			c.lifeMu.Unlock()
+			return errSessionQuit // Whoever quits also takes the login back.
 		}
 		if websocket.CloseStatus(err) == hub.CloseCodeReplaced {
 			terminal = true

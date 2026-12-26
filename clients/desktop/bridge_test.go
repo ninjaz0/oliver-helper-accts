@@ -69,22 +69,24 @@ func (f *fakeCore) last() fakeCall {
 }
 
 type fakeHost struct {
-	mu        sync.Mutex
-	ready     []string
-	resized   []int
-	opened    []string
-	closed    []string
-	urls      []string
-	themes    []string
-	revealed  []string
-	saved     []byte
-	savedName string
-	savePath  string
-	dir       string
-	launch    bool
-	quits     int
-	untrusted bool
-	bg        backgroundState
+	mu         sync.Mutex
+	ready      []string
+	resized    []int
+	opened     []string
+	closed     []string
+	urls       []string
+	themes     []string
+	revealed   []string
+	saved      []byte
+	savedName  string
+	savePath   string
+	dir        string
+	launch     bool
+	quits      int
+	session    []string // what it was told
+	sessionErr error
+	untrusted  bool
+	bg         backgroundState
 }
 
 func (h *fakeHost) desktopState() desktopState {
@@ -148,6 +150,11 @@ func (h *fakeHost) setBackground(ctx context.Context, on bool) (backgroundState,
 func (h *fakeHost) openLoginItems() error              { return nil }
 func (h *fakeHost) trustedWindow(context.Context) bool { return !h.untrusted }
 func (h *fakeHost) quit()                              { h.quits++ }
+func (h *fakeHost) quitSession(name string) error {
+	h.session = append(h.session, "quit "+name)
+	return h.sessionErr
+}
+func (h *fakeHost) keepSession(name string) { h.session = append(h.session, "keep "+name) }
 
 var testRuntime = runtimeInfo{AppPath: "/Applications/OliverACCTS.app", Version: "0.2.0", Build: 200, PID: 4242, Platform: "mac"}
 

@@ -63,6 +63,12 @@ func SaveWait(d time.Duration) (undo func()) {
 // SessionInterrupted is InterruptedSession with the clocks of a core.
 func SessionInterrupted(c *Core) bool { return interruptedSession(c.stateDir, c.bootTime()) }
 
+// HoldOperations is an operation that takes until done is called.
+func HoldOperations(c *Core) (done func()) { c.opMu.Lock(); return c.opMu.Unlock }
+
+// Clicks counts the calls that have arrived and change something.
+func Clicks(c *Core) uint64 { return c.clicks.Load() }
+
 // LeaveInOrder is what the shell of a session says before it ends.
 func LeaveInOrder(c *Core) { c.leaveSession() }
 

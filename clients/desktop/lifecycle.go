@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"time"
@@ -37,6 +38,10 @@ type desktopCore interface {
 	handOver(ctx context.Context, r agent.UpdateRecord, force bool) error
 	abandonHandOver()
 	lockForUpdate(ctx context.Context, on bool) error
+	// quitSession and keepSession tell a session that its user quits, and that they
+	// have thought better of it. They never wait for another operation.
+	quitSession(name string) error
+	keepSession(name string)
 	// works says what is wrong with a Core that is ready: one that cannot read
 	// the state on disk goes on without ever writing.
 	works() error
@@ -130,6 +135,9 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	if b.updates.busyUpdating() {
 		return nil, errors.New("更新正在进行中")
 	}
+	if p.Choice != "ui_only" {
+		b.stops.Add(1)
+	}
 	exit := agent.ExitStatus{CloudStatus: "not_applicable", SystemStatus: "not_applicable"}
 	if p.Choice == "ui_only" {
 		exit.SystemStatus = "unchanged"
@@ -145,6 +153,13 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	localCore := bg.Kind == "session" || bg.Kind == "embedded"
 	switch p.Choice {
 	case "quit":
+		// This comes first. However the program ends from here on, the next one
+		// does not host by itself.
+		if localCore && !s.View.Lifecycle.ReadOnly {
+			if err := b.quitSession(); err != nil && !p.AcceptPending {
+				return pending(quitNotSaved)
+			}
+		}
 		// After a cleanup that failed the person may leave all the same. The
 		// end of the program tries once more, and so does the next start.
 		if localCore && !p.AcceptPending && !s.View.Lifecycle.ReadOnly && (q.Confirm || s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
@@ -199,6 +214,9 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 		}
 		exit.CloudStatus = "confirmed"
 		if localCore {
+			if err := b.quitSession(); err != nil {
+				return pending(quitNotSaved)
+			}
 			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}
@@ -209,6 +227,49 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	}
 	b.host.quit()
 	return map[string]any{"quitting": true, "exit": exit}, nil
+}
+
+const quitNotSaved = "退出没有存上，再打开时可能会自己上号。请检查磁盘空间后重试"
+
+// quitSession names each end that its user asks for, so that only this one can be
+// taken back.
+func (b *Bridge) quitSession() error {
+	name := rand.Text()
+	b.mu.Lock()
+	b.quitting = name
+	b.mu.Unlock()
+	return b.host.quitSession(name)
+}
+
+// keepSession takes back the last one. Its user has closed the question that was
+// left because something could not be finished.
+func (b *Bridge) keepSession() {
+	b.mu.Lock()
+	name := b.quitting
+	b.quitting = ""
+	b.mu.Unlock()
+	if name != "" {
+		b.host.keepSession(name)
+	}
+}
+
+// stands marks what follows from a click. Whoever stops hosting or quits after
+// that does not want it any more, however long it has had to wait.
+func (b *Bridge) stands(ctx context.Context) context.Context {
+	n := b.stops.Load()
+	return context.WithValue(ctx, standsKey{}, func() bool { return b.stops.Load() == n })
+}
+
+type standsKey struct{}
+
+var errStoppedSince = errors.New("已停止托管，请重新选择账号")
+
+// stillWanted is asked right before something begins to host.
+func stillWanted(ctx context.Context, method string, raw json.RawMessage) error {
+	if stands, ok := ctx.Value(standsKey{}).(func() bool); ok && startsHosting(method, raw) && !stands() {
+		return errStoppedSince
+	}
+	return nil
 }
 
 var errUnsupported = errors.New("当前系统不支持独立后台")
@@ -314,4 +375,14 @@ func requiredMethod(m string) string {
 		return m
 	}
 	return ""
+}
+
+const (
+	wmEndSession    = 0x16
+	sessionCloseApp = 0x1 // An installer wants to replace files, and nobody leaves.
+)
+
+// systemEnds reads the message of Windows for that.
+func systemEnds(msg uint32, wParam, lParam uintptr) bool {
+	return msg == wmEndSession && wParam != 0 && lParam&sessionCloseApp == 0
 }

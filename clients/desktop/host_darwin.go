@@ -119,7 +119,8 @@ type macHost struct {
 	ready          chan struct{}
 	op             operationGate // host transitions, including ownership of parent and child
 	client, parent *ipcClient
-	inspectSeq     uint64 // protected by op, rejects obsolete read-only snapshots
+	session        atomic.Pointer[ipcClient] // parent, for what must not wait for op
+	inspectSeq     uint64                    // protected by op, rejects obsolete read-only snapshots
 	nextCloudCheck time.Time
 	sessionUntil   time.Time // see continueSession
 	sessionAgain   time.Time
@@ -351,6 +352,28 @@ func (h *macHost) leaveSession() {
 	_, _ = h.parent.request(ctx, agent.LeaveSession, nil)
 }
 
+// quitSession has the process of this session note that its user quits. Without
+// one, nothing is hosted for this session.
+func (h *macHost) quitSession(name string) error { return h.tellSession(agent.QuitSession, name) }
+func (h *macHost) keepSession(name string)       { _ = h.tellSession(agent.KeepSession, name) }
+
+func (h *macHost) tellSession(method, name string) error {
+	p := h.session.Load()
+	if p == nil {
+		return nil
+	}
+	select {
+	case <-p.done:
+		return nil // It has crashed.
+	default:
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	raw, _ := json.Marshal(map[string]string{"name": name})
+	_, err := p.request(ctx, method, raw)
+	return err
+}
+
 // sessionPatience is how long the process of the last session may take to end.
 const sessionPatience = 30 * time.Second
 
@@ -419,6 +442,7 @@ func (h *macHost) detach() {
 			h.childTail.expected.Store(true)
 		}
 		h.parent = nil
+		h.session.Store(nil)
 		p.conn.Close()
 	}
 	h.refresh()
@@ -517,6 +541,7 @@ func (h *macHost) claimSession(ctx context.Context) error {
 		return errIncompatible
 	}
 	h.parent = p
+	h.session.Store(p)
 	return nil
 }
 
@@ -562,6 +587,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	}
 	if h.closed {
 		return nil, agent.ErrCoreNotReady
+	}
+	if err := stillWanted(ctx, m, raw); err != nil {
+		return nil, err
 	}
 	s := h.Snapshot()
 	if m == "get_snapshot" {

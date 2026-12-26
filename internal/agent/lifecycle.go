@@ -97,6 +97,13 @@ type Lifecycle struct {
 	// seconds. Lost: the shell of a session process disappeared without quitting.
 	SessionBoot int64 `json:"sessionBoot,omitempty"`
 	SessionLost bool  `json:"sessionLost,omitempty"`
+	// Quit names the end that the user of a session has asked for. Until they ask
+	// for an account again, no program hosts, however this one ends, see
+	// QuitSession.
+	Quit string `json:"quit,omitempty"`
+	// HoldsOlder is only on the disk: ExclusiveHold is there for programs up to
+	// 0.7.3, which do not know Quit.
+	HoldsOlder bool `json:"holdsOlder,omitempty"`
 }
 type LifecycleSnapshot struct {
 	WaitingForAccount     bool              `json:"waitingForAccount,omitempty"`
@@ -133,6 +140,9 @@ func loadLifecycle(dir string) (Lifecycle, error) {
 	var disk Lifecycle
 	if json.Unmarshal(b, &disk) != nil || disk.Version != 1 || !validIntent(disk.Intent) || disk.Epoch == ^uint64(0) {
 		return l, errors.New(badState)
+	}
+	if disk.HoldsOlder {
+		disk.ExclusiveHold, disk.HoldsOlder = false, false
 	}
 	if disk.Conflicts == nil {
 		disk.Conflicts = l.Conflicts
@@ -210,10 +220,14 @@ func (c *Core) saveLife() error {
 		return errors.New(badState)
 	}
 	c.life.SessionBoot = 0
-	if c.life.Intent == "session" {
+	if c.life.Intent == "session" && c.life.Quit == "" {
 		c.life.SessionBoot = c.bootTime()
 	}
-	b, err := json.MarshalIndent(c.life, "", "  ")
+	disk := c.life
+	if disk.Quit != "" && !disk.ExclusiveHold {
+		disk.ExclusiveHold, disk.HoldsOlder = true, true
+	}
+	b, err := json.MarshalIndent(disk, "", "  ")
 	if err == nil {
 		if c.beforeWrite != nil {
 			err = c.beforeWrite(filepath.Join(c.stateDir, "lifecycle.json"))
@@ -268,6 +282,9 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	l, err := loadLifecycle(c.stateDir)
 	c.life = l
 	same := c.sameSession()
+	if (c.HostMode == "embedded" || c.HostMode == "session") && l.Quit == "" && l.Intent == "session" && l.SessionBoot != 0 && !same {
+		c.life.Quit = "restart" // Turning the computer off ends a session as well.
+	}
 	c.sessionLost, c.life.SessionLost = same && l.SessionLost, false
 	c.mu.Lock()
 	cfgErr := c.readConfig(true)
@@ -347,6 +364,11 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	}
 	if d.state.Returning && c.life.PendingReturn == nil {
 		c.queueReturn(d.state, "user_return")
+	}
+	// Whoever has quit gets their own login back, whatever else could go on.
+	if c.life.Quit != "" {
+		c.life.SessionLost, c.life.RecoveryCheck = false, false
+		return c.cleanup(d, false)
 	}
 	// The ticket of an update knows how much of an unfinished check is left.
 	handled, err := c.resumeUpdate(ticket, d)

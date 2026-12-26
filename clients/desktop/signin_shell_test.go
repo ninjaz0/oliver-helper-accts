@@ -50,3 +50,39 @@ func TestSigninIsNotCancelledByTheEnd(t *testing.T) {
 		})
 	}
 }
+
+type quitCore struct {
+	handOverCore
+	said []string
+}
+
+func (c *quitCore) quitSession(name string) error { c.said = append(c.said, name); return nil }
+
+// The end of this program says nothing about its user. An update ends it, also one
+// that is undone because the new program does not work, and so does a failure.
+func TestOnlyTheUserQuitsASession(t *testing.T) {
+	for name, tc := range map[string]struct {
+		end  func(*Shell)
+		says int
+	}{
+		"the program ends": {func(s *Shell) { s.shutdownCore() }, 0},
+		"an update": {func(s *Shell) {
+			_ = (shellWorld{s: s}).handOver(context.Background(), agent.UpdateRecord{}, true)
+			s.shutdownCore()
+		}, 0},
+		"the computer is turned off": {func(s *Shell) { s.userLeaves(); s.shutdownCore() }, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, _, _ := newTestBridge(t)
+			b.install, b.codex = &fakeJob{}, &fakeJob{}
+			ctx, cancel := context.WithCancel(t.Context())
+			core := &quitCore{}
+			s := &Shell{core: core, bridge: b, updates: b.updates, queue: newEventQueue(), coreCancel: cancel, coreDone: make(chan struct{}), stopWatch: make(chan struct{})}
+			context.AfterFunc(ctx, func() { close(s.coreDone) })
+			tc.end(s)
+			if len(core.said) != tc.says {
+				t.Fatal(core.said)
+			}
+		})
+	}
+}

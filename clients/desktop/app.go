@@ -197,12 +197,21 @@ func run() int {
 		},
 		Windows: application.WindowsOptions{
 			DisableQuitOnLastWindowClosed: true,
+			WndProcInterceptor: func(_ uintptr, msg uint32, wParam, lParam uintptr) (uintptr, bool) {
+				if systemEnds(msg, wParam, lParam) {
+					s.userLeaves()
+				}
+				return 0, false
+			},
 		},
 
 		ShouldQuit: func() bool {
 			if !s.quitting.Load() && userQuitEvent() {
 				go s.requestQuit()
 				return false
+			}
+			if !s.quitting.Load() && systemEndEvent() {
+				s.userLeaves()
 			}
 			s.shutdownCore()
 			return true
@@ -1052,6 +1061,18 @@ func (s *Shell) quit() {
 		s.shutdownCore()
 		s.app.Quit()
 	}()
+}
+
+// quitSession and keepSession are what the bridge needs of the core for that.
+func (s *Shell) quitSession(name string) error { return s.core.quitSession(name) }
+func (s *Shell) keepSession(name string)       { s.core.keepSession(name) }
+
+// userLeaves: the computer is being turned off, or its user logs out of it. That
+// ends a session like quitting does. The end of this program alone says nothing
+// about its user: an update ends it, and so does a failure.
+func (s *Shell) userLeaves() {
+	s.bridge.stops.Add(1)
+	_ = s.core.quitSession("system")
 }
 
 func (s *Shell) setBackground(ctx context.Context, on bool) (backgroundState, error) {

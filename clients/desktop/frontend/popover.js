@@ -270,7 +270,7 @@ function renderFoot(snap, ro) {
     btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',
       disabled: !!S.busy,
       busy: quit.loading || (!quit.open && (!!quit.busy || quit.quitting)),
-      onClick: () => (S.drawer === 'quit' ? closeDrawers() : quit.start()) }),
+      onClick: () => (S.drawer === 'quit' ? quit.stay() : quit.start()) }),
   ));
 }
 
@@ -496,6 +496,7 @@ function sendReady() {
 function onEscape() {
   if (S.drawer || quit.loading) {
     if (quit.loading) return quit.cancel();
+    if (S.drawer === 'quit') return quit.stay();
     closeDrawers();
     return;
   }
