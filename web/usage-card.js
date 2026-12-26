@@ -1,3 +1,5 @@
+import { bindPNG } from './png.js';
+import { badgePicker } from './badges.js';
 // Loaded only when a customer opens the card. No portal state or raw API
 // responses cross the boundary into the renderer.
 import { api } from './api.js';
@@ -78,6 +80,7 @@ const body = `<div class="usage-card">
     <label class="checkbox-row" hidden><input type="checkbox" checked>附上邀请码</label>
   </div>
   <div class="usage-card__preview" role="status" data-sensitive></div>
+  <div class="usage-card__badges" data-sensitive hidden></div>
 </div>`;
 
 const foot = `<div class="usage-card__actions">
@@ -86,17 +89,8 @@ const foot = `<div class="usage-card__actions">
   <button type="button" class="btn btn--primary" data-save><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>保存 PNG</button>
 </div>`;
 
-// The portal allows data: images but not blob: URLs or data: fetches.
-// Encode once for long-press and download. Decode those same bytes only on copy.
-function pngBlob(src) {
-  const raw = atob(src.slice(src.indexOf(',') + 1));
-  const bytes = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  return new Blob([bytes], { type: 'image/png' });
-}
-
 export function showUsageCard({ modal, openModal, trigger, now }) {
-  let period, style = pickStyle(), stats, invite, frame;
+  let period, style = pickStyle(), stats, invite, frame, album;
   openModal('Codex 战报', body, foot, trigger, { onClose: release });
   const dialog = document.querySelector('#portal-modal');
   const preview = dialog.querySelector('.usage-card__preview');
@@ -106,6 +100,8 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
   const copy = dialog.querySelector('[data-copy-card]');
   const save = dialog.querySelector('[data-save]');
   const tabs = dialog.querySelectorAll('[data-period]');
+
+  const picker = badgePicker(dialog.querySelector('.usage-card__badges'), draw);
 
   function release() {
     if (!frame) return;
@@ -118,6 +114,7 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
 
   function clear(message) {
     release();
+    picker.hide();
     actions.hidden = true;
     copy.disabled = save.disabled = change.disabled = true;
     preview.textContent = message;
@@ -136,7 +133,7 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
     modal.announce('');
     try {
       const attached = checkbox.checked && invite;
-      const canvas = drawCard(stats, style, attached);
+      const canvas = drawCard(stats, style, attached, picker.images());
       const image = new Image();
       try {
         image.src = canvas.toDataURL('image/png');
@@ -146,7 +143,7 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
       }
       image.alt = [stats.dates, stats.number + ' ' + stats.unit,
         stats.single || '最忙的一天 ' + stats.busiest, stats.streak && '最长连续使用 ' + stats.streak,
-        attached && '邀请码 ' + attached.code].filter(Boolean).join('，');
+        ...picker.names(), attached && '邀请码 ' + attached.code].filter(Boolean).join('，');
       image.onerror = () => { if (frame === image) fail(); };
       preview.replaceChildren(image);
       frame = image;
@@ -168,6 +165,15 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
     }
     try {
       const range = cardRange(period, now());
+      // Badges span every period. Never hold up the report or its download
+      // while this optional request is still in flight.
+      if (album === undefined) {
+        api.badges({ signal: task.signal, timeoutMs: 3000 }).catch(() => null).then(data => {
+          if (!modal.isCurrent(task)) return;
+          album = data;
+          if (frame) picker.load(album);
+        });
+      }
       const [report, code] = await Promise.all([
         api.getUsageReport({ ...range, view: 'customer' }, task),
         api.invite({ signal: task.signal, timeoutMs: 5000 }).then(v => v.shareCode).catch(() => null),
@@ -175,6 +181,7 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
       if (!modal.isCurrent(task)) return;
       stats = cardStats(report, period, range);
       if (!stats) return clear(periods[period] + '还没有用量');
+      if (album) picker.load(album);
       invite = cardInvite(code, location);
       checkbox.parentElement.hidden = !invite;
       draw();
@@ -186,24 +193,6 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
   };
   change.onclick = () => { style = pickStyle(style); draw(); };
   checkbox.onchange = draw;
-  save.onclick = () => {
-    try {
-      const a = document.createElement('a');
-      a.href = frame.src;
-      a.download = 'Codex-' + stats.dates.slice(0, 10).replaceAll('.', '-') + '.png';
-      a.click();
-    } catch { modal.announce('保存失败，请复制图片'); }
-  };
-  copy.onclick = async () => {
-    const image = frame, task = modal.taskToken;
-    try {
-      if (!navigator.clipboard?.write || !globalThis.ClipboardItem) throw new Error('Unsupported clipboard');
-      const blob = pngBlob(image.src);
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-      if (frame === image) modal.announce('图片已复制', task);
-    } catch {
-      if (frame === image) modal.announce('复制失败，请保存 PNG', task);
-    }
-  };
+  bindPNG(modal, save, copy, () => frame, () => 'Codex-' + stats.dates.slice(0, 10).replaceAll('.', '-') + '.png');
   load('week');
 }

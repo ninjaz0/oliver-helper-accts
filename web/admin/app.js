@@ -641,6 +641,7 @@ const AUDIT_ACTIONS = {
   'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',
   '创建租户': '创建用户', '更新租户': '更新用户',
   'client_update.test': '推送客户端测试版', 'client_update.all': '客户端转为正式版', 'client_update.hold': '暂停推送客户端',
+  'badges.mode': '修改徽章开放范围',
   'tenant.insider': '修改内测用户',
   'egress.view_list': '查看设备列表的出口 IP', 'egress.view_current': '查看用户的当前出口 IP',
   'egress.view_history': '查看出口 IP 历史', 'egress.view_overview': '查看 IP 观测', 'egress.view_address': '查看 IP 详情',
@@ -931,6 +932,7 @@ function drawPage() {
     $('#page-about').textContent = '';
     $('#all-done').hidden = true;
   }
+  $('#btn-badge-mode').hidden = state.tab !== 'tenants' || !isPlatform;
   $('#btn-primary-cta').hidden = !ctaLabel;
   $('#btn-primary-cta-text').textContent = ctaLabel;
   const family = families[navTab(state.tab)];
@@ -1740,6 +1742,31 @@ export function renderSwapRequests(reqs) {
 }
 
 // --- Tenants & Pools Tab ---
+
+$('#btn-badge-mode').onclick = async () => {
+  const task = openModal('成就徽章', '<div class="empty">正在加载…</div>');
+  if (!task) return;
+  try {
+    const { mode } = await api.badgeMode(task);
+    if (!dialogs.isCurrent(task)) return;
+    openModal('成就徽章', '<div class="segmented" role="radiogroup" aria-label="开放范围">' +
+      [['off', '关闭'], ['test', '内测'], ['all', '全部']].map(([id, name]) =>
+        '<label class="segmented__item"><input type="radio" name="badge-mode" value="' + id + '"' +
+        (id === mode ? ' checked' : '') + '><span>' + name + '</span></label>').join('') + '</div>',
+    '<button type="button" class="btn btn--primary" id="badge-mode-save">保存</button>');
+    const modes = modalBody.querySelector('.segmented');
+    modes.onchange = () => {
+      for (const radio of modes.querySelectorAll('input')) radio.parentElement.classList.toggle('is-active', radio.checked);
+    };
+    modes.onchange();
+    $('#badge-mode-save').onclick = () => {
+      const next = modalBody.querySelector('input:checked')?.value;
+      if (next) saveModal((_, token) => api.setBadgeMode(next, token), '设置已保存');
+    };
+  } catch {
+    dialogs.update(task, () => { modalBody.textContent = '无法读取开放范围，请关闭后重试'; });
+  }
+};
 
 function renderTenants(snap) {
   const counts = new Map();

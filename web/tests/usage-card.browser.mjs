@@ -30,14 +30,14 @@ before(async () => {
 });
 after(() => browser?.close());
 
-async function portal(t, { role = 'tenant', time = defaultTime, ...options } = {}) {
+async function portal(t, { role = 'tenant', time = defaultTime, album, ...options } = {}) {
   const page = await browser.newPage({ offline: true, serviceWorkers: 'block', reducedMotion: 'reduce',
     viewport: { width: 1280, height: 900 }, ...options });
   page.setDefaultTimeout(6000);
   const errors = [], reads = [];
   page.on('pageerror', e => errors.push(e.message));
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
-  const mock = { values: [11, 17, 22, 35, 20, 15].map(n => n * 1e6), invite: { code, shareCode: code }, reads };
+  const mock = { album, values: [11, 17, 22, 35, 20, 15].map(n => n * 1e6), invite: { code, shareCode: code }, reads };
   await page.addInitScript(() => {
     Math.random = () => 0;
     const paint = CanvasRenderingContext2D.prototype.fillText;
@@ -53,6 +53,16 @@ async function portal(t, { role = 'tenant', time = defaultTime, ...options } = {
   });
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname;
+    if (url.origin === site && mock.album) {
+      if (path === '/api/badges/claim' && request.method() === 'POST') {
+        mock.album.pending = false;
+        return route.fulfill({ json: { ids: ['summit'] } });
+      }
+      if (path === '/api/badges/notifications' && request.method() === 'PUT') {
+        mock.album.notify = request.postDataJSON().notify;
+        return route.fulfill({ json: {} });
+      }
+    }
     if (url.origin !== site || request.method() !== 'GET') {
       errors.push(request.method() + ' ' + path);
       return route.abort();
@@ -62,12 +72,17 @@ async function portal(t, { role = 'tenant', time = defaultTime, ...options } = {
       return route.fulfill({ path: fileURLToPath(new URL('../index.html', import.meta.url)),
         headers: { 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'" } });
     }
-    if (/^\/[a-z-]+\.(js|css|svg)$/.test(path)) {
+    if (/^\/(medals\/)?[a-z-]+\.(js|css|svg)$/.test(path)) {
       return route.fulfill({ path: fileURLToPath(new URL('..' + path, import.meta.url)) });
     }
     let json = { items: [], orders: [] };
     if (path === '/api/state') json = { serverTime: time, role, tenantId: 'demo', loginInstance: 'fake',
       tenants: [{ id: 'demo', name: '示例', userKind: 'exclusive' }], accounts: [], grants: [], devices: [], pools: [], exclusiveAccounts: [] };
+    if (path === '/api/badges') {
+      if (mock.waitForBadges) await mock.waitForBadges;
+      if (mock.badgeError) return route.fulfill({ status: 503, json: {} });
+      json = mock.album || { enabled: false };
+    }
     if (path === '/api/shop') json = { wallet: { cash: 0, bonus: 0 }, products: [] };
     if (path === '/api/invite') {
       if (!mock.invite) return route.abort();
@@ -86,12 +101,13 @@ async function portal(t, { role = 'tenant', time = defaultTime, ...options } = {
     return route.fulfill({ json });
   });
   await page.goto(site);
+  assert.ok(!reads.some(p => /badge|medals/.test(p)), 'no badge requests on home');
   await page.locator('[data-home-go=usage]').first().click();
   assert.ok(!reads.some(p => p.startsWith('/usage-')));
   const click = selector => page.locator(selector).click();
   const ready = async () => {
     await page.waitForSelector('[data-save]:enabled');
-    const size = await page.locator('.usage-card img').evaluate(async image => {
+    const size = await page.locator('.usage-card__preview img').evaluate(async image => {
       await image.decode();
       return [image.naturalWidth, image.naturalHeight];
     });
@@ -102,14 +118,17 @@ async function portal(t, { role = 'tenant', time = defaultTime, ...options } = {
   return { page, mock, click, ready, open, screenshot };
 }
 
-async function exportCard(page, name) {
-  const [download] = await Promise.all([page.waitForEvent('download'), page.click('[data-save]')]);
-  if (shots) await download.saveAs(join(shots, name + '.png'));
+async function exportCard(page, name, pin = false) {
+  // WebKit transfers the full PNG to the download process. Give that event
+  // its own timeout without extending the deadline for the button to work.
+  const [download] = await Promise.all([page.waitForEvent('download', { timeout: 20000 }),
+    page.click(pin ? '[data-save-pin]' : '[data-save]')]);
+  if (shots && name) await download.saveAs(join(shots, name + '.png'));
   const bytes = await readFile(await download.path());
   assert.equal(bytes.readUInt32BE(16), 1080);
   assert.equal(bytes.readUInt32BE(20), 1440);
   // Long-press preview and download must share the exact same PNG.
-  const matches = await page.locator('.usage-card img').evaluate((img, data) =>
+  const matches = await page.locator(pin ? '.medal-preview img' : '.usage-card__preview img').evaluate((img, data) =>
     img.currentSrc === 'data:image/png;base64,' + data, bytes.toString('base64'));
   assert.ok(matches);
   return bytes;
@@ -123,7 +142,7 @@ test('actual portal, all styles, one frame for preview, download and copy', asyn
   await ready();
   assert.equal(mock.from, Date.parse('2026-12-21T00:00:00+08:00'));
   await screenshot('dialoglight');
-  const image = page.locator('.usage-card img');
+  const image = page.locator('.usage-card__preview img');
   const label = () => image.getAttribute('alt');
   assert.equal(await label(), '2026.12.21 – 12.26，1.2 亿 Token，最忙的一天 12 月 24 日，最长连续使用 6 天，邀请码 ' + code);
   const painted = () => page.evaluate(() => window.labels.splice(0));
@@ -179,7 +198,7 @@ test('no stale exports during loading, empty or failed reads, retry and session 
   mock.block = gate.promise;
   await click('[data-period=month]');
   assert.ok(await page.isDisabled('[data-save]'));
-  assert.equal(await page.locator('.usage-card img').count(), 0);
+  assert.equal(await page.locator('.usage-card__preview img').count(), 0);
   mock.block = null;
   mock.values = [];
   await click('[data-period=week]');
@@ -255,7 +274,7 @@ test('New Year poster uses the actual cross-year week in the exported PNG', asyn
   await open();
   await click('[data-change]');
   await ready();
-  assert.match(await page.locator('.usage-card img').getAttribute('alt'), /^2026\.12\.28 – 2027\.01\.02，/);
+  assert.match(await page.locator('.usage-card__preview img').getAttribute('alt'), /^2026\.12\.28 – 2027\.01\.02，/);
   await exportCard(page, 'newyear');
 });
 
@@ -263,11 +282,167 @@ test('changing the card and closing the dialog discard image data, including the
   const { page, click, ready, open } = await portal(t, { reducedMotion: 'no-preference' });
   await open();
   for (const button of ['[data-change]', '[data-period=month]', '.usage-card input', '#pm-close']) {
-    const old = await page.locator('.usage-card img').elementHandle();
+    const old = await page.locator('.usage-card__preview img').elementHandle();
     await click(button);
     assert.ok(await old.evaluate(el => !el.isConnected && !el.hasAttribute('src') && !el.hasAttribute('alt')));
     await old.dispose();
     if (button !== '#pm-close') await ready();
   }
-  assert.equal(await page.locator('.usage-card img').count(), 0);
+  assert.equal(await page.locator('.usage-card__preview img').count(), 0);
+});
+
+function sampleAlbum() {
+  return { enabled: true, ready: true, pending: true, notify: true, renewable: true,
+    remaining: 10, days: 18, streak: 6, tokens: 140000000,
+    awards: ['sail', 'sprout', 'balloons', 'flight', 'moon', 'camp', 'summit'].map((id, i) =>
+      ({ id, date: ['','2026-12-08','2026-12-10','2026-12-14','2026-12-16','2026-12-12','2026-12-24'][i] })) };
+}
+
+async function artwork(page, selector) {
+  await page.locator(selector).first().waitFor();
+  await page.locator(selector).evaluateAll(imgs => Promise.all(imgs.map(i => i.decode())));
+}
+
+for (const [name, width, colorScheme] of [['light', 1250, 'light'], ['dark', 1250, 'dark'], ['mobile', 390, 'light']]) {
+  test('badges: album and share ' + name, async t => {
+    const { page, click, mock, screenshot, open } = await portal(t, { album: sampleAlbum(),
+      viewport: { width, height: width < 500 ? 844 : 990 }, colorScheme });
+    await page.waitForSelector('.medal-toast');
+    await screenshot('notice' + name);
+    assert.ok(!mock.reads.some(p => p.startsWith('/medals/')));
+    await click('.medal-toast .link-btn');
+    const shelf = '#badge-shelf .medal';
+    await artwork(page, shelf + ' img');
+    assert.equal(await page.locator(shelf).count(), 12);
+    assert.equal(await page.locator('#badge-shelf button').count(), 7);
+    assert.match(await page.locator('[data-medal=planet]').textContent(), /还差 8.6 亿/);
+    if (shots) await page.screenshot({ path: join(shots, 'album' + name + '.png'), fullPage: true });
+    await click('#badge-notify');
+    await page.waitForSelector('#badge-notify:enabled');
+    assert.equal(mock.album.notify, false);
+    await click('[data-medal=moon]');
+    await artwork(page, '.medal-preview img');
+    await screenshot('moon' + name);
+    const img = page.locator('.medal-preview img');
+    assert.deepEqual(await img.evaluate(i => [i.naturalWidth, i.naturalHeight]), [1080, 1440]);
+    await exportCard(page, name === 'light' ? 'moon' : '', true);
+    await click('[data-copy-pin]');
+    await page.waitForFunction(() => window.copied);
+    await page.keyboard.press('Escape');
+    await click('#portal-badges .page__back');
+    await open();
+    await artwork(page, '.medal-picker img');
+    const selected = page.locator('.medal-picker input:checked');
+    assert.equal(await selected.count(), 0);
+    const choose = pin => page.locator('.medal-picker label').filter({ hasText: pin }).click();
+    for (const pin of ['亿点高度', '月亮值班', '周末野营']) await choose(pin);
+    assert.equal(await selected.count(), 3);
+    assert.equal(await page.locator('.medal-picker input:disabled').count(), 4);
+    const report = page.locator('.usage-card__preview img');
+    assert.match(await report.getAttribute('alt'), /亿点高度，月亮值班，周末野营/);
+    await artwork(page, '.usage-card__preview img');
+    await screenshot('pick' + name);
+    if (name === 'light') {
+      await exportCard(page, 'report');
+      await click('[data-period=month]');
+      await page.waitForSelector('[data-save]:enabled');
+      assert.equal(await selected.count(), 3);
+      await choose('月亮值班');
+      await choose('七日航线');
+      await click('[data-change]');
+      assert.match(await report.getAttribute('alt'), /亿点高度，周末野营，七日航线/);
+    }
+    await page.keyboard.press('Escape');
+    await open();
+    assert.equal(await selected.count(), 0);
+  });
+}
+
+test('badges: the report is usable before badges arrive', async t => {
+  const { page, open, mock } = await portal(t, { album: { ...sampleAlbum(), pending: false } });
+  await page.waitForSelector('#pu-badges');
+  const gate = Promise.withResolvers();
+  mock.waitForBadges = gate.promise;
+  try {
+    await open();
+    assert.equal(await page.locator('.medal-picker').count(), 0);
+    assert.ok(await page.isEnabled('[data-save]'));
+  } finally {
+    gate.resolve();
+  }
+  await artwork(page, '.medal-picker img');
+  assert.equal(await page.locator('.medal-picker input:checked').count(), 0);
+});
+
+test('badges: backfill, full collection and 100-day poster', async t => {
+  const album = { ...sampleAlbum(), pending: false, ready: false, renewable: false,
+    days: 100, tokens: 1e9, remaining: 0 };
+  for (const id of ['dawn', 'book', 'pine', 'planet', 'rabbit']) album.awards.push({ id, date: '2026-12-26' });
+  const { page, click, screenshot } = await portal(t, { album });
+  await click('#pu-badges');
+  await page.waitForSelector('#badge-shelf[aria-busy=true] .medal-placeholder');
+  await screenshot('loading');
+  album.ready = true;
+  await artwork(page, '#badge-shelf img');
+  assert.equal(await page.locator('#badge-count').textContent(), '12 / 12');
+  assert.equal(await page.locator('#badge-shelf button').count(), 12);
+  if (shots) await page.screenshot({ path: join(shots, 'collection.png'), fullPage: true });
+  await click('[data-medal=pine]');
+  await artwork(page, '.medal-preview img');
+  await exportCard(page, 'pine', true);
+});
+
+test('badges: failed read, empty and changing user', async t => {
+  const album = { ...sampleAlbum(), pending: false, awards: [], days: 0, tokens: 0, streak: 0, remaining: 28, renewable: false };
+  const { page, mock, click, screenshot } = await portal(t, { album });
+  await page.waitForSelector('#pu-badges');
+  mock.badgeError = true;
+  await click('#pu-badges');
+  await page.waitForSelector('#badge-shelf [role=alert]');
+  await screenshot('error');
+  mock.badgeError = false;
+  await click('#badge-shelf button');
+  await artwork(page, '#badge-shelf img');
+  assert.equal(await page.locator('#badge-count').textContent(), '0 / 11');
+  assert.equal(await page.locator('[data-medal=book]').count(), 0);
+  await screenshot('empty');
+  await page.evaluate(() => new BroadcastChannel('accts-session-change').postMessage('changed'));
+  await page.waitForSelector('#badge-shelf img', { state: 'detached' });
+});
+
+test('badges: only the three rollout modes in the admin console', async t => {
+  const page = await browser.newPage({ offline: true, serviceWorkers: 'block', reducedMotion: 'reduce',
+    viewport: { width: 1250, height: 790 } });
+  page.setDefaultTimeout(6000);
+  let mode = 'off';
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+  await page.route('**/*', route => {
+    const req = route.request(), url = new URL(req.url()), path = url.pathname;
+    if (url.origin !== site) return route.abort();
+    if (path === '/admin/' || /^\/(admin\/)?[a-z-]+\.(js|css|svg)$/.test(path)) {
+      const file = path === '/admin/' ? '/admin/index.html' : path;
+      return route.fulfill({ path: fileURLToPath(new URL('..' + file, import.meta.url)) });
+    }
+    if (path === '/api/state') return route.fulfill({ json: { role: 'platform', serverTime: defaultTime, loginInstance: 'fake',
+      summary: {}, tenants: [], accounts: [], devices: [], grants: [], exclusiveAccounts: [], pools: [], swapRequests: [] } });
+    if (path === '/api/admin/badges') {
+      if (req.method() === 'PUT') mode = req.postDataJSON().mode;
+      return route.fulfill({ json: { mode } });
+    }
+    return route.fulfill({ json: { items: [] } });
+  });
+  await page.goto(site + '/admin/');
+  await page.click('[data-tab=tenants]');
+  await page.click('#btn-badge-mode');
+  await page.waitForSelector('#badge-mode-save');
+  const modes = page.locator('[name=badge-mode]');
+  assert.equal(await modes.count(), 3);
+  assert.equal(await modes.first().isChecked(), true);
+  await modes.nth(1).check();
+  if (shots) await page.screenshot({ path: join(shots, 'admin.png') });
+  await page.click('#badge-mode-save');
+  await page.waitForSelector('#badge-mode-save', { state: 'detached' });
+  assert.equal(mode, 'test');
 });

@@ -99,6 +99,7 @@ type Server struct {
 	usageProbe          chan struct{}
 	usageLimits         *usageLimiter
 	budgetMu            sync.Mutex
+	badgeWake           chan struct{}
 	budgetWake          chan struct{}
 	radarClient         *http.Client
 	radarMu             sync.Mutex
@@ -147,6 +148,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageFailed:    cfg.UsageFailed,
 		usageProbe:     make(chan struct{}, 1),
 		usageLimits:    newUsageLimiter(),
+		badgeWake:      make(chan struct{}, 1),
 		budgetWake:     make(chan struct{}, 1),
 		egress:         newEgressServer(cfg.Egress),
 		ip:             newIPServer(cfg.IP),
@@ -342,6 +344,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Observed token usage (independent of /api/state polling).
 	s.registerUsageRoutes(mux)
+	s.registerBadgeRoutes(mux)
 	mux.HandleFunc("GET /api/budgets", s.requireAuth(false, s.handleBudgets))
 	mux.HandleFunc("GET /api/budgets/eligibility", s.requireAuth(false, s.handleBudgetEligibility))
 	mux.HandleFunc("POST /api/admin/budgets", s.requireAuth(true, s.handleBudgetChange))

@@ -167,6 +167,16 @@
         <section id="portal-history" class="wrap panel" hidden></section>
       </div>
 
+      <section class="wrap page" id="portal-badges" hidden>
+        <button type="button" class="link-btn page__back" data-view="usage"><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg>用量</button>
+        <div class="page__head">
+          <div class="usage-heading"><h1>我的徽章</h1><span class="row-note" id="badge-count"></span></div>
+          <label class="checkbox-row" hidden>点亮时提醒<input type="checkbox" role="switch" id="badge-notify"></label>
+        </div>
+        <div id="badge-shelf" data-sensitive></div>
+      </section>
+      <div id="badge-notice" class="toast-region" data-place="right" role="status"></div>
+
       <!-- Observed token usage: tenant-scoped, loaded on demand (never part of /api/state). -->
       <section class="wrap page" id="portal-usage" hidden>
         <button type="button" class="link-btn page__back" data-view="service"><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg><span>首页</span></button>
@@ -176,6 +186,10 @@
             <button type="button" id="pu-card" class="btn" hidden>
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m3 17 5-5 3 3 5-5 5 5"/><circle cx="9" cy="8" r="1.5"/></svg>
               Codex 战报
+            </button>
+            <button type="button" id="pu-badges" class="btn" hidden>
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="9" r="7"/><path d="M7 14L5 22L12 19L19 22L17 14"/></svg>
+              我的徽章
             </button>
           </div>
           <div class="segmented" id="pu-range" role="group" aria-label="时间范围">
