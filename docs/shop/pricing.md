@@ -1,0 +1,126 @@
+# 计价接口
+
+2026-12-26 · 会员等级（21）实现，优惠券（23）、拼团（22）、礼品码、邀请进度条（24）照这里接
+
+全店只有一个函数决定价格。各功能只提供「我这里减多少」或「我这里卖多少」，自己不算最终价，也不在网页上算。
+
+## 规则
+
+1. **你的价格** = 普通价、价格组价、会员价里最低的。一样低时按这个顺序取前面的。
+2. 普通购买和续费：你的价格最多再减一张券。
+3. 拼团：按拼团价，不看会员价，不能用券，不能续费。
+4. 礼品码：按买的人的你的价格，不能用券，不能拼团。
+5. **最低成交价**限制会员价、券和拼团价，不限制价格组价：老用户的固定价格本来就低于它时照旧，只是不能再减。不设时是 1 分。
+
+## 函数
+
+放在 `internal/store/pricing.go`，取代现在的 `priceFor`。
+
+```go
+// pricingTx reads what the prices of one user depend on: group, level, level
+// prices, floors and the switch. Once per request, in the caller's transaction.
+func (s *Store) pricingTx(q reader, tenant string) (pricing, error)
+
+// quote is the only function that decides a price. It neither reads nor writes.
+func (v pricing) quote(p Product, o offer) (Quote, error)
+
+type offer struct {
+	gift   bool
+	coupon *couponOffer // 23: id, name, off(own int64) int64
+	team   *teamOffer   // 22: id, name, price
+}
+
+type Quote struct {
+	List int64 // 普通价
+	Own  int64 // 你的价格，拼团时也算出来，供比较
+	Pay  int64 // 实际要付的，也是扣的钱
+
+	Kind, KindID, KindName string // Pay 或 Own 的来源：""、group、level、team
+	CouponID, CouponName   string
+	CouponOff              int64 // 实际减掉的，被最低成交价挡住的部分不算
+}
+```
+
+计算顺序，`p.Price` 是普通价：
+
+```
+own   = min(普通价, 组价, max(会员价, 最低成交价))
+limit = min(最低成交价, own)
+拼团  pay = max(拼团价, 最低成交价)
+用券  pay = max(own - 券, limit)，减不动就拒绝，券不消耗
+其他  pay = own
+```
+
+`offer` 组合不允许时返回 `offer_conflict`，减不动返回 `coupon_no_use`。拼团价不低于 `Own` 时怎么提示由 22 决定。券是否属于这个人、过期、适用商品，在构造 `couponOffer` 时由 23 检查，拼团同理由 22 检查，`quote` 只管钱。
+
+## 在哪里调用
+
+| 入口 | 现在的代码 | 做法 |
+| --- | --- | --- |
+| 网页商店、首页续费按钮、钱包、客户端商店 | `productsFor` | 一次 `pricingTx`，每件商品 `quote(p, offer{})` |
+| 用余额下单（网页、客户端） | `placeOrderTx` | 事务里重算，`Pay` 和提交的 `price` 不同就返回 `price_changed` |
+| 支付宝直接购买，开付款单 | `tryPurchaseTx` → `placeOrderTx` | 同上，得到的 `Quote` 随付款单保存 |
+| 支付宝到账 | `settleTx` → `placeOrderTx` | 见「锁定」 |
+| 买礼品码 | 礼品码自己的事务 | `quote(p, offer{gift: true})`，同样核对提交的 `price`。兑换不计价 |
+| 开团、参团 | 拼团自己的事务 | `quote(p, offer{team: …})`，同样核对提交的 `price` |
+| 选券后看价格 | 新增 `POST /api/shop/quote`（23 做） | 传商品和券，返回 `Quote`。网页只显示，不自己减 |
+
+`OrderRequest` 增加 `coupon`（23）。`Checkout.what()` 只在有券时加上 ` coupon=…`，否则旧请求的编号会对不上。`TopupPurchase.same` 也要比较券，换了券就换一张付款单。
+
+24 不碰计价。奖励用券就调用 23 的发券，用钱就走现有余额流水。
+
+## 锁定
+
+付款单打开时的报价算数。到账时：
+
+- 普通价没变：按付款单上的 `Pay` 和来源成交，即使这几分钟里等级、组价、会员价或最低成交价变了，或者券刚过期。
+- 普通价变了，或商品名称、类型、套餐、天数变了：照现有规则不下单，钱留在余额，券退回。
+- 续费：照现有规则，总是按付款时的条件成交。
+- 超过 40 分钟、限购、缺货：照现有规则。
+- 没有保存报价的旧付款单：照现有做法重算，不同就不下单。
+
+现在组价在付款途中变化会不下单，改成按报价成交，只会更宽。不改的话，客户的另一单刚好让他升级，这一笔就会付了款却买不成。
+
+用余额付款没有间隔，不锁定，提交时价格不同就拒绝，页面重新读取。
+
+## 保存
+
+```sql
+CREATE TABLE product_floors (
+    product_id TEXT PRIMARY KEY REFERENCES shop_products(id) ON DELETE CASCADE,
+    price INTEGER NOT NULL CHECK(price>0)
+);
+-- What was agreed. ref is an order, a payment or a gift code.
+CREATE TABLE price_quotes (
+    ref TEXT PRIMARY KEY,
+    list INTEGER NOT NULL, own INTEGER NOT NULL, pay INTEGER NOT NULL CHECK(pay>0),
+    kind TEXT NOT NULL DEFAULT '', kind_id TEXT NOT NULL DEFAULT '', kind_name TEXT NOT NULL DEFAULT '',
+    coupon_id TEXT NOT NULL DEFAULT '', coupon_name TEXT NOT NULL DEFAULT '', coupon_off INTEGER NOT NULL DEFAULT 0
+);
+```
+
+- `saveQuoteTx(tx, ref, q)` 和写订单、付款单、礼品码在同一个事务。写后不改。名称存当时的，等级改名、券删除不影响。
+- `shop_orders.cash+bonus` 仍是成交价，等于 `pay`。退款、返利、会员消费都只看它，不看 `price_quotes`。
+- 来源是价格组时，`group_id`、`group_name` 照旧写，旧版后台看得懂。没有快照的旧订单照旧显示。
+- 券的占用、消耗和退回由 23 写，时机是：开付款单时占用，`placeOrderTx` 写完订单后消耗，`endPaymentTx` 和到账没下单时放回。取消和退款退不退券由 23 定。
+
+## 返回给网页和客户端
+
+`GET /api/shop` 和 `GET /agent/v1/shop` 的商品：
+
+| 字段 | 内容 |
+| --- | --- |
+| `price` | 你的价格，含义不变，下单时原样提交 |
+| `listPrice`、`priceName` | 来源是会员价时才有：普通价和等级名 |
+| `special` | 来源是价格组时为真，含义不变 |
+
+组员看不到普通价，沿用「用户只能看到自己的价格」。旧网页和现在的客户端只读 `price`，不用改。
+
+付款确认统一这样列，没有的行不显示：普通价、弦月优惠、优惠券、价格。拼团是普通价、拼团优惠、价格。网页用同一个 `priceRows(quote)`。
+
+## 给各功能的约定
+
+- **不要给 `tenants` 加字段。** 上一版服务端看到不认识的 `tenants` 字段会拒绝启动，就退不回去了。新数据都放新表，引用商品的外键写 `ON DELETE CASCADE` 或自己处理好，否则退回旧版后删不了商品。
+- 开关各自一个 `shop_settings` 键（0 不开放，1 只给内测用户，2 所有人），用 `featureOpen(q, key, tenant)` 判断，各走自己的接口，放在各自的后台页面里，不加进 `ShopSettings`，免得几个分支都改同一段。
+- 会员消费由 `spentTx(q, tenant)` 一处加总。礼品码接上时把付钱的人那一份加进这里。
+- 先合并 21。`offer` 的券和拼团字段先留着，传了就返回 `offer_conflict`，23 和 22 各自实现。
