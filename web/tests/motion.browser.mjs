@@ -1949,3 +1949,114 @@ test('IP evidence stays in the order dialog and cover sends just one confirmed a
   assert.deepEqual(result.before, [0, false]);
   assert.deepEqual(result.calls, [['POST', '/orders/order/cover', {}]]);
 });
+
+// A shop with two coupons for one product, and what the page asks the server for.
+const couponShop = async (balance, act) => page.evaluate(async ([balance, act]) => {
+  const { createShop } = await import('/shop.js'), { api } = await import('/api.js');
+  const day = 864e5, end = n => new Date(Math.ceil(Date.now() / day + n) * day).toISOString(), sent = [], went = [], said = [];
+  const coupons = [{ id: 'big', name: '补偿券', amount: 1000, expiresAt: end(20), state: 'open', tell: 'new' }, { id: 'small', name: '新人券', amount: 500, expiresAt: end(9), state: 'open' }];
+  const world = { products: [{ id: 'p', name: '商品', effect: 'manual', price: 6800, version: 3, ownName: '普通价', coupons: [{ id: 'big', off: 1000, price: 5800 }, { id: 'small', off: 500, price: 6300 }] }],
+    wallet: { cash: balance, bonus: 0 }, lastOrder: 'last', canTopup: true, topupMin: 100, topupMax: 200000, redeem: true, coupons };
+  let topups = [];
+  api.shop = async () => structuredClone(world);
+  api.orders = async () => ({ orders: [], next: 0 });
+  api.wallet = async () => ({ wallet: { ...world.wallet }, topups, entries: [] });
+  api.couponsSeen = async (ids) => { sent.push(['seen', ...ids]); return { ok: true }; };
+  api.placeOrder = async (body) => { const { idem, ...rest } = body; sent.push(['order', rest]); if (api.refuse) throw Object.assign(new Error('优惠券已过期，请确认新的价格'), { status: 409, code: api.refuse }); return { status: 'queued' }; };
+  api.createTopup = async (body) => { const { idem, ...rest } = body; sent.push(['topup', rest]); return { topup: { no: '1', status: 'pending', amount: body.amount, createdAt: end(0), expiresAt: end(1), purchase: { ...rest.buy, name: '商品', status: 'waiting' } }, payUrl: '/pay/1' }; };
+  window.open = () => ({ closed: false, close() {}, location: { replace: url => went.push(url) } });
+  const flush = () => new Promise(resolve => setTimeout(resolve, 5));
+  let shop;
+  window.controller.close();
+  const root = document.createElement('main'); // of its own, also the second time
+  document.querySelector('main').replaceWith(root);
+  const modal = window.controller, open = (title, bodyHTML, footHTML = '') => modal.open({ title, bodyHTML, footHTML });
+  shop = createShop({ root, open, modal, toast: text => said.push(text), refresh() {}, go: (page, purchase) => { went.push([page, purchase]); shop.show(page, purchase); } });
+  shop.show('shop');
+  await flush();
+  const dialog = document.querySelector('dialog'), text = () => dialog.textContent.replace(/\s+/g, ' ');
+  const pick = (value) => { const s = dialog.querySelector('#buy-coupon'); s.focus(); s.value = value; s.dispatchEvent(new Event('change', { bubbles: true })); };
+  const press = sel => document.querySelector(sel).click();
+  return new Function('ctx', `return (async () => { const { root, api, world, sent, went, said, flush, dialog, text, pick, press, setTopups } = ctx; ${act} })()`)({ root, api, world, sent, went, said, flush, dialog, text, pick, press, setTopups: v => { topups = v; } });
+}, [balance, act]);
+
+test('the price in the shop, in the window and in the request is the one with the chosen coupon', async () => {
+  const out = await couponShop(20000, `
+    const shown = [root.querySelector('.product__price').textContent, root.querySelectorAll('.ticket').length];
+    press('[data-buy]'); await flush();
+    const first = text();
+    pick('small'); const second = [text(), document.activeElement.id];
+    pick(''); const none = text();
+    pick('big'); press('[form="buy-form"][type=submit]'); await flush();
+    return { shown, first, second, none, sent, said };`);
+  assert.deepEqual(out.shown, ['¥58普通价 ¥68', 2]);
+  assert.match(out.first, /普通价¥68\.00优惠券-¥10\.00价格¥58\.00账户余额¥200\.00 付款后余额¥142\.00.*付款 ¥58\.00/);
+  assert.match(out.second[0], /优惠券-¥5\.00价格¥63\.00.*付款 ¥63\.00/);
+  assert.equal(out.second[1], 'buy-coupon', 'the keyboard stays where it was');
+  assert.match(out.none, /这次不用\s*价格¥68\.00.*付款 ¥68\.00/);
+  assert.deepEqual(out.sent, [['seen', 'big'], ['order', { productId: 'p', parentId: '', price: 5800, seen: { after: 'last', version: 3 }, coupon: 'big' }]]);
+});
+
+test('without a coupon the request does not mention one', async () => {
+  const out = await couponShop(20000, `press('[data-buy]'); await flush(); pick(''); press('[form="buy-form"][type=submit]'); await flush(); return sent;`);
+  assert.deepEqual(out[1], ['order', { productId: 'p', parentId: '', price: 6800, seen: { after: 'last', version: 3 } }]);
+});
+
+test('a coupon that has just ended closes the window and shows the shop as it is now', async () => {
+  const out = await couponShop(20000, `
+    api.refuse = 'coupon_expired'; press('[data-buy]'); await flush();
+    delete world.products[0].coupons; world.coupons = [];
+    press('[form="buy-form"][type=submit]'); await flush(); await flush();
+    return [dialog.open, root.querySelector('.product__price').textContent, said, root.querySelectorAll('.ticket').length];`);
+  assert.deepEqual(out, [false, '¥68', ['优惠券已过期，请确认新的价格'], 0]);
+});
+
+test('Alipay takes what is missing after the coupon, and a changed choice changes it', async () => {
+  const out = await couponShop(1200, `
+    press('[data-buy]'); await flush(); const first = text(); pick('small'); const second = text();
+    press('[form="buy-form"][type=submit]'); await flush(); return { first, second, sent, went };`);
+  assert.match(out.first, /支付宝支付 ¥46\.00/);
+  assert.match(out.second, /支付宝支付 ¥51\.00/);
+  assert.deepEqual(out.sent[1], ['topup', { amount: 5100, buy: { productId: 'p', parentId: '', price: 6300, seen: { after: 'last', version: 3 }, coupon: 'small' } }]);
+  assert.equal(out.went[0], '/pay/1');
+});
+
+test('topping up first comes back to the coupon that was chosen, also to none', async () => {
+  for (const [choice, amount, price] of [['small', '51.00', '¥63.00'], ['', '56.00', '¥68.00']]) {
+    const steps = `press('[data-buy]'); await flush(); pick(${JSON.stringify(choice)});`;
+    assert.equal(await couponShop(1200, `${steps} press('#buy-topup'); await flush(); return root.querySelector('#topup-amount').value;`), amount);
+    // The money is there by the time the balance is read.
+    const [open, window, last] = await couponShop(1200, `${steps} world.wallet.cash = 20000; press('#buy-topup'); await flush(); await flush(); return [dialog.open, text(), went.at(-1)];`);
+    assert.equal(open, true);
+    assert.ok(window.includes(`付款 ${price}`), window);
+    assert.deepEqual(last, ['shop', { id: 'p', parent: '', coupon: choice }]);
+  }
+});
+
+test('a code is looked at first and taken with a second press, never while typing', async () => {
+  const out = await couponShop(0, `
+    const asked = []; let claims = 0;
+    api.redeemLook = async code => { asked.push(code); if (code !== 'good') throw Object.assign(new Error(code === 'gift' ? 'x' : '兑换码不对，请检查后重新输入'), { status: 400 }); return { kind: 'coupon', coupon: { name: '新年券', amount: 500, min: 5000, state: 'open', expiresAt: new Date(Date.now() + 9e8).toISOString() } }; };
+    const idems = [];
+    api.redeem = async (code, idem) => { claims++; idems.push(idem); if (claims === 1) throw Object.assign(new Error('断线'), { status: 0 }); return { kind: 'coupon', coupon: { amount: 500 } }; };
+    press('[data-redeem]'); await flush();
+    const input = dialog.querySelector('#redeem-code'), type = v => { input.value = v; input.dispatchEvent(new Event('input', { bubbles: true })); };
+    for (const v of ['b', 'ba', 'bad']) type(v); await flush();
+    const typing = asked.length;
+    press('#redeem-ok'); await flush(); const wrong = text();
+    type('good'); press('#redeem-ok'); await flush(); const found = text(), before = claims;
+    press('#redeem-ok'); await flush(); const lost = dialog.dataset.phase;
+    [...dialog.querySelectorAll('button')].find(b => /核对/.test(b.textContent))?.click(); await flush(); await flush();
+    return { typing, asked, wrong, found, before, lost, claims, same: new Set(idems).size, said, open: dialog.open };`);
+  assert.equal(out.typing, 0);
+  assert.deepEqual(out.asked, ['bad', 'good']);
+  assert.match(out.wrong, /兑换码不对/);
+  assert.match(out.found, /¥5\s*新年券\s*满 ¥50 可用.*领取/);
+  assert.deepEqual([out.before, out.lost, out.claims, out.same, out.said, out.open], [0, 'uncertain', 2, 1, ['领到 ¥5 优惠券'], false]);
+});
+
+test('a code of a kind that this page does not know is not shown as a coupon', async () => {
+  const out = await couponShop(0, `api.redeemLook = async () => ({ kind: 'gift' }); press('[data-redeem]'); await flush(); dialog.querySelector('#redeem-code').value = 'abcd'; press('#redeem-ok'); await flush(); return [text(), dialog.querySelector('#redeem-ok').textContent];`);
+  assert.match(out[0], /请刷新页面后再兑换/);
+  assert.equal(out[1], '兑换');
+});

@@ -1199,53 +1199,86 @@ func (s *Store) LimitedCoupons(amount, min int64, products, users []string) (v C
 	if err != nil {
 		return v, err
 	}
-	ids, names := []string{}, map[string]string{}
-	if err = eachRow(tx, `SELECT id,name FROM tenants WHERE is_admin=0 AND status='active' ORDER BY name,id`, func(rows *sql.Rows) error {
-		var id, name string
-		err := rows.Scan(&id, &name)
-		if len(users) == 0 || slices.Contains(users, id) {
-			ids, names[id] = append(ids, id), name
-		}
-		return err
-	}); err != nil {
+	set, err := couponUsersTx(tx)
+	if err != nil {
 		return v, err
 	}
 	c := coupon{amount: amount, min: min}
 	for _, id := range products {
 		c.only = append(c.only, CouponProduct{ID: id})
 	}
-	for _, id := range ids {
-		prices, err := s.pricingTx(tx, id)
-		if err != nil {
-			return v, err
+	// Those who pay the same everywhere are looked at once.
+	type limit struct {
+		product string
+		off     int64
+	}
+	known := map[string]*limit{}
+	for _, u := range set {
+		if len(users) > 0 && !slices.Contains(users, u.id) {
+			continue
 		}
-		limited := false
-		for _, p := range list {
-			if !p.Listed || prices.floors[p.ID] == 0 {
-				continue
-			}
-			plain, err := prices.quote(p, offer{})
+		worst, there := known[u.pays]
+		if !there {
+			prices, err := s.pricingTx(tx, u.id)
 			if err != nil {
 				return v, err
 			}
-			if !c.fits(p.ID, plain.Own) {
-				continue
+			for _, p := range list {
+				if !p.Listed || prices.floors[p.ID] == 0 {
+					continue
+				}
+				plain, err := prices.quote(p, offer{})
+				if err != nil {
+					return v, err
+				}
+				if !c.fits(p.ID, plain.Own) {
+					continue
+				}
+				q, err := prices.quote(p, offer{coupon: c.offer()})
+				if err != nil && !errors.Is(err, errCouponNoUse) {
+					return v, err
+				}
+				if q.CouponOff < amount && (worst == nil || q.CouponOff < worst.off) {
+					worst = &limit{p.Name, q.CouponOff}
+				}
 			}
-			q, err := prices.quote(p, offer{coupon: c.offer()})
-			if err != nil && !errors.Is(err, errCouponNoUse) {
-				return v, err
-			}
-			if q.CouponOff >= amount {
-				continue
-			}
-			if v.User == "" || q.CouponOff < v.Off {
-				v.User, v.Product, v.Off = names[id], p.Name, q.CouponOff
-			}
-			limited = true
+			known[u.pays] = worst
 		}
-		if limited {
-			v.Users++
+		if worst == nil {
+			continue
+		}
+		v.Users++
+		if v.User == "" || worst.off < v.Off {
+			v.User, v.Product, v.Off = u.name, worst.product, worst.off
 		}
 	}
 	return v, nil
+}
+
+// couponUser is somebody who can buy. pays is the same for all who pay the same.
+type couponUser struct{ id, name, pays string }
+
+func couponUsersTx(q reader) (out []couponUser, err error) {
+	levels, _, err := levelsOf(q)
+	if err != nil {
+		return nil, err
+	}
+	users, err := levelUsers(q, levels)
+	if err != nil {
+		return nil, err
+	}
+	ranks := map[string]int{}
+	for _, u := range users {
+		ranks[u.ID] = u.Rank
+	}
+	err = eachRow(q, `SELECT id,name,price_group,insider FROM tenants WHERE is_admin=0 AND status='active' ORDER BY name,id`, func(rows *sql.Rows) error {
+		var u couponUser
+		var group string
+		var insider bool
+		err := rows.Scan(&u.id, &u.name, &group, &insider)
+		u.pays = fmt.Sprint(group, "|", ranks[u.id], "|", insider)
+		out = append(out, u)
+		return err
+	})
+	return out, err
 }

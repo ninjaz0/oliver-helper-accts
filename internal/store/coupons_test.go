@@ -1184,6 +1184,15 @@ func TestLimitedCoupons(t *testing.T) {
 	if v := look(1100, nil, a); v != (CouponLimit{1, "alice", "续费", 1000}) {
 		t.Fatalf("%+v", v)
 	}
+	// Members of a group are looked at by their own prices.
+	c, d := f.quickUser("carol"), f.quickUser("dave")
+	f.group("老用户", map[string]int64{r.ID: 5600}, c, d)
+	if v := look(1100, nil, c, d); v != (CouponLimit{2, "carol", "续费", 100}) {
+		t.Fatalf("%+v", v)
+	}
+	if v := look(800, nil); v != (CouponLimit{3, "carol", "续费", 100}) {
+		t.Fatalf("%+v", v)
+	}
 	if v := look(600, []string{p.ID}); v != (CouponLimit{}) {
 		t.Fatalf("%+v", v)
 	}
