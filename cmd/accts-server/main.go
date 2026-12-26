@@ -576,6 +576,7 @@ func run() error {
 	}
 
 	var coordWG sync.WaitGroup
+	coordWG.Go(func() { srv.RunBadges(ctx) })
 	coordWG.Go(func() { srv.RunBudgets(ctx) })
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { srv.RunEgress(ctx) })

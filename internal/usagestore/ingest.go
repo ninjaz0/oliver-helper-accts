@@ -119,6 +119,7 @@ func (s *Store) IngestBatch(tenantID, deviceID string, req usage.UsageBatchReque
 	}
 	defer attribute.Close()
 	budgetChanged := false
+	formalChanged := false
 
 	// delta only ever holds credits (accepted events and _conflict
 	// destinations). Debits of a cross-device migration are applied
@@ -196,6 +197,7 @@ func (s *Store) IngestBatch(tenantID, deviceID string, req usage.UsageBatchReque
 				return emptyBatchResponse(keyVer), err
 			}
 			budgetChanged = budgetChanged || eligible
+			formalChanged = formalChanged || ev.Quality == usage.QualityObservedHigh
 			resp.Accepted = append(resp.Accepted, ev.EID)
 			addDelta(bucketKey{hourUTC, g.AccountID, deviceID, ev.Model, ev.Quality}, vals)
 			continue
@@ -232,6 +234,9 @@ func (s *Store) IngestBatch(tenantID, deviceID string, req usage.UsageBatchReque
 	}
 	if err := tx.Commit(); err != nil {
 		return emptyBatchResponse(keyVer), err
+	}
+	if formalChanged {
+		s.badgeCache.Delete(tenantID)
 	}
 	return resp, nil
 }

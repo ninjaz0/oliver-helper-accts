@@ -176,6 +176,11 @@ function query(params = {}) {
 
 export const api = {
   errorLogs: (path, method = 'GET', body) => request(method, `/api/${path}`, body),
+  badges: opts => request('GET', '/api/badges', undefined, opts),
+  claimBadges: opts => request('POST', '/api/badges/claim', {}, opts),
+  badgeNotifications: (notify, opts) => request('PUT', '/api/badges/notifications', { notify }, opts),
+  badgeMode: opts => request('GET', '/api/admin/badges', undefined, opts),
+  setBadgeMode: (mode, opts) => request('PUT', '/api/admin/badges', { mode }, opts),
   getUsageReport: (params, opts) => request('GET', `/api/usage/report${query({ granularity: 'day', ...params })}`, undefined, opts),
   getBudgetEligibility: (tenantId, opts) => request('GET', `/api/budgets/eligibility${query({ tenantId })}`, undefined, opts),
   postPortalCheckUsage: ({ tenantId, force = false } = {}, opts) =>

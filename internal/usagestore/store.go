@@ -55,6 +55,8 @@ type Config struct {
 // Store is the server-side usage ledger.
 type Store struct {
 	db               *sql.DB
+	badgeReader      *sql.DB
+	badgeCache       sync.Map // tenant -> *badgeSnapshot, invalidated after commit
 	installationID   string
 	budgetGeneration string
 	platformTZ       string
@@ -146,6 +148,18 @@ func Open(path, installationID string, keyCheck KeyCheckFunc, cfg Config) (*Stor
 	if err := s.init(keyCheck); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// The collector has a single writer connection. Badge scans use their
+	// own deferred, query-only WAL reader. sql.Open is lazy when disabled.
+	s.badgeReader = db
+	if !inMemory {
+		reader, err := sql.Open("sqlite", path+sep+"_pragma=query_only(1)&_pragma=temp_store(2)&_pragma=busy_timeout(100)")
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		reader.SetMaxOpenConns(1)
+		s.badgeReader = reader
 	}
 	return s, nil
 }
@@ -315,6 +329,9 @@ func (s *Store) Close() error {
 		close(s.stop)
 		s.wg.Wait()
 		s.drainAux(time.Now().Add(closeDrainTimeout))
+		if s.badgeReader != nil && s.badgeReader != s.db {
+			s.badgeReader.Close()
+		}
 		s.closeErr = s.db.Close()
 	})
 	return s.closeErr

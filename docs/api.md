@@ -647,6 +647,19 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
   - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）
   - 按访问模式分配授权、发起归还或申请换号，查看本租户换号记录及吊销设备
 
+### 成就徽章
+
+客户接口只允许租户本人使用。管理员代看或携带 `tenantId` 返回 403。网页在「用量」、徽章页和战报里读取，首页不查。点亮条件和时间范围见[成就徽章](badges.md)。
+
+| 接口 | 请求与返回 |
+| --- | --- |
+| `GET /api/badges` | 返回 `{enabled, ready, notify, renewable, remaining, pending, awards, tokens, days, streak, last}`。未开放时 `enabled=false`。首次补算中 `ready=false`，将本人加入优先队列，重复请求合并。尚无结果且用量库不可用返回 503。 |
+| `POST /api/badges/claim` | 无请求体。一次领取本人所有待提醒徽章，返回 `{ids}`。多窗口同时领取只有一个能拿到同一批。北京时间 23 点至次日 2 点保留待提醒记录。 |
+| `PUT /api/badges/notifications` | 请求 `{"notify":false}` 或 `{"notify":true}`，保存偏好并清除积压提醒，返回 `{"ids":null}`。未开放时两个写接口都返回 403。 |
+| `GET /api/admin/badges`、`PUT /api/admin/badges` | 仅平台。读取或提交并返回 `{mode}`，取值为 `off`（默认）、`test`（内测用户）、`all`（全部）。PUT 需近期身份验证，过期返回 403 和 `verify_required`，保持原设置。GET 无需再次验证。修改写入审计记录。 |
+
+`awards` 为 `[{id,date}]`，日期按北京时间写作 `YYYY-MM-DD`，无法确认首次上号日时为空字符串。无徽章或无提醒时对应列表为 `null`。`renewable` 决定是否展示尚未获得的续费章。已支付、等待生效的续费单也会保留这枚章，生效后才点亮。已获得的始终保留。`notify` 是本人提醒偏好，`pending` 表示当前可领取。`tokens`、`days`、`streak`、`last` 分别是累计正式用量、使用天数、仍可延续的连续天数和末次使用日期。`remaining` 为距注册满 28 天的剩余天数。
+
 ### 用量报表
 
 `GET /api/usage/report` 在同一用量库读事务内取汇总、每日序列和分组数据。租户只查本人，忽略传入的 `tenantId`。平台可按 `tenantId` 筛选，使用 `view=customer` 时必须指定租户，否则返回 400。

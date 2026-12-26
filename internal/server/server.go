@@ -103,6 +103,9 @@ type Server struct {
 	usageProbe          chan struct{}
 	usageLimits         *usageLimiter
 	budgetMu            sync.Mutex
+	badgeWake           chan struct{}
+	badgePriority       chan string
+	badgeWaiting        sync.Map
 	budgetWake          chan struct{}
 	radarClient         *http.Client
 	radarMu             sync.Mutex
@@ -152,6 +155,8 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageFailed:    cfg.UsageFailed,
 		usageProbe:     make(chan struct{}, 1),
 		usageLimits:    newUsageLimiter(),
+		badgeWake:      make(chan struct{}, 1),
+		badgePriority:  make(chan string, 128),
 		budgetWake:     make(chan struct{}, 1),
 		egress:         newEgressServer(cfg.Egress),
 		ip:             newIPServer(cfg.IP),
@@ -355,6 +360,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerUsageRoutes(mux)
 	mux.HandleFunc("GET /api/admin/churn", s.requireAuth(true, s.handleVisits))
 	mux.HandleFunc("POST /api/admin/churn/{id}", s.requireAuth(true, s.handleVisit))
+	s.registerBadgeRoutes(mux)
 	mux.HandleFunc("GET /api/budgets", s.requireAuth(false, s.handleBudgets))
 	mux.HandleFunc("GET /api/budgets/eligibility", s.requireAuth(false, s.handleBudgetEligibility))
 	mux.HandleFunc("POST /api/admin/budgets", s.requireAuth(true, s.handleBudgetChange))

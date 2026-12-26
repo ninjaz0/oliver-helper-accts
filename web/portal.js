@@ -177,11 +177,12 @@ function setPage(page, purchase) {
     // The row scrolls sideways on a phone.
     if (on) nav.scrollTo?.({ left: btn.offsetLeft - 80, behavior: side && !still() ? 'smooth' : 'auto' });
   }
-  const shown = { service: '#portal-service', usage: '#portal-usage' }[name] || '#portal-shop';
-  for (const id of ['#portal-service', '#portal-usage', '#portal-shop']) $(id).hidden = id !== shown;
+  const shown = { service: '#portal-service', usage: '#portal-usage', badges: '#portal-badges' }[name] || '#portal-shop';
+  for (const id of ['#portal-service', '#portal-usage', '#portal-badges', '#portal-shop']) $(id).hidden = id !== shown;
   $('#site-money').classList.toggle('is-here', name === 'wallet');
   if (shown !== '#portal-shop') shop.hide(); else shop.show(page, purchase);
   if (!other) return;
+  visitBadges(name);
   window.scrollTo?.(0, 0);
   // The page comes from the side its tab is on.
   enter($(shown), { x: side * 16 });
@@ -465,6 +466,7 @@ function resetScope() {
   const s = state.scope;
   panels.delete($('#portal-content'));
   panels.delete($('#portal-history'));
+  stopBadges();
   s?.controller.abort();
   s?.report.abort();
   s?.history.abort();
@@ -490,6 +492,7 @@ async function manualRefresh() {
   const btn = $('#btn-portal-refresh');
   setBusy(btn, true);
   loadUsage(s);
+  if (view === 'badges' || view === 'usage') visitBadges(view, true);
   if (state.context.mode === 'pool_managed') loadHistory(s, s.offset);
   let problem = '';
   if (state.context.tenant.userKind !== 'exclusive') {
@@ -686,6 +689,7 @@ function render(snapshot = false) {
       history: createLatestRequest(), offset: 0, days: 7, by: 'device',
       reportAt: 0, switches: new Map() };
     loadUsage(state.scope);
+    if (view === 'usage' || view === 'badges') visitBadges(view);
   }
   const s = state.scope;
   if (snapshot || changed) {
@@ -1349,6 +1353,91 @@ async function openDownloadModal(trigger) {
   });
 }
 
+// No badge request or artwork on the homepage. Each visit owns its requests,
+// retry timer and one-shot notice, including while the lazy module loads.
+let badgeVisit;
+function stopBadges(keepEntry = false) {
+  if (!badgeVisit) return;
+  badgeVisit.abort();
+  badgeVisit = null;
+  $('#badge-notice').replaceChildren();
+  $('#badge-shelf').replaceChildren();
+  $('#badge-count').textContent = '';
+  $('#badge-notify').onchange = null;
+  $('#badge-notify').parentElement.hidden = true;
+  if (!keepEntry) $('#pu-badges').hidden = true;
+}
+
+function visitBadges(name, refreshing = false) {
+  stopBadges(refreshing && name === 'usage' && state.snap?.role === 'tenant');
+  if (state.snap?.role !== 'tenant' || !['usage', 'badges'].includes(name)) return;
+  badgeVisit = new AbortController();
+  const { signal } = badgeVisit;
+  const shelf = $('#badge-shelf'), entry = $('#pu-badges');
+  const browsing = name === 'badges';
+  let timer;
+  signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  async function refreshAlbum(attempt = 0) {
+    if (browsing && !attempt) {
+      shelf.setAttribute('aria-busy', 'true');
+      shelf.innerHTML = '<div class="medals" aria-label="正在加载">' + '<div class="medal-placeholder"></div>'.repeat(12) + '</div>';
+    }
+    try {
+      const data = await api.badges({ signal });
+      if (signal.aborted) return;
+      if (!data?.enabled) {
+        entry.hidden = true;
+        if (browsing) setPage('usage');
+        return;
+      }
+      if (browsing) {
+        if (!data.ready) {
+          if (attempt >= 6) throw new Error('not ready');
+          timer = setTimeout(() => refreshAlbum(attempt + 1), 2000);
+          return;
+        }
+        const { showAlbum } = await import('./badges.js');
+        if (signal.aborted) return;
+        showAlbum($('#portal-badges'), data, { modal, openModal, signal, toast });
+        shelf.removeAttribute('aria-busy');
+      } else {
+        entry.hidden = false;
+        if (data.pending && !document.hidden && !$('#portal-modal').open) await badgeNotice(signal);
+        if (!signal.aborted) timer = setTimeout(refreshAlbum, data.ready ? 60000 : 5000);
+      }
+    } catch {
+      if (signal.aborted) return;
+      if (!browsing) {
+        timer = setTimeout(refreshAlbum, 30000);
+        return;
+      }
+      shelf.removeAttribute('aria-busy');
+      shelf.innerHTML = '<div class="empty" role="alert">没能加载徽章<button type="button" class="btn">重试</button></div>';
+      shelf.querySelector('button').onclick = () => refreshAlbum();
+    }
+  }
+  refreshAlbum();
+}
+
+async function badgeNotice(signal) {
+  const { collection } = await import('./badges.js');
+  if (signal.aborted || document.hidden || $('#portal-modal').open) return;
+  const { ids } = await api.claimBadges({ signal });
+  if (signal.aborted || !ids?.length) return;
+  const pins = collection.filter(p => ids.includes(p.id));
+  if (!pins.length) return;
+  const region = $('#badge-notice');
+  const label = pins.length === 1 ? `「${pins[0].name}」` : ` ${pins.length} 枚徽章`;
+  region.innerHTML = `<div class="toast medal-toast">
+    <button type="button" class="link-btn" data-view="badges"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>新点亮${label}
+      <svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>
+    <button type="button" class="icon-btn" aria-label="关闭"><svg class="icon"><use href="#i-close"></use></svg></button></div>`;
+  const close = () => region.replaceChildren();
+  region.querySelector('.icon-btn').onclick = close;
+  const timer = setTimeout(close, 5500);
+  signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+}
+
 async function openUsageCard(trigger, scope) {
   if (state.snap?.role !== 'tenant' || modal.pending) return;
   const task = openModal('Codex 战报', '<div class="empty">正在生成…</div>', '', trigger);
@@ -1368,6 +1457,7 @@ function usageClick(e) {
   const s = state.scope;
   const btn = e.target.closest('button');
   if (!btn || !s) return;
+  if (btn.id === 'pu-badges') return setPage('badges');
   if (btn.id === 'pu-card') return openUsageCard(btn, s);
   const { puRange, puBy, retry } = btn.dataset;
   if (!puRange && !puBy && retry !== 'report') return;
