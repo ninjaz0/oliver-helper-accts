@@ -33,7 +33,7 @@ export function goalFill(steps, friends) {
 
 export function goalBar(g) {
   if (!g.steps.length) return '';
-  return `<div class="goal" data-key="goal"><div class="goal__track" aria-hidden="true"><i class="goal__soon" style="width:${goalFill(g.steps, g.counted + g.soon.length)}%"></i><i class="goal__done" style="width:${goalFill(g.steps, g.counted)}%"></i></div>
+  return `<div class="goal" data-key="goal"><div class="goal__track" aria-hidden="true"><i class="goal__soon" style="translate:${goalFill(g.steps, g.counted + g.soon.length) - 100}%"></i><i class="goal__done" style="translate:${goalFill(g.steps, g.counted) - 100}%"></i></div>
     <ol>${g.steps.map(s => `<li class="goal__step${s.got ? ' is-got' : ''}${s.got && s.need === g.fresh?.need ? ' is-fresh' : ''}"><span class="goal__dot">${s.got ? check : ''}</span><strong class="num">${money(s.amount)} 元</strong><span class="num">满 ${s.need} 位</span>${s.got ? '<span class="sr-only">，已拿到</span>' : ''}</li>`).join('')}</ol></div>`;
 }
 

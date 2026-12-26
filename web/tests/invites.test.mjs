@@ -36,7 +36,7 @@ test('the bar goes on by the same width for each step, and never past the end', 
   assert.equal(html.match(/is-got/g).length, 2);
   assert.equal(html.match(/is-fresh/g).length, 1);
   assert.equal(html.match(/，已拿到/g).length, 2);
-  assert.match(html, /goal__soon" style="width:62.5%"><\/i><i class="goal__done" style="width:50%"/);
+  assert.match(html, /goal__soon" style="translate:-37.5%"><\/i><i class="goal__done" style="translate:-50%"/);
   assert.equal(goalBar({ steps: [] }), '');
 });
 
