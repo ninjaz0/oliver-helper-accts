@@ -1281,7 +1281,7 @@ func TestMailSources(t *testing.T) {
 		exclusiveOK(t, s.db.QueryRow(`SELECT email,enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&email, &sealed))
 		p, err := s.vault.OpenExclusiveProfile(id, email, sealed)
 		exclusiveOK(t, err)
-		return mailSource(p)
+		return mailSource(p, "")
 	}
 	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{MailSource: "site", Password: "another"}, "platform"))
 	if kind, url := profile(); kind != "site" || url != at {
@@ -1307,7 +1307,7 @@ func TestWebsiteAsSource(t *testing.T) {
 	was := inbox.Websites
 	t.Cleanup(func() { inbox.Websites = was })
 	inbox.Websites = []inbox.Website{{ID: "sample", Name: "样例站", Method: inbox.Proof, URL: "https://codes.example.test"},
-		{ID: "visit", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://box.example.test/x"}}}
+		{ID: "second", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://box.example.test/x"}}}
 	f := newShop(t)
 	s := f.st
 	in := ExclusiveInput{Email: "p@example.test", Password: demoExclusivePassword, TOTPSecret: demoExclusiveSeed, Plan: "plus", MailSource: "sample", InboxURL: "https://left.example.test/"}
@@ -1344,10 +1344,91 @@ func TestWebsiteAsSource(t *testing.T) {
 	if m := from(); m.Kind != inbox.Person || m.Proof != "" || profile().Source != "sample" || profile().Password != "another" {
 		t.Fatal("without the website", m.Kind, profile().Source)
 	}
-	// What was stored before there was a list.
-	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{MailSource: "visit"}, "platform"))
-	if m := from(); m.Kind != inbox.Visit || m.URL != "https://box.example.test/x" || m.Website.Name != "样例二站" || profile().Source != "visit" || m.Proof != "" {
+	// Chosen from the list, it needs no setting of an older server, and that one
+	// must not take the card to the website that is set there.
+	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{MailSource: "second"}, "platform"))
+	if m := from(); m.Kind != inbox.Visit || m.URL != "https://box.example.test/x" || m.Website.Name != "样例二站" || profile().Source != "second" || m.Proof != "" {
 		t.Fatal(m.Kind, m.URL)
+	}
+}
+
+// Cards from before the list only note that they use the one website that an
+// administrator had entered. They go on with the list only if it is the same.
+func TestCardsOfTheOldWebsite(t *testing.T) {
+	was := inbox.Websites
+	t.Cleanup(func() { inbox.Websites = was })
+	inbox.Websites = []inbox.Website{{ID: "sample", Name: "样例站", Method: inbox.Proof, URL: "https://box.example.test"},
+		{ID: "second", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://box.example.test/mail"}}}
+	w := newPoolFixture(t)
+	w.signsIn(ClientLoginOn)
+	s := w.st
+	user := exclusiveUser(t, s, "alice")
+	laptop := w.laptop(user)
+	add := func(name, source string) string {
+		t.Helper()
+		id, err := s.CreateExclusive(ExclusiveInput{Email: name + "@example.test", Password: demoExclusivePassword, TOTPSecret: demoExclusiveSeed, Plan: "plus", MailSource: source}, "platform")
+		exclusiveOK(t, err)
+		exclusiveOK(t, s.AssignExclusive(id, user, "platform"))
+		return id
+	}
+	older, chosen := add("older", "visit"), add("chosen", "second") // the first as an open page of the last version sends it
+	set := func(url string) {
+		t.Helper()
+		value := `{"url":"` + url + `","email":"#e","submit":"#s","code":"#c"}`
+		if url == "" {
+			value = ""
+		}
+		_, err := s.db.Exec(`INSERT INTO meta(key,value) VALUES('mail_site',?1) ON CONFLICT(key) DO UPDATE SET value=?1`, value)
+		exclusiveOK(t, err)
+	}
+	look := func(id string) (channel string, gone bool) {
+		t.Helper()
+		snap, err := s.BuildSnapshot("platform", "", func(string) bool { return false })
+		exclusiveOK(t, err)
+		for _, a := range snap.ExclusiveAccounts {
+			if a.ID == id {
+				channel, gone = a.MailSource, a.MailGone
+			}
+		}
+		m, err := s.ExclusiveInbox(user, laptop, id)
+		exclusiveOK(t, err)
+		start, err := s.StartDeviceLogin(user, laptop, id)
+		exclusiveOK(t, err)
+		if got := m.Website.ID; got != start.Mail.Website.ID || m.Kind != start.Mail.Kind || got != channel && channel != inbox.Person {
+			t.Fatal("not the same everywhere", channel, got, start.Mail.Website.ID)
+		}
+		email, password, secret, err := s.MailVisit(user, laptop, id, true, true)
+		if allowed := channel != inbox.Person; allowed != (err == nil) || allowed != (email+password+secret != "") {
+			t.Fatal("what the card has", channel, err)
+		}
+		return channel, gone
+	}
+	for url, same := range map[string]bool{
+		"https://box.example.test/mail": true, "https://BOX.example.test:443/mail": true, "https://box.example.test/mail?a=1": true,
+		"": false, "https://box.example.test/": false, "https://box.example.test/mail/": false, "https://box.example.test/Mail": false, "https://box.example.test:8443/mail": false,
+		"https://box.example.test.other.example.test/mail": false, "https://other.example.test/mail": false, "http://box.example.test/mail": false,
+	} {
+		set(url)
+		want := inbox.Person
+		if same {
+			want = "second"
+		}
+		if channel, gone := look(older); channel != want || gone == same {
+			t.Errorf("%q: %s %t", url, channel, gone)
+		}
+		if channel, gone := look(chosen); channel != "second" || gone {
+			t.Errorf("%q: chosen from the list, %s %t", url, channel, gone)
+		}
+	}
+	// What an older server needs is as it was, also after another change.
+	exclusiveOK(t, s.EditExclusive(older, ExclusiveEdit{Password: "another"}, "platform"))
+	for id, want := range map[string]string{older: "visit", chosen: "second"} {
+		var sealed []byte
+		var email string
+		exclusiveOK(t, s.db.QueryRow(`SELECT email,enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&email, &sealed))
+		if p, err := s.vault.OpenExclusiveProfile(id, email, sealed); err != nil || p.Source != want || p.Inbox != "" {
+			t.Fatal(p.Source, err)
+		}
 	}
 }
 

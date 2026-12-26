@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -310,6 +311,8 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		var body struct {
 			Mode  *string `json:"mode"`
 			Rules *string `json:"rules"`
+			// A page from before the list of websites may still send this.
+			Site json.RawMessage `json:"mailSite"`
 		}
 		if !decodeStrict(w, r, &body, "请检查登录设置", 128<<10) {
 			return

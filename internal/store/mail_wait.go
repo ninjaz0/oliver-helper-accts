@@ -112,6 +112,10 @@ func (s *Store) MailsMissed() ([]MailMissed, error) {
 
 // addMailSourcesTx names the channel of each card for the administrator.
 func (s *Store) addMailSourcesTx(tx *sql.Tx, cards []ExclusiveCard) error {
+	old, err := oldVisitTx(tx)
+	if err != nil {
+		return err
+	}
 	rows, err := tx.Query(`SELECT id,email,enc_profile FROM exclusive_accounts WHERE has_inbox=0`)
 	if err != nil {
 		return err
@@ -125,8 +129,8 @@ func (s *Store) addMailSourcesTx(tx *sql.Tx, cards []ExclusiveCard) error {
 			return err
 		}
 		if p, err := s.vault.OpenExclusiveProfile(id, email, sealed); err == nil {
-			kinds[id], _ = mailSource(p)
-			gone[id] = p.Source != "" && kinds[id] != p.Source
+			kinds[id], _ = mailSource(p, old)
+			gone[id] = p.Source != "" && kinds[id] == inbox.Person
 		}
 	}
 	for i := range cards {
@@ -161,8 +165,11 @@ func (s *Store) MailVisit(tenant, device, card string, needPassword, needSecret 
 	if err != nil {
 		return "", "", "", err
 	}
-	channel, _ := mailSource(p)
-	if method, _ := inbox.ChannelOf(channel); method != inbox.Visit {
+	from := MailSource{Address: a.Email}
+	if err = from.fillTx(tx, p); err != nil {
+		return "", "", "", err
+	}
+	if from.Kind != inbox.Visit {
 		return "", "", "", conflict("no_visit", "这个账号不从取件网站取验证码")
 	}
 	detail := "电脑取得了查邮件用的资料：邮箱"

@@ -32,11 +32,15 @@ export function keepSource(id) {
   try { localStorage.setItem(lastKey, id); } catch { /* storage disabled */ }
 }
 
-/** Asks the website about an account that was just saved. Empty if all is well. */
-export async function mailTrouble(check, id, email, name) {
+/**
+ * Asks the website about an account that was just saved. Empty if all is well, or
+ * if nobody may hear of it anymore: signal ends with the session that saved it.
+ */
+export async function mailTrouble(check, id, email, name, signal) {
+  if (signal?.aborted) return '';
   let matched = null;
-  try { ({ matched } = await check(id)); } catch { /* the account is saved all the same */ }
-  if (matched) return '';
+  try { ({ matched } = await check(id, { signal })); } catch { /* the account is saved all the same */ }
+  if (matched || signal?.aborted) return '';
   return matched === false ? `${email} 在「${name}」没有取件记录，请核对邮箱和 2FA 密钥。` : `连不上「${name}」，没查到 ${email} 有没有取件记录。`;
 }
 

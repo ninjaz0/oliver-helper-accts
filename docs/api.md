@@ -312,7 +312,7 @@
 
 独享录入 `POST /api/admin/exclusive` 的 `validDays` 是分配后的有效天数，1 到 28 的整数，省略或 `null` 时为 28，超出范围返回 400。分配前可用 `PATCH /api/admin/exclusive/{id}/profile` 的 `validDays` 修改，分配后返回 409 `days_fixed`。到期时间从分配时算起。天数少于 28 的账号只能手动分配，商店接口的 `stock` 不计入，自动交付、补发和续费换新也不使用。
 
-取码渠道 `mailSource` 可以是一个取码网站的编号，可选的在管理员 `GET /api/state` 的 `mailWebsites` 里。`POST /api/admin/exclusive/{id}/mail-check` 查一个账号在它的网站上有没有取件记录，见[取码网站](exclusive/admin.md#取码网站)。`GET /api/admin/mail-codes` 的条目带 `auto: true` 时，服务器还在自动取码，这时也可以填写。`siteName` 是网站的名字。用户的网页收不到渠道、名字和网址，设备只在客户要点验证时收到那个网址，收不到名字。`PUT /api/admin/client-login` 不再接受 `mailSite`。
+取码渠道 `mailSource` 可以是一个取码网站的编号，可选的在管理员 `GET /api/state` 的 `mailWebsites` 里。`POST /api/admin/exclusive/{id}/mail-check` 查一个账号在它的网站上有没有取件记录，见[取码网站](exclusive/admin.md#取码网站)。`GET /api/admin/mail-codes` 的条目带 `auto: true` 时，服务器还在自动取码，这时也可以填写。`siteName` 是网站的名字。用户的网页收不到渠道、名字和网址，设备只在客户要点验证时收到那个网址，收不到名字。`PUT /api/admin/client-login` 忽略旧页面还会提交的 `mailSite`。
 
 独享账号的备注是可选字段 `note`：录入时提交，用上面的 `PATCH` 修改，空字符串表示删除，超过 64 个字返回 400。只出现在管理员的 `GET /api/state` 里（`exclusiveAccounts[].note`），用户的 `/api/state` 和 `/agent/v1` 的所有接口都不返回。
 

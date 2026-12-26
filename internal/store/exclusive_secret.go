@@ -133,8 +133,7 @@ func (s *Store) ExclusiveInbox(tenant, device, id string) (out MailSource, err e
 	if err != nil {
 		return out, err
 	}
-	out.fill(profile)
-	return out, nil
+	return out, out.fillTx(tx, profile)
 }
 
 // ExclusiveMailbox is the same for the administrator, who asks whether the
@@ -157,8 +156,7 @@ func (s *Store) ExclusiveMailbox(id string) (out MailSource, err error) {
 	if err != nil {
 		return out, err
 	}
-	out.fill(profile)
-	return out, nil
+	return out, out.fillTx(tx, profile)
 }
 
 // ExclusiveRefreshable authorizes a device's request to read the quota again.

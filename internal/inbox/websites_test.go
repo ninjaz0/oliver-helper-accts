@@ -11,7 +11,7 @@ import (
 
 // The list is only looked at here, nothing connects to what is in it.
 func TestWebsitesAreComplete(t *testing.T) {
-	ids, names := map[string]bool{Link: true, Site: true, Person: true, Proof: true}, map[string]bool{}
+	ids, names := map[string]bool{Link: true, Site: true, Person: true, Proof: true, Visit: true}, map[string]bool{}
 	for _, w := range Websites {
 		if !regexp.MustCompile(`^[a-z0-9-]{1,32}$`).MatchString(w.ID) || ids[w.ID] || w.Name == "" || names[w.Name] {
 			t.Errorf("%q: no ID or name of its own", w.ID)
@@ -34,11 +34,7 @@ func TestWebsitesAreComplete(t *testing.T) {
 			t.Errorf("%s: no method %q", w.ID, w.Method)
 		}
 	}
-	// Accounts from before the list have this one.
-	if w, ok := WebsiteOf("visit"); !ok || w.Method != Visit {
-		t.Error("the first website to visit is missing")
-	}
-	for id, want := range map[string]string{Link: Link, Site: Site, Person: Person, Proof: "", "": "", "pigeon": ""} {
+	for id, want := range map[string]string{Link: Link, Site: Site, Person: Person, Proof: "", Visit: "", "": "", "pigeon": ""} {
 		if got, ok := ChannelOf(id); got != want || ok != (want != "") {
 			t.Errorf("%q: %q", id, got)
 		}

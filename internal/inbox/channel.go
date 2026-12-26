@@ -33,6 +33,8 @@ const (
 	// These two need a website, see Websites.
 	Proof = "proof" // it gives codes to who can prove to have the account's key
 	Visit = "visit" // the client opens it, and its user passes the check
+	// Before there were several websites to visit, accounts noted only this name,
+	// see store.oldVisitTx. So it is never the ID of one.
 )
 
 var methods = map[string]Method{

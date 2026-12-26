@@ -462,7 +462,7 @@ func TestWebsiteForTheCodes(t *testing.T) {
 // only as much as the website asks for.
 func TestMailVisit(t *testing.T) {
 	f := newMailFixture(t, false)
-	site := inbox.Website{ID: "visit", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://codes.example.test/", Email: "#e", Password: "#p", Submit: "#s", Code: "#c"}}
+	site := inbox.Website{ID: "second", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://codes.example.test/", Email: "#e", Password: "#p", Submit: "#s", Code: "#c"}}
 	useWebsites(t, site)
 	visit := func(want int) string {
 		t.Helper()
@@ -479,7 +479,7 @@ func TestMailVisit(t *testing.T) {
 		t.Fatal("not for this account")
 	}
 	visit(409)
-	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "visit"}, 200)
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "second"}, 200)
 	f.at(0)
 	f.start()
 	visit(409) // OpenAI's page does not wait for a code yet
@@ -537,8 +537,8 @@ func TestMailVisit(t *testing.T) {
 // asking, and is at work with the code.
 func TestCodeFromTheWebsiteIsAtWork(t *testing.T) {
 	f := newMailFixture(t, false)
-	useWebsites(t, inbox.Website{ID: "visit", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://codes.example.test/", Email: "#e", Submit: "#s", Code: "#c"}})
-	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "visit"}, 200)
+	useWebsites(t, inbox.Website{ID: "second", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://codes.example.test/", Email: "#e", Submit: "#s", Code: "#c"}})
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "second"}, 200)
 	f.start()
 	missed := func() int {
 		t.Helper()

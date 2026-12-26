@@ -120,6 +120,9 @@ func cleanMailSource(kind, address string) (string, string, error) {
 			kind = inbox.Link
 		}
 	}
+	if kind == inbox.Visit { // a page from before the list of websites, see oldVisitTx
+		return kind, "", nil
+	}
 	method, ok := inbox.ChannelOf(kind)
 	if !ok {
 		return "", "", fmt.Errorf("%w: 请选择取码渠道", ErrInvalid)
@@ -150,13 +153,18 @@ func setMailSource(p *vault.ExclusiveProfile, kind, address string) {
 	}
 }
 
-func mailSource(p vault.ExclusiveProfile) (kind, address string) {
+// mailSource returns a card's channel. old is what oldVisitTx says.
+func mailSource(p vault.ExclusiveProfile, old string) (channel, address string) {
+	source := p.Source
+	if source == inbox.Visit {
+		source = old
+	}
 	switch {
 	case p.Inbox != "":
 		return inbox.Link, p.Inbox
-	case p.Source != "":
-		if _, known := inbox.ChannelOf(p.Source); known {
-			return p.Source, p.SourceURL
+	case source != "":
+		if _, known := inbox.ChannelOf(source); known {
+			return source, p.SourceURL
 		}
 	}
 	return inbox.Person, ""

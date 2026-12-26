@@ -33,10 +33,13 @@ const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidd
 export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModal, toast, refreshState,
   openLogin, setModalLocked, showList, redraw }) {
   const checks = new Map();
-  const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked });
+  let session = new AbortController(); // of the administrator who is signed in
+  const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked, session: () => session.signal });
   const addresses = createAddresses();
   function reset() {
     addresses.forget();
+    session.abort();
+    session = new AbortController();
     for (const check of checks.values()) check.abort();
     checks.clear();
   }
@@ -191,7 +194,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       const problem = noKey || entryError(entry && { ...entry, inboxUrl: '' }) || sourceError(source.value, address) || (validDays ? '' : daysError) || noteError(note.value);
       if (problem) { showError(err, problem); return; }
       const data = { email: entry.email, password: entry.password, totpSecret: entry.totpSecret, mailSource: source.value, ...(address && { inboxUrl: address }), validDays, ...(cleanNote(note.value) && { note: cleanNote(note.value) }) };
-      const targetEmail = entry.email;
+      const targetEmail = entry.email, { signal } = session;
       if (byUser) data.plan = plan.value;
       setBusy(submit, true, '正在保存…');
       setModalLocked(true);
@@ -208,7 +211,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         const { id } = await api.addExclusive(data);
         if (!id) throw new Error('未收到独享账号编号');
         if (chosen) keepSource(source.value);
-        if (proof) mailTrouble(api.checkMailbox, id, targetEmail, proof.name).then(text => {
+        if (proof) mailTrouble(api.checkMailbox, id, targetEmail, proof.name, signal).then(text => {
           if (!text) return;
           if (!form.isConnected) { toast(text, 'error'); return; }
           const row = document.createElement('div');

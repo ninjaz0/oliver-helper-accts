@@ -279,7 +279,9 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 	now := s.Now().Unix()
 	out.Flow, out.Email, out.Plan = NewID("sgn"), a.Email, a.PlanType
 	out.Mail = MailSource{Card: card, Address: a.Email, Tenant: tenant}
-	out.Mail.fill(p)
+	if err = out.Mail.fillTx(tx, p); err != nil {
+		return out, err
+	}
 	// A computer has one sign-in to a card at a time.
 	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=? OR card_id=? AND device_id=?`, now-signinKept, card, device); err != nil {
 		return out, err
@@ -874,7 +876,7 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 		if in.InboxURL != nil {
 			address = *in.InboxURL
 		}
-		if was, at := mailSource(old); kind == was && strings.TrimSpace(address) == "" {
+		if was, at := mailSource(old, ""); kind == was && strings.TrimSpace(address) == "" {
 			address = at
 		}
 		if kind, address, err = cleanMailSource(kind, address); err != nil {

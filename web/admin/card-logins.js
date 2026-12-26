@@ -77,7 +77,7 @@ export function editPayload(card, values) {
 
 export const loginModeNote = (set, mode) => (mode === 'test' && !set.insiders ? '还没有内测用户，请先在用户管理里打开。' : '改回服务器登录后，没登录过的账号要重新授权。');
 
-export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked }) {
+export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked, session }) {
   const find = (id) => snapshot()?.exclusiveAccounts?.find((a) => a.id === id);
 
   function manage(card) {
@@ -131,9 +131,9 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       setBusy(save, true, '保存中…');
       setModalLocked(true);
       try {
-        const proof = (body.mailSource || body.totpSecret) && proofSite(choice.value, sites);
+        const proof = (body.mailSource || body.totpSecret) && proofSite(choice.value, sites), signal = session();
         await api.editExclusive(card.id, body);
-        if (proof) mailTrouble(api.checkMailbox, card.id, card.email, proof.name).then(text => { if (text) toast(text, 'error'); });
+        if (proof) mailTrouble(api.checkMailbox, card.id, card.email, proof.name, signal).then(text => { if (text) toast(text, 'error'); });
         if (!form.isConnected) return;
         setModalLocked(false);
         closeModal();

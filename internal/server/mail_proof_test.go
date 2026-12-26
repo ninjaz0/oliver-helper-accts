@@ -283,3 +283,20 @@ func TestProofSiteAndTheAdministrator(t *testing.T) {
 		t.Error("the proof is in the database")
 	}
 }
+
+// A page that was open during the update still sends the field that is gone.
+func TestSettingsOfAnOlderPage(t *testing.T) {
+	f := newProofFixture(t)
+	put := func(body map[string]any, want int) map[string]any {
+		t.Helper()
+		return exclusiveRequest(t, f.gatewayFixture, "PUT", "/api/admin/client-login", "admin-session", body, want)
+	}
+	for _, site := range []any{`{"url":"https://codes.example.test/"}`, "", nil} {
+		for _, mode := range []string{"off", "on"} {
+			if set := put(map[string]any{"mode": mode, "mailSite": site}, 200); set["mode"] != mode || set["mailSite"] != nil {
+				t.Fatal(site, set)
+			}
+		}
+	}
+	put(map[string]any{"mode": "off", "other": 1}, 400)
+}

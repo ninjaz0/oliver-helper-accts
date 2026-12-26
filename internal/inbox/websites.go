@@ -18,9 +18,7 @@ type Website struct {
 // here is a matter for the administrator. Tests put their own ones in.
 var Websites = []Website{
 	{ID: "xxxxxn", Name: "xxxxxn", Method: Proof, URL: "https://xxxxxn.com"},
-	// The first one to visit. Its ID is the name of the method, because older
-	// servers know no other, and have its rules in their database.
-	{ID: "visit", Name: "土豆", Method: Visit, Rules: mailsite.Site{
+	{ID: "tudou", Name: "土豆", Method: Visit, Rules: mailsite.Site{
 		URL:     "https://tukusui.com/mapt",
 		Line:    "#inImport",
 		Submit:  "#btnImportAndFetch",

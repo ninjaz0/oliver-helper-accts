@@ -446,6 +446,60 @@ test('saving says what the website knows about the mailbox', async () => {
   assert.match(await ask(() => { throw new Error('x'); }), /连不上/);
 });
 
+test('what the website says after the session has ended is not shown to anybody', async (t) => {
+  // Every element that the dialogs look for is there, and does nothing.
+  const page = () => {
+    const found = new Map();
+    const element = () => Object.assign(new EventTarget(), { value: '', dataset: {}, style: {}, isConnected: true, classList: { add() {}, remove() {}, toggle() {} },
+      querySelector: sel => find(sel), querySelectorAll: () => [], setAttribute() {}, removeAttribute() {}, append() {}, replaceChildren() {}, focus() {} });
+    const find = sel => { if (!found.has(sel)) found.set(sel, element()); return found.get(sel); };
+    find('#exclusive-unmatched').firstElementChild = element();
+    return { find, element };
+  };
+  globalThis.window = { isSecureContext: true, location: { protocol: 'https:' } };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  t.mock.method(api, 'addExclusive', async () => ({ id: 'e' }));
+  t.mock.method(api, 'editExclusive', async () => ({}));
+  const account = { ...card, id: 'e', mailSource: 'manual' }, snap = { accountLoginFlows: true, clientLogin: 'on', mailWebsites: sites, exclusiveAccounts: [account], role: 'platform', tenants: [] };
+  const tick = () => new Promise(done => setImmediate(done));
+  async function save(kind, during) {
+    const { find, element } = page(), told = [], asked = [];
+    globalThis.document = { querySelector: find, createElement: element };
+    find('#exclusive-unmatched').firstElementChild.append = row => told.push(row.textContent);
+    let answer;
+    t.mock.method(api, 'checkMailbox', (id, { signal }) => { asked.push(signal); return new Promise(done => { answer = done; }); });
+    const workspace = new EventTarget(), view = createExclusiveAdmin({ workspace, snapshot: () => snap, openModal() {}, closeModal() {}, toast: text => told.push(text), refreshState: async () => {}, setModalLocked() {}, showList() {}, redraw() {} });
+    if (kind === 'add') {
+      view.add();
+      find('#exclusive-line').value = `${email}----test-pass----JBSWY3DPEHPK3PXP`;
+      find('#exclusive-days').value = '28';
+      find('#exclusive-source').value = 'one';
+    } else {
+      const click = new Event('click');
+      Object.defineProperty(click, 'target', { value: { closest: () => ({ dataset: { exclusive: 'manage', id: 'e' } }) } });
+      workspace.dispatchEvent(click);
+      find('#card-source').value = 'one';
+      find('#card-days').value = '28';
+      find('#card-plan').value = 'plus';
+    }
+    const saving = find(kind === 'add' ? '#exclusive-form' : '#card-edit').onsubmit({ preventDefault() {} });
+    if (during === 'saving') view.reset();
+    await saving;
+    await tick();
+    if (during === 'asking') view.reset();
+    answer?.({ matched: false });
+    await tick();
+    return { told: told.filter(text => text.includes('没有取件记录')), asked };
+  }
+  for (const kind of ['add', 'edit']) {
+    assert.equal((await save(kind)).told.length, 1, kind);
+    const late = await save(kind, 'asking');
+    assert.deepEqual([late.told.length, late.asked.length, late.asked[0].aborted], [0, 1, true], kind);
+    const over = await save(kind, 'saving');
+    assert.deepEqual([over.told.length, over.asked.length], [0, 0], `${kind}: the next session must not ask`);
+  }
+});
+
 test('a note is one line, and alone it changes nothing else', () => {
   assert.equal(cleanNote(' 甲\r\n乙\n丙\t丁 '), '甲 乙 丙 丁');
   assert.equal(noteError('👍'.repeat(64) + ' '), '');
