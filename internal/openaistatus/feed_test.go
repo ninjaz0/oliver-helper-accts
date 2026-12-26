@@ -71,7 +71,11 @@ func TestFeed(t *testing.T) {
 		{"cloud", map[string]string{"web": "partial_outage", "cli": "major_outage"}, []any{eventFor(now, "event3", "Codex Cloud degraded", "investigating")}, "", ambiguous},
 		{"mixed", map[string]string{"cli": "major_outage", "web": "partial_outage", "chatgpt_login": "major_outage"}, []any{eventFor(now, "event3", "Codex unavailable", "identified")}, "cli,web/degraded", nil},
 		{"all down", map[string]string{"cli": "major_outage", "web": "major_outage"}, []any{eventFor(now, "event3", "Codex unavailable", "identified")}, "cli,web/outage", nil},
-		{"overlap", map[string]string{"cli": "major_outage", "web": "partial_outage"}, []any{cli, eventFor(now, "event3", "Codex errors", "identified")}, "web/degraded", nil},
+		{"overlap", map[string]string{"cli": "major_outage", "web": "partial_outage"}, []any{cli, eventFor(now, "event3", "Codex errors", "identified")}, "cli/outage", nil},
+		{"stale generic", map[string]string{"cli": "major_outage", "web": "partial_outage"}, []any{eventFor(now.Add(-3*time.Hour), "event3", "Elevated errors in Codex", "identified"), cli}, "cli/outage", nil},
+		{"review and cli", map[string]string{"cli": "major_outage", "web": "partial_outage"}, []any{cli, eventFor(now, "event3", "Codex pull request reviews on GitHub", "identified")}, "cli/outage", nil},
+		{"single client overlap", map[string]string{"cli": "major_outage"}, []any{eventFor(now, "event3", "Codex errors", "identified"), cli}, "cli/outage", nil},
+		{"stale named", map[string]string{"cli": "major_outage"}, []any{cli, eventFor(now.Add(-3*time.Hour), "event3", "Codex CLI errors", "identified")}, "cli/outage", nil},
 		{"resolved", map[string]string{"cli": "partial_outage"}, []any{eventFor(now, "event1", "Codex CLI unavailable", "resolved")}, "", ambiguous},
 		{"old", map[string]string{"cli": "partial_outage"}, []any{eventFor(now.Add(-2*time.Hour), "event2", "Codex CLI unavailable", "identified")}, "", stale},
 		{"unknown enum", map[string]string{"desktop": "bad"}, nil, "", invalid},
@@ -106,7 +110,11 @@ func TestFeed(t *testing.T) {
 				if len(first.Components) > 1 && first.Text != "OpenAI 官方故障，Codex 部分请求可能失败" && first.Text != "OpenAI 官方故障，Codex 暂时用不了，请稍后再试" {
 					t.Fatal(first)
 				}
-				if tt.name != "multiple" && len(got.Incidents) != 1 {
+				if tt.name == "overlap" {
+					if len(got.Incidents) != 2 || !slices.Equal(got.Incidents[1].Components, []string{"web"}) || got.Incidents[1].Level != "degraded" {
+						t.Fatal(got.Incidents)
+					}
+				} else if tt.name != "multiple" && len(got.Incidents) != 1 {
 					t.Fatal(got.Incidents)
 				}
 				if strings.Join(first.Components, ",")+"/"+first.Level != tt.want || !first.Expires.Equal(now.Add(2*time.Minute)) || strings.Contains(first.Text, "investigating") {
@@ -217,4 +225,48 @@ func TestRetryBound(t *testing.T) {
 			t.Error(v, r)
 		}
 	}
+}
+
+func TestCodexEventScope(t *testing.T) {
+	now := time.Now().UTC()
+	states := map[string]string{"cli": "major_outage", "web": "major_outage", "desktop": "major_outage", "vscode": "major_outage"}
+	affected, err := targets(summaryFor(states)["components"].([]component))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(title, body, want string) {
+		t.Helper()
+		data := eventFor(now, "event1", title, "investigating")
+		if body != "" {
+			data["incident_updates"].([]any)[0].(map[string]any)["body"] = body
+		}
+		raw, _ := json.Marshal(data)
+		var e event
+		if err := json.Unmarshal(raw, &e); err != nil {
+			t.Fatal(err)
+		}
+		r := Result{Checked: now, Until: now.Add(freshness)}
+		err := r.match(affected, []event{e})
+		if want == "" {
+			if err != ambiguous || len(r.Incidents) != 0 {
+				t.Errorf("%q / %q should be skipped: %v %+v", title, body, err, r.Incidents)
+			}
+			return
+		}
+		if err != nil || len(r.Incidents) != 1 || !slices.Equal(r.Incidents[0].Components, []string{want}) || r.Incidents[0].Level != "outage" {
+			t.Errorf("%q / %q: want %s outage, got %v %+v", title, body, want, err, r.Incidents)
+		}
+	}
+	for _, title := range []string{
+		"Codex pull request reviews on GitHub", "Codex code review", "Codex code reviews",
+		"Codex review errors", "Code reviews in Codex", "Codex tasks in the cloud",
+	} {
+		check(title, "", "")
+		check("Elevated errors in Codex", "We are investigating issues with "+title+".", "")
+	}
+	check("Codex CLI is unavailable", "A cloud provider is investigating.", "cli")
+	check("Codex CLI is unavailable", "We are under review by our cloud provider.", "cli")
+	check("Codex IDE extension is unavailable", "", "vscode")
+	check("Codex on the web is unavailable", "", "web")
+	check("Codex Mac app is unavailable", "", "desktop")
 }
