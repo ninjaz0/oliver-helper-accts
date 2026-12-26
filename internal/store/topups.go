@@ -300,15 +300,20 @@ func (s *Store) ClaimTopupCheck(no, tenant string) (bool, error) {
 // TopupChecked schedules the next question after one that found no payment.
 // Unpaid records are asked about after 1, 3, 10 and 30 minutes, then hourly
 // for a day. A paid one is compared once more on the next day.
-func (s *Store) TopupChecked(no, problem string) error {
+func (s *Store) TopupChecked(checked Topup, problem string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, no))
+	t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, checked.No))
 	if err != nil {
 		return err
+	}
+	// A notice may have credited the payment while the query was in flight.
+	// Keep the new schedule, including the next day's reconciliation.
+	if t.Status != checked.Status {
+		return nil
 	}
 	now := s.Now().Unix()
 	status, next := t.Status, int64(0)
@@ -328,16 +333,16 @@ func (s *Store) TopupChecked(no, problem string) error {
 			next = now + 3600
 		}
 	}
-	if _, err = tx.Exec(`UPDATE topups SET status=?,checked_at=?,next_check_at=?,checks=checks+1,problem=CASE WHEN ?<>'' THEN ? ELSE problem END WHERE no=?`, status, now, next, problem, problem, no); err != nil {
+	if _, err = tx.Exec(`UPDATE topups SET status=?,checked_at=?,next_check_at=?,checks=checks+1,problem=CASE WHEN ?<>'' THEN ? ELSE problem END WHERE no=?`, status, now, next, problem, problem, checked.No); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 // RetryTopupCheck postpones a question the provider did not answer.
-func (s *Store) RetryTopupCheck(no string) error {
+func (s *Store) RetryTopupCheck(checked Topup) error {
 	now := s.Now().Unix()
-	_, err := s.db.Exec(`UPDATE topups SET checks=checks+1,next_check_at=?+60*min(60,1<<min(checks,6)) WHERE no=?`, now, no)
+	_, err := s.db.Exec(`UPDATE topups SET checks=checks+1,next_check_at=?+60*min(60,1<<min(checks,6)) WHERE no=? AND status=?`, now, checked.No, checked.Status)
 	return err
 }
 

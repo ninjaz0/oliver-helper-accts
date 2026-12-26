@@ -564,7 +564,7 @@ func TestTopupsCreditOnce(t *testing.T) {
 		if !slices.ContainsFunc(due, func(v Topup) bool { return v.No == b.No }) {
 			t.Fatal("not asked after", at)
 		}
-		exclusiveOK(t, f.st.TopupChecked(b.No, ""))
+		exclusiveOK(t, f.st.TopupChecked(b, ""))
 	}
 	if v, _ := f.st.Topup(b.No, u); v.Status != TopupExpired {
 		t.Fatal(v.Status)
