@@ -564,16 +564,8 @@ func run() error {
 	}
 
 	var unused unusedConns
-	webServer := &http.Server{
-		Addr:              *listenAddr,
-		Handler:           srv.Handler(),
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       90 * time.Second,
-		ConnState:         unused.watch,
-	}
+	webServer := newWebServer(*listenAddr, srv.Handler(), cert)
+	webServer.ConnState = unused.watch
 
 	var coordWG sync.WaitGroup
 	coordWG.Go(func() { srv.RunBudgets(ctx) })
@@ -638,4 +630,18 @@ func run() error {
 		}
 	}
 	return listenerErr
+}
+
+func newWebServer(addr string, h http.Handler, cert tls.Certificate) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		// Far more than the clients and browsers send.
+		MaxHeaderBytes: 32 << 10,
+	}
 }
