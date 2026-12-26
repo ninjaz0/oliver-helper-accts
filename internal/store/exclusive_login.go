@@ -594,7 +594,7 @@ func (s *Store) SaveDeviceQuota(tenant, device, card, plan string, q QuotaSnapsh
 		return suspicious, nil
 	}
 	s.forgetFailures(card)
-	s.tellQuota(card, tenant, readAt, windows)
+	s.tellQuota(&a, readAt, windows)
 	return suspicious, nil
 }
 
@@ -1219,7 +1219,7 @@ func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error 
 		return nil
 	}
 	s.forgetFailures(l.CardID)
-	s.tellQuota(l.CardID, l.TenantID, readAt, windows)
+	s.tellQuota(&a, readAt, windows)
 	return nil
 }
 
