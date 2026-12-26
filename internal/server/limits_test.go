@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -29,9 +32,28 @@ func adminWithCodes(t *testing.T) (f *authFixture, code func() string) {
 
 func TestWrongCodesOfAnAdministrator(t *testing.T) {
 	f, code := adminWithCodes(t)
-	try := func(b *browser, code string, status int) map[string]any {
+	// Like the page, it solves a puzzle when it is asked to.
+	try := func(b *browser, code string, status int) (out map[string]any) {
 		t.Helper()
-		return b.do("POST", "/api/auth/login", map[string]string{"username": "boss", "password": "right-password", "code": code}, status)
+		in := map[string]string{"username": "boss", "password": "right-password", "code": code}
+		raw, _ := json.Marshal(in)
+		r := httptest.NewRequest("POST", "https://accts.test/api/auth/login", bytes.NewReader(raw))
+		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = b.ip + ":5000"
+		w := httptest.NewRecorder()
+		f.h.ServeHTTP(w, r)
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if out["code"] == "challenge_required" {
+			in["challenge"] = out["challenge"].(string)
+			in["answer"] = solve(t, in["challenge"])
+			out = b.do("POST", "/api/auth/login", in, status)
+		} else if w.Code != status {
+			t.Fatalf("%d, want %d: %s", w.Code, status, w.Body)
+		}
+		if status == 403 && out["code"] != "totp_invalid" {
+			t.Fatal(out)
+		}
+		return out
 	}
 	desktop := func(b *browser) {
 		t.Helper()
