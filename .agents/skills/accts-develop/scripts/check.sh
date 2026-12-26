@@ -6,9 +6,9 @@ mode=${1:-quick}
 case "$mode" in quick|full) ;; *) echo "用法：$0 quick|full" >&2; exit 2 ;; esac
 cd "$(git rev-parse --show-toplevel)" || exit 1
 
-# go.mod 要求 1.26。系统里的 go 不够新时，用模块缓存里已有的工具链。
-want=$(awk '$1=="go"{split($2,v,"."); print v[1]"."v[2]; exit}' clients/desktop/go.mod)
-if ! { command -v go >/dev/null && GOTOOLCHAIN=local go version 2>/dev/null | grep -q "go$want"; }; then
+# 和 go.mod 用同一个版本，补丁号也一样。系统里的不是时，用模块缓存里已有的工具链。
+want=$(awk '$1=="go"{print $2; exit}' clients/desktop/go.mod)
+if ! { command -v go >/dev/null && GOTOOLCHAIN=local go version 2>/dev/null | grep -qwF "go$want"; }; then
   # 同一个缓存里可能同时有 macOS 和 Linux 的工具链。
   tc=$(ls -d "$HOME"/go/pkg/mod/golang.org/toolchain@*go"$want".*/bin 2>/dev/null | sort -Vr |
     while IFS= read -r bin; do
