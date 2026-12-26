@@ -80,6 +80,8 @@ function createLoginHarness(t, initialSnapshot) {
   const saves = [];
   let onCloseCb = null;
   let shown;
+  let onRemoved;
+  const toasts = [];
 
   const mkEl = (id, init = {}) => ({
     id,
@@ -151,6 +153,7 @@ function createLoginHarness(t, initialSnapshot) {
     openModal(title, body, footer, opts = {}) {
       shown = { title, body };
       onCloseCb = opts.onClose || null;
+      onRemoved = opts.onRemoved;
       parseModal(body, footer);
     },
     closeModal() {
@@ -160,13 +163,15 @@ function createLoginHarness(t, initialSnapshot) {
     },
     snapshot: () => currentSnap,
     refreshState: async () => { refreshes++; },
-    toast() {},
+    toast(text) { toasts.push(text); },
     onSaved(result) { saves.push(result); },
   });
 
   return {
     saved: () => saves,
     shown: () => shown,
+    removed: () => !!onRemoved?.(),
+    toasts: () => toasts,
     dispatchButton: (m) => dmButtons.find((b) => b.dataset.dm === m),
     openLogin,
     $: (sel) => elements.get(sel),
@@ -412,4 +417,76 @@ test('a pool that is gone is taken off the list, and without any there is nothin
   assert.equal(h.$('#account-login-error').textContent, '这个号池已经不在了，请另选一个');
   assert.doesNotMatch(h.$('#move-pool').innerHTML, /主池/);
   assert.equal(h.$('#login-config').hidden, false);
+});
+
+const settle = () => new Promise((done) => setImmediate(done));
+
+test('the list knows of a move before its progress was read', async (t) => {
+  secure(t);
+  const before = { accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools };
+  const flow = { flowId: 'flow-1', method: 'device', verificationUrl: device, userCode: 'CODE', expiresAt: '2027-01-01T00:00:00Z' };
+  t.mock.method(api, 'startMoveToPool', async () => ({ ...flow, status: 'pending' }));
+  let answer, asked = 0, slow = Promise.resolve();
+  t.mock.method(api, 'loginProgress', async () => { asked++; await slow; return { flowId: 'flow-1', method: 'device', ...answer }; });
+
+  const h = createLoginHarness(t, before);
+  h.openLogin({ card: expired, move: true });
+  assert.equal(h.removed(), false, 'nothing has begun, so somebody else did it');
+  h.methodButton('device').onclick();
+  await h.$('#login-start').onclick();
+  h.setSnapshot({ ...before, exclusiveAccounts: [] });
+  answer = { status: 'completing' };
+  assert.equal(h.removed(), true, 'the dialog stays and asks');
+  await settle();
+  assert.deepEqual([h.saved(), h.stats().closes, h.toasts()], [[], 0, []]);
+  // The list comes again and again. It must not start a slow question over.
+  answer = { status: 'completed', accountId: 'acc-new' };
+  let arrives;
+  slow = new Promise((done) => { arrives = done; });
+  asked = 0;
+  assert.deepEqual([h.removed(), h.removed(), h.removed()], [true, true, true]);
+  assert.equal(asked, 1);
+  arrives();
+  await settle();
+  await settle();
+  assert.deepEqual(h.saved(), [{ accountId: 'acc-new', moved: true }]);
+  assert.deepEqual(h.toasts(), []);
+
+  // Somebody else deleted the card meanwhile.
+  const other = createLoginHarness(t, before);
+  other.openLogin({ card: expired, move: true });
+  other.methodButton('device').onclick();
+  await other.$('#login-start').onclick();
+  other.setSnapshot({ ...before, exclusiveAccounts: [] });
+  answer = { status: 'cancelled', reason: 'target_changed', error: '账号已删除，请刷新列表' };
+  assert.equal(other.removed(), true);
+  await settle();
+  await settle();
+  assert.deepEqual([other.saved(), other.stats().closes, other.toasts()], [[], 1, ['账号已移除，已关闭相关窗口。']]);
+
+  // Any other sign-in keeps to the rule: the dialog closes.
+  const plain = createLoginHarness(t, before);
+  plain.openLogin({ card: { ...expired, status: 'pending' } });
+  assert.equal(plain.removed(), false);
+  plain.$('#login-close').onclick();
+});
+
+test('a device code that did not lead to a move is not cancelled as well', async (t) => {
+  secure(t);
+  const h = createLoginHarness(t, { accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools });
+  t.mock.method(api, 'startMoveToPool', async () => ({ flowId: 'flow-1', method: 'device', status: 'pending', verificationUrl: device, userCode: 'CODE', expiresAt: '2027-01-01T00:00:00Z' }));
+  t.mock.method(api, 'loginProgress', async () => ({ flowId: 'flow-1', method: 'device', status: 'failed', reason: 'not_moved', error: '这个账号现在是免费版。' }));
+  const cancelled = [];
+  t.mock.method(api, 'cancelLogin', async (id) => { cancelled.push(id); throw new APIError('当前授权已不能取消', 409); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  h.openLogin({ card: expired, move: true });
+  h.methodButton('device').onclick();
+  await h.$('#login-start').onclick();
+  t.mock.timers.tick(2500);
+  await settle();
+  await settle();
+  t.mock.timers.reset();
+  assert.equal(h.shown().title, '没有转入号池');
+  assert.deepEqual([cancelled, h.toasts()], [[], []]);
+  h.$('#move-done').onclick();
 });

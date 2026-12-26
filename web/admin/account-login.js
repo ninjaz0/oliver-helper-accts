@@ -160,7 +160,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       <div id="login-status" class="field__hint" role="status" hidden></div>
       <div id="login-stage" class="form-stack" hidden></div>
       <div id="account-login-error" class="form-error" role="alert" hidden></div>
-    </div>`, button('login-close', '关闭') + button('login-start', actions.pkce, true), { accountId: trackedAccountId, onClose: dispose });
+    </div>`, button('login-close', '关闭') + button('login-start', actions.pkce, true), { accountId: trackedAccountId, onClose: dispose, onRemoved: move ? removed : undefined });
     if (move) bindMail(card.email);
     const root = document.querySelector('#account-login');
     const $ = (sel) => root.querySelector(sel);
@@ -254,6 +254,13 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       }
       params = null;
     }
+    // The card goes when the move is done, and the list can know before the
+    // progress is read. Whether it was this move decides what to say.
+    function removed() {
+      if (!busy && !flow && !lookup) return false;
+      if (!busy && !controller) read(); // an answer that is on its way will do
+      return true;
+    }
     async function closeIfTargetDeleted() {
       if (!targetId) return false;
       try {
@@ -342,8 +349,8 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (!active() || busy || (!flow && !lookup)) return;
       stopReads();
       const seq = revision;
-      controller = new AbortController();
-      const opts = { signal: controller.signal, timeoutMs: 10000 };
+      const own = controller = new AbortController();
+      const opts = { signal: own.signal, timeoutMs: 10000 };
       try {
         const result = lookup ? await api.lookupLogin(lookup, opts) : await api.loginProgress(flow.flowId, opts);
         if (!active() || seq !== revision) return;
@@ -369,6 +376,8 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         } else if (++failures >= 3 || paused || note) {
           pause('暂时无法查询进度，授权可能仍在继续。');
         } else schedule();
+      } finally {
+        if (controller === own) controller = null;
       }
     }
     function update(result, note = '') {
@@ -380,6 +389,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         return;
       }
       if (result.reason === 'not_moved') {
+        flow = lookup = previous = null;
         closeModal();
         openModal('没有转入号池', `<div class="form-stack">${mailLine(card.email)}
           <div class="banner banner--warn" role="alert"><div class="banner__body">${esc(result.error)}</div></div></div>`,

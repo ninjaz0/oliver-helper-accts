@@ -151,7 +151,8 @@ const dialogs = createModalController({
   dialog: modal, title: modalTitle, body: modalBody, foot: modalFoot, close: $('#modal-close'),
 }, { fallbackFocus: () => $('#page-title') });
 
-function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, accountId = '' } = {}) {
+let targetRemoved; // of the open dialog, see onSnapshot
+function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, accountId = '', onRemoved } = {}) {
   if (dialogs.pending) return;
   const trigger = modal.open ? undefined : document.activeElement;
   const key = controlKey(trigger);
@@ -162,10 +163,14 @@ function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, ac
     onClose() {
       modalBody.inert = false;
       delete modal.dataset.accountId;
+      targetRemoved = null;
       closeResult = onClose?.();
     },
   });
-  if (task && accountId) modal.dataset.accountId = accountId;
+  if (task && accountId) {
+    modal.dataset.accountId = accountId;
+    targetRemoved = onRemoved;
+  }
   return task;
 }
 
@@ -210,7 +215,8 @@ function syncStatus(status) {
 
 const poller = createStatePoller({
   clock, onStatusChange: syncStatus,
-  // A dialog about one account closes when that account is removed.
+  // A dialog about one account closes when that account is removed, unless it
+  // may have done that itself and finds out first.
   canPoll: () => !document.hidden && (!modal.open || (!modalLocked && !dialogs.pending && Boolean(modal.dataset.accountId))),
   onSnapshot(snap) {
     if (snap.role !== 'platform') {
@@ -227,7 +233,7 @@ const poller = createStatePoller({
     }
     const target = modal.dataset.accountId;
     if (modal.open && !modalLocked && target &&
-        !snap.accounts.some(a => a.id === target) && !snap.exclusiveAccounts?.some(a => a.id === target)) {
+        !snap.accounts.some(a => a.id === target) && !snap.exclusiveAccounts?.some(a => a.id === target) && !targetRemoved?.()) {
       closeModal();
       toast('账号已移除，已关闭相关窗口。');
     }
