@@ -470,6 +470,11 @@ func (c Checkout) wantsCode(set ShopSettings) bool {
 // goes on with that. If it cannot be shown any more, it may still have been paid,
 // so the provider is asked before there is another one.
 func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSettings, now int64) (v CheckoutResult, err error) {
+	// A reopened window may not know the number we just checked. Keep it
+	// in the lookup even if a notice has moved it out of pending meanwhile.
+	if c.Instead == "" && c.Checked != nil {
+		c.Instead = c.Checked.No
+	}
 	usable := func(t Topup) bool {
 		switch {
 		case t.Status != TopupPending:
@@ -496,7 +501,7 @@ func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSet
 			return CheckoutResult{Topup: &t}, nil
 		}
 		// It comes first, also if there is a code on another computer.
-		if t.No == c.Instead && c.Made == "" && (c.Checked == nil || c.Checked.No != t.No) {
+		if t.No == c.Instead && (c.Checked == nil || c.Checked.No != t.No) {
 			return v, &OpenPaymentError{No: t.No, ByCode: t.ByCode}
 		}
 		if usable(t) {
@@ -507,18 +512,23 @@ func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSet
 	if err = rows.Err(); err != nil {
 		return v, err
 	}
-	if c.Made != "" {
-		// Nobody was quicker on another computer. Its money has counted from the
-		// moment the number was reserved.
-		if _, err = tx.Exec(`UPDATE topups SET status='pending' WHERE no=? AND tenant_id=? AND amount=? AND status='expired'`, c.Made, b.Tenant, c.Amount); err != nil {
-			return v, err
-		}
+	// The administrator may have turned codes off during generation.
+	// In that case leave the reservation expired and use a separate page.
+	if c.Made != "" && c.wantsCode(set) {
 		for _, old := range open {
 			if old.No == c.Instead {
 				if err = endPaymentTx(tx, old.No, ""); err != nil {
 					return v, err
 				}
 			}
+		}
+		if err = checkOpenTopupsTx(tx, b.Tenant, now, ""); err != nil {
+			return v, err
+		}
+		// Nobody was quicker on another computer. Its money has counted from the
+		// moment the number was reserved.
+		if _, err = tx.Exec(`UPDATE topups SET status='pending' WHERE no=? AND tenant_id=? AND amount=? AND status='expired'`, c.Made, b.Tenant, c.Amount); err != nil {
+			return v, err
 		}
 		t, err := topupTx(tx, c.Made)
 		t.ByCode = true // noted with the request, at the end of this

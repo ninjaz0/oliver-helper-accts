@@ -496,25 +496,25 @@ func (s *Server) checkTopup(ctx context.Context, t store.Topup) error {
 	p, err := s.pay.Query(ctx, t.No)
 	switch {
 	case errors.Is(err, zpay.ErrUnknown) && t.PaidAt == "":
-		return s.store.TopupChecked(t.No, "") // the payment page was never used
+		return s.store.TopupChecked(t, "") // the payment page was never used
 	case errors.Is(err, zpay.ErrUnclear):
-		return s.store.RetryTopupCheck(t.No)
+		return s.store.RetryTopupCheck(t)
 	case err != nil:
 		_ = s.store.Alert("payment_mismatch", t.No, "已入账的充值单在支付通道查不到")
-		return s.store.TopupChecked(t.No, "已入账，但支付通道查不到这笔付款")
+		return s.store.TopupChecked(t, "已入账，但支付通道查不到这笔付款")
 	case t.PaidAt == "" && p.Paid:
 		if _, err = s.credit(p); err != nil {
 			var c *store.CodedError
 			if errors.As(err, &c) {
-				return s.store.TopupChecked(t.No, cleanErrMsg(err))
+				return s.store.TopupChecked(t, cleanErrMsg(err))
 			}
 		}
 		return err
 	case t.PaidAt != "" && (!p.Paid || p.Amount != t.Amount || p.TradeNo != t.ProviderNo):
 		_ = s.store.Alert("payment_mismatch", t.No, "次日对账与支付通道不一致")
-		return s.store.TopupChecked(t.No, "次日对账与支付通道不一致")
+		return s.store.TopupChecked(t, "次日对账与支付通道不一致")
 	}
-	return s.store.TopupChecked(t.No, "")
+	return s.store.TopupChecked(t, "")
 }
 
 // --- Administrator ---
