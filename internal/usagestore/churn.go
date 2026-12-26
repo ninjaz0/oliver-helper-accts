@@ -24,8 +24,14 @@ const churnLimit = 4096
 
 func (s *Store) ChurnUsage(ctx context.Context, id string, start, now int64) (out ChurnUsage, err error) {
 	from := max(start, now-56*86400)
-	rows, err := s.db.QueryContext(ctx, `SELECT hour_utc,device_id,quality FROM usage_hourly
- WHERE tenant_id=? AND hour_utc>=? AND event_count>0 ORDER BY hour_utc DESC LIMIT ?`, id, from/3600*3600, churnLimit+1)
+	// A cleared history cannot establish that a customer never used the service.
+	var erased bool
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_erasure_tombstones WHERE tenant_id=? AND erased_before_ms>=?)`, id, from*1000).Scan(&erased)
+	if err != nil || erased {
+		return out, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT hour_utc,device_id,quality,event_count FROM usage_hourly
+ WHERE tenant_id=? AND hour_utc>=? ORDER BY hour_utc DESC LIMIT ?`, id, from/3600*3600, churnLimit+1)
 	if err != nil {
 		return out, err
 	}
@@ -36,12 +42,12 @@ func (s *Store) ChurnUsage(ctx context.Context, id string, start, now int64) (ou
 	for rows.Next() {
 		var hour int64
 		var device string
-		var quality int
-		if err = rows.Scan(&hour, &device, &quality); err != nil {
+		var quality, events int
+		if err = rows.Scan(&hour, &device, &quality, &events); err != nil {
 			return out, err
 		}
 		count++
-		if count > churnLimit || hour > now || device == usage.ConflictDeviceID {
+		if count > churnLimit || events <= 0 || hour > now || device == usage.ConflictDeviceID {
 			return ChurnUsage{}, nil
 		}
 		if count == 1 {
@@ -108,8 +114,8 @@ func (s *Store) ChurnUsage(ctx context.Context, id string, start, now int64) (ou
 		}
 	}
 	var healthy bool
-	err = s.db.QueryRowContext(ctx, `SELECT collection_state=? AND status_reported_at BETWEEN ? AND ? AND covered_seconds_24h>0 AND unknown_format=0 AND oversize_lines=0
- FROM usage_device_status WHERE tenant_id=? AND device_id=?`, usage.StateActive, now-48*3600, now, id, out.Device).Scan(&healthy)
+	err = s.db.QueryRowContext(ctx, `SELECT `+effectiveStateSQL+`=? AND status_reported_at<=? AND covered_seconds_24h>0 AND unknown_format=0 AND oversize_lines=0 AND dropped_outbox=0
+ FROM usage_device_status WHERE tenant_id=? AND device_id=?`, now-int64(collectorTimeout.Seconds()), usage.StateActive, now, id, out.Device).Scan(&healthy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ChurnUsage{}, nil
 	}

@@ -1,5 +1,5 @@
 import { api, createLatestRequest } from '../api.js';
-import { copyText, esc } from '../format.js';
+import { copyText, esc, fmtPlan } from '../format.js';
 import { menu, menuItem } from '../menu.js';
 import { morph } from '../motion.js';
 
@@ -21,7 +21,7 @@ function elapsed(v, now) {
 function clue(v) {
   if (v.kind === 'first') return v.errors ? `登录报错 ${v.errors} 次` : v.seen ? '电脑已上线，未见成功登录' : '还没有绑定电脑';
   if (v.kind === 'idle') return v.frequency === 1 ? '平时几乎每天都用' : `平时约每 ${v.frequency} 天用一次`;
-  return v.renewals ? `已连续续费 ${v.renewals} 次` : `${esc(v.plan)} · ${day(v.end)} 到期`;
+  return v.renewals ? `已连续续费 ${v.renewals} 次` : `${esc(fmtPlan(v.plan))} · ${day(v.end)} 到期`;
 }
 const attrs = (action, v) => `data-visit="${action}" data-id="${esc(v.id)}"`;
 function line(v, now, selected) {
@@ -38,7 +38,7 @@ function line(v, now, selected) {
     ${menu('visit-' + v.id, v.name + '的操作', more)}</div></div>`;
 }
 function detail(v, now) {
-  const facts = [['套餐', v.plan]];
+  const facts = [['套餐', fmtPlan(v.plan)]];
   if (v.kind === 'first') facts.push(['交付日期', day(v.start)]);
   if (v.last) facts.push(['上次使用 Codex', day(v.last)]);
   if (v.seen) facts.push(['最近在线', new Date(v.seen * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })]);
@@ -95,7 +95,7 @@ export function visitsHTML({ data, summary, history, chosen, mark, failed }) {
 
 export function createVisits({ workspace, navigate, redraw, toast }) {
   const reads = createLatestRequest(), actions = createLatestRequest();
-  let view = '', state = {}, timer, noticeTimer, busy = false, origin = 'overview';
+  let view = '', state = {}, timer, noticeTimer, busy = false, origin = 'overview', opening;
   function draw() {
     if (view === 'overview') redraw();
     if (view === 'churn') morph(workspace, visitsHTML(state));
@@ -117,7 +117,7 @@ export function createVisits({ workspace, navigate, redraw, toast }) {
       if (data.loading) timer = setTimeout(() => load(offset, open), 3000);
       else if (open && data.items.some(v => v.id === open.id && v.version === open.version)) state.chosen = open;
       else if (state.chosen && !data.items.some(v => v.id === state.chosen.id && v.version === state.chosen.version)) state.chosen = null;
-      if (state.summary && !data.loading) timer = setTimeout(() => load(), 60000);
+      if (!data.loading) timer = setTimeout(() => load(data.offset), 60000);
     } catch (err) {
       if (!reads.isCurrent(task)) return;
       state.data = state.chosen = null;
@@ -125,6 +125,7 @@ export function createVisits({ workspace, navigate, redraw, toast }) {
     }
     draw();
     if (open && state.chosen) document.getElementById('visit-title')?.focus();
+    if (open && !state.data?.loading && !state.chosen && !state.failed) toast('客户状态已变化，已更新名单');
   }
   function enter(next) {
     if (view === next) return;
@@ -135,7 +136,8 @@ export function createVisits({ workspace, navigate, redraw, toast }) {
     busy = false;
     view = next;
     state = { summary: next === 'overview' };
-    if (view) load();
+    if (view) load(0, opening);
+    opening = null;
   }
   function close() {
     const id = state.chosen?.id;
@@ -180,8 +182,9 @@ export function createVisits({ workspace, navigate, redraw, toast }) {
       if (action === 'detail') {
         if (state.summary) {
           origin = 'overview';
+          opening = result;
           navigate('churn');
-          return load(0, result);
+          return;
         }
         state.chosen = result;
         draw();

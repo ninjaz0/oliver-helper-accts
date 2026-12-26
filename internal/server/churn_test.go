@@ -121,6 +121,7 @@ func TestChurnOrderingAndWindow(t *testing.T) {
 	if err != nil || list.Expired != 0 {
 		t.Fatal(list, err)
 	}
+	e.store.SetClock(time.Now)
 	c := &e.visits
 	for i := range 35 {
 		c.list.Items = append(c.list.Items, visit{ID: fmt.Sprint(i), Kind: "idle"})

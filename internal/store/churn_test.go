@@ -106,3 +106,27 @@ func TestChurnUpgradeAndAuditRollback(t *testing.T) {
 		t.Fatal("mark survived rollback")
 	}
 }
+
+func TestChurnConcurrentContact(t *testing.T) {
+	f := newShop(t)
+	id := f.user("visit", "")
+	f.readyCard("first", "plus")
+	f.fund(id, 500, 0)
+	f.buy(id, f.plus(100), "")
+	f.now = f.now.Add(4 * day)
+	for _, action := range []string{"mark", "undo"} {
+		facts, err := f.st.ChurnFacts(t.Context(), id, f.now.Unix())
+		exclusiveOK(t, err)
+		results := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := f.st.ChurnAction(t.Context(), facts, "platform_key", action)
+				results <- err
+			}()
+		}
+		a, b := <-results, <-results
+		if !(a == nil && errors.Is(b, ErrConflict) || b == nil && errors.Is(a, ErrConflict)) {
+			t.Fatal(action, a, b)
+		}
+	}
+}

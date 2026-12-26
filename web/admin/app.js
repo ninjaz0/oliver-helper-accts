@@ -857,6 +857,7 @@ function renderAll() {
   if (!state.snap) return;
   if (renderedTab === pageOf(state.tab)) return preserveView(drawPage);
   const from = renderedTab;
+  if (from === 'churn') pageHead();
   renderedTab = pageOf(state.tab);
   historyRequests.abort();
   detailRequests.abort();
@@ -955,7 +956,7 @@ function drawPage() {
   }
   if (state.tab !== 'overview') overview.render(false);
   visits.enter(isPlatform && ['overview', 'churn'].includes(state.tab) ? state.tab : '');
-  if (state.tab !== 'churn' && !$('#page-back').hidden && state.tab !== 'egress') pageHead();
+
   if (state.tab !== 'budgets') budgets.reset();
   if (state.tab !== 'shop') shopAdmin.close();
   if (state.tab !== 'egress') ip.leave();

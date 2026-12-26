@@ -79,7 +79,7 @@ export function overviewHTML(snap, more, clock, visits = '') {
 }
 
 /** Reads what the snapshot does not have. Old answers stay until new ones are here. */
-export function createOverview({ workspace, snapshot, clock, checks, onCount, onTitle }) {
+export function createOverview({ workspace, snapshot, clock, checks, visits, onCount, onTitle }) {
   const requests = createLatestRequest();
   let more = {}, readAt = 0, shown = false;
   const title = globalThis.document?.title;
