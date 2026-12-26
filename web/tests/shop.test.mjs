@@ -453,7 +453,7 @@ test('a price group names only products that are there', async t => {
 test('the offers share one tab, and a level price is sent with what it was based on', async t => {
   const { page, form, dialogs, body, text, live, title, dialog, list, change, said, click, confirm } = await productList(t);
   const levels = { open: 0, version: 7, levels: [1, 2, 3].map(rank => ({ rank, name: ['新月', '弦月', '满月'][rank - 1], spent: rank * 10000 })),
-    products: [{ id: 'prd_1', name: '测试', version: 3, price: 6800, prices: [6500, 0, 6100], floor: 5500 }], users: [{ id: 'u', spent: 20000, atLeast: 0, rank: 2 }] };
+    products: [{ id: 'prd_1', name: '测试', version: 3, price: 6800, prices: [6500, 0, 6100], floor: 5500 }], users: [{ id: 'u', spent: 20000, atLeast: 0, rank: 2 }], cheaper: { insiders: 2, all: 5 } };
   list.mock.mockImplementation(async path => path === '/levels' ? levels : { groups: [], users: [], products: [] });
   click({ shopView: 'groups' });
   await drain();
@@ -467,7 +467,14 @@ test('the offers share one tab, and a level price is sent with what it was based
   scope.value = '2'; // nothing is open before the question has been answered
   scope.onchange();
   assert.equal(scope.value, 0);
-  assert.match(text.innerHTML, /现在有 1 人达到等级，之后按会员价购买/);
+  assert.match(text.innerHTML, /<p>5 人的价格会更低。<\/p>/);
+  await confirm();
+  await drain();
+  assert.deepEqual(change.mock.calls.map(c => c.arguments), [['PUT', '/levels/open', { open: 2, version: 7 }]]);
+  change.mock.resetCalls();
+  scope.value = '1';
+  scope.onchange();
+  assert.match(text.innerHTML, /2 人的价格会更低，其他用户不变。/);
   dialogs.close();
   const typed = { '#lp-1': '66', '#lp-2': '', '#lp-3': '60.5', '#lp-floor': '55' };
   const error = form.querySelector('[data-error]');

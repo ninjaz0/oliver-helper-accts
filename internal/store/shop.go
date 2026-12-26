@@ -41,9 +41,11 @@ type Product struct {
 	Waiting int64 `json:"waiting"`
 	// Special marks a price that only this user's group has.
 	Special bool `json:"special,omitempty"`
-	// ListPrice is the normal price if this user pays less for their level,
-	// which PriceName is the name of.
+	// ListPrice is what this user would pay without their level, if they pay less
+	// for it. PriceName is the name of the level. Somebody with a price of their
+	// group never learns the normal price, so ListName does not call it that.
 	ListPrice int64  `json:"listPrice,omitempty"`
+	ListName  string `json:"listName,omitempty"`
 	PriceName string `json:"priceName,omitempty"`
 	// Bought counts the orders of this user in the last 30 days, for a client.
 	Bought   int64  `json:"bought,omitempty"`
@@ -161,7 +163,10 @@ func (s *Store) productsFor(q reader, tenant string) ([]Product, *LevelView, err
 		}
 		p.Price, p.Special = quote.Pay, quote.Kind == KindGroup
 		if quote.Kind == KindLevel {
-			p.ListPrice, p.PriceName = quote.List, quote.KindName
+			p.ListPrice, p.ListName, p.PriceName = quote.Base, "普通价", quote.KindName
+			if _, grouped := v.groupPrices[p.ID]; grouped {
+				p.ListName = "原价"
+			}
 		}
 		p.RebateBP, p.Sort = 0, 0
 	}

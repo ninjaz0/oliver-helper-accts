@@ -209,7 +209,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         ${actions(button(`data-copy="${esc(v.code)}"`, '复制') + (v.status === 'replaced' ? '' : button(`data-invite="${esc(v.code)}"`, '编辑')))}</tr>`), '还没有邀请码，新用户现在无法注册'),
     groups: ({ groups, products }) => dealBar(button('data-group=""', '新建价格组', 'btn--primary')) + table(['价格组', '成员', '固定价格', ''], groups.map(g => `<tr data-key="${esc(g.id)}"><td class="cell-main">${esc(g.name)}</td><td class="num">${g.members} 人</td>
         <td>${products.filter(p => p.id in g.prices).map(p => `<div>${esc(p.name)} <span class="num">${yuan(g.prices[p.id])}</span></div>`).join('') || '—'}
-          ${g.missing?.length ? `<div class="is-warn">续费仍按普通价：${esc(g.missing.join('、'))}</div>` : ''}</td>
+          ${g.missing?.length ? `<div class="is-warn">续费没有组价：${esc(g.missing.join('、'))}</div>` : ''}</td>
         ${actions(button(`data-group="${esc(g.id)}"`, '编辑'), menu('group-' + g.id, `${g.name} 的更多操作`, menuItem(`data-members="${esc(g.id)}"`, '成员', { icon: 'i-users' }) + menuItem(`data-delete-group="${esc(g.id)}"`, '删除', { icon: 'i-trash', danger: true })))}</tr>`), '还没有价格组'),
     levels: ({ open, levels, products, users }) => dealBar(`<label class="level-scope"><span>开放给</span><select class="select" id="level-scope">${scopes.map((name, i) => `<option value="${i}" ${i === open ? 'selected' : ''}>${name}</option>`).join('')}</select></label>${button('data-levels-edit', '改等级')}`) +
       `<div class="level-cards">${levels.map(l => `<div class="level-card" data-key="${l.rank}">${moon(l.rank, 'moon--lg')}<div class="level-card__name"><div class="cell-main">${esc(l.name)}</div><div class="cell-sub">累计消费 ${yuan(l.spent)}</div></div><strong class="num">${users.filter(u => u.rank === l.rank).length} 人</strong></div>`).join('')}</div>` +
@@ -222,7 +222,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       };
       const q = userSearch.toLowerCase(), list = users.filter(u => !q || `${u.name} ${u.id} ${u.inviteCode || ''}`.toLowerCase().includes(q));
       return bar(`<input class="input input--search" id="shop-user-search" type="search" aria-label="搜索用户或邀请码" placeholder="搜索用户或邀请码" value="${esc(userSearch)}">`) + table(['用户', '充值余额', '返利余额', '会员等级', '价格组', '邀请来源', ''], list.map(u => `<tr data-key="${esc(u.id)}"><td><div class="cell-main">${esc(u.name)}</div><div class="cell-sub">${esc(fmtDate(u.createdAt))} 开通</div></td>
-        <td class="num">${yuan(u.cash)}</td><td class="num">${yuan(u.bonus)}</td><td>${level(u.id)}</td><td>${esc(groups.find(g => g.id === u.group)?.name || '普通价')}</td>
+        <td class="num">${yuan(u.cash)}</td><td class="num">${yuan(u.bonus)}</td><td>${level(u.id)}</td><td>${esc(groups.find(g => g.id === u.group)?.name || '—')}</td>
         <td>${u.inviteCode ? `${esc(u.invitedBy ? nameOf(u.invitedBy) : '官方')}<div class="cell-sub mono">${esc(u.inviteCode)}</div>` : '—'}</td>
         ${actions(button(`data-adjust="${esc(u.id)}"`, '调整余额'), menu('wallet-' + u.id, `${u.name} 的更多操作`, menuItem(`data-ledger="${esc(u.id)}"`, '看流水', { icon: 'i-log' }) + menuItem(`data-user-level="${esc(u.id)}"`, '会员等级', { icon: 'i-users' })))}</tr>`), '没有匹配的用户');
     },
@@ -354,10 +354,10 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
 
   // --- Levels ---
 
-  function openLevels({ levels, users }, open) {
-    const n = users.filter(u => u.rank > 0).length;
-    edit(open === 2 ? '开放给所有人' : open === 1 ? '只开放给内测用户' : '关闭会员等级', `<p>${open === 2 ? `${n ? `现在有 ${n} 人达到等级，` : ''}之后按会员价购买。` : open === 1 ? '其他用户按原来的价格购买。' : '所有用户按原来的价格购买，已有订单不变。'}</p>`, {
-      confirm: open ? '开放' : '关闭', message: '已保存', send: () => api.shopChange('PUT', '/levels/open', { open }),
+  function openLevels({ cheaper, version }, open) {
+    const n = open === 2 ? cheaper.all : cheaper.insiders;
+    edit(open === 2 ? '开放给所有人' : open === 1 ? '只开放给内测用户' : '关闭会员等级', `<p>${open ? `${n} 人的价格会更低${open === 1 ? '，其他用户不变' : ''}。` : '所有用户恢复原来的价格，已有订单不变。'}</p>`, {
+      confirm: open ? '开放' : '关闭', message: '已保存', send: () => api.shopChange('PUT', '/levels/open', { open, version }),
     });
   }
 
@@ -424,11 +424,11 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     if (p && (p.floor || p.prices.some(Boolean)) && !dialogs.instanceId) editLevelPrices(p, all);
   }
 
-  function editUserLevel(u, { levels, users }) {
+  function editUserLevel(u, { levels, users, version }) {
     const m = users.find(x => x.id === u.id), now = levels.find(l => l.rank === m.rank);
     edit('会员等级 · ' + u.name, `<dl class="shop-sum"><div><dt>累计消费</dt><dd class="num">${yuan(m.spent)}</dd></div><div><dt>现在</dt><dd>${now ? `<span class="level-name">${moon(now.rank)}${esc(now.name)}</span>` : '没有等级'}</dd></div></dl>
       ${field('u-level', '定级', `<select class="select" id="u-level"><option value="0">按累计消费</option>${levels.map(l => `<option value="${l.rank}" ${m.atLeast === l.rank ? 'selected' : ''}>至少${esc(l.name)}</option>`).join('')}</select>`)}`, {
-      message: '等级已保存', build: form => ({ atLeast: Number(value(form, 'u-level')) }), send: body => api.shopChange('PUT', '/levels/users/' + encodeURIComponent(u.id), body),
+      message: '等级已保存', build: form => ({ atLeast: Number(value(form, 'u-level')), version }), send: body => api.shopChange('PUT', '/levels/users/' + encodeURIComponent(u.id), body),
     });
   }
 
@@ -456,7 +456,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     const actions = orderActions(o), renewal = detail.refund?.parts.find(x => x.cancelled);
     openModal('订单 · ' + o.name, `${exclusionHTML(detail.exclusion)}<dl class="shop-sum"><div><dt>订单号</dt><dd class="mono">${esc(o.id)}</dd></div><div><dt>用户</dt><dd>${esc(o.tenantName)}</dd></div><div><dt>状态</dt><dd>${badge(orderStatus(o))}</dd></div>
         <div><dt>实付</dt><dd>${yuan(o.cash)} 充值余额 + ${yuan(o.bonus)} 返利余额</dd></div>${detail.refund ? `<div><dt>现在退款，退回余额</dt><dd>${yuan(detail.refund.cash)} + ${yuan(detail.refund.bonus)}</dd></div>` : ''}
-        ${detail.price?.kind === 'level' ? priceParts({ listPrice: detail.price.list, price: detail.price.own, priceName: detail.price.kindName }).map(([name, n]) => `<div><dt>${esc(name)}</dt><dd class="num">${yuan(n)}</dd></div>`).join('') : ''}
+        ${detail.price?.kind === 'level' ? priceParts({ listPrice: detail.price.base, listName: detail.price.base < detail.price.list ? '原价' : '普通价', price: detail.price.own, priceName: detail.price.kindName }).map(([name, n]) => `<div><dt>${esc(name)}</dt><dd class="num">${yuan(n)}</dd></div>`).join('') : ''}
         ${o.cardEmail ? `<div><dt>账号</dt><dd>${esc(o.cardEmail)}</dd></div>` : ''}${o.endsAt ? `<div><dt>到期</dt><dd>${esc(fmtDateTime(o.endsAt))}</dd></div>` : ''}
         ${o.parentId ? `<div><dt>续费自</dt><dd class="mono">${esc(o.parentId)}</dd></div>` : ''}${o.renewalId ? `<div><dt>续费单</dt><dd class="mono">${esc(o.renewalId)}</dd></div>` : ''}</dl>
       <h3 class="field__label">处理记录</h3><ul class="shop-events">${detail.events.map(e => `<li><span class="num muted">${esc(fmtDateTime(e.at))}</span> ${esc(e.status === 'queued' ? '等待交付' : orderStatus({ ...o, status: e.status, reissue: false })[0])}
@@ -520,7 +520,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
 
   function editGroup(g) {
     edit(g ? '编辑价格组' : '新建价格组', `${field('g-name', '名称', input('g-name', g?.name, 'maxlength="60"'), '只有管理员能看到')}
-      <div class="field"><span class="field__label">固定价格（元）</span><span class="field__hint">留空的商品按普通价</span></div>
+      <div class="field"><span class="field__label">固定价格（元）</span><span class="field__hint">留空的商品没有组价</span></div>
       ${data.products.map(p => `<div class="shop-price-row"><label for="gp-${esc(p.id)}">${esc(p.name)}<span class="cell-sub">普通价 ${yuan(p.price)}</span></label>${input('gp-' + p.id, g && p.id in g.prices ? plain(g.prices[p.id]) : '', `inputmode="decimal" data-price="${esc(p.id)}"`)}</div>`).join('')}`, {
       message: '价格组已保存',
       build(form) {
@@ -541,7 +541,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     const users = data.users.slice().sort((a, b) => (b.group === g.id) - (a.group === g.id) || a.name.localeCompare(b.name, 'zh-CN'));
     edit('成员 · ' + g.name, `<div class="shop-members">${users.map(u => `<label class="checkbox-row"><input type="checkbox" value="${esc(u.id)}" ${u.group === g.id ? 'checked' : ''}>
         <span>${esc(u.name)} <span class="cell-sub">${esc(fmtDate(u.createdAt))}${u.group && u.group !== g.id ? ` · 现在属于 ${esc(data.groups.find(x => x.id === u.group)?.name || '其他组')}` : ''}</span></span></label>`).join('') || '<p>暂无用户</p>'}</div>
-      ${field('m-before', '或加入此日期及之前注册的全部用户', input('m-before', '', 'type="date"'), '已经在其他价格组的用户不受影响')}<p class="field__hint">移出后，之后的购买按普通价，已有订单不变。</p>`, {
+      ${field('m-before', '或加入此日期及之前注册的全部用户', input('m-before', '', 'type="date"'), '已经在其他价格组的用户不受影响')}<p class="field__hint">移出后不再有组价，已有订单不变。</p>`, {
       confirm: '保存成员', message: '成员已更新',
       build(form) {
         const before = value(form, 'm-before'), on = new Set([...form.querySelectorAll('.shop-members input:checked')].map(el => el.value));
@@ -579,7 +579,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     else if (set.copy) copyFrom(btn, set.copy);
     else if (set.deleteGroup) {
       const g = find('groups', 'id', set.deleteGroup);
-      edit('删除价格组', `<p>删除「${esc(g.name)}」。${g.members} 名成员之后按普通价购买，已有订单不变。</p>`, { confirm: '删除', danger: true, message: '价格组已删除', send: () => api.shopChange('DELETE', '/groups/' + encodeURIComponent(g.id)) });
+      edit('删除价格组', `<p>删除「${esc(g.name)}」。${g.members} 名成员不再有组价，已有订单不变。</p>`, { confirm: '删除', danger: true, message: '价格组已删除', send: () => api.shopChange('DELETE', '/groups/' + encodeURIComponent(g.id)) });
     // Money goes back to the balance only. This settles what older versions began.
     } else if (set.refundResult) {
       const t = find('topups', 'no', set.refundResult);

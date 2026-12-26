@@ -378,16 +378,14 @@ func crashCases() []crashCase {
 		{"level reached while paying", levelled(stocked(2000, 500)), func(w *crashWorld, p []Product) {
 			v, err := w.submit(Checkout{Amount: 7200}.with(p[0], ""))
 			exclusiveOK(w.t, err)
-			for w.after(w.st.SetUserLevel(w.buyer.Tenant, 2, "platform")) {
-			}
+			w.promote(2)
 			w.pay(v.Topup)
 			w.finish(1, 0, 0)
 		}},
 		{"renewal at a level price, then lost", levelled(owned(0)), func(w *crashWorld, p []Product) {
 			v, err := w.submit(Checkout{Amount: 8700}.with(p[0], w.parent()))
 			exclusiveOK(w.t, err)
-			for w.after(w.st.SetUserLevel(w.buyer.Tenant, 0, "platform")) {
-			}
+			w.promote(0)
 			w.pay(v.Topup)
 			w.finish(2, 0, 0)
 		}},
@@ -561,6 +559,21 @@ func (w *crashWorld) discontinue(p Product) {
 			exclusiveOK(w.t, err)
 		}
 		return
+	}
+}
+
+// promote gives the buyer a level. If the answer gets lost, it may have worked.
+func (w *crashWorld) promote(rank int) {
+	w.t.Helper()
+	for {
+		_, version, err := levelsOf(w.st.db)
+		if err == nil {
+			err = w.st.SetUserLevel(w.buyer.Tenant, rank, version, "platform")
+		}
+		if !w.after(err) {
+			exclusiveOK(w.t, err)
+			return
+		}
 	}
 }
 

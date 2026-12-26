@@ -81,7 +81,7 @@ export function productCard(p, shop, orders, compared = false) {
     <h2 class="product__name">${esc(big && plans[p.plan] || p.name)}</h2>
     ${text.more ? `<p class="product__text">${esc(text.more)}</p>` : ''}
     <div class="product__foot"><div>${p.special ? '<div class="product__special">老用户价</div>' : p.priceName ? `<div class="product__special">${esc(p.priceName)}价</div>` : ''}<div class="product__give">${esc(big ? facts(p)[1][1] : stock.replace(' · ', '，'))}${p.maxPerUser ? `，每人限购 ${p.maxPerUser} 件` : ''}</div>
-      <div class="product__price"><strong class="num">${price(p.price)}</strong>${p.listPrice > p.price ? `<s class="num"><span class="sr-only">普通价 </span>${price(p.listPrice)}</s>` : ''}${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
+      <div class="product__price"><strong class="num">${price(p.price)}</strong>${p.listPrice > p.price ? `<s class="num"><span class="sr-only">${esc(p.listName)} </span>${price(p.listPrice)}</s>` : ''}${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
       <button type="button" class="btn btn--lg btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button></div></article>`;
 }
 

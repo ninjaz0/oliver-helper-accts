@@ -3,7 +3,7 @@ import {
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
-import { levelTable, levelUp, moon } from './levels.js';
+import { levelTable, levelUp, moon, newsOf } from './levels.js';
 import { createShop, inviteFrom, yuan } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
@@ -639,8 +639,7 @@ function showLevel(shop) {
     button.lastElementChild.textContent = level.name;
     button.setAttribute('aria-label', `会员等级：${level.name}`);
   }
-  if (!level) reached = null;
-  else if (level.up && !(reached?.shop.level.rank >= level.rank)) reached = { shop: levelled, seen: false };
+  reached = newsOf(reached, levelled);
   drawReached();
 }
 function drawReached() {

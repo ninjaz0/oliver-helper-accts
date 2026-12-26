@@ -849,16 +849,16 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/auth/verify` | 管理员重新验证，`code` 或 `key`，10 分钟有效 |
 | `POST /api/auth/totp/start`、`/confirm` | 设置两步验证 |
 | `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
-| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。会员对这位用户开放时，商品接口另有 `level`（`rank`、`name`、`next`、没看过的升级 `up`、三级的门槛和价格），按会员价卖的商品另有普通价 `listPrice` 和等级名 `priceName`，见[会员等级](shop/levels.md)。没开放时没有这些字段。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
+| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。会员对这位用户开放时，商品接口另有 `level`（`rank`、`name`、`next`、没看过的升级 `up`、三级的门槛和价格），按会员价卖的商品另有 `listPrice`（没有会员时这个人的价）、它的叫法 `listName`（普通价，有组价的人是原价）和等级名 `priceName`，见[会员等级](shop/levels.md)。没开放时没有这些字段。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
 | `POST /api/shop/level/seen` | 看过升级提示，带 `rank`。没开放、没到这一级的忽略 |
 | `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
 | `GET /api/invite` | 自己的邀请码和返利 |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
-| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `price` 是成交时的报价（`list`、`own`、`pay`、`kind`、`kindName`），以前的订单没有。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
+| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `price` 是成交时的报价（普通价 `list`、没有会员时的价 `base`、`own`、`pay`、`kind`、`kindName`），以前的订单没有。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
 | `DELETE /api/admin/shop/products/{id}` | 删除商品，带读到的 `version`，商品已改过返回 `product_changed`。已经删除的（包括重复删除、旧页面再保存）返回 404 `product_deleted`。之后它不在任何商品列表里，购买返回 404，和下架相同 |
-| `GET /api/admin/shop/levels` | 会员：`open`（0 不开放，1 只给内测用户，2 所有人）、`version`、`levels`（`rank`、`name`、`spent`）、`products`（`version`、普通价 `price`、三级的 `prices`、最低成交价 `floor`，0 表示没有）、`users`（`spent`、`atLeast`、`rank`） |
-| `PUT /api/admin/shop/levels`、`/levels/open`、`/levels/products/{id}`、`/levels/users/{id}` | 改等级（三级 `levels`、`version`，`keep` 让现有用户保留等级）、开放范围（`open`）、一件商品的会员价（商品的 `version`、`prices`、`floor`，`levels` 是读到的会员 `version`）、手动定级（`atLeast`，0 为按累计消费）。别人先改过返回 `levels_changed` 或 `product_changed` |
+| `GET /api/admin/shop/levels` | 会员：`open`（0 不开放，1 只给内测用户，2 所有人）、`version`、`levels`（`rank`、`name`、`spent`）、`products`（`version`、普通价 `price`、三级的 `prices`、最低成交价 `floor`，0 表示没有）、`users`（`spent`、`atLeast`、`rank`）、`cheaper`（开放给内测用户 `insiders`、所有人 `all` 时，多少人的价格比没开放时低） |
+| `PUT /api/admin/shop/levels`、`/levels/open`、`/levels/products/{id}`、`/levels/users/{id}` | 改等级（三级 `levels`、`version`，`keep` 让现有用户保留等级）、开放范围（`open`、`version`）、一件商品的会员价（商品的 `version`、恰好三级的 `prices`、`floor`，`levels` 是读到的会员 `version`）、手动定级（`atLeast`，0 为按累计消费，`version`）。字段都必填，缺失、`null`、多给或个数不对返回 400，清空要明确传 0。期间有人改过返回 409 `levels_changed` 或 `product_changed` |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
 
 ### 桌面客户端的商店

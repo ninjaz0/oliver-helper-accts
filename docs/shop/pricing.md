@@ -32,6 +32,7 @@ type offer struct {
 
 type Quote struct {
 	List int64 // 普通价
+	Base int64 // 没有会员时这个人的价：普通价或组价
 	Own  int64 // 你的价格，拼团时也算出来，供比较
 	Pay  int64 // 实际要付的，也是扣的钱
 
@@ -77,7 +78,8 @@ limit = min(最低成交价, own)
 付款单打开时的报价算数。到账时：
 
 - 普通价没变：按付款单上的 `Pay` 和来源成交，即使这几分钟里等级、组价、会员价或最低成交价变了，或者券刚过期。
-- 普通价变了，或商品名称、类型、套餐、天数变了：照现有规则不下单，钱留在余额，券退回。
+- 普通价变了：按现在的规则重新算这个人的价。和付款单上的一样就照样成交（例如他按组价买，组价没变），不同才不下单，钱留在余额，券退回。
+- 商品名称、类型、套餐、天数变了：不下单，钱留在余额，券退回。
 - 续费：照现有规则，总是按付款时的条件成交。
 - 超过 40 分钟、限购、缺货：照现有规则。
 - 没有保存报价的旧付款单：照现有做法重算，不同就不下单。
@@ -96,7 +98,7 @@ CREATE TABLE product_floors (
 -- What was agreed. ref is an order, a payment or a gift code.
 CREATE TABLE price_quotes (
     ref TEXT PRIMARY KEY,
-    list INTEGER NOT NULL, own INTEGER NOT NULL, pay INTEGER NOT NULL CHECK(pay>0),
+    list INTEGER NOT NULL, base INTEGER NOT NULL, own INTEGER NOT NULL, pay INTEGER NOT NULL CHECK(pay>0),
     kind TEXT NOT NULL DEFAULT '', kind_id TEXT NOT NULL DEFAULT '', kind_name TEXT NOT NULL DEFAULT '',
     coupon_id TEXT NOT NULL DEFAULT '', coupon_name TEXT NOT NULL DEFAULT '', coupon_off INTEGER NOT NULL DEFAULT 0
 );
@@ -114,18 +116,19 @@ CREATE TABLE price_quotes (
 | 字段 | 内容 |
 | --- | --- |
 | `price` | 你的价格，含义不变，下单时原样提交 |
-| `listPrice`、`priceName` | 来源是会员价时才有：普通价和等级名 |
+| `listPrice`、`listName`、`priceName` | 来源是会员价时才有：没有会员时的价（`Quote.Base`）、它的叫法、等级名。没有组价的人是普通价，叫「普通价」。有组价的人是组价和普通价里较低的，叫「原价」 |
 | `special` | 来源是价格组时为真，含义不变 |
 
-组员看不到普通价，沿用「用户只能看到自己的价格」。旧网页和现在的客户端只读 `price`，不用改。
+有组价的人看不到普通价，沿用「用户只能看到自己的价格」，新加的字段和文字也要守住这一条。`price_quotes` 里的 `list` 只给管理员看。旧网页和现在的客户端只读 `price`，不用改。
 
-付款确认统一这样列，没有的行不显示：普通价、弦月优惠、优惠券、价格。拼团是普通价、拼团优惠、价格。网页用同一个 `priceRows(quote)`。
+付款确认统一这样列，没有的行不显示：普通价（或原价）、弦月优惠、优惠券、价格。拼团是普通价（或原价）、拼团优惠、价格。网页用 `web/levels.js` 的 `priceParts`。
 
 ## 给各功能的约定
 
 - 23 和 22 上线时，把 `pricing.floors` 的读取移到会员开关之外：最低成交价也限制它们，不能只在会员开放后才有。
 - **不要给 `tenants` 加字段。** 上一版服务端看到不认识的 `tenants` 字段会拒绝启动，就退不回去了。新数据都放新表，引用商品的外键写 `ON DELETE CASCADE` 或自己处理好，否则退回旧版后删不了商品。
-- 开关各自一个 `shop_settings` 键（0 不开放，1 只给内测用户，2 所有人），用 `featureOpen(q, key, tenant)` 判断，各走自己的接口，放在各自的后台页面里，不加进 `ShopSettings`，免得几个分支都改同一段。
+- 开关各自一个 `shop_settings` 键（0 不开放，1 只给内测用户，2 所有人），用 `featureOpen(q, key, tenant)` 判断，各走自己的接口，放在各自的后台页面里，保存时带上读到的版本，在事务里核对，不加进 `ShopSettings`，免得几个分支都改同一段。
+- 后台请求里影响价格的字段，缺失、`null`、个数不对都拒绝，只有明确传 0 才清空。
 - 会员消费由 `spentTx(q, tenant)` 一处加总。礼品码接上时把付钱的人那一份加进这里。
 - 后台页面都放在「商店 → 优惠」里：价格组、会员、优惠券、拼团、礼品码，按这个顺序。21 做好外壳，各功能往 `web/admin/shop.js` 的 `deals` 里加一项和自己的页面，合并上线前不加。
 - 先合并 21。`offer` 的券和拼团字段先留着，传了就返回 `offer_conflict`，23 和 22 各自实现。

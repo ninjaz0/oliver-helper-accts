@@ -30,6 +30,7 @@ const (
 // Quote is what one user pays for one product, and why.
 type Quote struct {
 	List int64 `json:"list"` // the normal price
+	Base int64 `json:"base"` // the price of this user without a level
 	Own  int64 `json:"own"`  // the price of this user
 	Pay  int64 `json:"pay"`  // what is charged
 	// Where Pay comes from: "", KindGroup or KindLevel.
@@ -121,6 +122,7 @@ func (v pricing) quote(p Product, o offer) (Quote, error) {
 	if price, set := v.groupPrices[p.ID]; set && (!v.open || price < q.Own) {
 		q.Own, q.Kind, q.KindID, q.KindName = price, KindGroup, v.group, v.groupName
 	}
+	q.Base = q.Own
 	if v.open && v.rank > 0 {
 		if price := v.levelPrices[p.ID].upTo(v.rank); price > 0 {
 			if price = max(price, v.floors[p.ID]); price < q.Own {
@@ -142,16 +144,16 @@ func (q Quote) group() (id, name string) {
 
 // saveQuoteTx keeps what was agreed, with the order or payment it belongs to.
 func saveQuoteTx(tx *sql.Tx, ref string, q Quote) error {
-	_, err := tx.Exec(`INSERT INTO price_quotes(ref,list,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		ref, q.List, q.Own, q.Pay, q.Kind, q.KindID, q.KindName, q.CouponID, q.CouponName, q.CouponOff)
+	_, err := tx.Exec(`INSERT INTO price_quotes(ref,list,base,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		ref, q.List, q.Base, q.Own, q.Pay, q.Kind, q.KindID, q.KindName, q.CouponID, q.CouponName, q.CouponOff)
 	return err
 }
 
 // quoteOf returns nil for what an older server has sold.
 func quoteOf(r queryRower, ref string) (*Quote, error) {
 	var q Quote
-	err := r.QueryRow(`SELECT list,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off FROM price_quotes WHERE ref=?`, ref).
-		Scan(&q.List, &q.Own, &q.Pay, &q.Kind, &q.KindID, &q.KindName, &q.CouponID, &q.CouponName, &q.CouponOff)
+	err := r.QueryRow(`SELECT list,base,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off FROM price_quotes WHERE ref=?`, ref).
+		Scan(&q.List, &q.Base, &q.Own, &q.Pay, &q.Kind, &q.KindID, &q.KindName, &q.CouponID, &q.CouponName, &q.CouponOff)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -318,7 +320,7 @@ func (s *Store) DeletePriceGroup(id, actor string) error {
 		return err
 	}
 	n, _ := res.RowsAffected()
-	if err = s.recordAuditTx(tx, "", actor, "price_group.delete", "price_group", id, fmt.Sprintf("%s · %d 人恢复普通价", name, n), now); err != nil {
+	if err = s.recordAuditTx(tx, "", actor, "price_group.delete", "price_group", id, fmt.Sprintf("%s · %d 人不再有组价", name, n), now); err != nil {
 		return err
 	}
 	return tx.Commit()

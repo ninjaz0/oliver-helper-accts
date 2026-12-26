@@ -5,7 +5,8 @@ CREATE TABLE IF NOT EXISTS member_levels (
     name TEXT NOT NULL,
     -- What somebody has to have paid in total, in fen.
     spent INTEGER NOT NULL CHECK(spent>0),
-    -- The same in every row. Any change of levels or their prices counts it up.
+    -- The same in every row. Whatever the administrator changes about levels,
+    -- their prices or who has them counts it up.
     version INTEGER NOT NULL DEFAULT 1
 );
 INSERT INTO member_levels(rank,name,spent) SELECT column1,column2,column3 FROM (VALUES(1,'新月',10000),(2,'弦月',30000),(3,'满月',80000))
@@ -39,6 +40,8 @@ CREATE TABLE IF NOT EXISTS product_floors (
 CREATE TABLE IF NOT EXISTS price_quotes (
     ref TEXT PRIMARY KEY,
     list INTEGER NOT NULL,
+    -- What the user would have paid without a level.
+    base INTEGER NOT NULL,
     own INTEGER NOT NULL,
     pay INTEGER NOT NULL CHECK(pay>0),
     kind TEXT NOT NULL DEFAULT '',

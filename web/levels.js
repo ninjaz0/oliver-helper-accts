@@ -42,8 +42,17 @@ export function levelUp({ level: v, products }) {
     <button type="button" class="icon-btn" data-level-close aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button></section></div>`;
 }
 
-/** What a price is made of, above the price itself. Nothing at the normal price. */
-export const priceParts = p => p.listPrice > p.price ? [['普通价', p.listPrice], [`${p.priceName}优惠`, p.price - p.listPrice]] : [];
+/** The next thing to say about a level: reached is what is being said now. What
+ * was said about another level than the present one is over, also after a refund. */
+export function newsOf(reached, shop) {
+  const level = shop?.level;
+  if (!level) return null;
+  if (reached?.shop.level.rank === level.rank) return reached;
+  return level.up ? { shop, seen: false } : null;
+}
+
+/** What a price is made of, above the price itself. Nothing without a level price. */
+export const priceParts = p => p.listPrice > p.price ? [[p.listName, p.listPrice], [`${p.priceName}优惠`, p.price - p.listPrice]] : [];
 
 // ---------- for the console ----------
 

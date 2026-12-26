@@ -263,6 +263,14 @@ type LevelAdmin struct {
 	Levels   []Level        `json:"levels"`
 	Products []LevelPricing `json:"products"`
 	Users    []LevelUser    `json:"users"`
+	// Cheaper counts who pays less for something once levels are open to
+	// insiders or to everybody, compared with levels being closed.
+	Cheaper LevelReach `json:"cheaper"`
+}
+
+type LevelReach struct {
+	Insiders int `json:"insiders"`
+	All      int `json:"all"`
 }
 
 // LevelPricing are the prices of one product. Price is the normal one.
@@ -310,8 +318,79 @@ func (s *Store) Levels() (v LevelAdmin, err error) {
 	for _, p := range products {
 		v.Products = append(v.Products, LevelPricing{p.ID, p.Name, p.Version, p.Price, prices[p.ID], floors[p.ID]})
 	}
-	v.Users, err = levelUsers(tx, v.Levels)
+	if v.Users, err = levelUsers(tx, v.Levels); err != nil {
+		return v, err
+	}
+	v.Cheaper, err = levelReach(tx, v.Levels, v.Users, products, prices, floors)
 	return v, err
+}
+
+// levelReach asks quote for everybody who can buy, with levels open and closed.
+func levelReach(q reader, levels []Level, users []LevelUser, products []Product, prices map[string]memberPrices, floors map[string]int64) (out LevelReach, err error) {
+	groups := map[string]map[string]int64{}
+	if err = eachRow(q, `SELECT group_id,product_id,price FROM group_prices`, func(rows *sql.Rows) error {
+		var group, product string
+		var price int64
+		if err := rows.Scan(&group, &product, &price); err != nil {
+			return err
+		}
+		if groups[group] == nil {
+			groups[group] = map[string]int64{}
+		}
+		groups[group][product] = price
+		return nil
+	}); err != nil {
+		return out, err
+	}
+	ranks := map[string]int{}
+	for _, u := range users {
+		ranks[u.ID] = u.Rank
+	}
+	err = eachRow(q, `SELECT id,price_group,insider FROM tenants WHERE is_admin=0 AND status='active'`, func(rows *sql.Rows) error {
+		var id, group string
+		var insider bool
+		if err := rows.Scan(&id, &group, &insider); err != nil {
+			return err
+		}
+		closed := pricing{groupPrices: groups[group]}
+		open := pricing{open: true, groupPrices: groups[group], levels: levels, levelPrices: prices, floors: floors, rank: ranks[id]}
+		for _, p := range products {
+			if !p.Listed {
+				continue
+			}
+			before, err := closed.quote(p, offer{})
+			if err != nil {
+				return err
+			}
+			after, err := open.quote(p, offer{})
+			if err != nil {
+				return err
+			}
+			if after.Pay < before.Pay {
+				out.All++
+				if insider {
+					out.Insiders++
+				}
+				break
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func eachRow(q reader, query string, scan func(*sql.Rows) error) error {
+	rows, err := q.Query(query)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err = scan(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 func levelUsers(q reader, levels []Level) ([]LevelUser, error) {
@@ -333,8 +412,9 @@ func levelUsers(q reader, levels []Level) ([]LevelUser, error) {
 	return out, rows.Err()
 }
 
-// OpenLevels says for whom the levels are there, see FeatureOff.
-func (s *Store) OpenLevels(open int64, actor string) error {
+// OpenLevels says for whom the levels are there, see FeatureOff. version is the
+// one the caller has read: an old page must not undo what somebody else decided.
+func (s *Store) OpenLevels(open, version int64, actor string) error {
 	if open < FeatureOff || open > FeatureOn {
 		return fmt.Errorf("%w: 请选择对谁开放", ErrInvalid)
 	}
@@ -343,6 +423,9 @@ func (s *Store) OpenLevels(open int64, actor string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = newLevelsTx(tx, version); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(`INSERT INTO shop_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, levelsKey, open); err != nil {
 		return err
 	}
@@ -503,7 +586,7 @@ func (s *Store) SaveLevelPrices(in LevelPricing, version int64, actor string) er
 }
 
 // SetUserLevel gives a user a level at least, 0 for what was paid alone.
-func (s *Store) SetUserLevel(tenant string, atLeast int, actor string) error {
+func (s *Store) SetUserLevel(tenant string, atLeast int, version int64, actor string) error {
 	if atLeast < 0 || atLeast > topRank {
 		return fmt.Errorf("%w: 请选择等级", ErrInvalid)
 	}
@@ -522,6 +605,9 @@ func (s *Store) SetUserLevel(tenant string, atLeast int, actor string) error {
 	}
 	if !known {
 		return fmt.Errorf("%w: 用户不存在", ErrNotFound)
+	}
+	if err = newLevelsTx(tx, version); err != nil {
+		return err
 	}
 	if err = giveLevelTx(tx, tenant, atLeast); err != nil {
 		return err

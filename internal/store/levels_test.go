@@ -7,16 +7,24 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
-// levelUp opens the levels and sets prices for one product.
+func (f *shopFixture) levelsVersion() int64 {
+	f.t.Helper()
+	_, version, err := levelsOf(f.st.db)
+	exclusiveOK(f.t, err)
+	return version
+}
+
 func (f *shopFixture) openLevels(open int64) {
 	f.t.Helper()
-	exclusiveOK(f.t, f.st.OpenLevels(open, "platform"))
+	exclusiveOK(f.t, f.st.OpenLevels(open, f.levelsVersion(), "platform"))
 }
 
 func (f *shopFixture) levelPrices(p Product, floor int64, prices ...int64) {
@@ -30,7 +38,7 @@ func (f *shopFixture) levelPrices(p Product, floor int64, prices ...int64) {
 
 func (f *shopFixture) give(user string, rank int) {
 	f.t.Helper()
-	exclusiveOK(f.t, f.st.SetUserLevel(user, rank, "platform"))
+	exclusiveOK(f.t, f.st.SetUserLevel(user, rank, f.levelsVersion(), "platform"))
 }
 
 func (f *shopFixture) level(user string) *LevelView {
@@ -106,6 +114,11 @@ func TestQuote(t *testing.T) {
 			exclusiveOK(t, err)
 			if q.List != 1000 || q.Pay != c.want || q.Own != c.want || q.Kind != c.kind || (q.KindName == "") != (c.kind == "") {
 				t.Fatalf("%+v, want %d %q", q, c.want, c.kind)
+			}
+			none := v
+			none.rank = 0
+			if without, err := none.quote(Product{ID: "p", Price: 1000}, offer{}); err != nil || q.Base != without.Pay {
+				t.Fatalf("%+v, without a level %+v", q, without)
 			}
 			if gift, err := v.quote(Product{ID: "p", Price: 1000}, offer{gift: true}); err != nil || gift != q {
 				t.Fatal(gift, err)
@@ -255,7 +268,6 @@ func TestWhatCountsAsSpent(t *testing.T) {
 	f.spent(u, 16000, 1)
 	// Half of the renewal comes back, and with it the level goes.
 	f.now = f.now.Add(26 * day)
-	exclusiveOK(t, f.st.SetUserLevel(u, 0, "platform"))
 	q, err := f.st.RefundOrder(second.ID, "", "platform")
 	exclusiveOK(t, err)
 	f.spent(u, 16000-q.Cash, 1)
@@ -303,7 +315,7 @@ func TestLevelIsReachedAtOnce(t *testing.T) {
 	wantCode(t, err, "price_changed")
 	p.Price = 4800
 	o = f.buy(u, p, "")
-	if q := f.quoteFor(o.ID); q != (Quote{List: 5000, Own: 4800, Pay: 4800, Kind: KindLevel, KindID: "1", KindName: "新月"}) || o.Cash != 4800 || o.GroupName != "" {
+	if q := f.quoteFor(o.ID); q != (Quote{List: 5000, Base: 5000, Own: 4800, Pay: 4800, Kind: KindLevel, KindID: "1", KindName: "新月"}) || o.Cash != 4800 || o.GroupName != "" {
 		t.Fatalf("%+v %+v", q, o)
 	}
 	// It is told once. A rank that is not reached cannot be marked as seen.
@@ -487,7 +499,7 @@ func TestRenewalKeepsItsLevelPrice(t *testing.T) {
 		}
 		q, err := f.st.OrderQuote(got.ID)
 		exclusiveOK(t, err)
-		if old != (q == nil) || !old && *q != (Quote{List: 9000, Own: 8800, Pay: 8800, Kind: KindLevel, KindID: "1", KindName: "新月"}) {
+		if old != (q == nil) || !old && *q != (Quote{List: 9000, Base: 9000, Own: 8800, Pay: 8800, Kind: KindLevel, KindID: "1", KindName: "新月"}) {
 			t.Fatalf("%+v", q)
 		}
 	}
@@ -550,12 +562,12 @@ func TestLevelSettings(t *testing.T) {
 	wantCode(t, f.st.SaveLevels(l, 1, true, "platform"), "levels_changed")
 	f.give(b, 0) // back to what was paid
 	f.spent(b, 35000, 1)
-	exclusiveOK(t, f.st.SaveLevels(v.Levels, 2, false, "platform"))
+	exclusiveOK(t, f.st.SaveLevels(v.Levels, 3, false, "platform"))
 	f.spent(b, 35000, 2)
-	if err = f.st.SetUserLevel("nobody", 1, "platform"); !errors.Is(err, ErrNotFound) {
+	if err = f.st.SetUserLevel("nobody", 1, 4, "platform"); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
-	for _, err := range []error{f.st.SetUserLevel(a, 4, "platform"), f.st.SetUserLevel(a, -1, "platform"), f.st.OpenLevels(3, "platform"), f.st.OpenLevels(-1, "platform")} {
+	for _, err := range []error{f.st.SetUserLevel(a, 4, 4, "platform"), f.st.SetUserLevel(a, -1, 4, "platform"), f.st.OpenLevels(3, 4, "platform"), f.st.OpenLevels(-1, 4, "platform")} {
 		if !errors.Is(err, ErrInvalid) {
 			t.Fatal(err)
 		}
@@ -633,7 +645,7 @@ func TestLevelTablesAreAdded(t *testing.T) {
 	f.openLevels(FeatureOn)
 	exclusiveOK(t, f.st.Close())
 	f = open() // nothing goes back to the start
-	if a, err := f.st.Levels(); err != nil || a.Version != 2 || a.Open != FeatureOn {
+	if a, err := f.st.Levels(); err != nil || a.Version != 3 || a.Open != FeatureOn {
 		t.Fatalf("%+v %v", a, err)
 	}
 	// An older server deletes a product that nobody has bought without knowing of its prices.
@@ -642,4 +654,110 @@ func TestLevelTablesAreAdded(t *testing.T) {
 	_, err = f.st.db.Exec(`DELETE FROM shop_products WHERE id=?`, q.ID)
 	exclusiveOK(t, err)
 	exclusiveOK(t, f.st.Close())
+}
+
+// Somebody with a price of their group never learns the normal price, whatever
+// the price of their level is compared with.
+func TestGroupMembersDoNotSeeTheNormalPrice(t *testing.T) {
+	f := newShop(t)
+	u, other := f.user("old", ""), f.user("fresh", "")
+	p := f.plus(10000)
+	f.levelPrices(p, 0, 9000, 0, 0)
+	f.group("老用户", map[string]int64{p.ID: 9500}, u)
+	f.openLevels(FeatureOn)
+	f.give(u, 1)
+	f.give(other, 1)
+	for user, want := range map[string]Product{u: {ListPrice: 9500, ListName: "原价"}, other: {ListPrice: 10000, ListName: "普通价"}} {
+		shop, err := f.st.Shop(user)
+		exclusiveOK(t, err)
+		got := shop.Products[0]
+		if got.Price != 9000 || got.ListPrice != want.ListPrice || got.ListName != want.ListName || got.PriceName != "新月" || got.Special {
+			t.Fatalf("%+v", got)
+		}
+		if up := shop.Level.Up; up == nil || up.Was != want.ListPrice {
+			t.Fatalf("%+v", up)
+		}
+	}
+	f.fund(u, 9000, 0)
+	p.Price = 9000
+	if q := f.quoteFor(f.buy(u, p, "").ID); q.List != 10000 || q.Base != 9500 || q.Pay != 9000 {
+		t.Fatalf("%+v", q)
+	}
+}
+
+// An old page must not open again what somebody else has just closed.
+func TestLevelChangesNeedTheVersionThatWasRead(t *testing.T) {
+	f := newShop(t)
+	u := f.user("alice", "")
+	old := f.levelsVersion()
+	f.openLevels(FeatureOn)
+	seen := f.levelsVersion()
+	f.openLevels(FeatureOff)
+	f.give(u, 1)
+	for _, v := range []int64{0, old, seen, f.levelsVersion() - 1, f.levelsVersion() + 1} {
+		wantCode(t, f.st.OpenLevels(FeatureOn, v, "platform"), "levels_changed")
+		wantCode(t, f.st.SetUserLevel(u, 3, v, "platform"), "levels_changed")
+	}
+	a, err := f.st.Levels()
+	exclusiveOK(t, err)
+	if a.Open != FeatureOff || a.Users[slices.IndexFunc(a.Users, func(x LevelUser) bool { return x.ID == u })].AtLeast != 1 {
+		t.Fatalf("%+v", a)
+	}
+	var wg sync.WaitGroup
+	var done atomic.Int32
+	for range 8 {
+		wg.Go(func() {
+			if f.st.OpenLevels(FeatureInsiders, a.Version, "platform") == nil {
+				done.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if done.Load() != 1 {
+		t.Fatal(done.Load(), "went through")
+	}
+}
+
+// What the administrator is told before opening is what happens then.
+func TestWhoPaysLessOnceLevelsAreOpen(t *testing.T) {
+	f := newShop(t)
+	p, hidden := f.plus(10000), f.product(Product{Effect: EffectManual, Price: 3000})
+	f.levelPrices(p, 0, 9700, 9400, 0)
+	f.levelPrices(hidden, 0, 100, 0, 0)
+	hidden.Listed = false
+	_, err := f.st.SaveProduct(hidden, false, "platform")
+	exclusiveOK(t, err)
+	users := map[string]string{}
+	for _, name := range []string{"none", "level", "insider", "cheap", "dear", "gone"} {
+		users[name] = f.quickUser(name)
+	}
+	for _, name := range []string{"level", "insider", "cheap", "gone"} {
+		f.give(users[name], 1)
+	}
+	f.group("便宜", map[string]int64{p.ID: 8000}, users["cheap"])
+	f.group("更贵", map[string]int64{p.ID: 12000}, users["dear"]) // back to the normal price
+	_, err = f.st.db.Exec(`UPDATE tenants SET insider=1 WHERE id IN (?,?)`, users["insider"], users["cheap"])
+	exclusiveOK(t, err)
+	_, err = f.st.db.Exec(`UPDATE tenants SET status='suspended' WHERE id=?`, users["gone"])
+	exclusiveOK(t, err)
+	told := func() LevelReach { a, err := f.st.Levels(); exclusiveOK(t, err); return a.Cheaper }
+	before := map[string]int64{}
+	for name, u := range users {
+		before[name], _ = f.price(u, p.ID)
+	}
+	if got := told(); got != (LevelReach{Insiders: 1, All: 3}) {
+		t.Fatalf("%+v", got)
+	}
+	for open, want := range map[int64]int{FeatureInsiders: 1, FeatureOn: 3} {
+		f.openLevels(open)
+		n := 0
+		for name, u := range users {
+			if now, _ := f.price(u, p.ID); now < before[name] && name != "gone" {
+				n++
+			}
+		}
+		if n != want || told().All != 3 { // the same whatever is open now
+			t.Fatal(open, n, want, told())
+		}
+	}
 }
