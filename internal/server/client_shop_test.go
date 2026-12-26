@@ -946,3 +946,40 @@ func TestLastOpenPaymentGetsAnotherCode(t *testing.T) {
 	}
 	f.pc.do("POST", "/agent/v1/shop/topups", map[string]any{"amount": 6000, "way": "code", "idem": idem()}, 409, "too_many_topups")
 }
+
+func TestClientCodesDisabledDuringGeneration(t *testing.T) {
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	f.pay.onCode = func(string) { f.setting(t, "clientCodes", false) }
+	body := map[string]any{"amount": 100, "way": "code", "idem": idem()}
+	p := f.pc.do("POST", "/agent/v1/shop/topups", body, 200, "")["payment"].(map[string]any)
+	if p["code"] != nil || p["path"] == nil || p["no"] == f.pay.coded[0] {
+		t.Fatal("expected a separate browser payment", p)
+	}
+}
+
+func TestIssuedCodePaidAfterSwitchOff(t *testing.T) {
+	f := newClientShop(t)
+	f.setting(t, "clientCodes", true)
+	body := map[string]any{"amount": 100, "way": "code", "idem": idem()}
+	p := f.pc.do("POST", "/agent/v1/shop/topups", body, 200, "")["payment"].(map[string]any)
+	no := p["no"].(string)
+	if p["code"] == nil {
+		t.Fatal(p)
+	}
+	f.setting(t, "clientCodes", false)
+	f.now = f.now.Add(5 * time.Hour)
+	f.checkTopups(t.Context())
+	f.pay.paid[no] = zpay.Payment{No: no, TradeNo: "Z1", Amount: 100, Paid: true}
+	if err := f.store.RecheckAllTopups(); err != nil {
+		t.Fatal(err)
+	}
+	f.checkTopups(t.Context())
+	f.cash(t, 100)
+	f.notice(no, "Z1", "1.00", "ok", 200)
+	f.cash(t, 100)
+	entries, err := f.store.WalletEntries(f.id, 0, 10)
+	if err != nil || len(entries) != 1 || entries[0].Ref != no || entries[0].Cash != 100 {
+		t.Fatal(entries, err)
+	}
+}
