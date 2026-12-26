@@ -49,6 +49,7 @@ type signinFlow struct {
 	// if nobody looks for it anymore.
 	compared chan struct{}
 	blind    bool
+	replied  time.Time // when the computer heard that the sign-in goes on
 	owner    store.MailSource
 	mail     mailWait
 }
@@ -83,15 +84,33 @@ type usedCode struct {
 	sent int // how often the computer had a new mail sent before
 }
 
-// saw notes what the latest mail was when a sign-in began.
+// saw notes what the latest mail was when a sign-in began. If the answer took so
+// long that the mail is from after the computer went on, it is the one that the
+// sign-in waits for, and says nothing about the time before.
 func (s *signinFlows) saw(device, id string, m inbox.Mail, err error) {
 	s.change(func(d string, f *signinFlow) bool {
 		if d != device || f.id != id {
 			return false
 		}
-		f.seen, f.blind, f.closed = m, err != nil, errors.Is(err, inbox.ErrClosed)
+		late := !f.replied.IsZero() && m.Sent().After(f.replied)
+		if f.blind, f.closed = err != nil || late, errors.Is(err, inbox.ErrClosed); !f.blind {
+			f.seen = m
+		}
 		return true
 	})
+}
+
+// reply notes that the computer goes on now, and returns the sign-in as it is.
+func (s *signinFlows) reply(device string, f signinFlow, now time.Time) signinFlow {
+	s.change(func(d string, at *signinFlow) bool {
+		if d != device || at.id != f.id {
+			return false
+		}
+		at.replied = now
+		f = *at
+		return true
+	})
+	return f
 }
 
 // compare waits until it is known what the latest mail was when the sign-in f
@@ -180,7 +199,7 @@ func (s *Server) beginSignin(ctx context.Context, device string, f signinFlow, f
 		close(compared)
 	}()
 	f, _ = s.signins.compare(ctx, device, f)
-	return f
+	return s.signins.reply(device, f, s.store.Now())
 }
 
 func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {

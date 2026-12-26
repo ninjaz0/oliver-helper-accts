@@ -370,6 +370,37 @@ func TestLateAnswerAboutTheTimeBefore(t *testing.T) {
 	}
 }
 
+// It takes so long that the website already has the code of this sign-in.
+func TestLateAnswerHasTheNewCode(t *testing.T) {
+	answersWithin(t, 100*time.Millisecond)
+	for name, c := range map[string]struct {
+		sent time.Duration // after the sign-in went on
+		want string
+	}{"new": {5 * time.Second, "222222"}, "from before": {-5 * time.Second, ""}} {
+		f := newProofFixture(t)
+		f.has("222222", f.base.Add(c.sent))
+		release := f.holds(true)
+		f.start()
+		f.at(12 * time.Second)
+		if code, _ := f.ask("waits", true); code != "" || f.times() != 1 {
+			t.Fatal(name, "before the answer", code, f.times())
+		}
+		f.holds(false)
+		release()
+		f.until("compared", func() bool { return f.latest().blind || f.latest().seen.Code() != "" })
+		if at := f.latest(); at.blind != (c.want != "") {
+			t.Fatal(name, "blind", at.blind)
+		}
+		if code, _ := f.ask("waits", true); code != c.want {
+			t.Fatalf("%s: %q", name, code)
+		}
+		// Handed out once, like any other.
+		if code, _ := f.ask("waits", true); code != "" {
+			t.Fatalf("%s: again %q", name, code)
+		}
+	}
+}
+
 func (f *proofFixture) latest() signinFlow {
 	f.signins.mu.Lock()
 	defer f.signins.mu.Unlock()
