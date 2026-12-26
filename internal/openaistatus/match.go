@@ -75,51 +75,51 @@ type Incident struct {
 }
 
 var (
-	validID     = regexp.MustCompile(`^[A-Za-z0-9_-]{6,64}$`)
-	login       = regexp.MustCompile(`\b(?:(?:log[ -]?in|sign[ -]?in|signing in|logging in|authentication)(?: to| for| in| into| verification in)? chatgpt|chatgpt (?:log[ -]?in|sign[ -]?in|authentication))\b`)
-	codex       = regexp.MustCompile(`\bcodex\b`)
-	clientNames = map[string]*regexp.Regexp{
-		"web":     regexp.MustCompile(`\bcodex (?:on )?web\b|\bweb (?:version of )?codex\b`),
-		"desktop": regexp.MustCompile(`\bcodex (?:in chatgpt )?desktop\b|\bcodex app\b`),
+	validID = regexp.MustCompile(`^[A-Za-z0-9_-]{6,64}$`)
+	login   = regexp.MustCompile(`\b(?:(?:log[ -]?in|sign[ -]?in|signing in|logging in|authentication)(?: to| for| in| into| verification in)? chatgpt|chatgpt (?:log[ -]?in|sign[ -]?in|authentication))\b`)
+	codex   = regexp.MustCompile(`\bcodex\b`)
+	// Only the title is short enough to treat a single word as the subject.
+	// Updates often mention a cloud provider during an unrelated incident.
+	otherTitle   = regexp.MustCompile(`\b(?:reviews?|cloud)\b`)
+	otherSubject = regexp.MustCompile(`\b(?:codex (?:cloud|reviews?)|(?:code|pull request|pr) reviews?|reviews? (?:in|on) codex|cloud tasks?|tasks? in (?:the )?cloud)\b`)
+	clientNames  = map[string]*regexp.Regexp{
+		"web":     regexp.MustCompile(`\bcodex (?:on (?:the )?)?web\b|\bweb (?:version of )?codex\b`),
+		"desktop": regexp.MustCompile(`\bcodex (?:in chatgpt )?desktop\b|\bcodex (?:mac )?app\b`),
 		"cli":     regexp.MustCompile(`\b(?:codex cli|codex command.line)\b`),
 		"api":     regexp.MustCompile(`\bcodex api\b`),
-		"vscode":  regexp.MustCompile(`\bvs ?code\b`),
+		"vscode":  regexp.MustCompile(`\b(?:vs ?code|codex ide extension)\b`),
 	}
 	excluded = regexp.MustCompile(`\b(?:maintenance|unaffected|not (?:affected|impacted|experiencing|affect|impact|related)|no (?:impact|issues)|no longer|fully recovered|operating normally|resolved|except|excluding)\b`)
 	// A generic Codex mention beside a different product's outage is not
 	// evidence of a complete outage. Only a direct assertion qualifies.
-	down    = regexp.MustCompile(`^(?:(?:codex(?: cli| api| web| on web| desktop| in chatgpt desktop| app| vs code extension)?|chatgpt (?:login|sign-in)) (?:is |is currently )?(?:unavailable|down)|(?:cannot|unable to) (?:log in|sign in) to chatgpt)[.!]?$`)
+	down    = regexp.MustCompile(`^(?:(?:codex(?: cli| api| web| on (?:the )?web| desktop| in chatgpt desktop| (?:mac )?app| (?:vs code|ide) extension)?|chatgpt (?:login|sign-in)) (?:is |is currently )?(?:unavailable|down)|(?:cannot|unable to) (?:log in|sign in) to chatgpt)[.!]?$`)
 	partial = regexp.MustCompile(`\b(?:some|intermittent|partial|subset|may|might|not|region|certain|limited)\b`)
 	slow    = regexp.MustCompile(`\b(?:slow|slower|latency|delays?|delayed)\b`)
 )
 
 // Titles must name the product. The latest update can narrow the client
 // list, but cannot introduce a product that the title did not mention.
-func matchKeys(title, text string, affected map[string]component) []string {
+func matchKeys(title, text string, affected map[string]component) (keys []string, named bool) {
 	if excluded.MatchString(text) {
-		return nil
+		return nil, false
 	}
 	if login.MatchString(title) && !codex.MatchString(text) {
 		if _, ok := affected["chatgpt_login"]; ok {
-			return []string{"chatgpt_login"}
+			return []string{"chatgpt_login"}, true
 		}
-		return nil
+		return nil, false
 	}
-	if !codex.MatchString(title) || login.MatchString(text) || strings.Contains(text, "codex cloud") || strings.Contains(text, "codex reviews") {
-		return nil
+	if !codex.MatchString(title) || login.MatchString(text) || otherTitle.MatchString(title) || otherSubject.MatchString(text) {
+		return nil, false
 	}
-	var keys []string
-	named := false
 	for k, re := range clientNames {
-		if re.MatchString(text) {
-			if named {
-				return nil
-			} // Conflicting named clients cannot be assigned safely.
-			named = true
-			if _, ok := affected[k]; ok {
-				keys = append(keys, k)
-			}
+		if !re.MatchString(text) {
+			continue
 		}
+		if _, ok := affected[k]; named || !ok {
+			return nil, false
+		}
+		keys, named = []string{k}, true
 	}
 	if !named {
 		for k := range affected {
@@ -127,15 +127,16 @@ func matchKeys(title, text string, affected map[string]component) []string {
 				keys = append(keys, k)
 			}
 		}
+		slices.Sort(keys)
 	}
-	slices.Sort(keys)
-	return keys
+	return keys, named
 }
 
 type candidate struct {
 	event       event
 	title, text string
 	keys        []string
+	named       bool
 }
 
 func (c candidate) incident(affected map[string]component, until time.Time) Incident {
@@ -181,6 +182,7 @@ func (c candidate) incident(affected map[string]component, until time.Time) Inci
 func (r *Result) match(affected map[string]component, events []event) error {
 	seen := map[string]bool{}
 	matches := map[string]int{}
+	namedMatches := map[string]int{}
 	var candidates []candidate
 	noMatch := ambiguous
 	var resolved []string
@@ -216,8 +218,8 @@ func (r *Result) match(affected map[string]component, events []event) error {
 			return invalid
 		}
 		title := strings.ToLower(e.Name)
-		text := title + " " + strings.ToLower(latest.Body)
-		keys := matchKeys(title, text, affected)
+		text := title + "\n" + strings.ToLower(latest.Body)
+		keys, named := matchKeys(title, text, affected)
 		if len(keys) == 0 {
 			continue
 		}
@@ -228,12 +230,20 @@ func (r *Result) match(affected map[string]component, events []event) error {
 			noMatch = stale
 			continue
 		}
-		candidates = append(candidates, candidate{e, title, text, keys})
+		if named {
+			namedMatches[keys[0]]++
+		}
+		candidates = append(candidates, candidate{e, title, text, keys, named})
 	}
-	// Count first so conflicting or outdated reports invalidate only their
-	// components, independent of the order in which events were reported.
+	// A single fresh, explicit report wins for its client. A broad report
+	// can still cover other clients, but is never evidence to break a tie.
 	for _, c := range candidates {
-		c.keys = slices.DeleteFunc(c.keys, func(k string) bool { return matches[k] > 1 })
+		c.keys = slices.DeleteFunc(c.keys, func(k string) bool {
+			if n := namedMatches[k]; n > 0 {
+				return !c.named || n > 1
+			}
+			return matches[k] > 1
+		})
 		if len(c.keys) > 0 {
 			r.Incidents = append(r.Incidents, c.incident(affected, r.Until))
 		}

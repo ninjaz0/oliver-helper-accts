@@ -9,9 +9,9 @@
 2026-12-26 匿名实测。[摘要](https://status.openai.com/api/v2/summary.json) 返回 JSON，含 page、总状态和 components（id、name、status），本次没有事件列表。[事件](https://status.openai.com/api/v2/incidents.json) 返回最近 25 条，含 id、name、status、impact、updated_at、incident_updates，本次没有组件 ID。[仅未解决事件](https://status.openai.com/api/v2/incidents/unresolved.json) 返回 404。更新随事件推进，[一次 Codex 事件](https://status.openai.com/incidents/01MA5BNV2RZZF6BR4WXDGV5ECD) 前三条消息相隔约 12、20 分钟，[登录事件](https://status.openai.com/incidents/01M94FTRJS73YW2AP7XEB4WSES) 相隔约 84 分钟。未找到固定更新周期、可用性保证或公开调用配额。响应要求每次重新验证缓存，未给限流数值。
 
 - 全站共用一个后台任务，每 60 秒取摘要，目标异常才取事件。固定官方地址，不带身份、Cookie 或业务数据，不访问登录、额度接口。5 秒超时，失败逐步退到 15 分钟，遇 429 按 Retry-After 延长等待，最多 24 小时。关闭后再开启立即重新读取。
-- 按官方页面分组核对 ID 和名称。只认 ChatGPT 下的 Login（`01JMXBNJXG1S2D9V65P1ZZTD94`）、Codex in ChatGPT Desktop，以及 Codex 下的网页版、API、CLI、VS Code 扩展。忽略同名的 API 登录、一般对话、其他产品和维护。未结束事件的标题须明确提到 ChatGPT 登录或 Codex，仅正文提及不报。排除 Codex Cloud 和 Codex reviews。标题或最新进展指明单端时，必须与该端异常相符。只提到 Codex 时，单端异常点明该端，多端异常统一写「Codex」，在 `components` 列出全部匹配的异常组件。
+- 按官方页面分组核对 ID 和名称。只认 ChatGPT 下的 Login（`01JMXBNJXG1S2D9V65P1ZZTD94`）、Codex in ChatGPT Desktop，以及 Codex 下的网页版、API、CLI、VS Code 扩展。忽略同名的 API 登录、一般对话、其他产品和维护。未结束事件的标题须明确提到 ChatGPT 登录或 Codex，仅正文提及不报。Codex 标题含 review、reviews 或 cloud 时跳过。正文只排除明确描述代码审查或云端任务的内容，提到云服务商不影响判断。标题或最新进展指明单端时，必须与该端异常相符。只提到 Codex 时，单端异常点明该端，多端异常统一写「Codex」，在 `components` 列出全部匹配的异常组件。
 - 只接收排查中、已定位、监测中的事件。对应组件全部为 `major_outage` 且标题明确不可用才标红。`partial_outage`、`degraded_performance` 或恢复观察用橙色，仅明确延迟才写「变慢」。多起取最严重的，平级取最近更新。解决或组件恢复立即撤下。
-- 读失败、格式或枚举异常、来源响应已旧，立即撤自动提示。同一组件对应多起事件，或事件已满 2 小时未更新，只跳过相关组件。未解决却带有解决时间的事件单独跳过。结合响应 Date、Age 和本次成功读取时间，自动提示最多保留 3 分钟，成功复核才续期，不用页面上次改动时间判断。后台「记录」同一问题只记一次，含原因和时间，恢复后重置。漏报可手动补，误报可隐藏本次事件 ID，直到明确解决，不挡新事件。
+- 读失败、格式或枚举异常、来源响应已旧，立即撤自动提示。同一组件恰有一条明确点名且未过期的事件时优先采用它，笼统事件仍可覆盖其他组件。其余有冲突或已满 2 小时未更新的组件单独跳过。未解决却带有解决时间的事件单独跳过。结合响应 Date、Age 和本次成功读取时间，自动提示最多保留 3 分钟，成功复核才续期，不用页面上次改动时间判断。后台「记录」同一问题只记一次，含原因和时间，恢复后重置。漏报可手动补，误报可隐藏本次事件 ID，直到明确解决，不挡新事件。
 
 ## 显示条、体检和管理
 
