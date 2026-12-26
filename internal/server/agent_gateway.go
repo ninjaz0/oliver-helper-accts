@@ -45,6 +45,8 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/login", current(s.handleAgentLogin))
 	mux.HandleFunc("POST /agent/v1/logout", wrap(s.handleAgentLogout))
 	s.registerClientShopRoutes(mux, current)
+	mux.HandleFunc("GET /agent/v1/announcements", current(s.handleDeviceAnnouncements))
+	mux.HandleFunc("POST /agent/v1/announcements/read", current(s.handleDeviceAnnouncements))
 	mux.HandleFunc("GET /agent/v1/state", wrap(s.handleAgentState))
 	mux.HandleFunc("GET /agent/v1/update-policy", wrap(s.handleUpdatePolicy))
 	mux.HandleFunc("POST /agent/v1/update-result", wrap(s.handleUpdateResult))
@@ -195,6 +197,20 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		"name":     dev.Name,
 		"grant":    nil,
 		"grants":   grants,
+	}
+	v := s.bannersFor(dev.TenantID)
+	if v.HasAnnouncements {
+		resp["hasAnnouncements"] = true
+		resp["announcementsVersion"] = v.AnnouncementsVersion
+	}
+	if v.MoreAnnouncements > 0 {
+		resp["moreAnnouncements"] = v.MoreAnnouncements
+	}
+	if len(v.Banners) > 0 {
+		resp["banners"] = v.Banners
+		if v.OpenAIStatus != nil {
+			resp["openaiStatus"] = v.OpenAIStatus
+		}
 	}
 	s.addAgentSwapState(resp, dev)
 	s.sawClient(r, dev.ID)

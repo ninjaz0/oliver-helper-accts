@@ -145,6 +145,7 @@
           <button type="button" class="avatar" id="btn-account" popovertarget="account-menu" aria-haspopup="menu" aria-label="我的账户"><span id="portal-initial" aria-hidden="true"></span></button>
           <div class="menu" id="account-menu" popover role="menu" aria-label="我的账户">
             <span class="menu__head" id="portal-brand-tenant" hidden><strong id="portal-tenant-name"></strong><span id="portal-tenant-meta" hidden></span></span>
+            <button type="button" role="menuitem" class="menu__item" id="menu-announcements" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4a1 1 0 0 0 1 1h4l10 4V5L8 9H4a1 1 0 0 0-1 1ZM8 9v6m-3 0 1.2 5h3l-1-5M21 10v4"/></svg><span>历史公告</span></button>
             <button type="button" role="menuitem" class="menu__item" id="menu-security" data-view="security" hidden><svg class="icon"><use href="#i-admin"></use></svg><span>账号安全</span></button>
             <button type="button" role="menuitem" class="menu__item" id="btn-portal-download" data-open-download><svg class="icon"><use href="#i-download"></use></svg><span>下载客户端</span></button>
             <button type="button" role="menuitem" class="menu__item" id="btn-portal-logout"><svg class="icon"><use href="#i-logout"></use></svg><span>退出登录</span></button>
@@ -162,10 +163,21 @@
       </div>
       <div id="portal-shop" hidden></div>
       <div id="portal-service">
+        <div class="band"><div class="wrap" id="portal-banners" role="status"></div></div>
         <div id="portal-content"></div>
         <section id="portal-budgets" class="wrap panel" hidden></section>
         <section id="portal-history" class="wrap panel" hidden></section>
       </div>
+
+      <section class="wrap page" id="portal-badges" hidden>
+        <button type="button" class="link-btn page__back" data-view="usage"><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg>用量</button>
+        <div class="page__head">
+          <div class="usage-heading"><h1>我的徽章</h1><span class="row-note" id="badge-count"></span></div>
+          <label class="checkbox-row" hidden>点亮时提醒<input type="checkbox" role="switch" id="badge-notify"></label>
+        </div>
+        <div id="badge-shelf" data-sensitive></div>
+      </section>
+      <div id="badge-notice" class="toast-region" data-place="right" role="status"></div>
 
       <!-- Observed token usage: tenant-scoped, loaded on demand (never part of /api/state). -->
       <section class="wrap page" id="portal-usage" hidden>
@@ -176,6 +188,10 @@
             <button type="button" id="pu-card" class="btn" hidden>
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m3 17 5-5 3 3 5-5 5 5"/><circle cx="9" cy="8" r="1.5"/></svg>
               Codex 战报
+            </button>
+            <button type="button" id="pu-badges" class="btn" hidden>
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="9" r="7"/><path d="M7 14L5 22L12 19L19 22L17 14"/></svg>
+              我的徽章
             </button>
           </div>
           <div class="segmented" id="pu-range" role="group" aria-label="时间范围">
