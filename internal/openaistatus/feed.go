@@ -19,6 +19,7 @@ const (
 	freshness = 3 * time.Minute
 	maxAge    = 2 * time.Hour
 	timeout   = 5 * time.Second
+	maxRetry  = 24 * time.Hour
 )
 
 var (
@@ -46,11 +47,14 @@ func Client() *http.Client {
 }
 
 func (r *Result) retryAfter(value string) {
-	if n, err := strconv.ParseUint(value, 10, 63); err == nil {
-		r.RetryDelay = time.Duration(min(n, uint64((1<<63-1)/time.Second))) * time.Second
+	if n, err := strconv.ParseUint(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		r.RetryDelay = time.Duration(min(n, uint64(maxRetry/time.Second))) * time.Second
 		return
 	}
 	r.RetryAfter, _ = http.ParseTime(value)
+	if limit := r.Checked.Add(maxRetry); r.RetryAfter.After(limit) {
+		r.RetryAfter = limit
+	}
 }
 
 func (r *Result) read(ctx context.Context, client *http.Client, name string, dst any) error {

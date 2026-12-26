@@ -54,7 +54,8 @@ function editor(data) {
     `<label class="field"><span class="field__label">提醒文字</span>
     <input class="input" name="text" required maxlength="40" value="${esc(item?.text || suggestion(scope, level))}"></label>
     <label class="field"><span class="field__label">显示时长</span><select class="select" name="minutes">
-    <option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60" selected>1 小时</option>
+    ${item ? `<option value="0" selected>保留原结束时间（${fmtTime(item.expiresAt)}）</option>` : ''}
+    <option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60"${item ? '' : ' selected'}>1 小时</option>
     <option value="120">2 小时</option><option value="240">4 小时</option></select></label>
     <div class="field"><span class="field__label">客户看到的提醒</span><div id="incident-preview"></div></div>`;
 }
@@ -110,7 +111,10 @@ export function createIncidentAdmin({ workspace, openModal, closeModal, setModal
       e.preventDefault();
       if (save.disabled) return;
       const body = { action, revision: old.revision, ...Object.fromEntries(new FormData(form)) };
-      if (publish) body.minutes = Number(body.minutes);
+      if (publish) {
+        body.minutes = Number(body.minutes);
+        if (old.manual) body.id = old.manual.id;
+      }
       if (!settings && !publish) body.id = (old.manual || old.official).id;
       setModalLocked(true);
       form.inert = true;

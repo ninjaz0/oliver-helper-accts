@@ -93,48 +93,96 @@ var (
 	slow    = regexp.MustCompile(`\b(?:slow|slower|latency|delays?|delayed)\b`)
 )
 
-// An incident page does not identify components by ID. Never infer a product
-// from overall impact, or assign a generic Codex event to multiple clients.
-func matchKey(text string, affected map[string]component) string {
-	if login.MatchString(text) {
-		if codex.MatchString(text) {
-			return ""
+// Titles must name the product. The latest update can narrow the client
+// list, but cannot introduce a product that the title did not mention.
+func matchKeys(title, text string, affected map[string]component) []string {
+	if excluded.MatchString(text) {
+		return nil
+	}
+	if login.MatchString(title) && !codex.MatchString(text) {
+		if _, ok := affected["chatgpt_login"]; ok {
+			return []string{"chatgpt_login"}
 		}
-		return "chatgpt_login"
+		return nil
 	}
-	if !codex.MatchString(text) {
-		return ""
+	if !codex.MatchString(title) || login.MatchString(text) || strings.Contains(text, "codex cloud") || strings.Contains(text, "codex reviews") {
+		return nil
 	}
-	var key string
+	var keys []string
+	named := false
 	for k, re := range clientNames {
 		if re.MatchString(text) {
-			if key != "" {
-				return ""
+			if named {
+				return nil
+			} // Conflicting named clients cannot be assigned safely.
+			named = true
+			if _, ok := affected[k]; ok {
+				keys = append(keys, k)
 			}
-			key = k
 		}
 	}
-	if key != "" {
-		return key
-	}
-	if strings.Contains(text, "codex cloud") || strings.Contains(text, "codex reviews") {
-		return ""
-	}
-	for k := range affected {
-		if k == "chatgpt_login" {
-			continue
+	if !named {
+		for k := range affected {
+			if k != "chatgpt_login" {
+				keys = append(keys, k)
+			}
 		}
-		if key != "" {
-			return ""
-		}
-		key = k
 	}
-	return key
+	slices.Sort(keys)
+	return keys
+}
+
+type candidate struct {
+	event       event
+	title, text string
+	keys        []string
+}
+
+func (c candidate) incident(affected map[string]component, until time.Time) Incident {
+	e := c.event
+	scope, label := "codex", "Codex"
+	if len(c.keys) == 1 {
+		label = known[affected[c.keys[0]].ID].label
+		if c.keys[0] == "chatgpt_login" {
+			scope = c.keys[0]
+		}
+	}
+	if last := label[len(label)-1]; last >= 'A' && last <= 'Z' || last >= 'a' && last <= 'z' {
+		label += " "
+	}
+	prefix := "OpenAI 官方故障，" + label
+	level, description := "degraded", "部分请求可能失败"
+	// A mixed group must never turn a partial failure into a complete outage.
+	allDown := !slices.ContainsFunc(c.keys, func(k string) bool { return affected[k].Status != "major_outage" })
+	switch {
+	case e.Status == "monitoring":
+		description = "正在恢复"
+	case allDown && down.MatchString(c.title) && !partial.MatchString(c.text):
+		level, description = "outage", "暂时用不了"
+	case slow.MatchString(c.text):
+		description = "可能变慢"
+	case scope == "chatgpt_login":
+		description = "可能失败"
+	}
+	line := prefix + description
+	compact := line
+	if description == "部分请求可能失败" {
+		compact = prefix + "可能出错"
+	}
+	if level == "outage" {
+		line += "，请稍后再试"
+	}
+	if deadline := e.Updated.Add(maxAge); deadline.Before(until) {
+		until = deadline
+	}
+	return Incident{ID: e.ID, Scope: scope, Components: c.keys, Level: level, Source: "official", Text: line, Compact: compact, Updated: e.Updated, Expires: until}
 }
 
 func (r *Result) match(affected map[string]component, events []event) error {
 	seen := map[string]bool{}
-	matched := map[string]bool{}
+	matches := map[string]int{}
+	var candidates []candidate
+	noMatch := ambiguous
 	var resolved []string
 	for _, e := range events {
 		if !validID.MatchString(e.ID) || seen[e.ID] || e.Name == "" || e.Updated.IsZero() {
@@ -151,7 +199,11 @@ func (r *Result) match(affected map[string]component, events []event) error {
 		default:
 			return invalid
 		}
-		if e.Resolved != nil || len(e.Updates) == 0 || e.Updated.After(r.Checked.Add(30*time.Second)) {
+		// A reopened event can still carry its previous resolution time.
+		if e.Resolved != nil {
+			continue
+		}
+		if len(e.Updates) == 0 || e.Updated.After(r.Checked.Add(30*time.Second)) {
 			return invalid
 		}
 		latest := e.Updates[0]
@@ -165,59 +217,32 @@ func (r *Result) match(affected map[string]component, events []event) error {
 		}
 		title := strings.ToLower(e.Name)
 		text := title + " " + strings.ToLower(latest.Body)
-		if excluded.MatchString(text) {
+		keys := matchKeys(title, text, affected)
+		if len(keys) == 0 {
 			continue
 		}
-		key := matchKey(text, affected)
-		c, ok := affected[key]
-		if !ok {
+		for _, k := range keys {
+			matches[k]++
+		}
+		if !e.Updated.Add(maxAge).After(r.Checked) {
+			noMatch = stale
 			continue
 		}
-		if matched[key] {
-			return ambiguous
+		candidates = append(candidates, candidate{e, title, text, keys})
+	}
+	// Count first so conflicting or outdated reports invalidate only their
+	// components, independent of the order in which events were reported.
+	for _, c := range candidates {
+		c.keys = slices.DeleteFunc(c.keys, func(k string) bool { return matches[k] > 1 })
+		if len(c.keys) > 0 {
+			r.Incidents = append(r.Incidents, c.incident(affected, r.Until))
 		}
-		matched[key] = true
-		until := e.Updated.Add(maxAge)
-		if !until.After(r.Checked) {
-			return stale
-		}
-		if r.Until.Before(until) {
-			until = r.Until
-		}
-		scope := "codex"
-		if key == "chatgpt_login" {
-			scope = key
-		}
-		label := known[c.ID].label
-		level, description := "degraded", "部分请求可能失败"
-		if key == "chatgpt_login" {
-			description = "可能失败"
-		}
-		if e.Status == "monitoring" {
-			description = "正在恢复"
-		}
-		if e.Status != "monitoring" && slow.MatchString(text) {
-			description = "可能变慢"
-		}
-		// Only a narrowly scoped, explicit title can justify a full outage.
-		if c.Status == "major_outage" && e.Status != "monitoring" && down.MatchString(title) && !partial.MatchString(text) && matchKey(title, affected) == key {
-			level, description = "outage", "暂时用不了"
-		}
-		line := "OpenAI 官方故障，" + label + description
-		compact := line
-		if description == "部分请求可能失败" {
-			compact = "OpenAI 官方故障，" + label + " 可能出错"
-		}
-		if level == "outage" {
-			line += "，请稍后再试"
-		}
-		r.Incidents = append(r.Incidents, Incident{ID: e.ID, Scope: scope, Components: []string{key}, Source: "official", Level: level, Text: line, Compact: compact, Updated: e.Updated, Expires: until})
 	}
 	// Only a fully validated feed can retire a manual hide. A healthy
 	// summary or a missing incident alone is not proof of resolution.
 	r.Resolved = resolved
 	if len(r.Incidents) == 0 {
-		return ambiguous
+		return noMatch
 	}
 	slices.SortFunc(r.Incidents, func(a, b Incident) int {
 		if a.Level != b.Level {

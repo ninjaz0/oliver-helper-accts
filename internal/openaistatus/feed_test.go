@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -16,7 +18,7 @@ type transport func(*http.Request) (*http.Response, error)
 
 func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func summaryFor(state map[string]string) any {
+func summaryFor(state map[string]string) map[string]any {
 	rows := []component{{"01JSM5RTJWHRWDTS6Q604VEW3B", "Login", "major_outage"}}
 	for id, t := range known {
 		value := state[t.key]
@@ -36,6 +38,10 @@ func TestFeed(t *testing.T) {
 	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
 	cli := eventFor(now, "event1", "Codex CLI is unavailable", "investigating")
 	login := eventFor(now, "event2", "Delayed sign-in verification in ChatGPT", "identified")
+	reopened := eventFor(now, "event4", "Codex CLI unavailable", "identified")
+	reopened["resolved_at"] = now.Add(-time.Minute)
+	unrelated := eventFor(now, "event5", "Elevated errors in the API", "investigating")
+	unrelated["incident_updates"].([]any)[0].(map[string]any)["body"] = "Investigating issues with Codex CLI."
 	for _, tt := range []struct {
 		name    string
 		states  map[string]string
@@ -56,7 +62,16 @@ func TestFeed(t *testing.T) {
 		{"other surface", map[string]string{"cli": "major_outage"}, []any{eventFor(now, "event6", "Codex Cloud tasks unavailable", "investigating")}, "", ambiguous},
 		{"wrong product down", map[string]string{"cli": "major_outage"}, []any{eventFor(now, "event7", "API unavailable while investigating Codex CLI errors", "identified")}, "cli/degraded", nil},
 		{"component mismatch", map[string]string{"chatgpt_login": "partial_outage"}, []any{eventFor(now, "event3", "API login failures", "identified")}, "", ambiguous},
-		{"ambiguous", map[string]string{"cli": "partial_outage", "web": "partial_outage"}, []any{eventFor(now, "event3", "Codex issues", "identified")}, "", ambiguous},
+		{"multiple clients", map[string]string{"cli": "partial_outage", "web": "partial_outage"}, []any{eventFor(now, "event3", "Elevated error rates across ChatGPT, Codex", "identified")}, "cli,web/degraded", nil},
+		{"duplicate", map[string]string{"cli": "major_outage", "chatgpt_login": "partial_outage"}, []any{cli, login, eventFor(now, "event3", "Codex CLI unavailable", "identified")}, "chatgpt_login/degraded", nil},
+		{"stale client", map[string]string{"web": "major_outage", "cli": "major_outage"}, []any{eventFor(now.Add(-3*time.Hour), "event3", "Codex web unavailable", "investigating"), cli}, "cli/outage", nil},
+		{"reopened", map[string]string{"cli": "major_outage", "chatgpt_login": "partial_outage"}, []any{reopened, login}, "chatgpt_login/degraded", nil},
+		{"body alone", map[string]string{"cli": "major_outage"}, []any{unrelated}, "", ambiguous},
+		{"reviews", map[string]string{"web": "partial_outage", "cli": "major_outage"}, []any{eventFor(now, "event3", "Codex reviews failing", "investigating")}, "", ambiguous},
+		{"cloud", map[string]string{"web": "partial_outage", "cli": "major_outage"}, []any{eventFor(now, "event3", "Codex Cloud degraded", "investigating")}, "", ambiguous},
+		{"mixed", map[string]string{"cli": "major_outage", "web": "partial_outage", "chatgpt_login": "major_outage"}, []any{eventFor(now, "event3", "Codex unavailable", "identified")}, "cli,web/degraded", nil},
+		{"all down", map[string]string{"cli": "major_outage", "web": "major_outage"}, []any{eventFor(now, "event3", "Codex unavailable", "identified")}, "cli,web/outage", nil},
+		{"overlap", map[string]string{"cli": "major_outage", "web": "partial_outage"}, []any{cli, eventFor(now, "event3", "Codex errors", "identified")}, "web/degraded", nil},
 		{"resolved", map[string]string{"cli": "partial_outage"}, []any{eventFor(now, "event1", "Codex CLI unavailable", "resolved")}, "", ambiguous},
 		{"old", map[string]string{"cli": "partial_outage"}, []any{eventFor(now.Add(-2*time.Hour), "event2", "Codex CLI unavailable", "identified")}, "", stale},
 		{"unknown enum", map[string]string{"desktop": "bad"}, nil, "", invalid},
@@ -88,7 +103,13 @@ func TestFeed(t *testing.T) {
 			}
 			if tt.want != "" {
 				first := got.Incidents[0]
-				if first.Components[0]+"/"+first.Level != tt.want || !first.Expires.Equal(now.Add(2*time.Minute)) || strings.Contains(first.Text, "investigating") {
+				if len(first.Components) > 1 && first.Text != "OpenAI 官方故障，Codex 部分请求可能失败" && first.Text != "OpenAI 官方故障，Codex 暂时用不了，请稍后再试" {
+					t.Fatal(first)
+				}
+				if tt.name != "multiple" && len(got.Incidents) != 1 {
+					t.Fatal(got.Incidents)
+				}
+				if strings.Join(first.Components, ",")+"/"+first.Level != tt.want || !first.Expires.Equal(now.Add(2*time.Minute)) || strings.Contains(first.Text, "investigating") {
 					t.Fatal(first)
 				}
 			}
@@ -121,7 +142,7 @@ func TestInvalidResponses(t *testing.T) {
 			t.Fatal(tt.code, err, out)
 		}
 	}
-	var result Result
+	result := Result{Checked: now}
 	result.retryAfter(now.Format(http.TimeFormat))
 	if !result.RetryAfter.Equal(now.Truncate(time.Second)) {
 		t.Fatal("HTTP date")
@@ -145,4 +166,55 @@ func TestCycleHasOneFiveSecondBudget(t *testing.T) {
 			t.Fatal(err, time.Since(start))
 		}
 	})
+}
+
+// Browser tests use this same set of full and compact server messages.
+func TestIncidentMessages(t *testing.T) {
+	raw, err := os.ReadFile("testdata/messages.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct{ Key, Title, Level, Text, CompactText string }
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	covered := map[string]bool{}
+	for _, tc := range cases {
+		t.Run(tc.Title, func(t *testing.T) {
+			var e event
+			b, _ := json.Marshal(eventFor(now, "event1", tc.Title, "investigating"))
+			if err := json.Unmarshal(b, &e); err != nil {
+				t.Fatal(err)
+			}
+			rows := summaryFor(map[string]string{tc.Key: "major_outage"})["components"].([]component)
+			affected, err := targets(rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := Result{Checked: now, Until: now.Add(freshness)}
+			if err := r.match(affected, []event{e}); err != nil {
+				t.Fatal(err)
+			}
+			got := r.Incidents[0]
+			if !slices.Equal(got.Components, []string{tc.Key}) || got.Level != tc.Level || got.Text != tc.Text || got.Compact != tc.CompactText {
+				t.Errorf("got %q / %q, want %q / %q", got.Text, got.Compact, tc.Text, tc.CompactText)
+			}
+			covered[tc.Key+"/"+tc.Level] = true
+		})
+	}
+	if len(covered) != 2*len(known) {
+		t.Fatal(covered)
+	}
+}
+
+func TestRetryBound(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, v := range []string{"86401", "9223372036854775807", "99999999999999999999999", now.Add(48 * time.Hour).Format(http.TimeFormat)} {
+		r := Result{Checked: now}
+		r.retryAfter(v)
+		if max(r.RetryDelay, r.RetryAfter.Sub(now)) != 24*time.Hour {
+			t.Error(v, r)
+		}
+	}
 }

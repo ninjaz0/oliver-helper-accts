@@ -17,9 +17,13 @@ async function shot(page, name) {
 }
 
 const later = hours => new Date(Date.now() + hours * 3600000).toISOString();
-const incident = () => ({ id: 'demo', revision: 1, kind: 'incident', action: 'openai_status', scope: 'codex',
-  level: 'outage', text: 'OpenAI 官方故障，网页版 Codex 暂时用不了，请稍后再试',
-  compactText: 'OpenAI 官方故障，网页版 Codex 暂时用不了', expiresAt: later(0.05) });
+// TestIncidentMessages compares every one of these strings to the Go matcher.
+const messages = JSON.parse(await readFile(new URL('../../internal/openaistatus/testdata/messages.json', import.meta.url)));
+function incident(title = 'Codex on web is unavailable') {
+  const { key, level, text, compactText } = messages.find(m => m.title === title);
+  return { id: 'demo', revision: 1, kind: 'incident', action: 'openai_status', scope: key === 'chatgpt_login' ? key : 'codex',
+    level, text, compactText, expiresAt: later(0.05) };
+}
 
 async function open(t, admin) {
   const page = await browser.newPage({ viewport: { width: 1120, height: 760 }, reducedMotion: 'reduce', offline: true, serviceWorkers: 'block' });
@@ -75,7 +79,7 @@ test('portal draws one line, replaces it on refresh and drops stale notices', as
   await page.locator('.figure').first().waitFor();
   assert.equal(await line.getAttribute('href'), 'https://status.openai.com/');
   await shot(page, 'portal');
-  state.banners = [{ ...incident(), level: 'degraded', text: 'OpenAI 官方故障，部分用户登录 ChatGPT 可能变慢', compactText: 'OpenAI 官方故障，ChatGPT 登录可能变慢' }];
+  state.banners = [incident('Delayed sign-in verification in ChatGPT')];
   await page.click('#btn-portal-refresh');
   await page.waitForSelector('.bulletin--degraded');
   await page.emulateMedia({ colorScheme: 'dark' });
@@ -125,14 +129,20 @@ test('admin sets audience, previews, publishes and ends, then hides only the off
   await save();
   await page.waitForSelector('[data-incident=end]');
   await shot(page, 'manual');
+  await act('publish');
+  assert.equal(await page.inputValue('select[name=minutes]'), '0');
+  await page.fill('#incident-form input[name=text]', '部分请求变慢');
+  await save();
   await act('end');
   await save();
   await act('hide');
   await save();
   await page.waitForSelector('[data-incident=restore]');
-  assert.deepEqual(posts.map(p => p.action), ['audience', 'publish', 'end', 'hide']);
+  assert.deepEqual(posts.map(p => p.action), ['audience', 'publish', 'publish', 'end', 'hide']);
   assert.equal(posts[1].minutes, 60);
-  assert.equal(posts[3].id, 'demo');
+  assert.equal(posts[2].id, 'manual');
+  assert.equal(posts[2].minutes, 0);
+  assert.equal(posts[4].id, 'demo');
   Object.assign(data, { problem: '暂时读不到 OpenAI 状态页', nextAt: later(.1), official: null });
   await page.click('#btn-refresh');
   await page.waitForSelector('.incident-error');
@@ -167,4 +177,67 @@ test('shared banner orders both kinds, delegates only the announcement and expir
   assert.deepEqual(await page.evaluate(() => window.actions), [['detail', 'notice', 3], ['dismiss', 'notice', 3]]);
   assert.equal(await page.locator('#portal-banners a').count(), 1);
   await lines.waitFor({ state: 'detached' });
+});
+
+test('switching tabs keeps an unexpired banner until fresh state arrives', async t => {
+  const { page, state } = await open(t, false);
+  const line = page.locator('#portal-banners a');
+  await line.waitFor();
+  const seen = Promise.withResolvers(), resume = Promise.withResolvers();
+  await page.route('**/api/state', async route => {
+    seen.resolve();
+    await resume.promise;
+    await route.fallback();
+  }, { times: 1 });
+  state.banners = [];
+  await page.evaluate(() => {
+    for (const hidden of [true, false]) {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }
+  });
+  await seen.promise;
+  try {
+    assert.equal(await line.count(), 1);
+  } finally {
+    resume.resolve();
+  }
+  await line.waitFor({ state: 'detached' });
+});
+
+test('returning from sleep immediately removes expired text without waiting for the network', async t => {
+  const { page } = await open(t, false);
+  await page.waitForSelector('#portal-banners a');
+  assert.equal(await page.evaluate(() => {
+    const now = performance.now();
+    performance.now = () => now + 4 * 60000;
+    document.dispatchEvent(new Event('visibilitychange'));
+    return document.querySelectorAll('#portal-banners a').length;
+  }), 0);
+});
+
+test('changing the login clears the old banner before the next user loads', async t => {
+  const { page, state } = await open(t, false);
+  const line = page.locator('#portal-banners a');
+  await line.waitFor();
+  state.loginInstance = 'different';
+  const seen = Promise.withResolvers(), resume = Promise.withResolvers();
+  let reads = 0;
+  await page.route('**/api/state', async route => {
+    if (++reads === 2) {
+      seen.resolve();
+      await resume.promise;
+    }
+    await route.fallback();
+  });
+  await page.click('#btn-portal-refresh');
+  await seen.promise;
+  try {
+    assert.equal(await line.count(), 0);
+  } finally {
+    state.banners = [];
+    resume.resolve();
+  }
+  await page.locator('.figure').first().waitFor();
+  assert.equal(await line.count(), 0);
 });

@@ -252,3 +252,76 @@ func TestOpenAIStatusRefreshAndRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIStatusManualEditAndVerification(t *testing.T) {
+	f := newAuthFixture(t)
+	b := f.at(t, "198.51.100.9")
+	b.do("POST", "/api/auth/login", map[string]string{"key": "test-admin"}, 200)
+	b.do("POST", statusPath, map[string]any{"action": "audience", "audience": "all", "revision": 0}, 200)
+	publish := map[string]any{"action": "publish", "revision": 1, "scope": "codex", "level": "degraded", "text": "部分请求变慢", "minutes": 60}
+	f.now = f.now.Add(11 * time.Minute)
+	verify := func() {
+		t.Helper()
+		if out := b.do("POST", statusPath, publish, 403); out["code"] != "verify_required" {
+			t.Fatal(out)
+		}
+		if err := f.store.VerifySession(f.sessionHash(b.cookie)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verify()
+	first := b.do("POST", statusPath, publish, 200)["manual"].(map[string]any)
+	f.now = f.now.Add(11 * time.Minute)
+	publish["id"], publish["revision"], publish["text"] = first["id"], 2, "部分请求失败"
+	delete(publish, "minutes")
+	verify()
+	second := b.do("POST", statusPath, publish, 200)["manual"].(map[string]any)
+	if second["expiresAt"] != first["expiresAt"] || second["text"] != publish["text"] {
+		t.Fatal(first, second)
+	}
+	publish["id"], publish["revision"], publish["minutes"] = second["id"], 3, 30
+	third := b.do("POST", statusPath, publish, 200)["manual"].(map[string]any)
+	if third["expiresAt"] != f.now.UTC().Add(30*time.Minute).Format(time.RFC3339) {
+		t.Fatal(third)
+	}
+	f.now = f.now.Add(11 * time.Minute)
+	b.do("POST", statusPath, map[string]any{"action": "end", "revision": 4, "id": third["id"]}, 200)
+	publish["revision"], publish["id"] = 5, third["id"]
+	b.do("POST", statusPath, publish, 403)
+	if err := f.store.VerifySession(f.sessionHash(b.cookie)); err != nil {
+		t.Fatal(err)
+	}
+	b.do("POST", statusPath, publish, 409)
+}
+
+func TestOpenAIStatusRestartDuringBackoff(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	m := f.incidents
+	calls := 0
+	audience := func(rev int, value string) {
+		t.Helper()
+		f.call(t, statusPath, map[string]any{"action": "audience", "audience": value, "revision": rev}, 200)
+	}
+	m.client.Transport = statusTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 2 {
+			audience(3, "off")
+			audience(4, "all")
+		}
+		return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"999999"}}, Body: http.NoBody}, nil
+	})
+	audience(0, "all")
+	if d := f.pollStatus(t.Context()); d != 24*time.Hour {
+		t.Error(d)
+	}
+	audience(1, "off")
+	audience(2, "all")
+	f.pollStatus(t.Context())
+	if calls != 2 || !m.next.IsZero() || m.failures != 0 {
+		t.Fatal(calls, m.next, m.failures)
+	}
+	f.pollStatus(t.Context())
+	if calls != 3 || m.failures != 1 {
+		t.Fatal(calls, m.failures)
+	}
+}

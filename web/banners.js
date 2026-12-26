@@ -35,21 +35,23 @@ export function visibleBanners(rows, now) {
 }
 
 export function createBanners(root, onAnnouncement) {
-  let timer, current;
+  let timer, current, checkExpiry;
   root.addEventListener('click', e => {
     const action = e.target.closest('[data-bulletin]')?.dataset.bulletin;
     if (action && current) onAnnouncement?.(action, current);
   });
   function show(rows, clock) {
     clearTimeout(timer);
+    checkExpiry = undefined;
     const now = clock ? clock.now() + clock.uncertaintyMs() : Infinity;
     const active = visibleBanners(rows, now).filter(b => b.kind === 'incident' || onAnnouncement);
     current = active.find(b => b.kind === 'announcement');
     morph(root, active.map(b => bannerHTML(b)).join(''));
     if (active.length) {
       const left = Math.min(...active.map(b => Date.parse(b.expiresAt))) - now;
-      timer = setTimeout(() => show(active, clock), Math.min(Math.ceil(left), 2147483647));
+      checkExpiry = () => show(active, clock);
+      timer = setTimeout(checkExpiry, Math.min(Math.ceil(left), 2147483647));
     }
   }
-  return { show, clear: () => show([]) };
+  return { show, clear: () => show([]), recheck: () => checkExpiry?.() };
 }

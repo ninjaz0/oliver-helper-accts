@@ -129,6 +129,10 @@ func (s *Server) pollStatus(ctx context.Context) time.Duration {
 	now = s.store.Now().UTC()
 	m.mu.Lock()
 	// Disabling and re-enabling during a read must not revive its result.
+	if gen != m.generation || ctx.Err() != nil {
+		m.mu.Unlock()
+		return 0
+	}
 	m.next = now.Add(statusInterval)
 	if err != nil {
 		m.failures = min(m.failures+1, 5)
@@ -140,10 +144,6 @@ func (s *Server) pollStatus(ctx context.Context) time.Duration {
 		m.failures = 0
 	}
 	wait := m.next.Sub(now)
-	if gen != m.generation || ctx.Err() != nil {
-		m.mu.Unlock()
-		return wait
-	}
 	c, resolved := m.settings, result.Resolved
 	problem := ""
 	if err != nil {
@@ -231,6 +231,9 @@ func (s *Server) handleOpenAIStatus(w http.ResponseWriter, r *http.Request, a au
 		if !decodeJSON(w, r, &in, 2048) {
 			return
 		}
+		if in.Action == "publish" && !s.fresh(w, a) {
+			return
+		}
 		if err := s.changeIncident(in, a.actor()); err != nil {
 			writeStoreErr(w, err)
 			return
@@ -272,15 +275,28 @@ func (s *Server) changeIncident(in incidentChange, actor string) error {
 		if c.Audience == "off" {
 			return fmt.Errorf("%w: 请先开启故障提醒", store.ErrInvalid)
 		}
-		if !slices.Contains([]string{"chatgpt_login", "codex"}, in.Scope) || !slices.Contains([]string{"degraded", "outage"}, in.Level) || !slices.Contains([]int{15, 30, 60, 120, 240}, in.Minutes) {
+		if !slices.Contains([]string{"chatgpt_login", "codex"}, in.Scope) || !slices.Contains([]string{"degraded", "outage"}, in.Level) {
+			return store.ErrInvalid
+		}
+		if in.ID != "" && (c.Manual == nil || c.Manual.ID != in.ID) {
+			return conflict
+		}
+		var expires time.Time
+		switch {
+		case c.Manual != nil && in.Minutes == 0:
+			expires = c.Manual.Expires
+			detail = "修改手动故障提醒，保留结束时间"
+		case slices.Contains([]int{15, 30, 60, 120, 240}, in.Minutes):
+			expires = now.Add(time.Duration(in.Minutes) * time.Minute)
+			detail = fmt.Sprintf("手动发布故障提醒，显示 %d 分钟", in.Minutes)
+		default:
 			return store.ErrInvalid
 		}
 		msg := strings.TrimSpace(in.Text)
 		if msg == "" || utf8.RuneCountInString(msg) > 40 || strings.ContainsAny(msg, "\u2028\u2029") || strings.IndexFunc(msg, unicode.IsControl) >= 0 {
 			return fmt.Errorf("%w: 请填写一行提醒，最多 40 字", store.ErrInvalid)
 		}
-		c.Manual = &store.ManualIncident{ID: store.NewID("incident"), Level: in.Level, Scope: in.Scope, Text: msg, Updated: now, Expires: now.Add(time.Duration(in.Minutes) * time.Minute)}
-		detail = fmt.Sprintf("手动发布故障提醒，显示 %d 分钟", in.Minutes)
+		c.Manual = &store.ManualIncident{ID: store.NewID("incident"), Level: in.Level, Scope: in.Scope, Text: msg, Updated: now, Expires: expires}
 	case "end":
 		if c.Manual == nil || c.Manual.ID != in.ID {
 			return conflict
@@ -309,6 +325,8 @@ func (s *Server) changeIncident(in incidentChange, actor string) error {
 	m.settings = c
 	if c.Audience == "off" {
 		m.generation++
+		m.next = time.Time{}
+		m.failures = 0
 		m.result = status.Result{}
 		m.problem = ""
 	}

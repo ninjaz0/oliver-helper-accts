@@ -145,7 +145,9 @@ function startPortal() {
   window.addEventListener?.('online', () => poller?.wake());
   document.addEventListener('visibilitychange', () => {
     maskPassword();
-    invalidateBanners();
+    // Keep the current layout on a tab switch. Check the server clock
+    // immediately in case background timers were suspended.
+    if (!document.hidden) banners.recheck();
     if (!document.hidden) { shop.back(); if (state.snap) loadMarket(); }
     if (!document.hidden && state.snap) {
       render();
@@ -350,7 +352,8 @@ async function boot() {
       state.reportDue = false;
     },
     onStatusChange(status) {
-      if (status.stale || status.offline || status.slow) banners.clear();
+      // A background tab may simply have skipped a poll. Each banner has its own deadline.
+      if (status.offline || status.slow || status.consecutiveFailures) banners.clear();
       const health = snapshotFreshness(status);
       $('#sync-warning').hidden = !health.banner;
       $('#sync-warning').textContent = health.banner;
