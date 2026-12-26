@@ -73,6 +73,7 @@ func (c Config) releaseKeys() []update.ReleaseKey {
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
 type Server struct {
+	incidents           *incidentMonitor
 	errors              *ErrorRecorder
 	reportSlots         chan struct{}
 	anonymousSlots      chan struct{}
@@ -130,6 +131,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		gone:           gone,
 		hangUp:         hangUp,
 		errors:         rec,
+		incidents:      newIncidentMonitor(st, rec),
 		reportSlots:    make(chan struct{}, 8),
 		anonymousSlots: make(chan struct{}, 4),
 		store:          st,
@@ -299,6 +301,8 @@ func (s *Server) Handler() http.Handler {
 	s.registerAuthRoutes(mux)
 	s.registerShopRoutes(mux)
 
+	mux.HandleFunc("GET /api/admin/openai-status", s.requireAuth(true, s.handleOpenAIStatus))
+	mux.HandleFunc("POST /api/admin/openai-status", s.requireAuth(true, s.handleOpenAIStatus))
 	// Snapshot
 	mux.HandleFunc("GET /api/state", s.requireAuth(false, s.handleState))
 
@@ -602,6 +606,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	}
 	writeJSON(w, http.StatusOK, struct {
 		store.DashboardSnapshot
+		bannerState
 		SelfTenantID  string `json:"selfTenantId"`
 		Actor         string `json:"actor"`
 		LoginInstance string `json:"loginInstance"`
@@ -613,7 +618,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 		IPAttention int `json:"ipAttention,omitempty"`
 		// MailMissed are the accounts that nobody got a code for in time.
 		MailMissed []store.MailMissed `json:"mailMissed,omitempty"`
-	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused, quality, attention, missed})
+	}{snap, s.bannersFor(a.tenantID), snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused, quality, attention, missed})
 }
 
 // --- Account Onboarding ---

@@ -2,6 +2,7 @@ import {
   api, consumeSessionChangeNotice, createLatestRequest, createServerClock,
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
+import { createBanners } from './banners.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { createShop, inviteFrom, yuan } from './shop.js';
 import { createModalController } from './modal.js';
@@ -25,7 +26,14 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope: null };
 const seenBudgetWarnings = createWarningHistory();
 let clock = createServerClock();
-let modal, toast, tenantSelect, poller, shop, view = 'service';
+let modal, toast, tenantSelect, poller, shop, banners, view = 'service';
+let bannersSince = -Infinity;
+
+function invalidateBanners() {
+  // A request sent before disconnecting or hiding the page can still finish.
+  bannersSince = performance.now();
+  banners.clear();
+}
 
 export function usageScope(epoch, source, tenant) {
   if (!tenant?.id || !source || (source.role !== 'platform' && source.tenantId !== tenant.id)) return null;
@@ -76,6 +84,9 @@ export function submitGrant(controller, draft) {
 function startPortal() {
   startMotion();
   startMenus();
+  banners = createBanners($('#portal-banners'));
+  window.addEventListener?.('offline', invalidateBanners);
+  window.addEventListener?.('pagehide', invalidateBanners);
   toast = createToaster($('#toast-region'));
   tenantSelect = $('#portal-tenant-select');
   modal = createModalController({
@@ -134,6 +145,9 @@ function startPortal() {
   window.addEventListener?.('online', () => poller?.wake());
   document.addEventListener('visibilitychange', () => {
     maskPassword();
+    // Keep the current layout on a tab switch. Check the server clock
+    // immediately in case background timers were suspended.
+    if (!document.hidden) banners.recheck();
     if (!document.hidden) { shop.back(); if (state.snap) loadMarket(); }
     if (!document.hidden && state.snap) {
       render();
@@ -283,6 +297,7 @@ function resetLogin() {
 
 function returnToLogin() {
   state.epoch++;
+  banners.clear();
   clearLogout();
   state.authenticated = false;
   state.invalidTarget = false;
@@ -316,7 +331,7 @@ async function boot() {
     clock, canPoll: () => !document.hidden && !modal.pending,
     // A score comes within seconds.
     interval: () => Object.values(state.snap?.ipQuality || {}).some(q => q.soon) ? 2500 : 8000,
-    onSnapshot(snap) {
+    onSnapshot(snap, { sentMs }) {
       if (epoch !== state.epoch) return false;
       if (state.snap && (snap.role !== state.snap.role || snap.tenantId !== state.snap.tenantId ||
           snap.loginInstance !== state.snap.loginInstance)) {
@@ -327,6 +342,7 @@ async function boot() {
       const first = !state.snap;
       if (first) state.selectedTenantId = snap.tenantId || '';
       state.snap = snap;
+      if (sentMs >= bannersSince && !document.hidden && navigator.onLine !== false) banners.show(snap.banners, clock);
       if (state.samePause && !state.samePause()) modal.close();
       showView('app');
       render(true);
@@ -336,6 +352,8 @@ async function boot() {
       state.reportDue = false;
     },
     onStatusChange(status) {
+      // A background tab may simply have skipped a poll. Each banner has its own deadline.
+      if (status.offline || status.slow || status.consecutiveFailures) banners.clear();
       const health = snapshotFreshness(status);
       $('#sync-warning').hidden = !health.banner;
       $('#sync-warning').textContent = health.banner;

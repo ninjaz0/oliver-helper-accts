@@ -248,6 +248,35 @@
 
 ---
 
+### 首页共用提示条与 OpenAI 故障
+
+`GET /api/state` 和 `GET /agent/v1/state` 按当前身份返回相同的可选字段。只读服务器已有结果，不等待外部请求。网页按登录者本人取，管理员代看不代收。无提醒时省略字段，旧客户端忽略新增字段。桌面显示和体检留给后续版本。
+
+| 字段 | 约定 |
+| --- | --- |
+| `banners[]` | 每条含字符串 `id`、整数 `revision`、`kind`、`level`、纯文本 `text` 和窄屏 `compactText`、`action`、布尔 `dismissible`、RFC3339 `expiresAt`。身份、种类、编号和版本共同确定一次操作。 |
+| `openaiStatus` | 和故障条同一条记录，含 `id, scope, components, source, level, text, compactText, updatedAt, expiresAt`。范围 `chatgpt_login` 或 `codex`。官方来源 `official` 的组件为 `["chatgpt_login"]` 或 `web / desktop / api / cli / vscode` 中的一项或多项。标题明确提到 Codex 且未限定端时，多端异常合并为一条「Codex」，按组件名升序列出匹配项。仅全部不可用才标为 `outage`。手动来源 `manual` 的组件为空数组，不提供官方确认。 |
+
+- 最多两条，不轮播。第一条是故障（若有），第二条是公告（若有）。本机错误单独保留。用服务器时间判过期，离线、换用户、状态读取失败时先清空。切回标签页保留有效提醒并立即复核，过期即清空。缺失或过期不代表官方正常。
+- 故障 `incident` 只有 `degraded`（部分受影响）和 `outage`（不可用）。管理员手动提醒优先，自动故障按不可用优先、更新时间倒序、编号升序取一条。`revision` 为事件更新时间的 Unix 毫秒，复查延长有效期不改版本。`dismissible=false`，不能由用户关闭。动作 `openai_status` 只打开固定的 [官方状态页](https://status.openai.com/)。不接收网址，不转发英文正文。
+- 公告接入约定（本次不下发公告）：`announcement` 取未读里 `important` 优先、再按发布时间从新到旧的一条。点 `detail` 打开详情，`dismissible=true` 才显示关闭键。看详情和主动关闭都按公告编号与版本确认已读，跨端去重，不影响故障。其余未读数单列，不算故障或当前这条。网页 `createBanners(root, onAnnouncement)` 通过回调传 `detail` 或 `dismiss` 和原条目，未接入时不显示公告。
+- 体检只对匹配的功能、组件显示对应结论。仅当官方明确不可用且账号各项检查正常，体检才可排除账号问题。普通提示条不作这个判断。
+
+### `GET /api/admin/openai-status` 和 `POST /api/admin/openai-status`
+
+仅平台管理员。返回 `revision, audience, checkedAt, nextAt` 与可选的 `official, hidden, manual, problem`。未检查时为零时间。`official` 是当前优先展示的自动故障，全部已隐藏时返回优先级最高的隐藏项和 `hidden=true`，可恢复。手动提醒含 `id, scope, level, text, updatedAt, expiresAt`，文字不含固定的「管理员提醒」前缀。读取失败只在管理端显示原因。管理页刷新只读本地结果。
+
+每次 POST 带上一次读到的整数 `revision` 和下列 `action`。成功返回最新视图，版本递增并记录操作。无权限返回 403，参数不合法返回 400，设置版本或目标已变化返回 409，需重新读取。
+
+| action | 参数和效果 |
+| --- | --- |
+| `audience` | `audience` 为 `off`（默认）、`insiders`（已有内测标记）或 `all`。关闭停止轮询、清除缓存并结束手动提醒。 |
+| `publish` | 发布和修改都检查近期身份验证，需验证时返回 403 和 `verify_required`。传 `scope, level, text, minutes`，一行纯文本，最多 40 字。新建时长 15、30、60（界面默认）、120 或 240 分钟。修改时带当前手动提醒 `id`，默认 `minutes=0` 或省略，保留原结束时间。选择新时长则从此次保存开始计算。 |
+| `end` | 传当前手动提醒 `id`。无需重新验证身份。结束或到期后恢复自动判断。 |
+| `hide / restore` | 传当前自动事件 `id`。只隐藏或恢复这次事件。事件更新或暂时消失不解除隐藏，其他事件仍可显示。官方明确解决后自动取消隐藏，设置版本也会递增。 |
+
+全站开启后每轮结束至少等 60 秒，只在关注的组件异常时追加事件查询。两次合计限 5 秒。失败立即停用自动提示并记录，连续同一问题只报一次。失败间隔按 1、2、4、8、15 分钟退避，429 按更长的 Retry-After 等待，上限 24 小时。关闭后再开启立即重新读取。自动结果最长有效 3 分钟。同一组件有多个事件或事件已满 2 小时未更新时跳过该组件，未解决却带有解决时间的事件单独跳过。手动提醒独立到期。详见[故障判断规则](openai-status.md)。
+
 ### 独享当前账号与自动换号
 
 `GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭，用户有第二个有效账号时自动开启，改过的保持不变）。每台电脑使用的卡在 `devices[].exclusiveCurrentId`。这张卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，`devices[].exclusiveCurrentId` 省略（`GET /agent/v1/state` 则返回空字符串），用户可手动选择其他有效卡。自动换号开启且某台电脑的卡确认耗尽、暂无可信目标时返回 `devices[].exclusiveAllExhausted: true`，其他情况省略。候选卡都已用完或查询失败时才算没有，正在查的不算。`devices[].exclusiveNeedsLogin` 列出这台电脑还没有登录、因此暂时不能选用的卡，`devices[].signsIn` 表示它的客户端支持登录。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。

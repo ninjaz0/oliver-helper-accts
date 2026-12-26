@@ -583,6 +583,7 @@ func run() error {
 	coordWG.Go(func() { srv.RunIPRelease(ctx) })
 	coordWG.Go(func() { srv.RunShop(ctx) })
 	coordWG.Go(func() { srv.RunClientUpdates(ctx) })
+	coordWG.Go(func() { srv.RunOpenAIStatus(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
 	errCh := make(chan error, 1)
 	go func() {
