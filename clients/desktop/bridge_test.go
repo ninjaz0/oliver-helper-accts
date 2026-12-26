@@ -15,7 +15,23 @@ import (
 
 type fakeCall struct {
 	method string
-	params json.RawMessage
+	params json.RawMessage // without the number of the click
+	at     json.RawMessage // with it
+}
+
+// unnumbered takes the number away again that every click has.
+func unnumbered(raw json.RawMessage) json.RawMessage {
+	var p map[string]json.RawMessage
+	if json.Unmarshal(raw, &p) != nil || p["run"] == nil {
+		return append(json.RawMessage(nil), raw...)
+	}
+	delete(p, "run")
+	delete(p, "n")
+	if len(p) == 0 {
+		return nil
+	}
+	raw, _ = json.Marshal(p)
+	return raw
 }
 
 type fakeCore struct {
@@ -32,7 +48,7 @@ func newFakeCore() *fakeCore {
 
 func (f *fakeCore) Call(_ context.Context, method string, params json.RawMessage) (any, error) {
 	f.mu.Lock()
-	f.calls = append(f.calls, fakeCall{method, append(json.RawMessage(nil), params...)})
+	f.calls = append(f.calls, fakeCall{method, unnumbered(params), append(json.RawMessage(nil), params...)})
 	res, hasRes := f.results[method]
 	err := f.errs[method]
 	hook := f.hook
@@ -69,22 +85,25 @@ func (f *fakeCore) last() fakeCall {
 }
 
 type fakeHost struct {
-	mu        sync.Mutex
-	ready     []string
-	resized   []int
-	opened    []string
-	closed    []string
-	urls      []string
-	themes    []string
-	revealed  []string
-	saved     []byte
-	savedName string
-	savePath  string
-	dir       string
-	launch    bool
-	quits     int
-	untrusted bool
-	bg        backgroundState
+	mu         sync.Mutex
+	ready      []string
+	resized    []int
+	opened     []string
+	closed     []string
+	urls       []string
+	themes     []string
+	revealed   []string
+	saved      []byte
+	savedName  string
+	savePath   string
+	dir        string
+	launch     bool
+	quits      int
+	session    []string // what it was told
+	sessionErr error
+	at         json.RawMessage // the number of the last click that changed the background
+	untrusted  bool
+	bg         backgroundState
 }
 
 func (h *fakeHost) desktopState() desktopState {
@@ -142,12 +161,17 @@ func (h *fakeHost) applyTheme(theme string) {
 	h.mu.Unlock()
 }
 func (h *fakeHost) setBackground(ctx context.Context, on bool) (backgroundState, error) {
-	h.bg.Enabled = on
+	h.bg.Enabled, h.at = on, numbered(ctx, nil)
 	return h.bg, nil
 }
 func (h *fakeHost) openLoginItems() error              { return nil }
 func (h *fakeHost) trustedWindow(context.Context) bool { return !h.untrusted }
 func (h *fakeHost) quit()                              { h.quits++ }
+func (h *fakeHost) quitSession(name string, _ json.RawMessage) error {
+	h.session = append(h.session, "quit "+name)
+	return h.sessionErr
+}
+func (h *fakeHost) keepSession(name string) { h.session = append(h.session, "keep "+name) }
 
 var testRuntime = runtimeInfo{AppPath: "/Applications/OliverACCTS.app", Version: "0.2.0", Build: 200, PID: 4242, Platform: "mac"}
 
@@ -310,7 +334,7 @@ func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 		if internalMethod(m) {
 			continue
 		}
-		if _, err := bcall(t, b, m, `{"id":"x","n":1}`); err != nil {
+		if _, err := bcall(t, b, m, `{"id":"x","m":1}`); err != nil {
 			t.Fatalf("%s: %v", m, err)
 		}
 		last := core.last()
@@ -321,7 +345,7 @@ func TestBridgeForwardsEveryCoreMethod(t *testing.T) {
 			}
 			continue
 		}
-		if last.method != m || string(last.params) != `{"id":"x","n":1}` {
+		if last.method != m || string(last.params) != `{"id":"x","m":1}` {
 			t.Errorf("%s forwarded as %s %s", m, last.method, last.params)
 		}
 	}

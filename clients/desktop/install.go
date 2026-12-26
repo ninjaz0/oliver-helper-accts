@@ -96,6 +96,12 @@ func (c settledCore) Call(ctx context.Context, method string, params json.RawMes
 	if err := c.b.settle(ctx, method, params); err != nil {
 		return nil, err
 	}
+	if err := stillWanted(ctx, method, params); err != nil {
+		return nil, err
+	}
+	if startsHosting(method, params) || method == "exclusive_login_start" || method == "exclusive_login_cancel" {
+		params = numbered(ctx, params)
+	}
 	return c.coreCaller.Call(ctx, method, params)
 }
 

@@ -196,6 +196,7 @@ func (s *Store) RequestTenantErasure(tenantID string) (ErasureRequest, error) {
 	if err := tx.Commit(); err != nil {
 		return ErasureRequest{}, err
 	}
+	s.forecasts.forget(tenantID)
 	s.wakeErasures()
 	return ErasureRequest{ErasedBeforeMs: cutoff}, nil
 }

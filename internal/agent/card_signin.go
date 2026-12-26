@@ -100,15 +100,27 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 		Resent          int    `json:"resent"`
 		Visit           string `json:"visit"`
 		Leaving         bool   `json:"leaving"` // the shell ends, nobody has cancelled. Older ones do not say so.
+		// Older shells do not say any of this. Spare: nobody has clicked on this card,
+		// it shall only be able to take over. Person: somebody has cancelled, and not
+		// only the window is gone.
+		Spare  bool `json:"spare"`
+		Person bool `json:"person"`
 	}
 	if json.Unmarshal(raw, &p) != nil {
 		return nil, errors.New("参数格式无效")
 	}
-	k := c.cards
+	k, at := c.cards, clickOf(raw)
 	switch method {
 	case "exclusive_login_start":
 		if p.ID = strings.TrimSpace(p.ID); p.ID == "" {
 			return nil, errors.New("请选择独享账号")
+		}
+		if !p.Spare {
+			if yes, err := c.wants(p.ID, at); err != nil {
+				return nil, err
+			} else if !yes {
+				return nil, errNotNow
+			}
 		}
 		return k.startSignin(p.ID)
 	case "exclusive_login_status":
@@ -118,6 +130,13 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 	case "exclusive_login_fail":
 		return k.failSignin(ctx, p.Flow, p.Fault)
 	default: // exclusive_login_cancel
+		if p.Person {
+			err := k.dropSignin(p.Flow, p.ID, at)
+			if out, e := k.status(p.Flow); e == nil && err == nil {
+				return out, nil
+			}
+			return CardSignin{Flow: p.Flow, CardID: p.ID, Phase: SigninFailed, Error: "你取消了登录"}, err
+		}
 		if s := k.find(p.Flow); s != nil {
 			k.cancel(s, p.Leaving)
 		}
@@ -187,6 +206,21 @@ func (k *cardKeeper) cancel(s *cardSignin, leaving bool) {
 		return
 	}
 	k.finishLocked(s, func() { s.Phase, s.Error = SigninFailed, "你取消了登录" })
+}
+
+// dropSignin is what a person does. The shell may not know the flow yet, and this
+// program not any more, for it has started again.
+func (k *cardKeeper) dropSignin(flow, card string, at click) error {
+	if k.c.wantedSince(card, at) {
+		return nil // They have begun with the same card again.
+	}
+	k.mu.Lock()
+	s := k.signin
+	k.mu.Unlock()
+	if s != nil && s.CardID == card && (flow == "" || flow == s.Flow) {
+		k.cancel(s, false)
+	}
+	return k.c.cancelled(card, at)
 }
 
 func (k *cardKeeper) signingIn() bool {

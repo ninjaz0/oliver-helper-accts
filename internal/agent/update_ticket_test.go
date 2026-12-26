@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -28,8 +29,11 @@ type updating struct {
 	*signinGateway
 	home    string
 	mode    string
-	skipped atomic.Int64 // uptime and clock moved forward
-	reset   atomic.Bool  // the computer was restarted
+	skipped atomic.Int64            // uptime and clock moved forward
+	wall    atomic.Int64            // the clock alone was set
+	asks    time.Duration           // how long a program that starts asks about a login that it finds, a second if not said
+	writes  func(path string) error // hears of every write of the program
+	reset   atomic.Bool             // the computer was restarted
 	stop    context.CancelFunc
 	done    chan struct{}
 	card    string
@@ -47,22 +51,40 @@ func (u *updating) uptime() time.Duration {
 	return time.Hour + time.Since(testsBegan) + time.Duration(u.skipped.Load())
 }
 
+// runsAs says which program runs from now on. A real one knows that before it
+// starts and never changes it, so all programs of a test must have ended before
+// another build begins.
+func runsAs(build string) {
+	if agent.Build != build {
+		agent.Build = build
+	}
+}
+
+func keepsBuild(t *testing.T) {
+	old := agent.Build
+	t.Cleanup(func() { runsAs(old) })
+}
+
 // boot starts the program of a build on the same folders.
 func (u *updating) boot(build string) {
 	u.t.Helper()
-	agent.Build = build
+	runsAs(build)
 	c, err := agent.NewCore(u.dir, []string{u.home})
 	u.must(err)
 	c.OpenAI.AuthBaseURL, c.OpenAI.ChatGPTBaseURL = u.openai.URL, u.openai.URL
+	if u.writes != nil {
+		agent.HearsWrites(c, u.writes)
+	}
 	u.t.Cleanup(agent.SignsIn(c, u.page))
 	c.DesktopRunning = u.app.running.Load
 	c.Desktop = agent.NewDesktopManager(u.app)
 	c.HostMode = u.mode
-	c.Now, c.NowMono, c.Steady = u.clock, u.clock, u.clock
+	c.Now, c.NowMono, c.Steady = func() time.Time { return u.clock().Add(time.Duration(u.wall.Load())) }, u.clock, u.clock
 	agent.Uptime(c, u.uptime)
-	c.AskFirst = time.Second
+	c.AskFirst = cmp.Or(u.asks, time.Second)
 	ctx, stop := context.WithCancel(context.Background())
-	u.core, u.stop, u.done = c, stop, make(chan struct{})
+	done := make(chan struct{})
+	u.core, u.stop, u.done = c, stop, done
 	if limit := u.parent; limit > 0 { // like serve-local
 		go func() {
 			if !c.AwaitParent(ctx, limit) {
@@ -70,11 +92,11 @@ func (u *updating) boot(build string) {
 			}
 		}()
 	}
-	go func(done chan struct{}) { defer close(done); _ = c.Run(ctx) }(u.done)
+	go func() { defer close(done); _ = c.Run(ctx) }()
 	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	u.must(c.WaitReady(wait))
-	u.t.Cleanup(func() { stop(); <-u.done })
+	u.t.Cleanup(func() { stop(); <-done })
 }
 
 func (u *updating) end() { u.t.Helper(); u.stop(); <-u.done }
@@ -115,9 +137,9 @@ func (u *updating) online() {
 	}
 }
 
-func newUpdating(t *testing.T, mode string) *updating {
-	old := agent.Build
-	t.Cleanup(func() { agent.Build = old })
+// newUnused has signed in to its card, and nobody has used it yet.
+func newUnused(t *testing.T, mode string) *updating {
+	keepsBuild(t)
 	u := &updating{signinGateway: newSigninGateway(t), mode: mode}
 	u.home = filepath.Dir(u.path)
 	u.ctx = t.Context()
@@ -125,6 +147,11 @@ func newUpdating(t *testing.T, mode string) *updating {
 	u.card = u.sell("one", 5)
 	u.login()
 	u.signIn(u.card, "one")
+	return u
+}
+
+func newUpdating(t *testing.T, mode string) *updating {
+	u := newUnused(t, mode)
 	u.app.running.Store(true)
 	u.app.cannotAsk.Store(true)
 	intent := "auto"

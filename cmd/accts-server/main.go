@@ -266,7 +266,7 @@ func quotaSampleFrom(accountID string, sampledAt int64, q store.QuotaSnapshot) u
 
 // cardReading does the same for a card, which counts what is left.
 func cardReading(r store.QuotaReading) usagestore.QuotaReading {
-	out := usagestore.QuotaReading{AccountID: r.CardID, TenantID: r.TenantID, At: r.At}
+	out := usagestore.QuotaReading{AccountID: r.CardID, TenantID: r.TenantID, At: r.At, StartedAt: r.StartedAt}
 	for _, w := range r.Windows {
 		var reset int64
 		if t, err := time.Parse(time.RFC3339, w.ResetAt); err == nil {

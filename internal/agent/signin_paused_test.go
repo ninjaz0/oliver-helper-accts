@@ -3,7 +3,6 @@ package agent_test
 import (
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -95,15 +94,8 @@ func TestSignInRefusedForTheAddress(t *testing.T) {
 	for _, field := range []string{"password", "mail"} {
 		g := newSigninGateway(t)
 		id := g.sell("one", 5)
-		inner := g.server.Config.Handler
-		g.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/agent/v1/exclusive/secret" {
-				inner.ServeHTTP(w, r)
-				return
-			}
-			w.WriteHeader(http.StatusConflict)
-			fmt.Fprint(w, `{"code":"ip_paused","error":"当前 IP 在中国大陆，换到支持的地区后再试"}`)
-		})
+		// Its state must not say that nothing is wrong: then the client forgets why.
+		g.server.Config.Handler = olderServer(g.server.Config.Handler)
 		g.run(t)
 		g.login()
 		s := g.start(id)
