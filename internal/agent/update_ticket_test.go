@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -30,6 +31,7 @@ type updating struct {
 	mode    string
 	skipped atomic.Int64            // uptime and clock moved forward
 	wall    atomic.Int64            // the clock alone was set
+	asks    time.Duration           // how long a program that starts asks about a login that it finds, a second if not said
 	writes  func(path string) error // hears of every write of the program
 	reset   atomic.Bool             // the computer was restarted
 	stop    context.CancelFunc
@@ -65,7 +67,7 @@ func (u *updating) boot(build string) {
 	c.HostMode = u.mode
 	c.Now, c.NowMono, c.Steady = func() time.Time { return u.clock().Add(time.Duration(u.wall.Load())) }, u.clock, u.clock
 	agent.Uptime(c, u.uptime)
-	c.AskFirst = time.Second
+	c.AskFirst = cmp.Or(u.asks, time.Second)
 	ctx, stop := context.WithCancel(context.Background())
 	u.core, u.stop, u.done = c, stop, make(chan struct{})
 	if limit := u.parent; limit > 0 { // like serve-local
