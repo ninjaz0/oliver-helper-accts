@@ -9,6 +9,22 @@ import (
 	"time"
 )
 
+func TestBadgeModeNeedsFreshVerification(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	const path = "/api/admin/badges"
+	const admin = "admin-session"
+	later := e.store.Now().Add(11 * time.Minute)
+	e.store.SetClock(func() time.Time { return later })
+	got := exclusiveRequest(t, e.gatewayFixture, "PUT", path, admin, map[string]string{"mode": "all"}, 403)
+	if got["code"] != "verify_required" || e.web(t, admin, "GET", path, 200)["mode"] != "off" {
+		t.Fatal(got)
+	}
+	if err := e.store.VerifySession(e.sessionHash(admin)); err != nil {
+		t.Fatal(err)
+	}
+	exclusiveRequest(t, e.gatewayFixture, "PUT", path, admin, map[string]string{"mode": "all"}, 200)
+}
+
 func TestBadgeRoutesAndWorker(t *testing.T) {
 	e := newUsageEnv(t, usageEnvOpts{})
 	sess := e.tenantSession(t, e.tenant)
@@ -52,6 +68,45 @@ func TestBadgeRoutesAndWorker(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatal(a)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestBadgeFirstVisitGoesBeforeBackgroundBatch(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	if err := e.store.SetBadgeMode("all", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	db := rawDB(t, e.dbPath)
+	// Two batches sort before the visitor. Observe actual commit order,
+	// independent of host speed and whether the timer or priority wins first.
+	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<32)
+ INSERT INTO tenants(id,name,created_at) SELECT 'a'||i,'a'||i,? FROM n`, e.store.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	sess := e.tenantSession(t, e.tenant)
+	for range 3 {
+		e.web(t, sess, "GET", "/api/badges", 200)
+	}
+	if len(e.badgePriority) != 1 {
+		t.Fatal("concurrent views must share one place")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); e.RunBadges(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var first string
+		if err := db.QueryRow("SELECT COALESCE((SELECT tenant_id FROM badge_progress ORDER BY rowid LIMIT 1),'')").Scan(&first); err != nil {
+			t.Fatal(err)
+		}
+		if first == e.tenant {
+			break
+		}
+		if first != "" || time.Now().After(deadline) {
+			t.Fatalf("visitor was not first, got %q", first)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

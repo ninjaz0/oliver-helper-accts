@@ -582,12 +582,12 @@
 
 | 接口 | 请求与返回 |
 | --- | --- |
-| `GET /api/badges` | 返回 `{enabled, ready, notify, renewable, remaining, pending, awards, tokens, days, streak, last}`。未开放时 `enabled=false`。首次补算中 `ready=false`，尚无结果且用量库不可用返回 503。 |
+| `GET /api/badges` | 返回 `{enabled, ready, notify, renewable, remaining, pending, awards, tokens, days, streak, last}`。未开放时 `enabled=false`。首次补算中 `ready=false`，将本人加入优先队列，重复请求合并。尚无结果且用量库不可用返回 503。 |
 | `POST /api/badges/claim` | 无请求体。一次领取本人所有待提醒徽章，返回 `{ids}`。多窗口同时领取只有一个能拿到同一批。北京时间 23 点至次日 2 点保留待提醒记录。 |
 | `PUT /api/badges/notifications` | 请求 `{"notify":false}` 或 `{"notify":true}`，保存偏好并清除积压提醒，返回 `{"ids":null}`。未开放时两个写接口都返回 403。 |
-| `GET /api/admin/badges`、`PUT /api/admin/badges` | 仅平台。读取或提交并返回 `{mode}`，取值为 `off`（默认）、`test`（内测用户）、`all`（全部）。修改写入审计记录。 |
+| `GET /api/admin/badges`、`PUT /api/admin/badges` | 仅平台。读取或提交并返回 `{mode}`，取值为 `off`（默认）、`test`（内测用户）、`all`（全部）。PUT 需近期身份验证，过期返回 403 和 `verify_required`，保持原设置。GET 无需再次验证。修改写入审计记录。 |
 
-`awards` 为 `[{id,date}]`，日期按北京时间写作 `YYYY-MM-DD`，无法确认首次上号日时为空字符串。无徽章或无提醒时对应列表为 `null`。`renewable` 决定是否展示尚未获得的续费章，已获得的始终保留。`notify` 是本人提醒偏好，`pending` 表示当前可领取。`tokens`、`days`、`streak`、`last` 分别是累计正式用量、使用天数、仍可延续的连续天数和末次使用日期。`remaining` 为距注册满 28 天的剩余天数。
+`awards` 为 `[{id,date}]`，日期按北京时间写作 `YYYY-MM-DD`，无法确认首次上号日时为空字符串。无徽章或无提醒时对应列表为 `null`。`renewable` 决定是否展示尚未获得的续费章。已支付、等待生效的续费单也会保留这枚章，生效后才点亮。已获得的始终保留。`notify` 是本人提醒偏好，`pending` 表示当前可领取。`tokens`、`days`、`streak`、`last` 分别是累计正式用量、使用天数、仍可延续的连续天数和末次使用日期。`remaining` 为距注册满 28 天的剩余天数。
 
 ### 用量报表
 

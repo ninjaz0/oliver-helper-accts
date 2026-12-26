@@ -5,8 +5,6 @@ import (
 	"log"
 	"net/http"
 	"time"
-
-	"github.com/ninjaz0/oliver-helper-accts/internal/badges"
 )
 
 // One consumer, independent of ingest, home and shop. A cancelled batch
@@ -22,6 +20,10 @@ func (s *Server) RunBadges(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case id := <-s.badgePriority:
+			s.refreshBadge(ctx, id)
+			s.badgeWaiting.Delete(id)
+			continue
 		case <-timer.C:
 		case <-s.badgeWake:
 		}
@@ -33,15 +35,15 @@ func (s *Server) RunBadges(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			task, cancel := context.WithTimeout(ctx, 3*time.Second)
-			days, err := s.usageStore.BadgeDays(task, id, s.store.Now())
-			if err == nil {
-				err = s.store.SaveBadges(task, id, badges.Usage(days))
+			// Let one waiting visitor go first between background jobs. The
+			// background cursor always advances even when the site is busy.
+			select {
+			case visitor := <-s.badgePriority:
+				s.refreshBadge(ctx, visitor)
+				s.badgeWaiting.Delete(visitor)
+			default:
 			}
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				log.Print("更新徽章失败，下轮重试")
-			}
+			s.refreshBadge(ctx, id)
 			after = id
 		}
 		if len(ids) > 0 {
@@ -50,6 +52,31 @@ func (s *Server) RunBadges(ctx context.Context) {
 			after = ""
 			timer.Reset(15 * time.Second)
 		}
+	}
+}
+
+func (s *Server) refreshBadge(ctx context.Context, id string) {
+	task, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	result, err := s.usageStore.BadgeUsage(task, id, s.store.Now())
+	if err == nil {
+		err = s.store.SaveBadges(task, id, result)
+	}
+	if err != nil && ctx.Err() == nil {
+		log.Print("更新徽章失败，下轮重试")
+	}
+}
+
+// Concurrent tabs share a place. Never block the HTTP handler: if the queue
+// is full the next poll retries, and the background sweep remains active.
+func (s *Server) prioritizeBadges(id string) {
+	if _, queued := s.badgeWaiting.LoadOrStore(id, true); queued {
+		return
+	}
+	select {
+	case s.badgePriority <- id:
+	default:
+		s.badgeWaiting.Delete(id)
 	}
 }
 
@@ -62,7 +89,7 @@ func (s *Server) wakeBadges() {
 
 func (s *Server) registerBadgeRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/badges", s.requireAuth(true, s.handleBadgeMode))
-	mux.HandleFunc("PUT /api/admin/badges", s.requireAuth(true, s.handleBadgeMode))
+	mux.HandleFunc("PUT /api/admin/badges", s.requireFresh(s.handleBadgeMode))
 	mux.HandleFunc("GET /api/badges", s.requireAuth(false, s.handleBadges))
 	mux.HandleFunc("POST /api/badges/claim", s.requireAuth(false, s.handleBadges))
 	mux.HandleFunc("PUT /api/badges/notifications", s.requireAuth(false, s.handleBadges))
@@ -107,7 +134,7 @@ func (s *Server) handleBadges(w http.ResponseWriter, r *http.Request, a authCtx)
 				writeErr(w, 503, "暂时无法加载徽章")
 				return
 			}
-			s.wakeBadges()
+			s.prioritizeBadges(a.tenantID)
 		}
 		writeJSON(w, 200, album)
 		return

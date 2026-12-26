@@ -413,6 +413,21 @@ test('badges: named row in every style with one to three pins and a single day',
   }
 });
 
+test('badges: refreshing usage keeps the entry visible until the new response', async t => {
+  const { page, mock, click } = await portal(t, { album: { ...sampleAlbum(), pending: false } });
+  await page.waitForSelector('#pu-badges');
+  const gate = Promise.withResolvers();
+  mock.waitForBadges = gate.promise;
+  try {
+    await Promise.all([page.waitForRequest(site + '/api/badges'), click('#btn-portal-refresh')]);
+    assert.ok(await page.isVisible('#pu-badges'));
+    mock.album.enabled = false;
+  } finally {
+    gate.resolve();
+  }
+  await page.waitForSelector('#pu-badges', { state: 'hidden' });
+});
+
 test('badges: the report is usable before badges arrive', async t => {
   const { page, open, mock } = await portal(t, { album: { ...sampleAlbum(), pending: false } });
   await page.waitForSelector('#pu-badges');

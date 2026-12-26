@@ -472,7 +472,7 @@ async function manualRefresh() {
   const btn = $('#btn-portal-refresh');
   setBusy(btn, true);
   loadUsage(s);
-  if (view === 'badges' || view === 'usage') visitBadges(view);
+  if (view === 'badges' || view === 'usage') visitBadges(view, true);
   if (state.context.mode === 'pool_managed') loadHistory(s, s.offset);
   let problem = '';
   if (state.context.tenant.userKind !== 'exclusive') {
@@ -1336,7 +1336,7 @@ async function openDownloadModal(trigger) {
 // No badge request or artwork on the homepage. Each visit owns its requests,
 // retry timer and one-shot notice, including while the lazy module loads.
 let badgeVisit;
-function stopBadges() {
+function stopBadges(keepEntry = false) {
   if (!badgeVisit) return;
   badgeVisit.abort();
   badgeVisit = null;
@@ -1345,11 +1345,11 @@ function stopBadges() {
   $('#badge-count').textContent = '';
   $('#badge-notify').onchange = null;
   $('#badge-notify').parentElement.hidden = true;
-  $('#pu-badges').hidden = true;
+  if (!keepEntry) $('#pu-badges').hidden = true;
 }
 
-function visitBadges(name) {
-  stopBadges();
+function visitBadges(name, refreshing = false) {
+  stopBadges(refreshing && name === 'usage' && state.snap?.role === 'tenant');
   if (state.snap?.role !== 'tenant' || !['usage', 'badges'].includes(name)) return;
   badgeVisit = new AbortController();
   const { signal } = badgeVisit;

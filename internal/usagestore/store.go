@@ -56,6 +56,7 @@ type Config struct {
 type Store struct {
 	db               *sql.DB
 	badgeReader      *sql.DB
+	badgeCache       sync.Map // tenant -> *badgeSnapshot, invalidated after commit
 	installationID   string
 	budgetGeneration string
 	platformTZ       string

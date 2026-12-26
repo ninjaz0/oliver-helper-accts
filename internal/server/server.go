@@ -100,6 +100,8 @@ type Server struct {
 	usageLimits         *usageLimiter
 	budgetMu            sync.Mutex
 	badgeWake           chan struct{}
+	badgePriority       chan string
+	badgeWaiting        sync.Map
 	budgetWake          chan struct{}
 	radarClient         *http.Client
 	radarMu             sync.Mutex
@@ -149,6 +151,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageProbe:     make(chan struct{}, 1),
 		usageLimits:    newUsageLimiter(),
 		badgeWake:      make(chan struct{}, 1),
+		badgePriority:  make(chan string, 128),
 		budgetWake:     make(chan struct{}, 1),
 		egress:         newEgressServer(cfg.Egress),
 		ip:             newIPServer(cfg.IP),

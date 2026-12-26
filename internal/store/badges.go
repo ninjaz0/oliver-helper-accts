@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/badges"
@@ -82,9 +84,51 @@ func (s *Store) BadgeBatch(ctx context.Context, after string) ([]string, error) 
 	return ids, rows.Err()
 }
 
+const badgeAck = `EXISTS(SELECT 1 FROM devices d JOIN grants g ON g.device_id=d.id
+ WHERE d.tenant_id=t.id AND g.tenant_id=t.id AND last_ack_at>0 AND last_ack_generation>0)`
+const badgeRenewal = `COALESCE((SELECT MIN(started_at) FROM shop_orders WHERE tenant_id=t.id AND effect='exclusive_renew'
+ AND parent_id<>'' AND started_at>0 AND started_at<=?1 AND status IN ('active','aftersale','ended')),0)`
+
+// Test for changes before taking the main database's immediate write lock.
+// The three milestones can become due without a usage event. A new rollout
+// also needs one silent pass, even if all the previous awards still match.
+func (s *Store) badgeChanged(ctx context.Context, id string, result badges.Result) (bool, error) {
+	var progress badges.Progress
+	var due bool
+	var keys string
+	now := s.Now().In(badges.Beijing)
+	err := s.db.QueryRowContext(ctx, `SELECT b.tokens,b.days,b.streak,b.last_day,
+ COALESCE((SELECT group_concat(badge) FROM badge_awards WHERE tenant_id=t.id),''),
+ CASE
+ WHEN b.checked_at=0 OR b.checked_at<(SELECT value FROM meta WHERE key='badge_since') THEN 1
+ WHEN t.created_at>0 AND t.created_at<=?3 AND NOT EXISTS(SELECT 1 FROM badge_awards WHERE tenant_id=t.id AND badge='rabbit') THEN 1
+ WHEN NOT EXISTS(SELECT 1 FROM badge_awards WHERE tenant_id=t.id AND badge='sail') AND `+badgeAck+` THEN 1
+ WHEN NOT EXISTS(SELECT 1 FROM badge_awards WHERE tenant_id=t.id AND badge='book') AND `+badgeRenewal+`>0 THEN 1
+ ELSE 0 END
+ FROM tenants t JOIN badge_progress b ON b.tenant_id=t.id WHERE t.id=?2`,
+		now.Unix(), id, now.AddDate(0, 0, -badges.Anniversary).Unix()).
+		Scan(&progress.Tokens, &progress.Days, &progress.Streak, &progress.Last, &keys, &due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil || due || result.Progress != progress {
+		return true, err
+	}
+	earned := strings.Split(keys, ",")
+	for _, award := range result.Awards {
+		if !slices.Contains(earned, award.ID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // SaveBadges runs after the usage read has finished, never holding both
 // databases. Only successful device acknowledgements and started terms count.
 func (s *Store) SaveBadges(ctx context.Context, id string, result badges.Result) error {
+	if changed, err := s.badgeChanged(ctx, id, result); err != nil || !changed {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -95,10 +139,8 @@ func (s *Store) SaveBadges(ctx context.Context, id string, result badges.Result)
 	now := s.Now().In(badges.Beijing)
 	err = tx.QueryRowContext(ctx, `SELECT t.created_at,(SELECT value FROM meta WHERE key='badge_since'),
  COALESCE(b.checked_at,0),COALESCE(b.notify,1),
- EXISTS(SELECT 1 FROM devices d JOIN grants g ON g.device_id=d.id WHERE d.tenant_id=t.id AND g.tenant_id=t.id AND last_ack_at>0 AND last_ack_generation>0),
- COALESCE((SELECT MIN(started_at) FROM shop_orders WHERE tenant_id=t.id AND effect='exclusive_renew'
- AND parent_id<>'' AND started_at>0 AND started_at<=? AND status IN ('active','aftersale','ended')),0)
- FROM tenants t LEFT JOIN badge_progress b ON b.tenant_id=t.id WHERE t.id=? AND `+badgeAudience, now.Unix(), id).Scan(&created, &since, &checked, &notify, &applied, &renewed)
+ `+badgeAck+`,`+badgeRenewal+`
+ FROM tenants t LEFT JOIN badge_progress b ON b.tenant_id=t.id WHERE t.id=?2 AND `+badgeAudience, now.Unix(), id).Scan(&created, &since, &checked, &notify, &applied, &renewed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -175,6 +217,14 @@ func (s *Store) Badges(id string) (BadgeAlbum, error) {
 		a.Streak = 0
 	}
 	a.Remaining = max(0, badges.Anniversary-int((now.Unix()-created)/86400))
+	// A paid renewal disappears from RenewableCards until its new term starts.
+	// Keep the locked badge visible even if sales have since been paused.
+	err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=?
+ AND effect='exclusive_renew' AND parent_id<>'' AND
+ (status='queued' OR (status IN ('active','aftersale') AND started_at>?)))`, id, now.Unix()).Scan(&a.Renewable)
+	if err != nil || a.Renewable {
+		return a, err
+	}
 	cards, err := s.RenewableCards(id)
 	if err == nil && len(cards) > 0 {
 		var settings ShopSettings

@@ -46,6 +46,55 @@ func TestBadgeBatchResume(t *testing.T) {
 	}
 }
 
+func TestBadgeIdleSkipsWritesButNotAnniversaryOrMidnight(t *testing.T) {
+	f := newShop(t)
+	s := f.st
+	id := f.user("tester", "")
+	f.now = time.Date(2026, 12, 26, 23, 59, 59, 0, badges.Beijing)
+	created := f.now
+	_, err := s.db.Exec("UPDATE tenants SET created_at=? WHERE id=?", created.Unix(), id)
+	exclusiveOK(t, err)
+	exclusiveOK(t, s.SetBadgeMode("all", "admin"))
+	r := badges.Usage([]badges.Day{{Date: "2026-12-26", Tokens: 12}})
+	save := func() BadgeAlbum {
+		t.Helper()
+		exclusiveOK(t, s.SaveBadges(t.Context(), id, r))
+		a, err := s.Badges(id)
+		exclusiveOK(t, err)
+		return a
+	}
+	changes := func() int {
+		var n int
+		exclusiveOK(t, s.db.QueryRow("SELECT total_changes()").Scan(&n))
+		return n
+	}
+	save()
+	before := changes()
+	f.now = created.Add(time.Minute)
+	if a := save(); a.Streak != 1 || a.Remaining != 28 {
+		t.Fatal(a)
+	}
+	f.now = created.AddDate(0, 0, 28).Add(-time.Second)
+	if a := save(); a.Streak != 0 || len(a.Awards) != 2 || changes() != before {
+		t.Fatal("unchanged input rewrote progress or awarded too early", a)
+	}
+	f.now = f.now.Add(time.Second)
+	if a := save(); !slices.Contains(a.Awards, badges.Award{ID: "rabbit", Date: "2027-01-23"}) {
+		t.Fatal(a)
+	}
+	before = changes()
+	f.now = f.now.Add(time.Minute)
+	save()
+	if changes() != before {
+		t.Fatal("already awarded anniversary wrote again")
+	}
+	// Equal totals need not mean equal achievements.
+	r = badges.Usage([]badges.Day{{Date: "2026-12-26", Tokens: 12, Morning: true}})
+	if a := save(); !slices.Contains(a.Awards, badges.Award{ID: "dawn", Date: "2026-12-26"}) {
+		t.Fatal(a)
+	}
+}
+
 func TestBadgeAck(t *testing.T) {
 	f := newPoolFixture(t)
 	s := f.st
@@ -169,6 +218,9 @@ func TestBadgeRenewal(t *testing.T) {
 		}
 	}
 	check(false)
+	if a, err := f.st.Badges(id); err != nil || !a.Renewable {
+		t.Fatal("pending renewal must remain visible", a, err)
+	}
 	exclusiveOK(t, f.st.CancelOrder(renewal.ID, id, "tenant:"+id, ""))
 	check(false)
 	f.buy(id, f.renewal(900), order.ID)
@@ -176,6 +228,9 @@ func TestBadgeRenewal(t *testing.T) {
 	f.readyCard("two", "plus")
 	f.dispatch()
 	check(false)
+	if a, err := f.st.Badges(id); err != nil || !a.Renewable {
+		t.Fatal("early handover must remain visible", a, err)
+	}
 	f.now = time.Unix(order.ends, 0)
 	check(true)
 }

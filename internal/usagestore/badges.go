@@ -2,11 +2,51 @@ package usagestore
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/badges"
 	"github.com/ninjaz0/oliver-helper-accts/internal/usage"
 )
+
+type badgeSnapshot struct {
+	result     badges.Result
+	from, next int64
+}
+
+// BadgeUsage caches only the small result, never the ledger or individual
+// events. Install a unique placeholder BEFORE reading: a concurrent commit
+// removes it and CompareAndSwap cannot republish the stale snapshot.
+func (s *Store) BadgeUsage(ctx context.Context, tenant string, now time.Time) (badges.Result, error) {
+	if item, ok := s.badgeCache.Load(tenant); ok {
+		c := item.(*badgeSnapshot)
+		if now.Unix() >= c.from && (c.next == 0 || now.Unix() < c.next) {
+			return badges.Result{Progress: c.result.Progress, Awards: slices.Clone(c.result.Awards)}, nil
+		}
+	}
+	reading := &badgeSnapshot{next: -1}
+	s.badgeCache.Store(tenant, reading)
+	defer s.badgeCache.CompareAndDelete(tenant, reading)
+	// A fast device can already have sent the next hour. Include it when
+	// that hour arrives, even if the device sends nothing else.
+	var next int64
+	err := s.badgeReader.QueryRowContext(ctx, `SELECT COALESCE(MIN(hour_utc),0)
+ FROM usage_hourly WHERE tenant_id=? AND hour_utc>? AND quality=?`,
+		tenant, now.Unix(), usage.QualityObservedHigh).Scan(&next)
+	if err != nil {
+		return badges.Result{}, err
+	}
+	days, err := s.BadgeDays(ctx, tenant, now)
+	if err != nil {
+		return badges.Result{}, err
+	}
+	result := badges.Usage(days)
+	s.badgeCache.CompareAndSwap(tenant, reading, &badgeSnapshot{
+		from: now.Truncate(time.Hour).Unix(), next: next,
+		result: badges.Result{Progress: result.Progress, Awards: slices.Clone(result.Awards)},
+	})
+	return result, nil
+}
 
 // BadgeDays uses a single statement (one WAL snapshot even during archival).
 // Non-Beijing archives cannot establish a Beijing date. Never infer an hour
