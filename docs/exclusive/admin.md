@@ -22,15 +22,42 @@
 | 渠道 | 怎么取 |
 |---|---|
 | 取信链接 | 服务器自动读取，30 秒没收到或读取出错时转给管理员 |
+| xxxxxn | 服务器自动取，凭两步验证密钥算出的证明。最多 60 秒，取不到再转给管理员，见[取码网站](#取码网站) |
+| 土豆 | 客户端打开网站，客户本人点一下人机验证，其余由程序完成。不成时转给管理员。邮箱、密码、两步验证密钥会按规则交给客户的电脑和那个网站，见[客户点验证的取件网站](../exclusive-login/README.md#68-客户点验证的取件网站) |
 | 取件网站 | 服务器不访问。总览那一条里有「打开取件网站」和「复制邮箱」，由管理员自己打开、通过验证、填写。打开时不带账号、密码或密钥 |
-| 取件网站，客户点验证 | 客户端打开网站，客户本人点一下人机验证，其余由程序完成。不成时转给管理员。邮箱、密码、两步验证密钥会按设置交给客户的电脑和那个网站，见[客户点验证的取件网站](../exclusive-login/README.md#68-客户点验证的取件网站) |
 | 管理员填写 | 直接转给管理员 |
 
-增加一种自动渠道：在 [internal/inbox/channel.go](../../internal/inbox/channel.go) 加一项，在 `web/admin/mail-sources.js` 加同名的一项。渠道和账号密码一起加密保存，数据库结构不变。旧版服务器看不到新渠道，按没有取信链接处理。
+渠道和账号密码一起加密保存，数据库结构不变。旧版服务器看不到新渠道，按「管理员填写」处理，再升级后恢复。
+
+录入时会记住上次选的渠道（取信链接除外），存在这个浏览器里。粘贴的一行带取信链接时，仍自动选「取信链接」。
 
 取信链接只在 OpenAI 要求邮箱验证码时由服务器读取。链接必须是 `https`，返回的 JSON 里 `data.code` 是验证码，`data.sent_at` 是发送时间，`data.address` 是收件地址。
 
 取信网页也可以直接当取信链接用，形如 `https://主机/quick/#/open/qm_…/邮箱`。`#` 后面的邮箱必须和账号一致。服务器用里面的钥匙换会话，再读邮件列表，做法见 [internal/inbox/quick.go](../../internal/inbox/quick.go)。只认 OpenAI 发来的邮件，包括苹果「隐藏邮件地址」转发的，取其中最新的带验证码的一封。同一个邮箱最快 5 秒问一次。
+
+#### 取码网站
+
+网站写在 [internal/inbox/websites.go](../../internal/inbox/websites.go) 的一张表里，每个网站就是「取码渠道」里的一个选项，后台不用填。渠道的名字只有管理员能看到。现在有两种取法：
+
+| 取法 | 怎么取 | 表里写什么 |
+|---|---|---|
+| `Proof` | 服务器自动取，见 [proof.go](../../internal/inbox/proof.go) | `URL`：`https://` 加主机 |
+| `Visit` | 客户点一下验证 | `Rules`：网址和页面上各个位置的 CSS 选择器，见[设计说明](../exclusive-login/README.md#68-客户点验证的取件网站) |
+
+**加一个网站**：先确认它的取法和上面某一种相同，用一个能测试的账号试通，再在表里加一项，跑 `go test ./internal/inbox`，下拉里就有了。取法不同的才要写新代码。
+
+- `ID` 和账号存在一起，定了就不改，删掉的也不再给别的网站用。「土豆」的 `ID` 是 `visit`，因为旧版服务器只认识这个，退回去时用它数据库里原有的设置（`mail_site`）。新版不读也不删那段设置。
+- 账号、密码和密钥不写进表里和测试里。测试用假网站，不连真的。
+- 从表里删掉一个网站后，用它的账号按「管理员填写」处理，列表和详情里标「取码网站已停用」。
+
+服务器自动取的规则：
+
+- **发什么**　只发邮箱和证明。证明是固定标识、小写邮箱和两步验证密钥的 SHA-256，由服务器算好。密码和密钥本身不发。没有两步验证密钥的账号不能选。
+- **新旧**　网站给的是最近 15 分钟内最新的一条，可能是上一次登录的。登录开始时先取一次作对照，之后只认收件时间更新的，规则和取信链接一样。没有收件时间，或时间在未来的，不用。这次登录已经用过的验证码不再给，不管是自动取的还是管理员填的。
+- **频率**　同一个邮箱得到回答后隔 10 秒才再问。几台电脑同时等同一个邮箱，合并成一次。单次最多 15 秒。网站返回 429 时按 `Retry-After` 停，没写就停 60 秒，期间这个网站的所有邮箱都不问。
+- **转给管理员**　一次要 3 到 5 秒，再隔 10 秒，所以给它 60 秒，能问四五次。最多占剩余时间的一半，旧客户端总共只等 110 秒，就是 55 秒。客户等待的总时长不变。网站说没有这个账号，或回答的格式不对，马上转。断网和 5xx 在这段时间里会再问。转给管理员后仍继续取，谁先拿到用谁的。
+- **总览**　自动取码期间那一条就在，写着「正在从「名字」自动取码」，管理员随时可以填。这时不计入待处理的数量，也不改网页标题。
+- **录入**　保存后查一次有没有取件记录，没有就提示。查询不影响保存，网站连不上时也会说明。
 
 ### 出问题时
 
@@ -151,8 +178,9 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 
 | 方法和路径 | 请求与返回 |
 | --- | --- |
-| `POST /api/admin/exclusive` | 提交 `line`，或同时提交 `email`、`password` 和 `totpSecret`。`validDays` 是 1 到 28 的整数，省略或 `null` 时为 28，其他值返回 400。`line` 可以有第四段取信链接，分栏时用 `inboxUrl`。`mailSource` 是取码渠道（`link`、`site`、`visit`、`manual`），`inboxUrl` 是它的地址，不带时有地址算 `link`，没有算 `manual`。带 `plan`（`plus` 或 `pro`）时直接入库，不需要授权。可选 `note` 是备注，去掉首尾空白，换行变成空格，超过 64 个字返回 400。成功返回 201 和 `id`。 |
+| `POST /api/admin/exclusive` | 提交 `line`，或同时提交 `email`、`password` 和 `totpSecret`。`validDays` 是 1 到 28 的整数，省略或 `null` 时为 28，其他值返回 400。`line` 可以有第四段取信链接，分栏时用 `inboxUrl`。`mailSource` 是取码渠道（`link`、`site`、`manual`，或 `mailWebsites` 里的 `id`），`inboxUrl` 是它的地址，不带时有地址算 `link`，没有算 `manual`。带 `plan`（`plus` 或 `pro`）时直接入库，不需要授权。可选 `note` 是备注，去掉首尾空白，换行变成空格，超过 64 个字返回 400。成功返回 201 和 `id`。 |
 | `PATCH /api/admin/exclusive/{id}/profile` | HTTPS。提交要改的 `password`、`totpSecret`、`mailSource`、`inboxUrl`（空字符串表示删除）、`plan`、`validDays`（1 到 28，分配前可改）、`note`（空字符串表示删除），同时清除登录异常。`{}` 只清除异常，只有 `note` 时只改备注，不清除异常，也不打断正在进行的登录。409 的 `code` 为 `plan_fixed`（登录过，套餐不能改）、`days_fixed`（已经分配，天数不能改）、`password_seen`（交付过，要换新密码）或 `card_over`（服务已结束）。 |
+| `POST /api/admin/exclusive/{id}/mail-check` | 提交 `{}`。问取码网站有没有这个账号的取件记录，返回 `matched`：`true`、`false`，网站没有回答时为 `null`。账号的渠道不是 `proof` 取法时返回 409 `no_mail_check`。 |
 | `POST /api/admin/exclusive/{id}/logins/{login}/renew` | 代为续签一台电脑的登录。电脑在线或登录还没过期时返回 409。 |
 | `DELETE /api/admin/exclusive/{id}/logins/{login}` | 撤销一台电脑的登录。 |
 | `GET /api/admin/client-login` | 返回 `mode`（`off`、`test`、`on`）、`insiders`（独享内测用户数）、`rules`、`builtinRules` 和 `unverified`（库存中没人登录过的数量）。 |
@@ -168,6 +196,6 @@ OpenAI 改了登录页、自动填写停住时，在「登录方式 → 登录�
 | `POST /api/admin/exclusive/{id}/pool/start` | HTTPS。为转入号池发起授权，见[接口文档](../api.md#到期账号转入号池)。只有 `canMove` 为真的卡可用。 |
 | `GET /api/accounts/{id}/deletion`、`POST /api/accounts/{id}/deletion` | [预览和确认删除](../api.md#删除托管账号)，也可处理正在使用的卡。 |
 
-`GET /api/state` 的可选数组 `exclusiveAccounts` 包含 `id`、`email`、`planType`、`tenantId`、`endsAt`、`status` 等字段。可选 `quota` 按窗口提供 `seconds`、`remaining` 和可选 `resetAt`。缺失时不能推断剩余额度。`quotaUpdatedAt` 是最后一次成功取数的时间。`quotaError` 表示当前读数的问题。`lastQuota` 是最后一次完整读数的原样，包括已经过了重置时间的窗口，只用于显示。`quotaFailed` 表示一直读取失败：由服务器读取的账号失败一次就算，由客户电脑读取的要连续失败满 1 小时，而且还在继续尝试，所以电脑关机不算。电脑自己知道失败时每 2 分钟重试，10 分钟没有下一次就算停了。上游有回答但缺少额度窗口时，电脑以为成功，要隔 10 到 30 分钟才再读，所以等 45 分钟。换客户或重新登录后重新计算。窗口过了重置时间也不算。连续失败的时间只记在内存里，服务器重启后重新计算。`signinLost` 表示已交付的账号没有任何可用的登录，而且是被 OpenAI 拒绝的：客户电脑上最后一份登录失效，或者客户没在电脑上登录过、服务器保存的登录失效。从来没有过登录、主动退出或被管理员撤销的不算。读数超过 45 分钟或读取失败时，网页把 `lastQuota` 变淡显示并写上多久以前，过了重置时间的窗口只写「已重置」。自动换号不看这两个字段。`createdAt`、`canDiscard`、`canAssign`、`canMove`（可以转入号池）、`sampleId` 仅提供给管理员。`endsAt` 为空表示库存中的卡尚未计时，或已交付的卡暂停计时。`serviceDays` 是交付后的天数。管理员另收到 `verifiedAt`（首次登录成功时间）、`fault`、`faultAt`、`loginNote`（异常原因）、`hasInbox`、`serverLogin`（`active`、`expired`、`broken` 或省略）、`logins`（各台电脑的登录，不含任何令牌）和 `note`（备注，没有时省略），快照顶层有 `clientLogin`。用户只能看到 `status` 为 `fault`，看不到原因。门户按 `tenants[].userKind` 区分用户类型。`hasExclusiveHistory` 仅保留历史标记。两种会话均可使用[当前账号与自动换号接口](../api.md#独享当前账号与自动换号)。
+`GET /api/state` 的可选数组 `exclusiveAccounts` 包含 `id`、`email`、`planType`、`tenantId`、`endsAt`、`status` 等字段。可选 `quota` 按窗口提供 `seconds`、`remaining` 和可选 `resetAt`。缺失时不能推断剩余额度。`quotaUpdatedAt` 是最后一次成功取数的时间。`quotaError` 表示当前读数的问题。`lastQuota` 是最后一次完整读数的原样，包括已经过了重置时间的窗口，只用于显示。`quotaFailed` 表示一直读取失败：由服务器读取的账号失败一次就算，由客户电脑读取的要连续失败满 1 小时，而且还在继续尝试，所以电脑关机不算。电脑自己知道失败时每 2 分钟重试，10 分钟没有下一次就算停了。上游有回答但缺少额度窗口时，电脑以为成功，要隔 10 到 30 分钟才再读，所以等 45 分钟。换客户或重新登录后重新计算。窗口过了重置时间也不算。连续失败的时间只记在内存里，服务器重启后重新计算。`signinLost` 表示已交付的账号没有任何可用的登录，而且是被 OpenAI 拒绝的：客户电脑上最后一份登录失效，或者客户没在电脑上登录过、服务器保存的登录失效。从来没有过登录、主动退出或被管理员撤销的不算。读数超过 45 分钟或读取失败时，网页把 `lastQuota` 变淡显示并写上多久以前，过了重置时间的窗口只写「已重置」。自动换号不看这两个字段。`createdAt`、`canDiscard`、`canAssign`、`canMove`（可以转入号池）、`sampleId` 仅提供给管理员。`endsAt` 为空表示库存中的卡尚未计时，或已交付的卡暂停计时。`serviceDays` 是交付后的天数。管理员另收到 `verifiedAt`（首次登录成功时间）、`fault`、`faultAt`、`loginNote`（异常原因）、`hasInbox`、`serverLogin`（`active`、`expired`、`broken` 或省略）、`logins`（各台电脑的登录，不含任何令牌）和 `note`（备注，没有时省略）。`mailSource` 是取码渠道，它的网站已经删掉时为 `manual`，并带 `mailGone: true`。快照顶层有 `clientLogin` 和 `mailWebsites`（可选的取码网站，每项有 `id`、`name` 和 `method`）。用户只能看到 `status` 为 `fault`，看不到原因。门户按 `tenants[].userKind` 区分用户类型。`hasExclusiveHistory` 仅保留历史标记。两种会话均可使用[当前账号与自动换号接口](../api.md#独享当前账号与自动换号)。
 
 桌面端通过 `GET /agent/v1/state` 读取摘要，通过 `/agent/v1/exclusive/` 下的接口选择账号、读取登录资料和刷新额度。详见[接口文档](../api.md#独享当前账号与自动换号)。本轮未接入邀请码。macOS 和 Windows 的 ChatGPT 桌面端与 Codex CLI 待实机验收，见[验证记录](verification.md)。

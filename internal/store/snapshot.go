@@ -22,7 +22,9 @@ type DashboardSnapshot struct {
 	Accounts          []AccountSnapshot `json:"accounts"`
 	ExclusiveAccounts []ExclusiveCard   `json:"exclusiveAccounts,omitempty"`
 	// ClientLogin tells the administrator who signs in to cards themselves.
-	ClientLogin  string            `json:"clientLogin,omitempty"`
+	ClientLogin string `json:"clientLogin,omitempty"`
+	// MailWebsites are channels for codes, for the administrator to choose from.
+	MailWebsites []MailWebsite     `json:"mailWebsites,omitempty"`
 	Devices      []DeviceSnapshot  `json:"devices"`
 	Grants       []GrantSnapshot   `json:"grants"`
 	TokenEvents  []TokenEventView  `json:"tokenEvents"`
@@ -245,6 +247,7 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 		if err = addLoginsTx(tx, snap.ExclusiveAccounts, now); err != nil {
 			return snap, err
 		}
+		snap.MailWebsites = mailWebsites()
 		if err = s.addMailSourcesTx(tx, snap.ExclusiveAccounts); err != nil {
 			return snap, err
 		}

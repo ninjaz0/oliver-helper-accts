@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { cleanNote, editPayload, loginList, loginModeNote, noteError, noteField, openLogins } from '../admin/card-logins.js';
 import { accountDetail, accountItems, accountList, chooseAccounts } from '../admin/accounts.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview } from '../admin/exclusive.js';
+import { keepSource, lastSource, mailTrouble, proofSite, sourceError, sourceOptions } from '../admin/mail-sources.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
 import { cardsInService, exclusiveExhausted, exclusiveForUser, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
 
@@ -399,6 +400,50 @@ test('editing a card sends only what was typed', () => {
   assert.match(editPayload(card, { ...values, days: '28' }).problem, /没有要保存的修改/);
   assert.deepEqual(editPayload(card, { ...values, days: ' 20 ' }).body, { validDays: 20 });
   for (const days of ['', '0', '29', '1.5', '-3', '1e1', '二十']) assert.match(editPayload(card, { ...values, days }).problem, /1 到 28/, days);
+});
+
+const sites = [{ id: 'one', name: '<b>样例站', method: 'proof' }, { id: 'visit', name: '样例二站', method: 'visit' }];
+test('each website is a channel of its own', () => {
+  assert.deepEqual(sourceOptions('one', sites).match(/value="[^"]*" selected|value="[^"]*"/g), ['value="link"', 'value="one" selected', 'value="visit"', 'value="site"', 'value="manual"']);
+  assert.match(sourceOptions('one', sites), />&lt;b&gt;样例站</);
+  assert.equal(sourceError('one', ''), '');
+  assert.equal(proofSite('one', sites).name, '<b>样例站');
+  for (const id of ['visit', 'manual', '']) assert.equal(proofSite(id, sites), undefined);
+  const values = { password: '', seed: '', inbox: ' https://left.example.test ', source: 'one', plan: 'plus' };
+  assert.deepEqual(editPayload(card, values).body, { mailSource: 'one' }, 'an address that the page does not show stays there');
+  assert.match(editPayload({ ...card, mailSource: 'one' }, values).problem, /没有要保存的修改/);
+  // Its website is gone: nothing is lost by saving something else, until another is chosen.
+  const gone = { ...card, mailSource: 'manual', mailGone: true };
+  assert.match(sourceOptions('', sites, true), /^<option value="" selected>已停用的网站</);
+  assert.deepEqual(editPayload(gone, { ...values, source: '', password: 'x' }).body, { password: 'x' });
+  assert.deepEqual(editPayload(gone, { ...values, source: 'manual' }).body, { mailSource: 'manual' });
+  assert.match(renderExclusiveAdmin({ tenants: [user], exclusiveAccounts: [gone] }), /取码网站已停用[^]*取码网站已停用/);
+  assert.doesNotMatch(renderExclusiveAdmin({ tenants: [user], exclusiveAccounts: [card] }), /取码/);
+});
+
+test('the next account starts with the channel of the last, unless that came with a link', (t) => {
+  const kept = new Map();
+  globalThis.localStorage = { getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) };
+  t.after(() => { delete globalThis.localStorage; });
+  assert.equal(lastSource(sites), 'manual');
+  keepSource('one');
+  assert.equal(lastSource(sites), 'one');
+  assert.equal(lastSource([]), 'manual', 'the website is gone');
+  keepSource('visit');
+  assert.equal(lastSource(sites), 'visit');
+  keepSource('one');
+  keepSource('link');
+  assert.equal(lastSource(sites), 'one');
+  kept.set('accts-mail-source', 'pigeon');
+  assert.equal(lastSource(sites), 'manual');
+});
+
+test('saving says what the website knows about the mailbox', async () => {
+  const ask = answer => mailTrouble(async id => { assert.equal(id, 'e'); return answer(); }, 'e', email, '样例站');
+  assert.equal(await ask(() => ({ matched: true })), '');
+  assert.match(await ask(() => ({ matched: false })), /「样例站」没有取件记录/);
+  assert.match(await ask(() => ({ matched: null })), /连不上/);
+  assert.match(await ask(() => { throw new Error('x'); }), /连不上/);
 });
 
 test('a note is one line, and alone it changes nothing else', () => {

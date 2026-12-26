@@ -291,7 +291,7 @@
 | 路径 | 请求与成功响应 |
 | --- | --- |
 | `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次，因为 IP 被拒绝的不计，连同这些最多 60 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）、`mailbox`（服务器能自动取码）和可选的 `rules`（页面规则）。 |
-| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
+| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接、取码网站或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
 | `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。同时带 `passwordRefused` 时按 `password` 处理。套餐不符时，成功的登录也按 `plan` 处理。登录成功的结果 30 天内都收，电脑可能一直没有网络；期间同一台电脑重新登录、管理员修改资料或撤销登录，就不再收。拒绝登录结果时一定带 `code`，不带的是网关或代理的回答。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
@@ -311,6 +311,8 @@
 独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。独享设备的 `exclusiveLastSwitchReason` 和 `exclusiveLastSwitchAt` 给出最近一次换卡的原因和时间，从未更换时省略。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
 独享录入 `POST /api/admin/exclusive` 的 `validDays` 是分配后的有效天数，1 到 28 的整数，省略或 `null` 时为 28，超出范围返回 400。分配前可用 `PATCH /api/admin/exclusive/{id}/profile` 的 `validDays` 修改，分配后返回 409 `days_fixed`。到期时间从分配时算起。天数少于 28 的账号只能手动分配，商店接口的 `stock` 不计入，自动交付、补发和续费换新也不使用。
+
+取码渠道 `mailSource` 可以是一个取码网站的编号，可选的在管理员 `GET /api/state` 的 `mailWebsites` 里。`POST /api/admin/exclusive/{id}/mail-check` 查一个账号在它的网站上有没有取件记录，见[取码网站](exclusive/admin.md#取码网站)。`GET /api/admin/mail-codes` 的条目带 `auto: true` 时，服务器还在自动取码，这时也可以填写。`siteName` 是网站的名字。用户的网页收不到渠道、名字和网址，设备只在客户要点验证时收到那个网址，收不到名字。`PUT /api/admin/client-login` 不再接受 `mailSite`。
 
 独享账号的备注是可选字段 `note`：录入时提交，用上面的 `PATCH` 修改，空字符串表示删除，超过 64 个字返回 400。只出现在管理员的 `GET /api/state` 里（`exclusiveAccounts[].note`），用户的 `/api/state` 和 `/agent/v1` 的所有接口都不返回。
 

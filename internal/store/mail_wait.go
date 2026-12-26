@@ -117,7 +117,7 @@ func (s *Store) addMailSourcesTx(tx *sql.Tx, cards []ExclusiveCard) error {
 		return err
 	}
 	defer rows.Close()
-	kinds := map[string]string{}
+	kinds, gone := map[string]string{}, map[string]bool{}
 	for rows.Next() {
 		var id, email string
 		var sealed []byte
@@ -126,46 +126,16 @@ func (s *Store) addMailSourcesTx(tx *sql.Tx, cards []ExclusiveCard) error {
 		}
 		if p, err := s.vault.OpenExclusiveProfile(id, email, sealed); err == nil {
 			kinds[id], _ = mailSource(p)
+			gone[id] = p.Source != "" && kinds[id] != p.Source
 		}
 	}
 	for i := range cards {
+		cards[i].MailGone = gone[cards[i].ID]
 		if cards[i].MailSource = kinds[cards[i].ID]; cards[i].HasInbox {
 			cards[i].MailSource = inbox.Link
 		}
 	}
 	return rows.Err()
-}
-
-const mailSiteKey = "mail_site"
-
-// MailSite is the website that clients look for codes on, empty for none.
-func (s *Store) MailSite() (string, error) {
-	var raw string
-	err := s.db.QueryRow(`SELECT COALESCE((SELECT CAST(value AS TEXT) FROM meta WHERE key=?),'')`, mailSiteKey).Scan(&raw)
-	return raw, err
-}
-
-// SetMailSite stores what the caller has checked, or removes it if it is empty.
-func (s *Store) SetMailSite(raw, actor string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	detail := "取件网站的设置已更新"
-	if raw == "" {
-		detail = "取件网站的设置已删除"
-		_, err = tx.Exec(`DELETE FROM meta WHERE key=?`, mailSiteKey)
-	} else {
-		err = setMetaTx(tx, mailSiteKey, raw)
-	}
-	if err != nil {
-		return err
-	}
-	if err = s.recordAuditTx(tx, "", actor, "exclusive.mail_site", "settings", mailSiteKey, detail, s.Now().Unix()); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 // MailVisit gives a computer what it needs to look for a code on that website.
@@ -191,7 +161,8 @@ func (s *Store) MailVisit(tenant, device, card string, needPassword, needSecret 
 	if err != nil {
 		return "", "", "", err
 	}
-	if kind, _ := mailSource(p); kind != inbox.Visit {
+	channel, _ := mailSource(p)
+	if method, _ := inbox.ChannelOf(channel); method != inbox.Visit {
 		return "", "", "", conflict("no_visit", "这个账号不从取件网站取验证码")
 	}
 	detail := "电脑取得了查邮件用的资料：邮箱"

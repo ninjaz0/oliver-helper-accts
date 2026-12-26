@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
-	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -42,6 +41,8 @@ type signinFlow struct {
 	device   string // its name
 	start    time.Time
 	seen     inbox.Mail
+	used     []string // codes that the computer has got
+	closed   bool     // the website has nothing for this account
 	owner    store.MailSource
 	mail     mailWait
 }
@@ -78,17 +79,15 @@ func (s *signinFlows) saw(device, id string, m inbox.Mail) {
 	}
 }
 
-// readsMail reports whether the server gets the codes of a channel by itself.
+// readsMail reports whether the server gets the codes of a method by itself.
 func readsMail(kind string) bool {
-	c, _ := inbox.ChannelOf(kind)
-	return c.Read != nil
+	return inbox.MethodOf(kind).Read != nil
 }
 
-func (s *Server) readInbox(ctx context.Context, kind, address, email string) (inbox.Mail, error) {
+func (s *Server) readInbox(ctx context.Context, from store.MailSource) (inbox.Mail, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	c, _ := inbox.ChannelOf(kind)
-	return c.Read(ctx, s.inbox, address, email)
+	return inbox.MethodOf(from.Kind).Read(ctx, s.inbox, from.Box())
 }
 
 func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
@@ -117,13 +116,14 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := signinFlow{id: start.Flow, card: body.ID, device: d.Name, start: s.store.Now()}
-	if readsMail(start.Source) {
+	if readsMail(start.Mail.Kind) {
 		// Without the latest mail, only its time tells an old code from a new one.
-		f.seen, _ = s.readInbox(r.Context(), start.Source, start.SourceURL, start.Email)
+		f.seen, err = s.readInbox(r.Context(), start.Mail)
+		f.closed = errors.Is(err, inbox.ErrClosed)
 	}
 	s.signins.set(d.ID, f)
 	// Codes that no mailbox gives come from the administrator.
-	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": readsMail(start.Source)}
+	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": readsMail(start.Mail.Kind) && !f.closed}
 	if start.Rules != "" {
 		reply["rules"] = start.Rules
 	}
@@ -310,7 +310,6 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		var body struct {
 			Mode  *string `json:"mode"`
 			Rules *string `json:"rules"`
-			Site  *string `json:"mailSite"`
 		}
 		if !decodeStrict(w, r, &body, "请检查登录设置", 128<<10) {
 			return
@@ -328,19 +327,6 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 				return
 			}
 		}
-		if body.Site != nil {
-			site := strings.TrimSpace(*body.Site)
-			if site != "" {
-				if _, err := mailsite.ParseSite([]byte(site)); err != nil {
-					writeErr(w, http.StatusBadRequest, err.Error())
-					return
-				}
-			}
-			if err := s.store.SetMailSite(site, a.actor()); err != nil {
-				writeStoreErr(w, err)
-				return
-			}
-		}
 		if body.Mode != nil {
 			if err := s.store.SetClientLogin(*body.Mode, a.actor()); err != nil {
 				writeStoreErr(w, err)
@@ -349,10 +335,6 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		}
 	}
 	set, err := s.store.ClientLoginSettings()
-	var site string
-	if err == nil {
-		site, err = s.store.MailSite()
-	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -360,8 +342,7 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 	writeJSON(w, http.StatusOK, struct {
 		store.ClientLoginSettings
 		BuiltinRules string `json:"builtinRules"`
-		MailSite     string `json:"mailSite"`
-	}{set, string(signin.BuiltinRules()), site})
+	}{set, string(signin.BuiltinRules())})
 }
 
 func (s *Server) handleExclusiveEdit(w http.ResponseWriter, r *http.Request, a authCtx) {

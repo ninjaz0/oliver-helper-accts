@@ -41,7 +41,7 @@ type ExclusiveInput struct {
 	Password   string `json:"password"`
 	TOTPSecret string `json:"totpSecret"`
 	InboxURL   string `json:"inboxUrl"`
-	// MailSource is the channel that InboxURL is for, see internal/inbox. Without
+	// MailSource is the channel that InboxURL is for, see inbox.ChannelOf. Without
 	// one a link is a link, and otherwise it is up to the administrator.
 	MailSource string `json:"mailSource"`
 	// Plan puts the card in stock at once, to be signed in to by its buyer.
@@ -85,6 +85,9 @@ func (in *ExclusiveInput) validate() error {
 	if err = checkPassword(in.Password); err != nil {
 		return err
 	}
+	if err = checkProofKey(in.MailSource, strings.TrimSpace(in.TOTPSecret)); err != nil {
+		return err
+	}
 	if in.TOTPSecret, err = cleanSeed(in.TOTPSecret); err != nil {
 		return err
 	}
@@ -117,10 +120,11 @@ func cleanMailSource(kind, address string) (string, string, error) {
 			kind = inbox.Link
 		}
 	}
-	c, ok := inbox.ChannelOf(kind)
+	method, ok := inbox.ChannelOf(kind)
 	if !ok {
 		return "", "", fmt.Errorf("%w: 请选择取码渠道", ErrInvalid)
 	}
+	c := inbox.MethodOf(method)
 	if c.Check == nil {
 		return kind, "", nil
 	}
@@ -278,6 +282,7 @@ type ExclusiveCard struct {
 	LoginNote    string            `json:"loginNote,omitempty"`
 	HasInbox     bool              `json:"hasInbox,omitempty"`
 	MailSource   string            `json:"mailSource,omitempty"`  // only for an administrator
+	MailGone     bool              `json:"mailGone,omitempty"`    // its channel is not there anymore
 	ServerLogin  string            `json:"serverLogin,omitempty"` // '' | active | expired | broken
 	Logins       []DeviceLoginView `json:"logins,omitempty"`
 	Note         string            `json:"note,omitempty"` // only in an administrator's snapshot, see addNotesTx

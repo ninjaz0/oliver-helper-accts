@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
+	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
 	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
@@ -1296,6 +1298,56 @@ func TestMailSources(t *testing.T) {
 	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{MailSource: "manual"}, "platform"))
 	if kind, url := profile(); kind != "manual" || url != "" {
 		t.Fatal(kind, url)
+	}
+}
+
+// A website is a channel by its ID. A server that does not know one leaves the
+// card to the administrator, and what an administrator changes there keeps it.
+func TestWebsiteAsSource(t *testing.T) {
+	was := inbox.Websites
+	t.Cleanup(func() { inbox.Websites = was })
+	inbox.Websites = []inbox.Website{{ID: "sample", Name: "样例站", Method: inbox.Proof, URL: "https://codes.example.test"},
+		{ID: "visit", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://box.example.test/x"}}}
+	f := newShop(t)
+	s := f.st
+	in := ExclusiveInput{Email: "p@example.test", Password: demoExclusivePassword, TOTPSecret: demoExclusiveSeed, Plan: "plus", MailSource: "sample", InboxURL: "https://left.example.test/"}
+	bare := in
+	bare.TOTPSecret = " "
+	if _, err := s.CreateExclusive(bare, "platform"); !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "「样例站」要用两步验证密钥") {
+		t.Fatal(err)
+	}
+	id, err := s.CreateExclusive(in, "platform")
+	exclusiveOK(t, err)
+	from := func() MailSource {
+		t.Helper()
+		m, err := s.ExclusiveMailbox(id)
+		exclusiveOK(t, err)
+		return m
+	}
+	if m := from(); m.Kind != inbox.Proof || m.URL != "https://codes.example.test" || m.Website.Name != "样例站" || m.Proof == "" || m.Proof != inbox.ProofOf("p@example.test", demoExclusiveSeed) {
+		t.Fatal(m.Kind, m.URL)
+	}
+	profile := func() vault.ExclusiveProfile {
+		t.Helper()
+		var sealed []byte
+		exclusiveOK(t, s.db.QueryRow(`SELECT enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&sealed))
+		p, err := s.vault.OpenExclusiveProfile(id, "p@example.test", sealed)
+		exclusiveOK(t, err)
+		return p
+	}
+	// An older server reads Inbox, and Source only if it knows the name.
+	if p := profile(); p.Inbox != "" || p.Source != "sample" || p.SourceURL != "" {
+		t.Fatal("not what an older server can put aside", p.Source)
+	}
+	inbox.Websites = inbox.Websites[1:]
+	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{Password: "another"}, "platform"))
+	if m := from(); m.Kind != inbox.Person || m.Proof != "" || profile().Source != "sample" || profile().Password != "another" {
+		t.Fatal("without the website", m.Kind, profile().Source)
+	}
+	// What was stored before there was a list.
+	exclusiveOK(t, s.EditExclusive(id, ExclusiveEdit{MailSource: "visit"}, "platform"))
+	if m := from(); m.Kind != inbox.Visit || m.URL != "https://box.example.test/x" || m.Website.Name != "样例二站" || profile().Source != "visit" || m.Proof != "" {
+		t.Fatal(m.Kind, m.URL)
 	}
 }
 

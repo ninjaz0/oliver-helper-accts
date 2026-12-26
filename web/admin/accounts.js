@@ -30,7 +30,7 @@ function sold(a, ctx) {
     windows, told: wrong === '读不到额度' && windows.some(w => w.old), quiet: ['assigned', 'ready'].includes(a.status) ? '' : exclusiveStatusLabel(a.status),
     term: a.status === 'expired' ? fmtDay(a.endsAt, at(ctx.clock)) : a.endsAt ? remains(a.endsAt, ctx.clock, '剩 ') : a.tenantId ? '已暂停计时' : `交付后 ${a.serviceDays} 天`, soon: a.status !== 'expired' && urgent(a.endsAt, ctx.clock),
     ends: Date.parse(a.endsAt) || Infinity, created: a.createdAt || '', using, readable,
-    words: [a.email, a.note, a.planType, '独享', exclusiveStatusLabel(a.status), wrong, user?.name, user?.username] };
+    lapsed: a.mailGone && a.status !== 'expired' ? '取码网站已停用' : '', words: [a.email, a.note, a.planType, '独享', exclusiveStatusLabel(a.status), wrong, user?.name, user?.username] };
 }
 
 function pooled(a, ctx) {
@@ -71,7 +71,7 @@ function row(i, chosen) {
           return `<td>${window ? small(window) : ''}</td>`;
         }).join('');
   return `<tr data-key="${esc(i.key)}" data-account-row="${esc(i.id)}" class="acc-row${chosen ? ' is-chosen' : ''}">
-    <td><button type="button" class="acc-open" data-account-open="${esc(i.key)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(i.email)}</span></button>${i.told ? `<span class="acc-note is-warn">${esc(i.wrong)}${i.note ? `<span class="muted"> · ${esc(i.note)}</span>` : ''}</span>` : i.note ? `<span class="acc-note">${esc(i.note)}</span>` : ''}</td>
+    <td><button type="button" class="acc-open" data-account-open="${esc(i.key)}" aria-pressed="${chosen}"><span class="acc-mail">${esc(i.email)}</span></button>${i.told ? `<span class="acc-note is-warn">${esc(i.wrong)}${i.note ? `<span class="muted"> · ${esc(i.note)}</span>` : ''}</span>` : i.note ? `<span class="acc-note">${esc(i.note)}</span>` : ''}${i.lapsed ? `<span class="acc-note is-warn">${i.lapsed}</span>` : ''}</td>
     <td class="acc-plan">${esc(i.plan)}</td><td class="acc-who">${i.who ? esc(i.who) : i.assign ? button(act('assign', i.id) + off(i.checking), '分配', 'btn--sm') : '—'}</td>
     ${middle}<td class="acc-term${i.soon ? ' is-warn' : ''}">${esc(i.term)}</td></tr>`;
 }
@@ -99,6 +99,7 @@ function soldDetail(i, { clock, busy, chart }) {
       ${fact('有效期', a.endsAt ? esc(fmtDay(a.endsAt, now)) + (over ? '' : '，' + remains(a.endsAt, clock, '剩 ')) : esc(i.term))}
       ${fact('正在使用', i.using ? `${i.using} 台电脑` : '没有电脑')}
       ${fact('登录的电脑', `${own.length} 台${lost ? `，${lost} 台要重新登录` : ''}`, over ? '' : act('manage', a.id) + off(busy))}
+      ${fact('取码渠道', i.lapsed && `<span class="is-warn">${i.lapsed}</span>`, act('manage', a.id) + off(busy))}
       ${fact('添加', esc(fmtDateTime(a.createdAt)))}</div>
     <div class="detail__ops">${over ? '' : op('i-key', act('manage', a.id) + off(busy), '资料与登录')}${!over && a.status !== 'pending' && i.readable ? op('i-refresh', act('check', a.id) + off(busy), busy ? '读取中…' : '刷新额度') : ''}
       ${op('i-log', `data-account-log="${esc(a.id)}"`, '记录')}${op('i-trash', `data-acc-del="${esc(a.id)}"`, '删除', true)}</div>`;

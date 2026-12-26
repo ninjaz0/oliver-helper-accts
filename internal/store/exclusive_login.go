@@ -233,7 +233,7 @@ func (DeviceLoginInput) GoString() string { return "[REDACTED DeviceLoginInput]"
 type DeviceLoginStart struct {
 	Flow               string
 	Email, Plan, Rules string
-	Source, SourceURL  string // where its mail can be read
+	Mail               MailSource // where its mail can be read
 }
 
 func (DeviceLoginStart) String() string   { return "[REDACTED DeviceLoginStart]" }
@@ -278,7 +278,8 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 	}
 	now := s.Now().Unix()
 	out.Flow, out.Email, out.Plan = NewID("sgn"), a.Email, a.PlanType
-	out.Source, out.SourceURL = mailSource(p)
+	out.Mail = MailSource{Card: card, Address: a.Email, Tenant: tenant}
+	out.Mail.fill(p)
 	// A computer has one sign-in to a card at a time.
 	if _, err = tx.Exec(`DELETE FROM exclusive_signins WHERE began_at<=? OR card_id=? AND device_id=?`, now-signinKept, card, device); err != nil {
 		return out, err
@@ -877,6 +878,9 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 			address = at
 		}
 		if kind, address, err = cleanMailSource(kind, address); err != nil {
+			return err
+		}
+		if err = checkProofKey(kind, p.TOTPSecret); err != nil {
 			return err
 		}
 		setMailSource(&p, kind, address)

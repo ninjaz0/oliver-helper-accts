@@ -90,8 +90,10 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
     more.checks = checks;
     more.codes = codes.waiting();
     more.served = codes.served;
-    document.title = more.codes.length ? `(${more.codes.length}) ${title}` : title;
-    const n = todos(snap, more, clock).length, today = new Date(clock.now());
+    // Where the server still looks for the code, nobody has to do anything yet.
+    const auto = more.codes.filter(m => m.auto).length, asked = more.codes.length - auto;
+    document.title = asked ? `(${asked}) ${title}` : title;
+    const n = todos(snap, more, clock).length - auto, today = new Date(clock.now());
     onCount(n);
     if (!shown) return;
     onTitle(n ? `${n} 件事要处理` : more.loaded ? '今天没有要处理的' : '总览', `${today.getMonth() + 1} 月 ${today.getDate()} 日，${'周日 周一 周二 周三 周四 周五 周六'.split(' ')[today.getDay()]}`, !n && !!more.loaded);
