@@ -64,7 +64,7 @@ func (c *Core) startHostingForChoice(ctx context.Context, raw json.RawMessage) e
 		return errors.New("无效托管选项")
 	}
 	at := clickOf(raw)
-	intent, _ := json.Marshal(map[string]any{"intent": p.HostingIntent, "run": at.Run, "n": at.N})
+	intent, _ := json.Marshal(map[string]any{"intent": p.HostingIntent, "id": p.ID, "run": at.Run, "n": at.N})
 	_, err := c.lifecycleCall(ctx, "set_hosting_intent", intent)
 	return err
 }

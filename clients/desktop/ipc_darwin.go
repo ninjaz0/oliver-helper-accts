@@ -199,7 +199,7 @@ func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 		return secret, nil
 	case "exclusive_login_start", "exclusive_login_status", "exclusive_login_fail", "exclusive_login_cancel":
 		var s agent.CardSignin
-		if json.Unmarshal(data, &s) != nil || s.Flow == "" || s.Phase == "" {
+		if json.Unmarshal(data, &s) != nil || s.Flow == "" && method != "exclusive_login_cancel" || s.Phase == "" { // one may be cancelled before it has a name
 			return nil, errIncompatible
 		}
 		return s, nil

@@ -99,7 +99,7 @@ func (c settledCore) Call(ctx context.Context, method string, params json.RawMes
 	if err := stillWanted(ctx, method, params); err != nil {
 		return nil, err
 	}
-	if startsHosting(method, params) {
+	if startsHosting(method, params) || method == "exclusive_login_start" || method == "exclusive_login_cancel" {
 		params = numbered(ctx, params)
 	}
 	return c.coreCaller.Call(ctx, method, params)

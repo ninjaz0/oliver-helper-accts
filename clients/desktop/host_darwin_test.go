@@ -732,3 +732,48 @@ func TestQuitOvertakesTheShell(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A request that takes long holds everything else up, but not whoever cancels. That
+// may come before the sign-in has a name, and is no reason to give up on the core.
+func TestCancellingWaitsForNothing(t *testing.T) {
+	dir := stateDir(t)
+	localServer(t, dir, "session")
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	h.childPID = os.Getpid()
+	if err := h.attach(t.Context(), h.childPID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.claimSession(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	b, _, _ := newTestBridge(t)
+	b.signin.core = settledCore{h, b}
+	h.op.Lock()
+	defer h.op.Unlock()
+	client := h.client
+	if err := client.serial.lock(t.Context()); err != nil { // its last request is still under way
+		t.Fatal(err)
+	}
+	defer client.serial.Unlock()
+	began := time.Now()
+	if err := b.signin.cancelCard(clicked(t.Context()), "", "exc_1"); err != nil || time.Since(began) > 2*time.Second {
+		t.Fatal(err, time.Since(began))
+	}
+	var l struct{ NotNow []string }
+	raw, err := os.ReadFile(filepath.Join(dir, "lifecycle.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &l); err != nil || len(l.NotNow) != 1 || l.NotNow[0] != "exc_1" {
+		t.Fatal(err, string(raw))
+	}
+	select {
+	case <-client.done:
+		t.Fatal("has given up on the core")
+	default:
+	}
+	if h.client != client || h.Snapshot().Lifecycle.Phase == "incompatible" {
+		t.Fatal("takes it for another version")
+	}
+}

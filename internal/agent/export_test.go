@@ -124,6 +124,23 @@ func RefusesWrites(c *Core, refuse func(path string) error) {
 	c.mu.Unlock()
 }
 
+// HearsWrites does that for a program that has not started yet, or is Frozen.
+func HearsWrites(c *Core, hear func(path string) error) {
+	c.beforeWrite = hear
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.daemon != nil && c.daemon.Writer != nil {
+		c.daemon.Writer.beforeWrite = hear
+	}
+}
+
+// Frozen runs f while nothing on this computer changes.
+func Frozen(c *Core, f func()) {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	f()
+}
+
 // SteadyClock makes the clock for terms out of the parts of a test.
 var SteadyClock = steadyClock
 

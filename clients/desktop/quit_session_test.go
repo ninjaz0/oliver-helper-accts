@@ -122,7 +122,7 @@ func TestClicksKeepTheirNumbers(t *testing.T) {
 	if _, err := c.Call(signin, "exclusive_login_status", nil); err != nil {
 		t.Fatal("the sign-in itself goes on", err)
 	}
-	if number(numbered(signin, nil)) >= stop || number(hostingFor(signin, "session")) >= stop {
+	if number(numbered(signin, nil)) >= stop || number(hostingFor(signin, "session", nil)) >= stop {
 		t.Fatal("has become a new one")
 	}
 	// The controller has the number of the click that began the sign-in.

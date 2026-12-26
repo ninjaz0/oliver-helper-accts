@@ -528,7 +528,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   /** Where login has no place, a sign-in under way can still be cancelled. */
   const cancelSignin = () => h('div', { class: 'xc-login' },
     btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || tooLate(),
-      onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
+      onClick: () => op('exclusive-signin', () => call('cancel_card_signin')) }));
 
   function login(card, now) {
     const installed = view.installedEmail || '';
@@ -551,7 +551,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     if (running()) {
       return h('div', { class: 'xc-login' }, ...install(active).nodes,
         btn({ label: '取消登录', block: true, variant: 'secondary', fkey: 'xc:login', disabled: !!busy || tooLate(),
-          onClick: () => op('exclusive-signin', () => call('stop_card_signin')) }));
+          onClick: () => op('exclusive-signin', () => call('cancel_card_signin')) }));
     }
     if (active) {
       label = '退出本机登录';
@@ -559,7 +559,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       status = view.restoreRestartsDesktop ? '退出会重启 ChatGPT，运行中的任务会中断' : '';
     } else if (pending) {
       label = installed ? '切换中…' : '取消上号';
-      run = () => call('stop_hosting');
+      run = () => call('stop_hosting', { cancel: card.id });
       status = '正在将此账号用于本机';
     } else if (empty) status = '额度已用完，重置后可用于本机';
     const key = active || pending ? 'exclusive-logout' : first ? 'exclusive-signin' : 'exclusive-login';

@@ -28,9 +28,10 @@ type updating struct {
 	*signinGateway
 	home    string
 	mode    string
-	skipped atomic.Int64 // uptime and clock moved forward
-	wall    atomic.Int64 // the clock alone was set
-	reset   atomic.Bool  // the computer was restarted
+	skipped atomic.Int64            // uptime and clock moved forward
+	wall    atomic.Int64            // the clock alone was set
+	writes  func(path string) error // hears of every write of the program
+	reset   atomic.Bool             // the computer was restarted
 	stop    context.CancelFunc
 	done    chan struct{}
 	card    string
@@ -55,6 +56,9 @@ func (u *updating) boot(build string) {
 	c, err := agent.NewCore(u.dir, []string{u.home})
 	u.must(err)
 	c.OpenAI.AuthBaseURL, c.OpenAI.ChatGPTBaseURL = u.openai.URL, u.openai.URL
+	if u.writes != nil {
+		agent.HearsWrites(c, u.writes)
+	}
 	u.t.Cleanup(agent.SignsIn(c, u.page))
 	c.DesktopRunning = u.app.running.Load
 	c.Desktop = agent.NewDesktopManager(u.app)

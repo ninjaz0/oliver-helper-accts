@@ -594,6 +594,17 @@ func (h *macHost) callClient(ctx context.Context, method string, raw json.RawMes
 	return result, err
 }
 
+// callDirectly asks on a connection of its own. Everything else has to wait until
+// the last request is over, and whoever cancels means just that one.
+func (h *macHost) callDirectly(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	c, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), false, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { c.conn.Close(); <-c.done }()
+	return c.Call(ctx, method, raw)
+}
+
 // How long a page waits for its turn before it is told that the core is busy.
 const snapshotPatience = 1500 * time.Millisecond
 
@@ -606,6 +617,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if p := (struct{ Person bool }{}); m == "exclusive_login_cancel" && json.Unmarshal(raw, &p) == nil && p.Person {
+		return h.callDirectly(ctx, m, raw)
 	}
 	if m == "get_snapshot" {
 		// The pages show an older state and stop their buttons when this fails.
@@ -681,7 +695,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 			if raw, err = withHostingIntent(raw, intent); err != nil {
 				return nil, err
 			}
-		} else if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, intent)); err != nil {
+		} else if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, intent, raw)); err != nil {
 			return nil, err
 		}
 	}
@@ -781,7 +795,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		if !h.ownsSession() {
 			return agent.ErrCoreLocked
 		}
-		if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto")); err != nil {
+		if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto", nil)); err != nil {
 			return err
 		}
 		h.detach()
@@ -811,7 +825,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		return errors.New("尚未确认后台运行，请检查系统设置")
 	}
 	if h.Snapshot().Lifecycle.Intent == "stopped" {
-		_, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto"))
+		_, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto", nil))
 		return err
 	}
 	return nil

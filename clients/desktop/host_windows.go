@@ -81,7 +81,7 @@ func (h embeddedHost) Call(ctx context.Context, m string, p json.RawMessage) (an
 			if p, err = withHostingIntent(p, "session"); err != nil {
 				return nil, err
 			}
-		} else if _, err := h.Core.Call(ctx, "set_hosting_intent", hostingFor(ctx, "session")); err != nil {
+		} else if _, err := h.Core.Call(ctx, "set_hosting_intent", hostingFor(ctx, "session", p)); err != nil {
 			return nil, err
 		}
 	}

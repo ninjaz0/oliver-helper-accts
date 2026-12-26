@@ -138,6 +138,9 @@ func (c *Core) clearChoice(release bool) error {
 	c.life.Epoch++
 	c.life.TargetGrant = nil
 	c.life.ExclusiveHold, c.life.Quit = true, nil // That says more.
+	if release {                                  // they sign out, and the cards are theirs
+		c.life.NotNow = nil
+	}
 	err := c.saveLife()
 	c.lifeMu.Unlock()
 	if err != nil {
@@ -183,7 +186,7 @@ func (c *Core) selectCloud(id string) (any, error) {
 	return c.Snapshot(), nil
 }
 func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-	var p struct{ Intent, Action, Path, OpID string }
+	var p struct{ Intent, Action, Path, OpID, ID string }
 	if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
 		return nil, errors.New("参数格式无效")
 	}
@@ -203,6 +206,10 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		if clickOf(raw).before(c.lastEnd) {
 			c.lifeMu.Unlock()
 			return nil, errStoppedSince
+		}
+		if clickOf(raw).before(c.cancelledAt[p.ID]) { // ahead of asking for that card
+			c.lifeMu.Unlock()
+			return nil, errNotNow
 		}
 		if c.life.PendingReturn != nil || len(c.life.Conflicts) > 0 || c.life.Op != nil {
 			c.lifeMu.Unlock()

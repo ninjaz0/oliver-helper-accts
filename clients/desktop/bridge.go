@@ -114,6 +114,7 @@ var shellMethods = map[string]bool{
 	"start_card_signin":         true,
 	"show_card_signin":          true,
 	"stop_card_signin":          true,
+	"cancel_card_signin":        true,
 	"install_chatgpt":           true,
 	"install_codex":             true,
 	"pick_codex_home":           true,
@@ -214,7 +215,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
 		"retry_crash_report", "delete_queued_report", "get_report_outbox", "preview_report", "submit_report", "dismiss_crash",
 		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive", "ip_continue",
-		"start_card_signin", "show_card_signin", "stop_card_signin", "install_chatgpt", "install_codex",
+		"start_card_signin", "show_card_signin", "stop_card_signin", "cancel_card_signin", "install_chatgpt", "install_codex",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
 		"retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
@@ -243,6 +244,15 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	}
 	if endsHosting(method, params) {
 		endedNow(ctx)
+		var p struct{ Cancel string }
+		if json.Unmarshal(params, &p) == nil && p.Cancel != "" {
+			// The installation of this card is given up. It stays away also when they go
+			// on with another one, and the core hears of that before it can stop.
+			if err := b.signin.cancelCard(ctx, "", p.Cancel); err != nil && err.Error() == agent.CancelNotSaved {
+				return nil, err // Anything else goes for stopping as well, which says so.
+			}
+			params = nil
+		}
 	}
 	seq := b.revision.Add(1)
 	if shellMethods[method] {
@@ -366,6 +376,11 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return b.signin.current(), nil
 	case "stop_card_signin":
 		b.signin.stop()
+		return b.signin.current(), nil
+	case "cancel_card_signin":
+		if err := b.signin.cancelled(ctx); err != nil {
+			return nil, errors.New(agent.UserErrorText(err.Error()))
+		}
 		return b.signin.current(), nil
 	case "install_chatgpt":
 		return b.installCall(b.install, params)
