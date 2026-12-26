@@ -241,7 +241,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		}
 		return res, nil
 	}
-	if endsHosting(method) {
+	if endsHosting(method, params) {
 		endedNow(ctx)
 	}
 	seq := b.revision.Add(1)
@@ -280,7 +280,7 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 	if err := stillWanted(ctx, method, params); err != nil {
 		return nil, err
 	}
-	if startsHosting(method, params) || endsHosting(method) {
+	if startsHosting(method, params) || endsHosting(method, params) {
 		params = numbered(ctx, params)
 	}
 	res, err := b.core.Call(ctx, method, params)

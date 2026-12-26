@@ -1320,8 +1320,13 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	}
 
 	// All state-changing methods are serialized across peers.
-	switch method {
-	case "stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity":
+	personal := false
+	if method == "switch_account" || method == "switch_account_if_match" {
+		var p struct{ Source string }
+		personal = json.Unmarshal(raw, &p) == nil && p.Source == "personal"
+	}
+	switch {
+	case personal, slices.Contains([]string{"stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity", "restore_personal"}, method):
 		c.lifeMu.Lock()
 		c.endedAt(clickOf(raw))
 		c.lifeMu.Unlock()

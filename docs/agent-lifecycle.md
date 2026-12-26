@@ -212,7 +212,7 @@ macOS 复用随应用签名分发的 `accts-agent serve-local`。它独占 [Core
 | `switch_account_if_match` 带的 `hostingIntent` | 沿用，`startHostingForChoice` 转交 | 后台同一把操作锁里 | 后台 `set_hosting_intent`、`asksAgain` |
 | 一键上号，登录完以后选账号 | `Bridge.Call`，`startAt(ctx)` 接着用 | 登录窗口 → `putOn` → `settledCore.Call` → 同点账号 | 同点账号 |
 | 打开后台托管 | `Bridge.Call` | `macHost.enable` → `hostingFor(ctx)` | 后台 `set_hosting_intent` |
-| 停止、归还、退出登录 | `Bridge.Call`，`endedNow` 记在界面 | `callCore` → `stopWithVersion`，或 `embeddedHost.Call` | 后台到达时先记号 `endedAt`，再排队 |
+| 停止、归还、退出登录、退出本机登录（`restore_personal`）、切换到自己的账号 | `Bridge.Call`，`endedNow` 记在界面 | `callCore` → `stopWithVersion`，或 `embeddedHost.Call` | 后台到达时先记号 `endedAt`，再排队 |
 | 关闭后台托管 | 同上 | `macHost.disable` → `stopWithVersion` | 同上 |
 | 退出程序，包括先归还、先停止 | `Bridge.Call`，`quitApp` 里 `endedNow` | `quitSession`，不等任何锁；没有会话进程而上次被中断时，先启动它 | 后台 `QuitSession` |
 | 注销、关机 | `Shell.userLeaves` | `quitSession` | 后台 `QuitSession` |
@@ -223,3 +223,5 @@ macOS 复用随应用签名分发的 `accts-agent serve-local`。它独占 [Core
 已知限制：
 - 首次点号还没连上时电脑重启，而且重启后已经开了更久，不能确定重启过，会和 0.7.3 一样自己接上。
 - Mac 上两份登录目录只写完一份就断电，重启后要等下一次托管才清理。
+- Mac 上会话进程刚结束、界面还没发现时退出，不会留下记录。
+- Mac 上第一次启动会话进程期间系统注销，更早的点号没有再比一次。打开后台托管的请求晚到也一样。

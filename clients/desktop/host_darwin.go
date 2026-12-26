@@ -376,23 +376,27 @@ func (h *macHost) quitSession(name string, at json.RawMessage) error {
 	return h.tellSession(agent.QuitSession, name, at)
 }
 
-func (h *macHost) hasSession() bool {
+func (h *macHost) hasSession() bool { return h.liveSession() != nil }
+
+// liveSession is the connection to the process of this session, nil if there is
+// none any more. It may change at any moment: use what this has returned.
+func (h *macHost) liveSession() *ipcClient {
 	p := h.session.Load()
 	if p == nil {
-		return false
+		return nil
 	}
 	select {
 	case <-p.done:
-		return false
+		return nil
 	default:
-		return true
+		return p
 	}
 }
 func (h *macHost) keepSession(name string) { _ = h.tellSession(agent.KeepSession, name, nil) }
 
 func (h *macHost) tellSession(method, name string, at json.RawMessage) error {
-	p := h.session.Load()
-	if !h.hasSession() {
+	p := h.liveSession()
+	if p == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

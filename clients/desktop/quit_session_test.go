@@ -176,3 +176,23 @@ func TestSystemEnds(t *testing.T) {
 		}
 	}
 }
+
+// Going back to a login of one's own says no to all that was asked for before.
+func TestTheOwnLoginEndsHosting(t *testing.T) {
+	for _, call := range [][2]string{{"restore_personal", ""}, {"switch_account", `{"source":"personal","id":"p"}`}, {"logout", ""}} {
+		b, core, _ := newTestBridge(t)
+		before := clicked(t.Context())
+		if _, err := bcall(t, b, call[0], call[1]); err != nil && call[0] != "restore_personal" { // it answers in another form
+			t.Fatal(call, err)
+		}
+		if n := len(core.methods()); n == 0 || !strings.Contains(string(core.calls[0].at), `"run"`) {
+			t.Fatal(call, "has no number")
+		}
+		if err := stillWanted(before, "connect", nil); !errors.Is(err, errStoppedSince) {
+			t.Fatal(call, err)
+		}
+	}
+	if endsHosting("switch_account", json.RawMessage(`{"source":"cloud","id":"g"}`)) {
+		t.Fatal("asks for an account")
+	}
+}

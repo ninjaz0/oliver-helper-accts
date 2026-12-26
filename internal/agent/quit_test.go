@@ -231,6 +231,7 @@ func TestStoppingOvertakesAClick(t *testing.T) {
 			l.must(l.u.core.QuitSession("a", at(6, "")))
 			l.u.call(l.t, "prepare_shutdown", "")
 		},
+		"goes back to the own login": func(l *likeBefore) { _, _ = l.u.core.Call(l.t.Context(), "restore_personal", at(6, "")) },
 		"stops, and that waits": func(l *likeBefore) {
 			done := agent.HoldOperations(l.u.core)
 			time.AfterFunc(300*time.Millisecond, done)
@@ -251,7 +252,7 @@ func TestStoppingOvertakesAClick(t *testing.T) {
 			if got := l.settles(); got != "own, disconnected" {
 				t.Fatal(got)
 			}
-			if intent := l.u.core.Snapshot().Lifecycle.Intent; name != "quits" && intent != "stopped" {
+			if intent := l.u.core.Snapshot().Lifecycle.Intent; strings.HasPrefix(name, "stops") && intent != "stopped" {
 				t.Fatal("hosts again", intent)
 			}
 			if name == "quits" && l.quit() != "a" {

@@ -698,6 +698,29 @@ func TestQuitOvertakesTheShell(t *testing.T) {
 	if quit() != "" || srv.Snapshot().Lifecycle.Intent != "session" {
 		t.Fatal(quit())
 	}
+	// The connection comes and goes while its user quits. Whatever was looked at is
+	// what gets used.
+	p, stop, gone := h.session.Load(), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(gone)
+		for {
+			select {
+			case <-stop:
+				h.session.Store(p)
+				return
+			default:
+				h.session.Store(nil)
+				h.session.Store(p)
+			}
+		}
+	}()
+	for range 300 {
+		if err := h.tellSession(agent.KeepSession, "nobody", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	<-gone
 	// This program remembers the last end as well. The process that has heard of it
 	// may be gone, like that of a background that was turned off.
 	before = clicked(t.Context())

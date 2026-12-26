@@ -287,10 +287,13 @@ func numbered(ctx context.Context, raw json.RawMessage) json.RawMessage {
 }
 
 // endsHosting are the other clicks whose order counts.
-func endsHosting(method string) bool {
+func endsHosting(method string, raw json.RawMessage) bool {
 	switch method {
-	case "stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity":
+	case "stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity", "restore_personal":
 		return true
+	case "switch_account", "switch_account_if_match":
+		var p struct{ Source string }
+		return json.Unmarshal(raw, &p) == nil && p.Source == "personal"
 	}
 	return false
 }
