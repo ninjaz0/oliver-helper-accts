@@ -2,6 +2,7 @@
 // Amounts are whole cents everywhere, prices always come from the server.
 import { api, createLatestRequest } from './api.js';
 import { copyFrom, esc, fmtDateTime, labelled, setBusy } from './format.js';
+import { levelLine, levelTable, priceParts } from './levels.js';
 import { menu, menuItem } from './menu.js';
 import { morph } from './motion.js';
 import { passwordProblem } from './session.js';
@@ -79,8 +80,8 @@ export function productCard(p, shop, orders, compared = false) {
       ${big && (p.stock > 0 || !p.allowQueue) ? `<span class="product__stock"><span class="dot ${p.stock > 0 ? 'dot--online' : 'dot--offline'}"></span>${p.stock > 0 ? '有货' : '暂时无货'}</span>` : ''}</div>
     <h2 class="product__name">${esc(big && plans[p.plan] || p.name)}</h2>
     ${text.more ? `<p class="product__text">${esc(text.more)}</p>` : ''}
-    <div class="product__foot"><div>${p.special ? '<div class="product__special">老用户价</div>' : ''}<div class="product__give">${esc(big ? facts(p)[1][1] : stock.replace(' · ', '，'))}${p.maxPerUser ? `，每人限购 ${p.maxPerUser} 件` : ''}</div>
-      <div class="product__price"><strong class="num">${price(p.price)}</strong>${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
+    <div class="product__foot"><div>${p.special ? '<div class="product__special">老用户价</div>' : p.priceName ? `<div class="product__special">${esc(p.priceName)}价</div>` : ''}<div class="product__give">${esc(big ? facts(p)[1][1] : stock.replace(' · ', '，'))}${p.maxPerUser ? `，每人限购 ${p.maxPerUser} 件` : ''}</div>
+      <div class="product__price"><strong class="num">${price(p.price)}</strong>${p.listPrice > p.price ? `<s class="num"><span class="sr-only">普通价 </span>${price(p.listPrice)}</s>` : ''}${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
       <button type="button" class="btn btn--lg btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button></div></article>`;
 }
 
@@ -285,13 +286,13 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   const views = {
     shop: () => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
       shop = data; orders = list;
-      onMoney(shop.wallet);
+      onMoney(shop.wallet, shop);
       const own = shop.products.filter(p => p.effect === 'exclusive');
       const renewals = shop.products.filter(p => p.effect === 'exclusive_renew' && availability(p, orders)[1]);
       // The shortcuts cover the first product of each plan. Keep alternate offers for sale.
       const other = shop.products.filter(p => p.effect === 'manual' ||
         (renewals.includes(p) && p !== renewals.find(r => r.plan === p.plan)));
-      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${renewLine(renewals)}${own.length || other.length || renewals.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
+      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${shop.level ? `<div class="shop-top" data-key="top">${renewLine(renewals)}${levelLine(shop.level)}</div>` : renewLine(renewals)}${own.length || other.length || renewals.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
         ${other.length ? `<div class="products products--small">${other.map(p => productCard(p, shop, orders)).join('')}</div>` : ''}${compare(own)}`
         : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>'}</div>`);
       // The requested purchase opens once.
@@ -314,7 +315,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       bills = { wallet: w.wallet, topups: w.topups, entries: w.entries, more: w.entries.length === 50 ? w.entries.at(-1).id : 0 };
       // Orders carry actions, so none are offered before they were read.
       if (orderState !== 'read') { orders = []; orderNext = 0; }
-      onMoney(w.wallet);
+      onMoney(w.wallet, data);
       drawBills({ status: open ? waiting(open) : '' });
       retry = null;
       // One of these has arrived, and this read is the first to know. Another
@@ -478,7 +479,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       <div class="shop-what"><strong>${esc(p.name)}</strong>${p.days ? `<span>${[plans[p.plan], `${p.days} 天`].filter(Boolean).join(' · ')}</span>` : ''}</div>
       ${choices.length ? `<div class="field"><label class="field__label" for="buy-parent">续费的账号</label><select class="select" id="buy-parent">${choices.map(o =>
         `<option value="${esc(o.id)}" ${o.id === parent ? 'selected' : ''}>${esc(o.cardEmail || o.name)} · ${esc(fmtDateTime(o.endsAt))} 到期</option>`).join('')}</select></div>` : ''}
-      <dl class="shop-sum">${waits ? `<div><dt>交付</dt><dd>补货后交付</dd></div>` : ''}<div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
+      <dl class="shop-sum">${waits ? `<div><dt>交付</dt><dd>补货后交付</dd></div>` : ''}${priceParts(p).map(([name, n]) => `<div><dt>${esc(name)}</dt><dd class="num${n < 0 ? ' is-off' : ''}">${yuan(n)}</dd></div>`).join('')}<div><dt>价格</dt><dd class="num">${yuan(p.price)}</dd></div><div><dt>账户余额</dt><dd class="num">${yuan(have)}</dd></div>
         <div><dt>${pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额'}</dt><dd class="num">${yuan(pay || Math.abs(short))}</dd></div>${pay > short && short > 0 ? `<div><dt>多付的进余额</dt><dd class="num">${yuan(pay - short)}</dd></div>` : ''}</dl></form>`,
     `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
       ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="buy-topup"' : 'form="buy-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="buy-form" class="btn btn--primary">支付宝支付 ${yuan(pay)}</button>` : ''}`
@@ -742,6 +743,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     if (!btn || root.inert) return;
     const d = btn.dataset;
     if (d.go) go(d.go);
+    else if ('levels' in d) open('会员等级', levelTable(shop));
     else if (d.bills) { kind = d.bills; drawBills(); }
     else if ('reload' in d) views[view]();
     else if (d.buy) buy(shop.products.find(p => p.id === d.buy));

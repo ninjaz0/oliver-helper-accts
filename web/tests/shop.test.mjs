@@ -404,7 +404,7 @@ async function productList(t) {
   shop.show();
   await drain();
   const click = dataset => admin.onclick({ target: { closest: () => ({ dataset }) } });
-  return { body, dialog, title, text, live, list, change, said, product, click, ask: () => click({ deleteProduct: product.id }), confirm: () => form.onsubmit({ preventDefault() {} }) };
+  return { page, form, dialogs, body, dialog, title, text, live, list, change, said, product, click, ask: () => click({ deleteProduct: product.id }), confirm: () => form.onsubmit({ preventDefault() {} }) };
 }
 
 test('a product is deleted after one question, also if somebody else was quicker', async t => {
@@ -448,4 +448,43 @@ test('a price group names only products that are there', async t => {
   await drain();
   assert.match(body.innerHTML, /测试 &lt;b&gt; <span class="num">¥0\.50/);
   assert.doesNotMatch(body.innerHTML, /prd_gone|0\.70/);
+});
+
+test('the offers share one tab, and a level price is sent with what it was based on', async t => {
+  const { page, form, dialogs, body, text, live, title, dialog, list, change, said, click, confirm } = await productList(t);
+  const levels = { open: 0, version: 7, levels: [1, 2, 3].map(rank => ({ rank, name: ['新月', '弦月', '满月'][rank - 1], spent: rank * 10000 })),
+    products: [{ id: 'prd_1', name: '测试', version: 3, price: 6800, prices: [6500, 0, 6100], floor: 5500 }], users: [{ id: 'u', spent: 20000, atLeast: 0, rank: 2 }] };
+  list.mock.mockImplementation(async path => path === '/levels' ? levels : { groups: [], users: [], products: [] });
+  click({ shopView: 'groups' });
+  await drain();
+  assert.match(body.innerHTML, /data-shop-view="groups">价格组[^]*data-shop-view="levels">会员/);
+  const scope = {}, find = page.querySelector;
+  page.querySelector = sel => sel === '#level-scope' ? scope : find(sel);
+  click({ shopView: 'levels' });
+  await drain();
+  assert.match(body.innerHTML, /弦月[^]*1 人[^]*¥68\.00[^]*¥65\.00[^]*—[^]*¥61\.00[^]*¥55\.00/);
+  assert.match(body.innerHTML, /value="0" selected>不开放/);
+  scope.value = '2'; // nothing is open before the question has been answered
+  scope.onchange();
+  assert.equal(scope.value, 0);
+  assert.match(text.innerHTML, /现在有 1 人达到等级，之后按会员价购买/);
+  dialogs.close();
+  const typed = { '#lp-1': '66', '#lp-2': '', '#lp-3': '60.5', '#lp-floor': '55' };
+  const error = form.querySelector('[data-error]');
+  form.querySelector = sel => sel === '[data-error]' ? error : sel in typed ? { value: typed[sel] } : {};
+  click({ levelPrices: 'prd_1' });
+  assert.match(title.textContent, /会员价 · 测试/);
+  for (const [bad, why] of [[{ '#lp-1': '69' }, /新月价不能高于普通价/], [{ '#lp-3': '67' }, /满月价不能高于新月价/], [{ '#lp-3': '54' }, /满月价低于最低成交价/], [{ '#lp-floor': '70' }, /最低成交价不能高于/], [{ '#lp-1': 'x' }, /两位小数/]]) {
+    const before = { ...typed };
+    Object.assign(typed, bad);
+    await confirm();
+    assert.match(error.textContent, why);
+    Object.assign(typed, before);
+  }
+  assert.equal(change.mock.callCount(), 0);
+  await confirm();
+  await drain();
+  assert.deepEqual(change.mock.calls.map(c => c.arguments), [['PUT', '/levels/products/prd_1', { version: 3, prices: [6600, 0, 6050], floor: 5500, levels: 7 }]]);
+  assert.deepEqual(said.at(-1), ['会员价已保存', 'success']);
+  assert.ok(!dialog.open && text && live);
 });

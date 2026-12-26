@@ -210,6 +210,7 @@ export const api = {
 
   // Shop. All amounts are whole cents.
   shop: (opts) => request('GET', '/api/shop', undefined, opts),
+  levelSeen: (rank) => request('POST', '/api/shop/level/seen', { rank }),
   orders: (params, opts) => request('GET', `/api/shop/orders${query(params)}`, undefined, opts),
   placeOrder: (body) => request('POST', '/api/shop/orders', body),
   cancelOrder: (id) => request('POST', `/api/shop/orders/${encodeURIComponent(id)}/cancel`, {}),
