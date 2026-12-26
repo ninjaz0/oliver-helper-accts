@@ -1179,7 +1179,7 @@ test('a renewal opens once, survives a failed read and cannot fall back to anoth
 });
 
 // Run the real portal on the same offline routes as the component tests.
-async function openPortal(state, hash = '', orders = []) {
+async function openPortal(state, hash = '', orders = [], more = {}) {
   page.setDefaultTimeout(4000);
   const requests = [];
   await page.route('https://motion.test/index.html', route => route.fulfill({ path: new URL('../index.html', import.meta.url).pathname }));
@@ -1191,7 +1191,7 @@ async function openPortal(state, hash = '', orders = []) {
       return route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } });
     }
     const data = { '/api/usage/devices': { devices: [] }, '/api/usage/report': { by: 'device', summary: {}, breakdown: [], daily: [] },
-      '/api/shop/orders': { orders }, '/api/auth/logout': {} };
+      '/api/shop/orders': { orders }, '/api/auth/logout': {}, ...more };
     return route.fulfill({ json: data[path] || {} });
   });
   await page.goto('https://motion.test/index.html' + hash);
@@ -2059,4 +2059,103 @@ test('a code of a kind that this page does not know is not shown as a coupon', a
   const out = await couponShop(0, `api.redeemLook = async () => ({ kind: 'gift' }); press('[data-redeem]'); await flush(); dialog.querySelector('#redeem-code').value = 'abcd'; press('#redeem-ok'); await flush(); return [text(), dialog.querySelector('#redeem-ok').textContent];`);
   assert.match(out[0], /请刷新页面后再兑换/);
   assert.equal(out[1], '兑换');
+});
+
+// One thing at a time is said at the top of the first page.
+const newsShop = more => ({ products: [], wallet: { cash: 0, bonus: 0 }, topupMin: 100, topupMax: 200000, ...more });
+const oneCoupon = { id: 'c', name: '新人券', amount: 500, expiresAt: '2099-01-01T00:00:00Z', state: 'open', tell: 'new' };
+const goalAnswer = fresh => ({ code: 'ABC', status: 'active', maxUses: 0, used: 0, invited: 1, pending: 0, earned: 600, rebateBp: 1000, rebateDays: 7, rebates: [],
+  goal: { steps: [{ need: 1, amount: 500, got: true }, { need: 3, amount: 1000 }], counted: 1, soon: [], rewards: 500, min: 5000, code: 'ABC', friends: [{ name: 'f***', state: 'counted', pending: 0, paid: 600 }], ...(fresh && { fresh }) } });
+const newsText = () => page.locator('#level-up').innerText();
+
+test('news about an invitation wait for those about a coupon, and closing them is final', async () => {
+  const requests = await openPortal(customer(), '', [], { '/api/shop': newsShop({ coupons: [oneCoupon], invite: { kind: 'near', step: 2, need: 3, amount: 1000 } }) });
+  await page.locator('#level-up section').waitFor();
+  assert.match(await newsText(), /收到一张 ¥5 优惠券/);
+  assert.equal(await page.locator('#level-up section').count(), 1);
+  await page.locator('[data-coupon-close]').click();
+  assert.match(await newsText(), /再邀请 1 位，多返 10 元/);
+  await page.locator('[data-invite-close]').click();
+  assert.equal(await page.locator('#level-up').isHidden(), true);
+  assert.deepEqual(requests.filter(([url]) => url.endsWith('/seen')).map(([url, body]) => [new URL(url).pathname, JSON.parse(body)]),
+    [['/api/shop/coupons/seen', { ids: ['c'] }], ['/api/invite/seen', { kind: 'near', need: 3 }]]);
+});
+
+test('a reward that has come is said until its page was opened, and that page says it first', async () => {
+  const requests = await openPortal(customer(), '', [], { '/api/shop': newsShop({ invite: { kind: 'got', step: 1, need: 1, amount: 500 } }), '/api/invite': goalAnswer({ need: 1, amount: 500 }) });
+  await page.locator('#level-up section').waitFor();
+  assert.match(await newsText(), /邀请满 1 位，5 元已到账/);
+  assert.equal(requests.some(([url]) => url.endsWith('/seen')), false, 'seeing the line is not enough');
+  await page.locator('[data-invite-go]').click();
+  await page.locator('.lead--goal').waitFor();
+  assert.equal(await page.locator('.lead--goal h1').innerText(), '邀请满 1 位，5 元已到账');
+  assert.match(await page.locator('.lead--goal').innerText(), /再邀请 2 位，多返 10 元/);
+  assert.deepEqual(requests.filter(([url]) => url.endsWith('/seen')).map(([, body]) => JSON.parse(body)), [{ kind: 'got', need: 1 }]);
+  await page.locator('#portal-nav [data-view="service"]').click();
+  assert.equal(await page.locator('#level-up').isHidden(), true);
+  // What was remembered of the page is already without it.
+  await page.route('https://motion.test/api/invite', () => {});
+  await page.locator('#portal-nav [data-view="invite"]').click();
+  assert.equal(await page.locator('.lead--goal h1').innerText(), '再邀请 2 位，多返 10 元');
+});
+
+test('without rewards the invitation page is the one it was', async () => {
+  const { goal, ...plain } = goalAnswer();
+  const requests = await openPortal(customer(), '', [], { '/api/shop': newsShop({}), '/api/invite': plain });
+  await page.locator('#portal-nav [data-view="invite"]').click();
+  await page.locator('#invite-code').waitFor();
+  assert.match(await page.locator('#portal-shop').innerText(), /我的邀请码\s*ABC\s*复制邀请链接\s*复制邀请码\s*好友下单返 10%，交付 7 天后到账。/);
+  assert.equal(await page.locator('.goal, #level-up section').count(), 0);
+  assert.equal(requests.some(([url]) => url.endsWith('/seen')), false);
+});
+
+test('what rewards would pay is known before they can be saved, and only for what is in the form', async () => {
+  const result = await page.evaluate(async () => {
+    const { createShopAdmin } = await import('/admin/shop.js'), { api } = await import('/api.js');
+    const steps = [{ need: 1, amount: 500 }, { need: 3, amount: 1000 }, { need: 0, amount: 0 }, { need: 0, amount: 0 }], sum = { joined: 0, counted: 0, waiting: 0, rewards: 0, rebates: 0, spent: 0, paid: 0 };
+    let version = 7, read = async () => ({ open: 0, version, steps, min: 5000, sum, users: [] }), refuse = true;
+    const asked = [], saved = [], tried = [], out = {};
+    api.shopAdmin = async path => path === '/goal' ? read() : path === '/groups' ? { groups: [] } : { invites: [] };
+    api.shopChange = async (method, path, body) => {
+      if (path === '/goal/try') { asked.push(body); return new Promise(resolve => tried.push(resolve)); }
+      saved.push(body);
+      if (refuse) { refuse = false; throw Object.assign(new Error('现在保存会发给 3 人，共 20.00 元，请确认后再保存'), { status: 409, code: 'goal_due' }); }
+      version++;
+      return { ok: true };
+    };
+    const admin = createShopAdmin({ workspace: () => root, dialogs: controller, toast() {}, snapshot: () => ({}), openModal: (title, bodyHTML, footHTML) => controller.open({ title, bodyHTML, footHTML }) });
+    const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    const typed = () => new Promise(resolve => setTimeout(resolve, 280)), act = () => document.querySelector('[form=shop-edit][type=submit]'), state = () => [act().textContent, act().disabled];
+    const set = (id, v) => { const e = document.querySelector(id); e.value = v; e.dispatchEvent(new Event('input', { bubbles: true })); };
+    admin.open('invites'); admin.show(); await flush();
+    root.querySelector('[data-goal-edit]').click();
+    await typed(); tried.shift()({ people: 0, amount: 0 }); await flush(); out.closed = state();
+    set('#goal-open', '2'); out.typing = state(); await typed();
+    set('#goal-need-0', '2'); await typed();
+    tried[0]({ people: 9, amount: 9900 }); await flush(); out.late = state(); // the answer to what was there before
+    act().click(); await flush(); out.early = saved.length;
+    controller.close(); saved.length = 0; tried.length = 0; asked.length = 0;
+    root.querySelector('[data-goal-edit]').click(); set('#goal-open', '2'); await typed();
+    tried.shift()({ people: 2, amount: 1000 }); await flush(); out.known = [...state(), document.querySelector('#goal-due').textContent.trim()];
+    act().click(); await flush(); out.refused = [saved[0].due, document.querySelector('dialog').open, act().disabled];
+    await typed(); tried.shift()({ people: 3, amount: 2000 }); await flush(); out.again = state();
+    let finish; read = () => new Promise(resolve => { finish = () => resolve({ open: 2, version, steps, min: 5000, sum, users: [] }); });
+    act().click(); await flush();
+    out.saved = [saved[1], document.querySelector('dialog').open, root.querySelector('#shop-body').inert];
+    finish(); await flush(); out.after = root.querySelector('#shop-body').inert;
+    read = async () => ({ open: 2, version, steps, min: 5000, sum, users: [] });
+    root.querySelector('[data-goal-edit]').click(); set('#goal-need-1', ''); out.half = state(); act().click(); await flush();
+    out.error = document.querySelector('[data-error]').textContent; out.sent = saved.length;
+    return out;
+  });
+  assert.deepEqual(result.closed, ['保存', false]);
+  assert.deepEqual(result.typing, ['保存', true]);
+  assert.deepEqual(result.late, ['保存', true], 'an answer about other numbers counts for nothing');
+  assert.equal(result.early, 0);
+  assert.deepEqual(result.known, ['保存并发放 ¥10.00', false, '保存后马上发给 2 人，共 ¥10.00']);
+  assert.deepEqual(result.refused, [{ people: 2, amount: 1000 }, true, true]);
+  assert.deepEqual(result.again, ['保存并发放 ¥20.00', false]);
+  assert.deepEqual(result.saved, [{ open: 2, min: 5000, steps: [{ need: 1, amount: 500 }, { need: 3, amount: 1000 }, { need: 0, amount: 0 }, { need: 0, amount: 0 }], version: 7, due: { people: 3, amount: 2000 } }, false, true]);
+  assert.equal(result.after, false);
+  assert.deepEqual([result.half, result.error, result.sent], [['保存', false], '第 2 档的人数须为 1 至 1000', 2]);
 });

@@ -856,6 +856,8 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/shop/level/seen` | 看过升级提示，带 `rank`。没开放、没到这一级的忽略 |
 | `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`、`coupon`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
 | `GET /api/invite` | 自己的邀请码和返利 |
+| `GET /api/invite` 的 `goal` | [邀请奖励](invite-progress.md)对这位用户开放时才有：各档 `steps`（`need`、`amount`、拿到了 `got`）、已计入 `counted`、预计计入时间 `soon`、已发奖励 `rewards`、最低实付 `min`、没看过的 `fresh`、打码的好友 `friends`（`name`、`state`、`at`、`pending`、`paid`，最近 200 位）、现在能注册的邀请码 `code`、没有码但已有账号 `served`。`GET /api/shop` 此时可能另有 `invite`（`kind` 为 `got｜near`，`step`、`need`、`amount`），是首页要说的一句 |
+| `POST /api/invite/seen` | 看过或关掉了那一句，带 `kind` 和 `need` |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
 | `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `price` 是成交时的报价（普通价 `list`、没有会员时的价 `base`、`own`、`pay`、`kind`、`kindName`，用了券另有 `couponName`、`couponOff`），以前的订单没有。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
@@ -864,6 +866,8 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `PUT /api/admin/shop/levels`、`/levels/open`、`/levels/products/{id}`、`/levels/users/{id}` | 改等级（三级 `levels`、`version`，`keep` 让现有用户保留等级）、开放范围（`open`、`version`）、一件商品的会员价（商品的 `version`、恰好三级的 `prices`、`floor`，`levels` 是读到的会员 `version`）、手动定级（`atLeast`，0 为按累计消费，`version`）。字段都必填，缺失、`null`、多给或个数不对返回 400，清空要明确传 0。期间有人改过返回 409 `levels_changed` 或 `product_changed` |
 | `GET /api/admin/shop/coupons`、`/coupons/kinds/{id}` | 优惠券：`open`、`version`、合计 `sum`（`issued`、`usable`、`used`、`expired`、减了 `off`、实付减退款 `paid`）、活动 `kinds`、单独发的 `given`（最近 200 张）、`products`、能登录的 `users`（`open` 表示对他开放）、没有最低成交价的在售商品 `unfloored`。后者列出一个活动最近 200 张的领取人 |
 | `PUT /api/admin/shop/coupons/open`、`POST /coupons/kinds`、`PUT /coupons/kinds/{id}`、`POST /coupons/kinds/{id}/stop`、`POST /coupons/give`、`POST /coupons/take` | 开放范围（`open`）、新建活动（`way` 为 `code｜signup｜lapsed｜days`，`name`、`amount`、`min`、`days`，口令另需 `code`、`total`、`perUser`，到期没续另需 `after`、`again`，满天数另需 `every`）、编辑（不含 `way` 和 `code`）、停用（`take` 同时收回没用的）、发给用户（`users`、`message`、`amount`、`min`、`days`、`idem`）、收回一张（`id`）。都带读到的 `version`，期间有人改过返回 409 `coupons_changed`。适用商品必须写明 `all: true`，或 `all: false` 加 `products`。缺字段、`null` 返回 400，清空要明确传 0。同一 `idem` 重复发券不会多发 |
+| `GET /api/admin/shop/goal` | 邀请奖励：`open`、`version`、四档 `steps`、最低实付 `min`、合计 `sum` 和邀请过人的用户 `users`（注册 `joined`、已计入 `counted`、待计入 `waiting`、奖励 `rewards`、返利 `rebates`、好友实付 `spent`、下一档 `next`）。没开放时 `counted` 是开放后会算的人数 |
+| `PUT /api/admin/shop/goal`、`POST …/goal/try` | 保存，和预演保存会马上发多少（返回 `people`、`amount`，不改数据）。都要写全 `open`、`min`、四个 `steps`、`version`，保存另需 `due`（预演的结果）。缺字段、`null`、档数不对返回 400，不用的一档两个数都明确传 0。期间有人改过返回 409 `goal_changed`，要发的数变了返回 409 `goal_due`，都不发也不改 |
 | `POST /api/admin/shop/coupons/limits` | 这样的券有多少人会因为最低成交价减不满：`amount`、`min`、`all`、`products`，可选 `users`。返回 `users` 人数和减得最少的 `user`、`product`、`off`。不改数据 |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
 
