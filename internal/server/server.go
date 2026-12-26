@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -74,6 +75,7 @@ func (c Config) releaseKeys() []update.ReleaseKey {
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
 type Server struct {
 	incidents           *incidentMonitor
+	lastReceiptLog      atomic.Int64
 	errors              *ErrorRecorder
 	reportSlots         chan struct{}
 	anonymousSlots      chan struct{}

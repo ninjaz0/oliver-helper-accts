@@ -28,7 +28,7 @@ function historyHTML(items) {
     <svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>`).join('');
 }
 
-export function createAnnouncements({ root, menu, openModal, modal, toast, refresh, epoch }) {
+export function createAnnouncements({ root, menu, fallbackFocus, openModal, modal, toast, refresh, epoch }) {
   const banners = createBanners(root, (action, item) => {
     if (action === 'dismiss') acknowledge(item);
     else open(action === 'detail' ? item.id : '');
@@ -77,7 +77,7 @@ export function createAnnouncements({ root, menu, openModal, modal, toast, refre
       });
     } catch (e) {
       modal.update(task, () => {
-        if (e.status === 404) { body.textContent = '公告已撤下'; refresh(); return; }
+        if (e.status === 404) { modal.close(task); refresh(); return; }
         body.innerHTML = '<div class="empty">公告加载失败 <button class="btn btn--sm">重试</button></div>';
         body.querySelector('button').onclick = () => open(id);
       });
@@ -94,9 +94,14 @@ export function createAnnouncements({ root, menu, openModal, modal, toast, refre
         else if (changed) open(dialogID);
       }
       const rows = (Array.isArray(snap.banners) ? snap.banners : []).map(b => b?.kind === 'announcement' ? { ...b, more: snap.moreAnnouncements } : b);
+      const closing = root.querySelector('[data-bulletin=dismiss]:focus-visible');
       banners.show(rows, clock);
+      if (closing && !closing.isConnected) {
+        (root.querySelector('[data-bulletin=detail], a') || fallbackFocus).focus({ preventScroll: true });
+      }
     },
     recheck: banners.recheck,
+    clearBanners: banners.clear,
     clear() {
       menu.hidden = true;
       if (dialog && modal.isCurrent(dialog)) modal.close(dialog);

@@ -32,7 +32,7 @@ let bannersSince = -Infinity;
 function invalidateBanners() {
   // A request sent before disconnecting or hiding the page can still finish.
   bannersSince = performance.now();
-  banners.clear();
+  banners.clearBanners();
 }
 
 export function usageScope(epoch, source, tenant) {
@@ -93,7 +93,7 @@ function startPortal() {
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
-  banners = createAnnouncements({ root: $('#portal-banners'), menu: $('#menu-announcements'), openModal, modal, toast,
+  banners = createAnnouncements({ root: $('#portal-banners'), menu: $('#menu-announcements'), fallbackFocus: $('#btn-account'), openModal, modal, toast,
     refresh: () => poller?.refresh(true), epoch: () => state.epoch });
   shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance });
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
@@ -355,7 +355,7 @@ async function boot() {
     },
     onStatusChange(status) {
       // A background tab may simply have skipped a poll. Each banner has its own deadline.
-      if (status.offline || status.slow || status.consecutiveFailures) banners.clear();
+      if (status.offline || status.slow || status.consecutiveFailures) banners.clearBanners();
       const health = snapshotFreshness(status);
       $('#sync-warning').hidden = !health.banner;
       $('#sync-warning').textContent = health.banner;

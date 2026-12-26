@@ -88,6 +88,12 @@ func (s *Server) bannersFor(tenant string) bannerState {
 	if err != nil {
 		return out
 	}
+	if summary.ReceiptErr != nil {
+		now := s.store.Now().Unix()
+		if last := s.lastReceiptLog.Load(); now-last >= 60 && s.lastReceiptLog.CompareAndSwap(last, now) {
+			s.ReportProblem("announcements", "记录公告送达失败")
+		}
+	}
 	out.HasAnnouncements = summary.History
 	out.AnnouncementsVersion = summary.Version
 	if a := summary.Current; a != nil {

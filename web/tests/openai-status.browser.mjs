@@ -288,6 +288,11 @@ test('announcement admin previews, schedules, edits and withdraws alongside Open
   await page.waitForSelector('#ann-error:not([hidden])');
   await page.check('[name=recipients]');
   await page.waitForSelector('#ann-error[hidden]', { state: 'attached' });
+  assert.ok(await page.locator('#ann-form .segmented__item').evaluateAll(labels =>
+    labels.length === 4 && labels.every(el => getComputedStyle(el).justifyContent === 'center')));
+  const times = await page.locator('#ann-form input[type=datetime-local]').evaluateAll(fields => fields.map(el => el.name));
+  assert.deepEqual(times, ['start', 'end']);
+  assert.equal(await page.locator('#ann-form .field__label').filter({ hasText: '北京时间' }).count(), 2);
   await shot(page, 'admin-compose');
   await save();
   assert.deepEqual(posts[0].recipients, ['t']);
@@ -369,9 +374,8 @@ test('announcement portal opens history, marks details read once and preserves t
   items.shift();
   update();
   await page.evaluate(() => document.querySelector('#btn-portal-refresh').click());
-  await page.getByText('公告已撤下').waitFor();
+  await page.waitForSelector('#portal-modal[open]', { state: 'detached' });
   assert.equal(await page.locator('.announcement-detail a').count(), 0);
-  await page.click('#pm-close');
   items.length = 0;
   update();
   await page.click('#btn-portal-refresh');
@@ -408,4 +412,76 @@ test('announcement defaults need only a title and reuse the same request after v
   await page.click('#sub-nav [data-tab=announcements]');
   await page.click('[data-key=first] [data-ann=edit]');
   assert.equal(await page.inputValue('[name=headline]'), '今晚 23:00 维护');
+});
+
+for (const field of ['[type=search]', '[name=headline]', '[name=link]']) {
+  test('announcement Enter never publishes from ' + field, async t => {
+    const { page, posts } = await open(t, true);
+    await page.route('**/api/admin/announcements**', route => {
+      if (route.request().method() === 'POST') posts.push(route.request().postDataJSON());
+      return route.fulfill({ json: { items: [], ok: true } });
+    });
+    await page.click('#sidebar-nav [data-tab=devices]');
+    await page.click('#sub-nav [data-tab=announcements]');
+    await page.click('#btn-primary-cta');
+    const form = page.locator('#ann-form');
+    await form.locator('[name=headline]').fill('测试');
+    await form.locator('[name=link]').fill('https://example.com');
+    await form.locator('select').selectOption('selected');
+    await form.locator('[name=recipients]').check();
+    await form.locator('[type=search]').fill('林');
+    await form.evaluate(el => {
+      window.implicitSubmits = 0;
+      el.addEventListener('submit', () => window.implicitSubmits++);
+    });
+    await form.locator(field).press('Enter');
+    assert.equal(await page.evaluate(() => window.implicitSubmits), 0);
+    assert.equal(posts.length, 0);
+    assert.equal(await form.locator('[name=recipients]').isChecked(), true);
+    await form.locator('textarea').press('Enter');
+    assert.equal(await form.locator('textarea').inputValue(), '\n');
+    await form.locator('textarea').fill('时间\t待定');
+    assert.equal(await form.locator('#ann-preview p').textContent(), '时间 待定');
+    await page.click('#ann-save');
+    await form.waitFor({ state: 'detached' });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body, '时间 待定');
+  });
+}
+
+async function portalNotice(t) {
+  const { page, state } = await open(t, false);
+  const [a] = notices();
+  await page.waitForSelector('.figure');
+  state.hasAnnouncements = true;
+  state.announcementsVersion = 'one';
+  state.banners = [{ kind: 'announcement', action: 'detail', dismissible: true, ...a, text: a.title }];
+  await page.route('**/api/announcements**', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { items: [a] } });
+    state.banners = [];
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.click('#btn-portal-refresh');
+  await page.waitForSelector('[data-bulletin=detail]');
+  return { page, state };
+}
+
+test('announcement stays open on a failed refresh but closes after withdrawal', async t => {
+  const { page, state } = await portalNotice(t);
+  await page.route('**/api/state', route => route.fulfill({ status: 503, json: { error: '稍后重试' } }), { times: 1 });
+  await page.click('[data-bulletin=detail]');
+  await page.waitForSelector('[data-bulletin=detail]', { state: 'detached' });
+  assert.equal(await page.locator('.announcement-detail').isVisible(), true);
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+  assert.equal(await page.locator('.announcement-detail').isVisible(), true);
+  state.hasAnnouncements = false;
+  await page.evaluate(() => document.querySelector('#btn-portal-refresh').click());
+  await page.waitForSelector('.announcement-detail', { state: 'detached' });
+});
+
+test('announcement keyboard dismiss restores focus to the account menu when the last banner leaves', async t => {
+  const { page } = await portalNotice(t);
+  await page.locator('[data-bulletin=dismiss]').press('Enter');
+  await page.waitForSelector('[data-bulletin=dismiss]', { state: 'detached' });
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'btn-account');
 });

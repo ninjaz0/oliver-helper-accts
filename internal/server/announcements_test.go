@@ -2,12 +2,14 @@ package server
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 const annAdmin = "/api/admin/announcements"
@@ -120,4 +122,36 @@ func TestAnnouncementFreshness(t *testing.T) {
 	verify()
 	f.now = f.now.Add(11 * time.Minute)
 	b.do("POST", annAdmin, map[string]any{"action": "withdraw", "id": in["id"], "revision": 2}, 200)
+}
+
+func TestAnnouncementReceiptFailure(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	f.call(t, annAdmin, map[string]any{"action": "create", "title": "提醒", "level": "normal", "audience": "all", "expiresAt": time.Now().Add(time.Hour), "requestId": "receipt-failure-001"}, 200)
+	db, err := sql.Open("sqlite", f.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec("CREATE TRIGGER fail_receipts BEFORE INSERT ON announcement_receipts BEGIN SELECT RAISE(ABORT,'test'); END"); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		v := f.bannersFor(f.device.TenantID)
+		if !v.HasAnnouncements || len(v.Banners) != 1 || v.Banners[0].Text != "提醒" {
+			t.Fatal("lost announcement", v)
+		}
+	}
+	f.errors.Close()
+	logs, err := f.store.ServerErrors(store.ReportFilter{Component: "announcements"})
+	if err != nil || len(logs) != 1 || logs[0].Count != 1 {
+		t.Fatal(logs, err)
+	}
+	if _, err = db.Exec("DROP TRIGGER fail_receipts"); err != nil {
+		t.Fatal(err)
+	}
+	f.bannersFor(f.device.TenantID)
+	var n int
+	if err = db.QueryRow("SELECT COUNT(*) FROM announcement_receipts").Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
 }

@@ -503,7 +503,10 @@ dialog.modal:has(.ann-layout) { width: min(980px, 100vw - 24px); }
 .ann-fields small, .ann-selected { font-size: var(--text-xs); color: var(--ink-muted); }
 .ann-fields .textarea { font: inherit; min-height: 80px; }
 .ann-fields [aria-invalid=true] { box-shadow: inset 0 0 0 1px var(--danger); }
-.ann-fields .segmented__item { padding-inline: 8px; }
+.ann-fields .segmented__item { justify-content: center; padding-inline: 8px; }
+@media (min-width: 471px) {
+  .ann-pair > #ann-start + .field { grid-column: 2; }
+}
 .ann-preview { padding: 22px; background: var(--canvas); border-radius: 20px; position: sticky; top: 0; }
 .ann-preview h3 { font-size: var(--text-lg); }
 #ann-preview:not(:empty) { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; margin-top: 16px; }

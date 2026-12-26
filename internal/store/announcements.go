@@ -60,7 +60,7 @@ func unsafeText(r rune) bool {
 }
 func (in *AnnouncementInput) validate() error {
 	in.Title = strings.TrimSpace(in.Title)
-	in.Body = strings.TrimSpace(strings.ReplaceAll(in.Body, "\r\n", "\n"))
+	in.Body = strings.TrimSpace(strings.NewReplacer("\r\n", "\n", "\t", " ").Replace(in.Body))
 	in.Link = strings.TrimSpace(in.Link)
 	if in.Title == "" || utf8.RuneCountInString(in.Title) > 40 || strings.IndexFunc(in.Title, unsafeText) >= 0 {
 		return badAnnouncement("请填写一行标题，最多 40 字")
@@ -224,7 +224,16 @@ func (s *Store) ChangeAnnouncement(action string, in AnnouncementInput, actor st
 	if err != nil {
 		return err
 	}
-	detail := map[string]string{"create": "发布公告", "edit": "修改公告", "withdraw": "撤回公告"}[action]
+	detail := in.Title
+	if in.Body != "" {
+		detail += "\n" + in.Body
+	}
+	switch action {
+	case "edit":
+		detail = fmt.Sprintf("修改前《%s》\n%s\n修改后《%s》\n%s", old.Title, old.Body, in.Title, in.Body)
+	case "withdraw":
+		detail = old.Title
+	}
 	if err = s.recordAuditTx(tx, "", actor, "announcement."+action, "announcement", in.ID, detail, now); err != nil {
 		return err
 	}
@@ -242,15 +251,17 @@ const eligibleAnnouncements = `
  WHEN 'all' THEN 1
  WHEN 'insiders' THEN t.insider
  WHEN 'selected' THEN EXISTS(SELECT 1 FROM json_each(a.recipients) WHERE value=t.id)
- ELSE EXISTS(SELECT 1 FROM shop_orders o WHERE o.tenant_id=t.id AND o.status='active' AND o.ends_at>?2
+ ELSE EXISTS(SELECT 1 FROM shop_orders o WHERE o.tenant_id=t.id
+ AND ((o.status='active' AND o.ends_at>?2) OR o.status='aftersale')
  AND o.effect IN ('exclusive','exclusive_renew') AND o.plan IN ('plus','pro') AND (a.audience='paid' OR o.plan=a.audience))
  END`
 
 type AnnouncementSummary struct {
-	Current *Announcement
-	Unread  int
-	History bool
-	Version string
+	Current    *Announcement
+	Unread     int
+	History    bool
+	Version    string
+	ReceiptErr error // Recording delivery is best effort. The read remains valid.
 }
 
 func (s *Store) AnnouncementSummary(tenant string) (AnnouncementSummary, error) {
@@ -293,10 +304,10 @@ func (s *Store) AnnouncementSummary(tenant string) (AnnouncementSummary, error) 
 	// The common state refresh is read-only. Only the first delivery batches
 	// missing receipts. Recheck the audience and never overwrite concurrent reads.
 	if missing {
-		_, err = s.db.Exec(`INSERT INTO announcement_receipts(announcement_id,tenant_id,received)
+		_, out.ReceiptErr = s.db.Exec(`INSERT INTO announcement_receipts(announcement_id,tenant_id,received)
  SELECT a.id,t.id,?2`+eligibleAnnouncements+` AND r.received IS NULL ON CONFLICT DO NOTHING`, tenant, now)
 	}
-	return out, err
+	return out, nil
 }
 
 type ReceivedAnnouncement struct {

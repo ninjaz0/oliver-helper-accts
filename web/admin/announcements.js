@@ -36,6 +36,8 @@ function options(name, label, choices, value) {
     `<label class="segmented__item"><input name="${name}" type="radio" value="${id}" ${id === value ? 'checked' : ''}>${text}</label>`).join('')}</div></div>`;
 }
 
+const bodyText = value => value.replaceAll('\t', ' ').trim();
+
 function editor(old, active, now, tenants) {
   const schedule = active ? '' : `<div class="ann-pair">
       ${options('level', '级别', { normal: '普通', important: '重要' }, old?.level || 'normal')}
@@ -45,9 +47,9 @@ function editor(old, active, now, tenants) {
       <div class="ann-people">${tenants.filter(t => t.status === 'active').map(t =>
         `<label class="checkbox-row"><input type="checkbox" name="recipients" value="${esc(t.id)}" ${old?.recipients?.includes(t.id) ? 'checked' : ''}>${esc(t.name)} · ${esc(t.username || t.id)}</label>`).join('') || '没有可选用户'}</div>
       <div class="ann-selected"></div></div>
-    <div class="ann-pair">${options('when', '发布（北京时间）', { now: '现在', later: '定时' }, old ? 'later' : 'now')}
-      <label class="field"><span class="field__label">自动撤下（北京时间）</span><input type="datetime-local" name="end" class="input" required value="${beijing(old ? Date.parse(old.expiresAt) : now + day)}"></label></div>
-    <label class="field" id="ann-start"><span class="field__label">发布时间（北京时间）</span><input type="datetime-local" class="input" name="start" value="${beijing(old ? Date.parse(old.startsAt) : now + 3600000)}"></label>`;
+    <div class="ann-pair">${options('when', '发布', { now: '现在', later: '定时' }, old ? 'later' : 'now')}
+      <label class="field" id="ann-start"><span class="field__label">发布时间（北京时间）</span><input type="datetime-local" class="input" name="start" value="${beijing(old ? Date.parse(old.startsAt) : now + 3600000)}"></label>
+      <label class="field"><span class="field__label">自动撤下（北京时间）</span><input type="datetime-local" name="end" class="input" required value="${beijing(old ? Date.parse(old.expiresAt) : now + day)}"></label></div>`;
   return `<div class="ann-layout"><div class="ann-fields">
     <label class="field"><span class="field__label">标题</span><input class="input" name="headline" required maxlength="40" autofocus value="${esc(old?.title)}"></label>
     <label class="field"><span class="field__label">正文 <small>选填</small></span><textarea class="textarea" name="body" maxlength="300" rows="3">${esc(old?.body)}</textarea></label>
@@ -86,7 +88,7 @@ export function createAnnouncementAdmin({ workspace, openModal, closeModal, setM
     const submit = withdraw ? (active ? '撤回' : '取消定时') : old ? '保存' : '立即发布';
     const formHTML = `<form id="ann-form">${content}<div class="form-error" id="ann-error" role="alert" hidden></div></form>`;
     const footer = view ? '' : `<button class="btn" id="ann-cancel">${withdraw ? '返回' : '取消'}</button>
-      <button type="submit" class="btn btn--primary" id="ann-save" form="ann-form">${submit}</button>`;
+      <button type="button" class="btn btn--primary" id="ann-save">${submit}</button>`;
     if (!openModal(title, formHTML, footer) || view) return;
     const form = document.querySelector('#ann-form'), f = form.elements;
     const save = document.querySelector('#ann-save'), error = form.querySelector('#ann-error');
@@ -122,16 +124,20 @@ export function createAnnouncementAdmin({ workspace, openModal, closeModal, setM
       const banner = { kind: 'announcement', level, action: 'detail', text: title, dismissible: true };
       const startsAt = active ? Date.parse(old.startsAt) : later ? instant(f.start.value) : clock.now();
       form.querySelector('#ann-preview').innerHTML = !title ? '' :
-        `<div inert>${bannerHTML(banner, true)}</div>` + announcementDetail({ title, body: f.body.value.trim(), link, startsAt, level }, Number.isFinite(startsAt) ? beijing(startsAt).replace('T', ' ') : '—');
+        `<div inert>${bannerHTML(banner, true)}</div>` + announcementDetail({ title, body: bodyText(f.body.value), link, startsAt, level }, Number.isFinite(startsAt) ? beijing(startsAt).replace('T', ' ') : '—');
     }
     form.oninput = sync;
     sync();
-    form.onsubmit = async e => {
-      e.preventDefault();
-      if (save.disabled || form.inert) return;
+    // Only an explicit activation of the footer button can publish.
+    form.onsubmit = e => e.preventDefault();
+    form.onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing && e.target.matches('input[type=search], [name=headline], [name=link]')) e.preventDefault();
+    };
+    save.onclick = async () => {
+      if (save.disabled || form.inert || !form.reportValidity()) return;
       const payload = { action, ...base };
       if (!withdraw) {
-        Object.assign(payload, { title: f.headline.value.trim(), body: f.body.value.trim(), link: f.link.value.trim() });
+        Object.assign(payload, { title: f.headline.value.trim(), body: bodyText(f.body.value), link: f.link.value.trim() });
         if (active) {
           const { level, audience, recipients, startsAt, expiresAt } = old;
           Object.assign(payload, { level, audience, recipients, startsAt, expiresAt });

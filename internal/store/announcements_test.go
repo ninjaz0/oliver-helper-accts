@@ -132,7 +132,15 @@ func TestAnnouncementDeliveryAndAudiences(t *testing.T) {
 	check("y", "paid,pro,all")
 	now = now.Add(time.Minute)
 	check("y", "all")
+	// An aftersale freezes remaining service, including when the original
+	// end date has passed and a replacement card is pending.
+	exec("UPDATE shop_orders SET status='aftersale', paused_at=ends_at-30, reissue=1")
+	check("y", "paid,pro,all")
+	summary("y", 3)
 	now = now.Add(58 * time.Minute)
+	check("y", "paid,pro,all")
+	exec("UPDATE shop_orders SET status='refunded'")
+	check("y", "all")
 	if !summary("y", 0).History {
 		t.Fatal("natural expiry lost history")
 	}
@@ -230,4 +238,39 @@ func TestAnnouncementScheduledChanges(t *testing.T) {
 	change("edit", in, ErrConflict)
 	now = now.Add(time.Hour)
 	change("withdraw", in, ErrConflict)
+}
+
+func TestAnnouncementAuditAndBody(t *testing.T) {
+	s := openTestStore(t)
+	in := AnnouncementInput{Announcement: Announcement{Title: "原题", Body: "原文\t第一行\r\n第二行", Level: "normal", ExpiresAt: s.Now().Add(time.Hour)}, Audience: "all", RequestID: NewID("req")}
+	if err := s.ChangeAnnouncement("create", in, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.AdminAnnouncements(0)
+	if err != nil || len(rows) != 1 || rows[0].Body != "原文 第一行\n第二行" {
+		t.Fatal(rows, err)
+	}
+	edit := rows[0].AnnouncementInput
+	edit.Title, edit.Body = "新题", strings.Repeat("字", 270)+" ?code=demo 改过的正文"
+	if err := s.ChangeAnnouncement("edit", edit, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	edit.Revision++
+	if err := s.ChangeAnnouncement("withdraw", AnnouncementInput{Announcement: Announcement{ID: edit.ID, Revision: edit.Revision}}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	logs, n, err := s.AuditLogsPage(HistoryFilter{TargetType: "announcement"})
+	if err != nil || n != 3 || len(logs) != 3 {
+		t.Fatal(logs, n, err)
+	}
+	if strings.Contains(logs[1].Detail, "?code=demo") {
+		t.Fatal("audit detail did not redact the query value")
+	}
+	for i, want := range [][]string{{"新题"}, {"原题", "原文 第一行", "第二行", "新题", "改过的正文"}, {"原题", "原文 第一行"}} {
+		for _, part := range want {
+			if !strings.Contains(logs[i].Detail, part) {
+				t.Errorf("missing %q in %q", part, logs[i].Detail)
+			}
+		}
+	}
 }
