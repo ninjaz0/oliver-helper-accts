@@ -609,7 +609,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   }
 
   function cancelOrder(o) {
-    open('取消订单', `<form id="cancel-form"><p>取消「${esc(o.name)}」，${yuan(o.cash + o.bonus)} 全额退回余额${o.couponOff ? '，优惠券也退回' : ''}。</p></form>`,
+    open('取消订单', `<form id="cancel-form"><p>取消「${esc(o.name)}」，${yuan(o.cash + o.bonus)} 全额退回余额${o.couponOff && !o.couponTaken ? '，优惠券也退回' : ''}。</p></form>`,
       '<button type="button" class="btn" data-modal-cancel>返回</button><button type="submit" form="cancel-form" class="btn btn--danger">取消订单</button>');
     const form = document.querySelector('#cancel-form');
     if (form) form.onsubmit = async (event) => {

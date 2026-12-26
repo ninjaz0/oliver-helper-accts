@@ -320,7 +320,7 @@ func (s *Store) initialize() (err error) {
 	if err := guardExclusiveCarriers(tx, s.now().Unix()); err != nil {
 		return err
 	}
-	if err := catchUpCouponsTx(tx); err != nil {
+	if err := catchUpCouponsTx(tx, "", s.now().Unix()); err != nil {
 		return err
 	}
 	if s.installationID, err = ensureInstallationID(tx); err != nil {

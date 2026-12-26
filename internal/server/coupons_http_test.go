@@ -25,7 +25,12 @@ func (f *shopServer) manual(price int) string {
 
 func (f *shopServer) give(amount int) string {
 	f.boss.do("POST", couponPath+"/give", map[string]any{"users": []string{f.id}, "message": "抱歉", "amount": amount, "min": 0, "days": 30, "all": true, "idem": fmt.Sprint("give", time.Now().UnixNano()), "version": f.couponVersion()}, 200)
-	return f.boss.do("GET", couponPath, nil, 200)["given"].([]any)[0].(map[string]any)["id"].(string)
+	for _, v := range f.boss.do("GET", couponPath, nil, 200)["given"].([]any) {
+		if c := v.(map[string]any); c["state"] == "open" {
+			return c["id"].(string)
+		}
+	}
+	return ""
 }
 
 func TestCouponsOverHTTP(t *testing.T) {
@@ -216,6 +221,72 @@ func TestGuessingCodesIsLimited(t *testing.T) {
 		}
 	}
 	f.user.do("POST", "/api/shop/redeem/look", map[string]any{"code": "newyear"}, 429)
+}
+
+// While there is nothing to redeem every code is wrong, but trying one takes
+// nothing from the sign-ups that come from the same place.
+func TestClosedCodesAreNoGuesses(t *testing.T) {
+	f := newShopServer(t)
+	tries := func() {
+		t.Helper()
+		for i := range 3 * inviteGuesses {
+			body := map[string]any{"code": "newyear"}
+			path := "/api/shop/redeem/look"
+			if i%2 == 1 {
+				path, body["idem"] = "/api/shop/redeem", fmt.Sprint(i)
+			}
+			if out := f.user.do("POST", path, body, 400); out["code"] != "code_unknown" {
+				t.Fatal(out)
+			}
+		}
+	}
+	tries()
+	f.boss.do("PUT", couponPath+"/open", map[string]any{"open": 1, "version": 0}, 200) // for others
+	tries()
+	invite := f.boss.do("POST", "/api/admin/shop/invites", map[string]any{"note": "x"}, 200)["code"]
+	f.at(t, "198.51.100.7").do("POST", "/api/auth/register", map[string]any{"username": "newcomer", "password": "a long password", "invite": invite}, 200)
+	f.boss.do("PUT", couponPath+"/open", map[string]any{"open": 2, "version": 1}, 200)
+	for range inviteGuesses - 1 { // the sign-up was one
+		f.user.do("POST", "/api/shop/redeem/look", map[string]any{"code": "newyear"}, 400)
+	}
+}
+
+// From the balance after all, for the same product: the provider is asked before
+// the payment with the coupon ends.
+func TestBalanceAsksAboutThePaymentWithTheCoupon(t *testing.T) {
+	f := newShopServer(t)
+	p := f.manual(5000)
+	f.boss.do("PUT", couponPath+"/open", map[string]any{"open": 2, "version": 0}, 200)
+	coupon := f.give(1000)
+	top := f.user.do("POST", "/api/wallet/topups", map[string]any{"amount": 4000, "idem": "one", "buy": map[string]any{"productId": p, "parentId": "", "price": 4000, "coupon": coupon}}, 200)["topup"].(map[string]any)
+	no := top["no"].(string)
+	f.boss.do("POST", "/api/admin/shop/wallets/"+f.id+"/adjust", map[string]any{"cash": 9000, "reason": "test", "idem": "a"}, 200)
+	order := map[string]any{"productId": p, "price": 4000, "coupon": coupon, "idem": "two"}
+	f.pay.down = true
+	if out := f.user.do("POST", "/api/shop/orders", order, 409); out["code"] != "payment_unclear" {
+		t.Fatal(out)
+	}
+	if v := f.user.do("GET", "/api/wallet/topups/"+no, nil, 200); v["status"] != "pending" || v["purchase"].(map[string]any)["status"] != "waiting" {
+		t.Fatal(v)
+	}
+	f.cash(t, 9000)
+	f.pay.down = false
+	f.pay.paid[no] = zpay.Payment{No: no, TradeNo: "Z", Amount: 4000, Paid: true}
+	if out := f.user.do("POST", "/api/shop/orders", order, 409); out["code"] != "payment_arrived" {
+		t.Fatal(out)
+	}
+	f.cash(t, 9000)
+	if list := f.user.do("GET", "/api/shop/orders", nil, 200)["orders"].([]any); len(list) != 1 || list[0].(map[string]any)["couponOff"] != 1000.0 {
+		t.Fatal(list)
+	}
+	// The answer to an order says what the list says, also the second time.
+	order = map[string]any{"productId": p, "price": 4000, "coupon": f.give(1000), "idem": "three"}
+	for range 2 {
+		if out := f.user.do("POST", "/api/shop/orders", order, 200); out["couponOff"] != 1000.0 {
+			t.Fatal(out)
+		}
+	}
+	f.cash(t, 5000)
 }
 
 // A payment that has the coupon is asked about before the coupon goes elsewhere.

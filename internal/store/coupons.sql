@@ -22,7 +22,9 @@ CREATE TABLE IF NOT EXISTS coupon_kinds (
     every_days INTEGER NOT NULL DEFAULT 0 CHECK(every_days>=0),
     active INTEGER NOT NULL DEFAULT 1,
     -- Nothing that happened before counts.
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    -- When its days were changed last. Whoever had reached them before gets nothing.
+    changed_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_coupon_way ON coupon_kinds(way) WHERE way<>'code' AND active=1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_coupon_code ON coupon_kinds(code) WHERE way='code' AND active=1;
@@ -57,6 +59,7 @@ CREATE TABLE IF NOT EXISTS coupon_uses (
     coupon_id TEXT NOT NULL REFERENCES coupons(id) ON DELETE CASCADE,
     -- From then on its time stands still, in case the order is cancelled.
     used_at INTEGER NOT NULL,
+    -- Also set if another order had the coupon already, see usedTwiceTx.
     returned_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_coupon_once ON coupon_uses(coupon_id) WHERE returned_at=0;

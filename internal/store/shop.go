@@ -284,8 +284,10 @@ type Order struct {
 	Help      string `json:"help,omitempty"`
 	HelpNo    int64  `json:"helpNo,omitempty"`
 	HelpReply string `json:"helpReply,omitempty"`
-	// CouponOff is what a coupon took off the price.
-	CouponOff int64 `json:"couponOff,omitempty"`
+	// CouponOff is what a coupon took off the price. CouponTaken says that the
+	// administrator has taken that coupon back, so cancelling does not return it.
+	CouponOff   int64 `json:"couponOff,omitempty"`
+	CouponTaken bool  `json:"couponTaken,omitempty"`
 	// Excluded says that the account was closed after its user chose to go on
 	// with a bad address, so that the order is not replaced or refunded.
 	Excluded bool `json:"excluded,omitempty"`
@@ -297,12 +299,14 @@ type Order struct {
 const orderColumns = `o.seq,o.id,o.tenant_id,o.product_id,o.name,o.effect,o.plan,o.days,o.rebate_bp,o.cash,o.bonus,o.refunded_cash,o.refunded_bonus,
 o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at,o.help,o.help_no,o.help_reply,o.last_card_id,
 (SELECT count(*) FROM shop_auto_reissues ar WHERE ar.order_id=o.id),
-EXISTS(SELECT 1 FROM ip_exclusions ie WHERE ie.order_id=o.id AND ie.card_id=o.card_id AND ie.lifted_at=0)`
+EXISTS(SELECT 1 FROM ip_exclusions ie WHERE ie.order_id=o.id AND ie.card_id=o.card_id AND ie.lifted_at=0),
+COALESCE((SELECT pq.coupon_off FROM price_quotes pq WHERE pq.ref=o.id),0),
+EXISTS(SELECT 1 FROM coupon_uses cu JOIN coupons cp ON cp.id=cu.coupon_id WHERE cu.order_id=o.id AND cp.taken_at<>0)`
 
 func scanOrder(row interface{ Scan(...any) error }, extra ...any) (Order, error) {
 	var o Order
 	err := row.Scan(append([]any{&o.Seq, &o.ID, &o.TenantID, &o.ProductID, &o.Name, &o.Effect, &o.Plan, &o.Days, &o.rebateBP, &o.Cash, &o.Bonus, &o.RefundedCash, &o.RefundedBonus,
-		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues, &o.Excluded}, extra...)...)
+		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues, &o.Excluded, &o.CouponOff, &o.CouponTaken}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("%w: 订单不存在", ErrNotFound)
 	}
@@ -324,7 +328,7 @@ func (s *Store) orders(q reader, tenant, status string, before int64, limit int)
  CASE WHEN `+orderWaitsSQL("o", "?5")+` THEN (SELECT count(*) FROM shop_orders q WHERE q.plan=o.plan
   AND `+orderWaitsSQL("q", "?5")+` AND (`+orderTurnSQL("q")+`)<(`+orderTurnSQL("o")+`)) ELSE 0 END,
  `+renewalPendingSQL("o", "?5")+`,COALESCE((SELECT p.ends_at FROM shop_orders p WHERE p.id=o.parent_id AND p.status='active'),0),
- COALESCE((SELECT r.id FROM shop_orders r WHERE r.parent_id=o.id AND r.status='queued'),''),COALESCE((SELECT q.coupon_off FROM price_quotes q WHERE q.ref=o.id),0)
+ COALESCE((SELECT r.id FROM shop_orders r WHERE r.parent_id=o.id AND r.status='queued'),'')
  FROM shop_orders o JOIN tenants t ON t.id=o.tenant_id LEFT JOIN exclusive_accounts x ON x.id=o.card_id LEFT JOIN accounts a ON a.id=o.card_id
  WHERE (?1='' OR o.tenant_id=?1) AND (?2='' OR o.status=?2) AND (?3=0 OR o.seq<?3) ORDER BY o.seq DESC LIMIT ?4`, tenant, status, before, limit, s.Now().Unix())
 	if err != nil {
@@ -338,12 +342,11 @@ func (s *Store) orders(q reader, tenant, status string, before int64, limit int)
 		var ahead, renews int64
 		var pending bool
 		var renewal string
-		var off int64
-		o, err := scanOrder(rows, &name, &email, &ahead, &pending, &renews, &renewal, &off)
+		o, err := scanOrder(rows, &name, &email, &ahead, &pending, &renews, &renewal)
 		if err != nil {
 			return nil, 0, err
 		}
-		o.TenantName, o.CardEmail, o.Ahead, o.Pending, o.RenewalID, o.CouponOff = name, email, ahead, pending, renewal, off
+		o.TenantName, o.CardEmail, o.Ahead, o.Pending, o.RenewalID = name, email, ahead, pending, renewal
 		if pending {
 			o.RenewsAt = FormatTime(renews)
 		}
@@ -442,6 +445,11 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return Order{}, false, err
+	}
+	if in.Coupon != "" {
+		if err = catchUpCouponsTx(tx, in.Coupon, now); err != nil {
+			return Order{}, false, err
+		}
 	}
 	set, err := shopSettings(tx)
 	if err != nil {
@@ -1179,7 +1187,7 @@ func (s *Store) ShopPass() error {
 			return err
 		}
 		if !more {
-			return s.issueCoupons()
+			return errors.Join(s.catchUpCoupons(), s.issueCoupons())
 		}
 	}
 }

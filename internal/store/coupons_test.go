@@ -34,7 +34,7 @@ func (f *shopFixture) coupon(user string, amount, min, days int64, products ...s
 	f.t.Helper()
 	idem := newIdem()
 	exclusiveOK(f.t, f.st.GiveCoupons(CouponGift{Users: []string{user}, Amount: amount, Min: min, Days: days, Products: products}, idem, f.couponAdmin().Version, "platform"))
-	ids, err := f.st.queryIDs(`SELECT id FROM coupons WHERE key=?`, "gift:"+idem)
+	ids, err := f.st.queryIDs(`SELECT id FROM coupons WHERE key GLOB ?`, "gift:"+idem+":*")
 	exclusiveOK(f.t, err)
 	return ids[0]
 }
@@ -868,13 +868,61 @@ func TestLapsedCoupon(t *testing.T) {
 		activity(w)
 		w.openCoupons(FeatureInsiders)
 		u, insider := served(w, "alice"), served(w, "bob")
-		exclusiveOK(t, w.shopFixture.exec(`UPDATE tenants SET insider=1 WHERE id=?`, insider))
+		markInsider(t, w.st, insider, true)
 		pass(w, 28*day)
 		pass(w, day)
 		w.openCoupons(FeatureOn)
 		pass(w, 2*day)
 		w.has(u, 0) // it ended before coupons were open to this user
 		w.has(insider, 1)
+	})
+	t.Run("中途成为内测用户", func(t *testing.T) {
+		w := start(t)
+		activity(w)
+		w.openCoupons(FeatureInsiders)
+		before, after := served(w, "alice"), served(w, "bob")
+		pass(w, 28*day-time.Hour)
+		markInsider(t, w.st, after, true)
+		pass(w, day)
+		markInsider(t, w.st, before, true) // the service had ended by then
+		pass(w, 2*day+time.Hour)
+		w.has(before, 0)
+		w.has(after, 1)
+	})
+	t.Run("对所有人开放以后才成为内测用户", func(t *testing.T) {
+		w := start(t)
+		activity(w)
+		w.openCoupons(FeatureOn)
+		u := served(w, "alice")
+		pass(w, 28*day)
+		pass(w, day)
+		markInsider(t, w.st, u, true) // which gives nothing new
+		pass(w, 2*day)
+		w.has(u, 1)
+	})
+	t.Run("改天数", func(t *testing.T) {
+		for _, c := range []struct {
+			name                 string
+			amount, after, again int64
+			want                 int
+		}{
+			{"只改面额", 900, 3, 90, 1}, {"已经超过新天数的不补", 800, 1, 90, 0}, {"以后才到新天数", 800, 4, 90, 1}, {"改间隔", 800, 3, 30, 1},
+		} {
+			w := start(t)
+			w.openCoupons(FeatureOn)
+			activity(w)
+			u := served(w, "alice")
+			pass(w, 28*day)
+			pass(w, 2*day)
+			v := w.couponAdmin()
+			exclusiveOK(t, w.st.ChangeCoupons(v.Kinds[0].ID, CouponInput{Name: "x", Amount: c.amount, Min: 5000, Days: 14, After: c.after, Again: c.again}, v.Version, "platform"))
+			for range 5 {
+				pass(w, day/2)
+			}
+			if got := w.has(u, c.want); c.want == 1 && got[0].amount != c.amount {
+				t.Fatalf("%s: %+v", c.name, got)
+			}
+		}
 	})
 	t.Run("停用的用户", func(t *testing.T) {
 		w := start(t)
@@ -906,6 +954,13 @@ func TestMilestones(t *testing.T) {
 	run := func(from, to int64) service {
 		return service{status: OrderEnded, started: from * d, ends: to * d, closed: to * d}
 	}
+	// paused is an order whose clock stands still and goes on at these days in turn.
+	paused := func(o service, days ...int64) service {
+		for i, at := range days {
+			o.turns = append(o.turns, turn{at * d, i%2 == 1})
+		}
+		return o
+	}
 	for _, c := range []struct {
 		name   string
 		orders []service
@@ -922,7 +977,15 @@ func TestMilestones(t *testing.T) {
 		{"两次", []service{run(1, 151), run(151, 251)}, 500, []int64{101, 201}},
 		{"没交付的不算", []service{{status: OrderQueued}, {status: OrderCancelled}}, 500, nil},
 		{"退款以后不算", []service{{status: OrderRefunded, started: 1 * d, ends: 200 * d, closed: 100 * d}}, 500, nil},
-		{"售后暂停时不走", []service{{status: OrderAftersale, started: 1 * d, ends: 200 * d, paused: 100 * d}}, 500, nil},
+		{"售后暂停时不走", []service{paused(service{status: OrderAftersale, started: 1 * d, ends: 200 * d}, 100)}, 500, nil},
+		{"暂停过的时间不算", []service{paused(run(1, 131), 51, 61)}, 500, []int64{111}},
+		{"暂停两次", []service{paused(run(1, 131), 51, 61, 71, 81)}, 500, []int64{121}},
+		{"暂停期间不发", []service{paused(run(1, 131), 51, 105)}, 104, nil},
+		{"暂停期间另一个账号在用", []service{paused(run(1, 131), 51, 61), run(41, 56)}, 500, []int64{106}},
+		{"长的一单里套着短的", []service{run(1, 91), run(11, 21), run(81, 121)}, 500, []int64{101}},
+		{"售后中退款", []service{paused(service{status: OrderRefunded, started: 1 * d, ends: 200 * d, closed: 150 * d}, 91)}, 500, nil},
+		{"没开始就暂停", []service{run(1, 91), paused(service{status: OrderActive, started: 91 * d, ends: 119 * d}, 85, 88)}, 101, []int64{101}},
+		{"重复的记录", []service{{status: OrderEnded, started: 1 * d, ends: 131 * d, closed: 131 * d, turns: []turn{{1 * d, true}, {20 * d, true}, {51 * d, false}, {55 * d, false}, {61 * d, true}, {62 * d, true}}}}, 500, []int64{111}},
 		{"交接好还没开始的", []service{run(1, 91), {status: OrderActive, started: 91 * d, ends: 119 * d}}, 90, nil},
 	} {
 		var got []int64
@@ -982,6 +1045,121 @@ func TestCouponForDaysOfService(t *testing.T) {
 	pass(3 * day)
 	f.has(fresh, 1)
 	f.has(old, 1)
+}
+
+// Days in after-sales are no service, neither while the order waits nor later, and
+// a second account that works meanwhile is.
+func TestPausedDaysAreNoService(t *testing.T) {
+	const day = 24 * time.Hour
+	f := newShop(t)
+	p := f.plus(10000)
+	for i := range 6 {
+		f.readyCard(fmt.Sprint("card", i), "plus")
+	}
+	f.openCoupons(FeatureOn)
+	f.kind(CouponInput{Way: CouponForDays, Name: "满天数", Amount: 800, Days: 30, Every: 20})
+	pass := func(to time.Duration) {
+		t.Helper()
+		f.now = f.now.Add(to)
+		f.renewTokens()
+		f.dispatch()
+		exclusiveOK(t, f.st.ShopPass())
+	}
+	one, two := f.quickUser("alice"), f.quickUser("bob")
+	buy := func(u string) Order {
+		t.Helper()
+		f.fund(u, 10000, 0)
+		return f.buy(u, p, "")
+	}
+	a, b := buy(one), buy(two)
+	pass(5 * day)
+	for _, o := range []Order{a, b} {
+		f.lose(o.CardID, false)
+		if f.order(o.ID).Status != OrderAftersale {
+			t.Fatal("not paused")
+		}
+	}
+	pass(2 * day)
+	second := buy(two)
+	pass(8 * day)
+	for _, o := range []Order{a, b} { // on the 15th day, after 10 days
+		exclusiveOK(t, f.st.ReissueOrder(o.ID, o.CardID, "", "platform"))
+	}
+	pass(0)
+	if got := f.order(a.ID); got.Status != OrderActive || got.ends != a.ends+10*86400 {
+		t.Fatalf("%+v", got)
+	}
+	pass(7*day - time.Minute)
+	f.has(two, 0)
+	pass(time.Minute) // 5 days, and 15 with the second account
+	f.has(two, 1)
+	f.has(one, 0) // 22 days since the first one, but 12 of service
+	pass(8*day - time.Minute)
+	f.has(one, 0)
+	pass(time.Minute)
+	f.has(one, 1)
+	pass(day)
+	f.has(one, 1)
+	if f.order(second.ID).Status != OrderActive {
+		t.Fatal("the second account has gone")
+	}
+}
+
+// An order that is covered later has been paused since its account was lost.
+func TestCoveredOrderWasPausedBefore(t *testing.T) {
+	f, u, d, o := ipShop(t)
+	f.pause(u, d, IPScore)
+	exclusiveOK(t, f.goOn(u, d, o.CardID))
+	f.now = f.now.Add(6 * time.Minute)
+	f.use(u, d, o.CardID, -5*time.Minute, 0)
+	f.lose(o.CardID, true)
+	lost := f.unix(0)
+	f.now = f.now.Add(2 * 24 * time.Hour)
+	exclusiveOK(t, f.st.CoverOrder(o.ID, "platform"))
+	f.renewTokens()
+	f.readyCard("next", "plus")
+	f.now = f.now.Add(time.Hour)
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, o.CardID, "", "platform"))
+	f.renewTokens()
+	f.dispatch()
+	turns := must(turnsTx(f.st.db))
+	got := f.order(o.ID)
+	v := service{status: got.Status, started: got.started, ends: got.ends, turns: turns[o.ID]}
+	if spans := v.served(got.ends); !slices.Equal(spans, []span{{o.started, lost}, {f.unix(0), got.ends}}) {
+		t.Fatal(spans, o.started, lost, f.unix(0), got.ends)
+	}
+}
+
+func TestOtherDaysOnlyCountFromThen(t *testing.T) {
+	const day = 24 * time.Hour
+	f := newShop(t)
+	f.readyCard("one", "plus")
+	f.openCoupons(FeatureOn)
+	k := f.kind(CouponInput{Way: CouponForDays, Name: "满天数", Amount: 800, Days: 30, Every: 100})
+	u := f.quickUser("alice")
+	f.fund(u, 10000, 0)
+	f.buy(u, f.plus(10000), "")
+	pass := func(to time.Duration) {
+		t.Helper()
+		f.now = f.now.Add(to)
+		exclusiveOK(t, f.st.ShopPass())
+	}
+	change := func(every, amount int64) {
+		t.Helper()
+		exclusiveOK(t, f.st.ChangeCoupons(k.ID, CouponInput{Name: "满天数", Amount: amount, Days: 30, Every: every}, f.couponAdmin().Version, "platform"))
+	}
+	pass(11 * day)
+	change(10, 800)
+	pass(time.Minute)
+	f.has(u, 0) // 10 days were over yesterday
+	pass(9 * day)
+	f.has(u, 1)
+	pass(5 * day)
+	change(10, 900) // is no other rule
+	pass(5 * day)
+	if c := f.has(u, 1); c[0].amount != 800 {
+		t.Fatalf("%+v", c)
+	}
 }
 
 func must2[A, B any](a A, _ B, err error) A { return must(a, err) }
@@ -1141,8 +1319,25 @@ func TestCouponSettings(t *testing.T) {
 	exclusiveOK(t, f.st.GiveCoupons(gift, "one", version, "platform"))
 	exclusiveOK(t, f.st.GiveCoupons(gift, "one", version, "platform"))
 	f.has(u, 2)
+	for name, change := range map[string]func(*CouponGift){
+		"amount":  func(in *CouponGift) { in.Amount = 800 },
+		"min":     func(in *CouponGift) { in.Min = 1 },
+		"days":    func(in *CouponGift) { in.Days = 31 },
+		"message": func(in *CouponGift) { in.Message = "谢谢" },
+		"product": func(in *CouponGift) { in.Products = []string{p.ID} },
+		"users":   func(in *CouponGift) { in.Users = []string{f.quickUser("carol")} },
+	} {
+		in := gift
+		change(&in)
+		if err := f.st.GiveCoupons(in, "one", f.couponAdmin().Version, "platform"); DenialCode(err) != "request_reused" {
+			t.Fatal(name, err)
+		}
+	}
+	gift.Message = "抱歉"
+	exclusiveOK(t, f.st.GiveCoupons(gift, "one", 0, "platform")) // the same, whatever happened since
+	exclusiveOK(t, f.exec(`UPDATE coupons SET expires_at=expires_at+86400 WHERE kind_id=''`))
+	exclusiveOK(t, f.st.GiveCoupons(gift, "one", 0, "platform"))
 	gift.Amount = 800
-	wantCode(t, f.st.GiveCoupons(gift, "one", f.couponAdmin().Version, "platform"), "request_reused")
 	given := f.couponAdmin().Given
 	if len(given) != 1 || given[0].Message != "抱歉" || given[0].User != "alice" || given[0].Name != giftCouponName {
 		t.Fatalf("%+v", given)
@@ -1297,6 +1492,169 @@ func TestCouponsAfterAnOlderServer(t *testing.T) {
 	exclusiveOK(t, f.exec(`DELETE FROM shop_products WHERE id=?`, q.ID))
 	exclusiveOK(t, f.exec(`DELETE FROM tenants WHERE id=?`, lone))
 	exclusiveOK(t, f.st.Close())
+}
+
+// The older server may have been the last one to write after this one has started.
+func TestCouponUsedByAnOlderServerMeanwhile(t *testing.T) {
+	f := newShop(t)
+	u := f.quickUser("alice")
+	web := Buyer{Tenant: u}
+	a, b := f.product(Product{Name: "a", Effect: EffectManual, Price: 3000}), f.product(Product{Name: "b", Effect: EffectManual, Price: 5000})
+	f.openCoupons(FeatureOn)
+	id, other := f.coupon(u, 1000, 0, 14), f.coupon(u, 1000, 0, 14)
+	top := f.mustCheckout(web, Checkout{Amount: 2000}.with(a, "").using(a, id, 1000)).Topup
+	f.arrive(*top)
+	exclusiveOK(t, f.st.SettlePurchases())
+	sold := f.purchase(*top).OrderID
+	forget := func(order string) {
+		t.Helper()
+		exclusiveOK(t, f.exec(`DELETE FROM coupon_uses WHERE order_id=?`, order))
+		exclusiveOK(t, f.exec(`DELETE FROM price_quotes WHERE ref=?`, order))
+	}
+	alerts := func(want int64) {
+		t.Helper()
+		var n int64
+		exclusiveOK(t, f.st.db.QueryRow(`SELECT COALESCE(sum(n),0) FROM security_alerts WHERE kind='coupon_twice'`).Scan(&n))
+		if n != want {
+			t.Fatal(n, "alerts, want", want)
+		}
+	}
+	forget(sold)
+	f.fund(u, 4000, 0)
+	_, err := f.request(web, Checkout{}.with(b, "").using(b, id, 1000))
+	wantCode(t, err, "coupon_used")
+	f.fund(u, -1000, 0)
+	_, err = f.request(web, Checkout{Amount: 1000}.with(b, "").using(b, id, 1000))
+	wantCode(t, err, "coupon_used")
+	f.wallet(u, 3000, 0)
+	f.orders(u, 1)
+	exclusiveOK(t, f.st.ShopPass()) // the page knows a moment later, without a restart
+	if f.couponState(u, id) != CouponUsed || f.quoteFor(sold).CouponOff != 1000 || f.orders(u, 1)[0].CouponOff != 1000 {
+		t.Fatal("not noted")
+	}
+	// It has cancelled that order as well: the coupon is back.
+	forget(sold)
+	exclusiveOK(t, f.exec(`UPDATE shop_orders SET status='cancelled',refunded_cash=cash,refunded_bonus=bonus,closed_at=? WHERE id=?`, f.unix(0), sold))
+	o := *f.mustCheckout(web, Checkout{Amount: 1000}.with(b, "").using(b, id, 1000)).Topup
+	f.arrive(o)
+	exclusiveOK(t, f.st.SettlePurchases())
+	alerts(0)
+
+	// Both have sold something with one coupon. That should not happen, but if it
+	// does it is said, once, and the coupon does not come back.
+	forget(f.purchase(o).OrderID)
+	f.fund(u, 2000, 0)
+	last := f.mustCheckout(web, Checkout{}.with(a, "").using(a, other, 1000)).Order
+	exclusiveOK(t, f.exec(`UPDATE coupon_uses SET coupon_id=? WHERE order_id=?`, id, last.ID))
+	for range 3 {
+		exclusiveOK(t, f.st.ShopPass())
+	}
+	alerts(1)
+	if f.couponState(u, id) != CouponUsed || f.quoteFor(f.purchase(o).OrderID).CouponOff != 1000 {
+		t.Fatal("not noted")
+	}
+	exclusiveOK(t, f.st.CancelOrder(last.ID, u, "tenant:"+u, ""))
+	if state := f.couponState(u, id); state != CouponTaken {
+		t.Fatal("one coupon for two orders, and it is", state)
+	}
+}
+
+// The same product from the balance after all: the payment that has the coupon may
+// have been paid a moment ago.
+func TestBalanceInsteadOfThePaymentWithTheCoupon(t *testing.T) {
+	f := newShop(t)
+	u := f.quickUser("alice")
+	web := Buyer{Tenant: u}
+	p := f.product(Product{Effect: EffectManual, Price: 3000})
+	f.openCoupons(FeatureOn)
+	id, other := f.coupon(u, 1000, 0, 14), f.coupon(u, 500, 0, 14)
+	pay := func() Topup {
+		t.Helper()
+		return *f.mustCheckout(web, Checkout{Amount: 2000}.with(p, "").using(p, id, 1000)).Topup
+	}
+	first := pay()
+	f.fund(u, 9000, 0)
+	c := Checkout{}.with(p, "").using(p, id, 1000)
+	_, err := f.checkout(web, c)
+	var open *OpenPaymentError
+	if !errors.As(err, &open) || open.No != first.No {
+		t.Fatal("nobody asked:", err)
+	}
+	f.wallet(u, 9000, 0)
+	f.orders(u, 0)
+	if v := f.purchase(first); v.Status != PurchaseWaiting || must(f.st.Topup(first.No, u)).Status != TopupPending {
+		t.Fatalf("ended before anybody was asked: %+v", v)
+	}
+	c.ask(open)
+	v := must(f.checkout(web, c))
+	f.wallet(u, 7000, 0)
+	if got := f.purchase(first); got.Status != PurchaseFailed || got.Reason != "已用余额购买" || v.Order.CouponOff != 1000 {
+		t.Fatalf("%+v", got)
+	}
+	exclusiveOK(t, f.st.CancelOrder(v.Order.ID, u, "tenant:"+u, ""))
+	f.fund(u, -9000, 0)
+	// Without this coupon nobody is asked, as before there were any.
+	for _, c := range []Checkout{Checkout{}.with(p, ""), Checkout{}.with(p, "").using(p, other, 500)} {
+		held := pay()
+		f.fund(u, 3000, 0)
+		o := must(f.checkout(web, c)).Order
+		if f.purchase(held).Status != PurchaseFailed {
+			t.Fatal("still open")
+		}
+		exclusiveOK(t, f.st.CancelOrder(o.ID, u, "tenant:"+u, ""))
+		f.fund(u, -3000, 0)
+	}
+}
+
+// Taken back while the payment was open: that still buys, but a coupon that was
+// taken back stays so when the order is cancelled.
+func TestCouponTakenBackWhilePaying(t *testing.T) {
+	f := newShop(t)
+	u := f.quickUser("alice")
+	p := f.product(Product{Effect: EffectManual, Price: 3000})
+	f.openCoupons(FeatureOn)
+	ids := []string{f.coupon(u, 1000, 0, 14), f.coupon(u, 1000, 0, 14)}
+	for i, id := range ids {
+		top := f.mustCheckout(Buyer{Tenant: u}, Checkout{Amount: 2000}.with(p, "").using(p, id, 1000)).Topup
+		if i == 0 {
+			exclusiveOK(t, f.st.TakeCoupon(id, f.couponAdmin().Version, "platform"))
+		}
+		f.arrive(*top)
+		exclusiveOK(t, f.st.SettlePurchases())
+		o := f.listed(f.purchase(*top).OrderID)
+		if o.CouponOff != 1000 || o.CouponTaken != (i == 0) {
+			t.Fatalf("%+v", o)
+		}
+		exclusiveOK(t, f.st.CancelOrder(o.ID, []string{u, ""}[i], []string{"tenant:" + u, "platform"}[i], ""))
+		if state := f.couponState(u, id); state != []string{CouponTaken, CouponOpen}[i] {
+			t.Fatal(state)
+		}
+		f.wallet(u, 2000, 0)
+		f.fund(u, -2000, 0)
+	}
+	_, err := f.request(Buyer{Tenant: u}, Checkout{Amount: 2000}.with(p, "").using(p, ids[0], 1000))
+	wantCode(t, err, "coupon_gone")
+	if sum := f.couponAdmin().Sum; sum.Used != 0 || sum.Usable != 1 {
+		t.Fatalf("%+v", sum)
+	}
+}
+
+// Every answer about an order says the same about its coupon.
+func TestOrderSaysWhatTheCouponTookOff(t *testing.T) {
+	f := newShop(t)
+	u := f.quickUser("alice")
+	p := f.product(Product{Effect: EffectManual, Price: 3000})
+	f.openCoupons(FeatureOn)
+	f.fund(u, 9000, 0)
+	c := Checkout{Idem: newIdem()}.with(p, "").using(p, f.coupon(u, 1000, 0, 14), 1000)
+	for range 2 {
+		if o := must(f.checkout(Buyer{Tenant: u}, c)).Order; o.CouponOff != 1000 {
+			t.Fatalf("%+v", o)
+		}
+	}
+	if o := f.mustCheckout(Buyer{Tenant: u}, Checkout{}.with(p, "")).Order; o.CouponOff != 0 || o.CouponTaken {
+		t.Fatalf("%+v", o)
+	}
 }
 
 // A computer that knows nothing of coupons goes on as before and leaves them alone.

@@ -1977,7 +1977,7 @@ const couponShop = async (balance, act) => page.evaluate(async ([balance, act]) 
   const dialog = document.querySelector('dialog'), text = () => dialog.textContent.replace(/\s+/g, ' ');
   const pick = (value) => { const s = dialog.querySelector('#buy-coupon'); s.focus(); s.value = value; s.dispatchEvent(new Event('change', { bubbles: true })); };
   const press = sel => document.querySelector(sel).click();
-  return new Function('ctx', `return (async () => { const { root, api, world, sent, went, said, flush, dialog, text, pick, press, setTopups } = ctx; ${act} })()`)({ root, api, world, sent, went, said, flush, dialog, text, pick, press, setTopups: v => { topups = v; } });
+  return new Function('ctx', `return (async () => { const { root, api, world, sent, went, said, flush, dialog, text, pick, press, show, setTopups } = ctx; ${act} })()`)({ root, api, world, sent, went, said, flush, dialog, text, pick, press, show: page => shop.show(page), setTopups: v => { topups = v; } });
 }, [balance, act]);
 
 test('the price in the shop, in the window and in the request is the one with the chosen coupon', async () => {
@@ -2059,4 +2059,17 @@ test('a code of a kind that this page does not know is not shown as a coupon', a
   const out = await couponShop(0, `api.redeemLook = async () => ({ kind: 'gift' }); press('[data-redeem]'); await flush(); dialog.querySelector('#redeem-code').value = 'abcd'; press('#redeem-ok'); await flush(); return [text(), dialog.querySelector('#redeem-ok').textContent];`);
   assert.match(out[0], /请刷新页面后再兑换/);
   assert.equal(out[1], '兑换');
+});
+
+test('cancelling an order speaks of its coupon only if that comes back', async () => {
+  const out = await couponShop(0, `
+    const order = { id: 'o', name: '商品', effect: 'manual', status: 'queued', ahead: 0, paidAt: new Date().toISOString(), cash: 5800, bonus: 0, refundedCash: 0, refundedBonus: 0 }, seen = [];
+    api.wallet = async () => ({ wallet: world.wallet, topups: [], entries: [{ id: 1, kind: 'order', ref: 'o', note: '商品', cash: -5800, bonus: 0, at: order.paidAt }] });
+    for (const coupon of [{}, { couponOff: 1000 }, { couponOff: 1000, couponTaken: true }]) {
+      api.orders = async () => ({ orders: [{ ...order, ...coupon }], next: 0 });
+      show('wallet'); await flush(); await flush(); press('[data-cancel-order]'); await flush(); seen.push(text()); press('[data-modal-cancel]'); await flush();
+    }
+    return seen;`);
+  assert.deepEqual(out.map(t => t.includes('优惠券')), [false, true, false], out.join('\n'));
+  for (const t of out) assert.match(t, /取消「商品」，¥58\.00 全额退回余额/);
 });
