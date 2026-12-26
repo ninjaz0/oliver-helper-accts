@@ -292,3 +292,8 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
 #portal-shop.is-stale > * { opacity: 0.55; }
 
 #portal-banners:not(:empty) { display: grid; gap: 8px; padding-top: 10px; background: var(--surface-1); }
+.announcement-entry { display: flex; align-items: center; gap: 10px; width: 100%; padding: 16px 0; border: 0; border-top: 1px solid var(--hairline); background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.announcement-entry span { flex: 1; overflow-wrap: anywhere; }
+.announcement-entry i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin: 0 9px 2px 0; }
+.announcement-entry time { font-size: var(--text-xs); color: var(--ink-muted); }
+.announcement-entry:hover { color: var(--brand); }

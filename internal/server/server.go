@@ -301,6 +301,10 @@ func (s *Server) Handler() http.Handler {
 	s.registerAuthRoutes(mux)
 	s.registerShopRoutes(mux)
 
+	mux.HandleFunc("GET /api/admin/announcements", s.requireAuth(true, s.handleAdminAnnouncements))
+	mux.HandleFunc("POST /api/admin/announcements", s.requireAuth(true, s.handleAdminAnnouncements))
+	mux.HandleFunc("GET /api/announcements", s.requireAuth(false, s.handleAnnouncements))
+	mux.HandleFunc("POST /api/announcements/read", s.requireAuth(false, s.handleAnnouncements))
 	mux.HandleFunc("GET /api/admin/openai-status", s.requireAuth(true, s.handleOpenAIStatus))
 	mux.HandleFunc("POST /api/admin/openai-status", s.requireAuth(true, s.handleOpenAIStatus))
 	// Snapshot

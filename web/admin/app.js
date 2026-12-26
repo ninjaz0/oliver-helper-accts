@@ -11,6 +11,7 @@ import { createDeletionAdmin } from './account-deletion.js';
 import { migrationWarnings, preserveHiddenSettings, validateTenant, initialUserKind, tenantFields, tenantModePayload, userModeLabel } from './tenants.js';
 import { createEgressAdmin } from './egress.js';
 import { createIPAdmin } from './ip.js';
+import { createAnnouncementAdmin } from './announcements.js';
 import { createIncidentAdmin } from './openai-status.js';
 import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin } from './exclusive.js';
@@ -338,6 +339,7 @@ function pageHead(title, back, { mono = false, actions = '' } = {}) {
 }
 $('#page-back').onclick = () => ip.back();
 $('#page-actions').onclick = (e) => { const btn = e.target.closest('[data-ip-lookup]'); if (btn) ip.lookup(btn); };
+const announcementAdmin = createAnnouncementAdmin({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast, clock, tenants: () => state.snap.tenants });
 const incidentAdmin = createIncidentAdmin({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const clientUpdates = createClientUpdates({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
 const budgets = createBudgetAdmin({
@@ -372,6 +374,7 @@ function resetWorkspace() {
   egress.reset();
   clientUpdates.close();
   incidentAdmin.close();
+  announcementAdmin.close();
   shopAdmin.reset();
   overview.reset();
   setModalLocked(false);
@@ -625,7 +628,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   if (state.tab === 'errors') $('#error-list')?.resetOrder();
   overview.reload();
   if (state.tab === 'updates') clientUpdates.reload();
-  if (state.tab === 'announcements') incidentAdmin.reload();
+  if (state.tab === 'announcements') { incidentAdmin.reload(); announcementAdmin.reload(); }
   const { adopted } = await refreshState(false);
   setBusy(btn, false);
   if (adopted) ticked(btn);
@@ -634,6 +637,7 @@ $('#btn-refresh').addEventListener('click', async () => {
 // Exclusive account events are stored under stable IDs; older events are
 // already stored in Chinese. Unknown values are shown as stored.
 const AUDIT_ACTIONS = {
+  'announcement.create': '发布公告', 'announcement.edit': '修改公告', 'announcement.withdraw': '撤回公告',
   'openai_status.change': '修改 OpenAI 故障提醒',
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
   'exclusive.move': '转入号池', 'exclusive.move_failed': '没有转入号池',
@@ -741,7 +745,9 @@ $('#sub-nav').addEventListener('click', (e) => {
 
 $('#btn-primary-cta').addEventListener('click', () => {
   const isPlatform = state.snap && state.snap.role === 'platform';
-  if (state.tab === 'tenants' && isPlatform) {
+  if (state.tab === 'announcements' && isPlatform) {
+    announcementAdmin.write();
+  } else if (state.tab === 'tenants' && isPlatform) {
     openTenantModal();
   } else if (state.tab === 'pools' && isPlatform) {
     openPoolModal();
@@ -923,7 +929,7 @@ function drawPage() {
     devices: ['电脑', ''],
     egress: ['电脑', ''],
     updates: ['电脑', ''],
-    announcements: ['电脑', ''],
+    announcements: ['电脑', '写公告'],
     grants: ['电脑', '发放授权'],
     shop: ['商店', ''],
     usage: ['用量', ''],
@@ -957,7 +963,7 @@ function drawPage() {
   if (state.tab !== 'egress') ip.leave();
   if (state.tab !== 'devices' && state.tab !== 'egress') egress.close();
   if (state.tab !== 'updates') clientUpdates.close();
-  if (state.tab !== 'announcements') incidentAdmin.close();
+  if (state.tab !== 'announcements') { incidentAdmin.close(); announcementAdmin.close(); }
   if (state.tab !== 'audit' || !isPlatform) clearExitViews();
   switch (state.tab) {
     case 'overview':
@@ -982,6 +988,7 @@ function drawPage() {
       break;
     case 'announcements':
       incidentAdmin.show();
+      announcementAdmin.show();
       break;
     case 'updates':
       clientUpdates.show();

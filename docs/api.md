@@ -250,17 +250,49 @@
 
 ### 首页共用提示条与 OpenAI 故障
 
-`GET /api/state` 和 `GET /agent/v1/state` 按当前身份返回相同的可选字段。只读服务器已有结果，不等待外部请求。网页按登录者本人取，管理员代看不代收。无提醒时省略字段，旧客户端忽略新增字段。桌面显示和体检留给后续版本。
+`GET /api/state` 和 `GET /agent/v1/state` 按当前身份返回相同的可选字段。使用服务器已有结果，不等待外部请求。公告只在首次下发时批量补记送达，后续状态刷新不重复写入。网页按登录者本人取，管理员代看不代收。无提醒时省略字段，旧客户端忽略新增字段。桌面显示和体检留给后续版本。
 
 | 字段 | 约定 |
 | --- | --- |
 | `banners[]` | 每条含字符串 `id`、整数 `revision`、`kind`、`level`、纯文本 `text` 和窄屏 `compactText`、`action`、布尔 `dismissible`、RFC3339 `expiresAt`。身份、种类、编号和版本共同确定一次操作。 |
+| `hasAnnouncements` | 当前用户有有效公告或可查历史时为 true。省略时隐藏历史入口。 |
+| `moreAnnouncements` | 除当前公告以外仍有效的未读公告数，省略时为 0。 |
+| `announcementsVersion` | 当前用户可查公告的内容版本字符串。变化时重新获取已打开的详情或历史。已读操作不改内容版本。 |
 | `openaiStatus` | 和故障条同一条记录，含 `id, scope, components, source, level, text, compactText, updatedAt, expiresAt`。范围 `chatgpt_login` 或 `codex`。官方来源 `official` 的组件为 `["chatgpt_login"]` 或 `web / desktop / api / cli / vscode` 中的一项或多项。标题明确提到 Codex 且未限定端时，多端异常合并为一条「Codex」，按组件名升序列出匹配项。仅全部不可用才标为 `outage`。手动来源 `manual` 的组件为空数组，不提供官方确认。 |
 
 - 最多两条，不轮播。第一条是故障（若有），第二条是公告（若有）。本机错误单独保留。用服务器时间判过期，离线、换用户、状态读取失败时先清空。切回标签页保留有效提醒并立即复核，过期即清空。缺失或过期不代表官方正常。
 - 故障 `incident` 只有 `degraded`（部分受影响）和 `outage`（不可用）。管理员手动提醒优先，自动故障按不可用优先、更新时间倒序、编号升序取一条。`revision` 为事件更新时间的 Unix 毫秒，复查延长有效期不改版本。`dismissible=false`，不能由用户关闭。动作 `openai_status` 只打开固定的 [官方状态页](https://status.openai.com/)。不接收网址，不转发英文正文。
-- 公告接入约定（本次不下发公告）：`announcement` 取未读里 `important` 优先、再按发布时间从新到旧的一条。点 `detail` 打开详情，`dismissible=true` 才显示关闭键。看详情和主动关闭都按公告编号与版本确认已读，跨端去重，不影响故障。其余未读数单列，不算故障或当前这条。网页 `createBanners(root, onAnnouncement)` 通过回调传 `detail` 或 `dismiss` 和原条目，未接入时不显示公告。
+- 公告 `announcement` 取未读里 `important` 优先、再按发布时间从新到旧的一条。点 `detail` 打开详情，`dismissible=true` 才显示关闭键。看详情和主动关闭都按公告编号与版本确认已读，跨端去重，不影响故障。条内只传标题，不含正文和链接。网页把其余未读数传给条目的 `more`，`createBanners(root, onAnnouncement)` 回调传 `detail`、`dismiss` 或 `more` 和条目。
 - 体检只对匹配的功能、组件显示对应结论。仅当官方明确不可用且账号各项检查正常，体检才可排除账号问题。普通提示条不作这个判断。
+
+### 公告详情、历史和已读
+
+网页使用本人会话。设备使用原设备身份和版本头。服务端从身份确定用户，每次都核对用户是否启用、当前收件范围、开始和撤回时间，忽略客户端指定的用户身份。网页和设备沿用状态刷新，不增加轮询。
+
+| 网页 | 设备 | 用法 |
+| --- | --- | --- |
+| `GET /api/announcements` | `GET /agent/v1/announcements` | 返回 `{items,serverTime}`。加 `?id=…` 只查一条，不存在或不可见返回 404。 |
+| `POST /api/announcements/read` | `POST /agent/v1/announcements/read` | 正文 `{id,revision}`。打开详情或主动关闭时提交。成功和重复提交均返回 `{"ok":true}`。不可见返回 404，版本过旧返回 409，重新获取状态。 |
+
+每条含 `id, revision, title, body, link, level, startsAt, expiresAt, read`。时间用 RFC3339，正文和链接可为空字符串。标题和正文按纯文本显示，保留正文换行。链接只允许完整 HTTPS 网址，禁止带登录信息。展示实际网址，由用户主动打开。客户拿不到名单、筛选条件或已读人数。
+
+有效期含开始、不含截止。当前有效的公告可查，按有效、未读、重要、发布时间较新优先排序。自然到期仅保留发布后 30 天内且在有效期内送达过的公告。撤回、用户停用或不再符合范围时，历史一并隐藏。仅打开列表、收到状态或弹出系统通知不算已读。按用户和公告去重，修改文案保留已读。
+
+### `GET /api/admin/announcements` 和 `POST /api/admin/announcements`
+
+仅平台管理员。GET 可带非负 `offset`，返回 `{items, more, serverTime}`，按进行中、定时、已撤下分组，每页最多 50 条。每条含上述内容字段，去掉 `read`，增加 `audience, reads` 以及可选 `recipients, withdrawnAt`。自然到期用 `expiresAt` 判断。只返回去重后的已读总人数。
+
+POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交。发布和修改要求最近 10 分钟内验证过身份，否则返回 403 和 `verify_required`。撤回无需再次验证。参数错误返回 400，版本冲突、已过期或已撤回返回 409。
+
+| action | 参数与效果 |
+| --- | --- |
+| `create` | 提交下述内容字段和一次生成的 `requestId`（16–100 字节）。同一请求重试只创建一条，复用编号更改内容返回 409。初始 `revision=1`。 |
+| `edit` | 带 `id, revision` 和完整内容。定时发布前可改全部内容。发布后仅允许修改标题、正文和链接，其余字段保持原值。 |
+| `withdraw` | 带 `id, revision`。取消定时或立即撤回，在线端下次状态刷新移除。 |
+
+- `title` 单行 1–40 字，`body` 选填，最多 300 字，`link` 选填，最多 2048 字节。`level` 为 `normal` 或 `important`。
+- `audience` 为 `all`、`insiders`、`plus`、`pro`、`paid`（Plus 或 Pro）或 `selected`。仅最后一种带 `recipients`，为 1–100 个启用的用户编号。内测按当前内测标记，套餐按有效且未到期的购买或续费订单判断。公告没有总开关。
+- `startsAt` 省略表示立即发布，`expiresAt` 必填且须晚于发布。后台输入按北京时间换算，传 RFC3339，服务器按秒判定。默认普通、所有人、立即发布，约 24 小时后撤下。
 
 ### `GET /api/admin/openai-status` 和 `POST /api/admin/openai-status`
 

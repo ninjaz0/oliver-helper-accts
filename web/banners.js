@@ -22,6 +22,7 @@ export function bannerHTML(b, preview = false) {
   if (b.kind !== 'announcement' || b.action !== 'detail' || !['normal', 'important'].includes(b.level)) return '';
   return `<div class="bulletin bulletin--${b.level}" data-key="announcement">
     <button type="button" data-bulletin="detail">${symbols.announcement}${label}${icon('<path d="m9 6 6 6-6 6"/>')}</button>
+    ${b.more > 0 ? `<button type="button" data-bulletin="more">还有 ${esc(b.more)} 条</button>` : ''}
     ${b.dismissible ? `<button type="button" data-bulletin="dismiss" aria-label="关闭公告">${icon('<path d="m6 6 12 12M6 18 18 6"/>')}</button>` : ''}</div>`;
 }
 

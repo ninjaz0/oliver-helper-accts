@@ -33,7 +33,7 @@ async function open(t, admin) {
   page.on('pageerror', e => errors.push(e.message));
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   const state = { role: admin ? 'platform' : 'tenant', tenantId: 't', summary: {}, grants: [], accounts: [], pools: [],
-    tenants: [{ id: 't', name: '林', userKind: 'exclusive', maxDevices: 3 }],
+    tenants: [{ id: 't', name: '林', username: 'lin', status: 'active', userKind: 'exclusive', maxDevices: 3 }],
     devices: [{ id: 'd', name: 'MacBook Air', tenantId: 't', status: 'active', online: true, hosting: true, exclusiveCurrentId: 'a' }],
     exclusiveAccounts: [{ id: 'a', tenantId: 't', status: 'assigned', email: 'lin@example.com', planType: 'plus', endsAt: later(395),
       quotaValidUntil: later(1), quota: [{ seconds: 18000, remaining: 78, resetAt: later(3) }, { seconds: 604800, remaining: 52, resetAt: later(80) }] }],
@@ -240,4 +240,172 @@ test('changing the login clears the old banner before the next user loads', asyn
   }
   await page.locator('.figure').first().waitFor();
   assert.equal(await line.count(), 0);
+});
+
+function notices() {
+  return ['今晚 23:00 维护，预计持续 10 分钟', '新版客户端开放内测', '周末客服时间调整'].map((title, i) => ({
+    id: 'ann' + i, title, body: i ? '' : '维护期间暂时无法切换账号。\n已在使用的账号不受影响。',
+    link: i ? '' : 'https://example.com/news', revision: 1, level: i ? 'normal' : 'important',
+    startsAt: later([-2, 4, -48][i]), expiresAt: later([6, 28, -24][i]),
+    audience: i === 1 ? 'insiders' : 'all', reads: [32, 0, 85][i],
+  }));
+}
+
+test('announcement admin previews, schedules, edits and withdraws alongside OpenAI status', async t => {
+  const { page, data, posts } = await open(t, true);
+  await page.setViewportSize({ width: 1280, height: 980 });
+  const items = notices();
+  Object.assign(data, { official: incident(), audience: 'all' });
+  await page.route('**/api/admin/announcements**', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { items, more: false, serverTime: later(0) } });
+    const change = route.request().postDataJSON();
+    posts.push(change);
+    if (change.action === 'create') items.splice(1, 0, { ...change, id: 'new', revision: 1, reads: 0 });
+    else Object.assign(items[0], change, { revision: change.revision + 1, withdrawnAt: change.action === 'withdraw' ? later(0) : undefined });
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.click('#sidebar-nav [data-tab=devices]');
+  await page.click('#sub-nav [data-tab=announcements]');
+  await page.waitForSelector('[data-incident=hide]');
+  await page.waitForSelector('.ann-title');
+  await shot(page, 'admin-list');
+  const save = async () => {
+    await page.locator('#ann-save').press('Enter');
+    await page.waitForSelector('#ann-save', { state: 'detached' });
+  };
+  await page.click('#btn-primary-cta');
+  await page.fill('[name=headline]', '<em>测试</em>');
+  await page.fill('[name=link]', 'http://example.com');
+  assert.equal(await page.locator('#ann-save').isDisabled(), true);
+  assert.equal(await page.locator('#ann-preview em, #ann-preview a').count(), 0);
+  await page.fill('[name=headline]', '新版客户端邀请你试用');
+  await page.fill('textarea[name=body]', '更新后可以在账号页查看近期公告。\n欢迎告诉我们使用感受。');
+  await page.fill('[name=link]', 'https://example.com/beta');
+  await page.locator('#ann-form label').filter({ hasText: /^重要$/ }).click();
+  await page.locator('#ann-form label').filter({ hasText: /^定时$/ }).click();
+  await page.selectOption('#ann-form select', 'selected');
+  await page.click('#ann-save');
+  await page.waitForSelector('#ann-error:not([hidden])');
+  await page.check('[name=recipients]');
+  await page.waitForSelector('#ann-error[hidden]', { state: 'attached' });
+  await shot(page, 'admin-compose');
+  await save();
+  assert.deepEqual(posts[0].recipients, ['t']);
+  assert.equal(posts[0].level, 'important');
+  assert.ok(Date.parse(posts[0].startsAt) > Date.now());
+  assert.ok(posts[0].requestId.length >= 16);
+  await page.waitForSelector('[data-key=new]');
+  await page.click('[data-key=ann0] [data-ann=edit]');
+  assert.equal(await page.locator('#ann-form select').count(), 0);
+  await page.fill('[name=headline]', '今晚 23:00 维护，预计持续 15 分钟');
+  await save();
+  assert.equal(posts[1].action, 'edit');
+  assert.equal(posts[1].revision, 1);
+  await page.getByText(/持续 15 分钟/).first().waitFor();
+  await page.click('[data-key=ann0] [data-ann=withdraw]');
+  await save();
+  assert.deepEqual(posts[2], { action: 'withdraw', id: 'ann0', revision: 2 });
+  await page.waitForSelector('[data-key=ann0] [data-ann=view]');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.click('#btn-primary-cta');
+  await page.fill('[name=headline]', '新版客户端邀请你试用');
+  await shot(page, 'admin-mobile');
+});
+
+test('announcement portal opens history, marks details read once and preserves the incident', async t => {
+  const { page, state, posts } = await open(t, false);
+  const items = notices();
+  items[1].startsAt = later(-3);
+  items[2].read = true;
+  function update() {
+    const left = items.filter(x => !x.read);
+    const a = left[0];
+    state.hasAnnouncements = items.length > 0;
+    state.announcementsVersion = items.map(a => a.id + ':' + a.revision).join(',');
+    state.moreAnnouncements = Math.max(0, left.length - 1);
+    state.banners = [incident()];
+    if (a) state.banners.push({ kind: 'announcement', id: a.id, revision: a.revision, text: a.title,
+      action: 'detail', dismissible: true, level: a.level, expiresAt: a.expiresAt });
+  }
+  update();
+  await page.route('**/api/announcements**', route => {
+    const req = route.request(), id = new URL(req.url()).searchParams.get('id');
+    if (id && !items.some(a => a.id === id)) return route.fulfill({ status: 404, json: { error: '公告已撤下' } });
+    if (req.method() === 'GET') return route.fulfill({ json: { items: items.filter(a => !id || id === a.id), serverTime: later(0) } });
+    posts.push(req.postDataJSON());
+    items.find(a => a.id === posts.at(-1).id).read = true;
+    update();
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.waitForSelector('.figure');
+  await page.click('#btn-portal-refresh');
+  await page.waitForSelector('[data-bulletin=more]');
+  await shot(page, 'portal-joint');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await shot(page, 'portal-dark');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await shot(page, 'portal-mobile');
+  await page.click('[data-bulletin=more]');
+  await page.waitForSelector('.announcement-entry');
+  assert.equal(posts.length, 0);
+  await page.locator('.announcement-entry').first().click();
+  await page.waitForSelector('.announcement-detail a');
+  await page.waitForSelector('[data-bulletin=more]', { state: 'detached' });
+  assert.equal(await page.locator('.announcement-detail a').textContent(), 'https://example.com/news ↗');
+  await shot(page, 'portal-detail');
+  await page.click('#pm-close');
+  await page.click('[data-bulletin=dismiss]');
+  await page.waitForSelector('[data-bulletin=detail]', { state: 'detached' });
+  assert.deepEqual(posts, [{ id: 'ann0', revision: 1 }, { id: 'ann1', revision: 1 }]);
+  assert.equal(await page.locator('#portal-banners a').count(), 1);
+  await page.setViewportSize({ width: 1120, height: 760 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.click('#btn-account');
+  await page.click('#menu-announcements');
+  await page.waitForSelector('.announcement-entry');
+  await shot(page, 'portal-history');
+  await page.locator('.announcement-entry').first().click();
+  await page.waitForSelector('.announcement-detail');
+  items.shift();
+  update();
+  await page.evaluate(() => document.querySelector('#btn-portal-refresh').click());
+  await page.getByText('公告已撤下').waitFor();
+  assert.equal(await page.locator('.announcement-detail a').count(), 0);
+  await page.click('#pm-close');
+  items.length = 0;
+  update();
+  await page.click('#btn-portal-refresh');
+  await page.waitForSelector('#menu-announcements[hidden]', { state: 'attached' });
+  assert.equal(posts.length, 2);
+});
+
+test('announcement defaults need only a title and reuse the same request after verification', async t => {
+  const { page, posts } = await open(t, true);
+  const items = [];
+  await page.route('**/api/admin/announcements**', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { items, more: false, serverTime: later(0) } });
+    const change = route.request().postDataJSON();
+    posts.push(change);
+    if (posts.length === 1) return route.fulfill({ status: 403, json: { code: 'verify_required' } });
+    items.push({ ...change, id: 'first', startsAt: later(0), revision: 1, reads: 0 });
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.click('#sidebar-nav [data-tab=devices]');
+  await page.click('#sub-nav [data-tab=announcements]');
+  await page.getByText('还没有公告').waitFor();
+  await page.click('#btn-primary-cta');
+  await page.fill('[name=headline]', '今晚 23:00 维护');
+  await page.locator('#ann-save').press('Enter');
+  await page.fill('#verify-value', 'test');
+  await page.locator('[form=verify-form]').press('Enter');
+  await page.waitForSelector('[data-key=first]');
+  assert.deepEqual(posts[0], posts[1]);
+  assert.equal(posts[1].level, 'normal');
+  assert.equal(posts[1].audience, 'all');
+  assert.equal(posts[1].startsAt, undefined);
+  assert.ok(Math.abs(Date.parse(posts[1].expiresAt) - Date.now() - 86400000) < 65000);
+  await page.click('#sub-nav [data-tab=devices]');
+  await page.click('#sub-nav [data-tab=announcements]');
+  await page.click('[data-key=first] [data-ann=edit]');
+  assert.equal(await page.inputValue('[name=headline]'), '今晚 23:00 维护');
 });

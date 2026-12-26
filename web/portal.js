@@ -2,7 +2,7 @@ import {
   api, consumeSessionChangeNotice, createLatestRequest, createServerClock,
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
-import { createBanners } from './banners.js';
+import { createAnnouncements } from './announcements.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { createShop, inviteFrom, yuan } from './shop.js';
 import { createModalController } from './modal.js';
@@ -84,7 +84,7 @@ export function submitGrant(controller, draft) {
 function startPortal() {
   startMotion();
   startMenus();
-  banners = createBanners($('#portal-banners'));
+
   window.addEventListener?.('offline', invalidateBanners);
   window.addEventListener?.('pagehide', invalidateBanners);
   toast = createToaster($('#toast-region'));
@@ -93,6 +93,8 @@ function startPortal() {
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
+  banners = createAnnouncements({ root: $('#portal-banners'), menu: $('#menu-announcements'), openModal, modal, toast,
+    refresh: () => poller?.refresh(true), epoch: () => state.epoch });
   shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance });
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
   takeInvite();
@@ -342,7 +344,7 @@ async function boot() {
       const first = !state.snap;
       if (first) state.selectedTenantId = snap.tenantId || '';
       state.snap = snap;
-      if (sentMs >= bannersSince && !document.hidden && navigator.onLine !== false) banners.show(snap.banners, clock);
+      if (sentMs >= bannersSince && !document.hidden && navigator.onLine !== false) banners.show(snap, clock);
       if (state.samePause && !state.samePause()) modal.close();
       showView('app');
       render(true);

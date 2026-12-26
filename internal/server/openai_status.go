@@ -27,8 +27,11 @@ type banner struct {
 	Expires     time.Time `json:"expiresAt"`
 }
 type bannerState struct {
-	Banners      []banner         `json:"banners,omitempty"`
-	OpenAIStatus *status.Incident `json:"openaiStatus,omitempty"`
+	AnnouncementsVersion string           `json:"announcementsVersion,omitempty"`
+	HasAnnouncements     bool             `json:"hasAnnouncements,omitempty"`
+	MoreAnnouncements    int              `json:"moreAnnouncements,omitempty"`
+	Banners              []banner         `json:"banners,omitempty"`
+	OpenAIStatus         *status.Incident `json:"openaiStatus,omitempty"`
 }
 
 // One worker, one immutable snapshot per successful read. Neither upstream
@@ -79,6 +82,23 @@ func (s *Server) bannersFor(tenant string) bannerState {
 	if tenant == "" {
 		return out
 	}
+	out = s.incidentBanner(tenant)
+	// An optional notice must never block account state or suppress an incident.
+	summary, err := s.store.AnnouncementSummary(tenant)
+	if err != nil {
+		return out
+	}
+	out.HasAnnouncements = summary.History
+	out.AnnouncementsVersion = summary.Version
+	if a := summary.Current; a != nil {
+		out.MoreAnnouncements = summary.Unread - 1
+		out.Banners = append(out.Banners, banner{ID: a.ID, Revision: a.Revision, Kind: "announcement", Level: a.Level, Text: a.Title, Compact: a.Title, Action: "detail", Dismissible: true, Expires: a.ExpiresAt})
+	}
+	return out
+}
+
+func (s *Server) incidentBanner(tenant string) bannerState {
+	var out bannerState
 	v, audience := s.incidents.visible(s.store.Now())
 	if v == nil {
 		return out
