@@ -82,7 +82,7 @@ func (s *proofSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *proofSite) box() Box {
-	return Box{URL: s.URL, Email: "one@example.test", Proof: ProofOf("one@example.test", testSeed)}
+	return Box{URL: s.URL, Email: " One@Example.test ", Proof: ProofOf("one@example.test", testSeed)}
 }
 
 func (s *proofSite) read() (Mail, error) {
@@ -143,6 +143,8 @@ func TestWhatElseAProofSiteSays(t *testing.T) {
 	}{
 		"not matched":          {403, `{"error":"no such mailbox","retryable":false}`, "closed"},
 		"not there":            {404, `<html>`, "closed"},
+		"refused by a wall":    {403, `<html>`, "later"},
+		"refused, no reason":   {403, `{"error":"x"}`, "later"},
 		"refused for now":      {403, `{"error":"wait","retryable":true}`, "later"},
 		"broken":               {502, `<html>`, "later"},
 		"broken, may pass":     {500, `{"retryable":true}`, "later"},
@@ -206,7 +208,7 @@ func TestProofSiteIsNotAskedTooOften(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
 	var later Later
-	if _, err := readProof(ctx, s.Client(), s.box()); !errors.As(err, &later) || later.In() != 0 {
+	if _, err := readProof(ctx, s.Client(), s.box(), false); !errors.As(err, &later) || later.In() != 0 {
 		t.Error("no answer yet", err)
 	}
 	close(s.hold)
@@ -214,6 +216,63 @@ func TestProofSiteIsNotAskedTooOften(t *testing.T) {
 	s.code("444444", time.Now())
 	if m, err := s.read(); err != nil || m.Code() != "333333" || s.times() != 1 {
 		t.Error("asked again at once", m, err, s.times())
+	}
+}
+
+// What is known when a sign-in begins has to be asked for from then on.
+func TestFreshAnswer(t *testing.T) {
+	s := newProofSite(t)
+	ProofPause = time.Hour
+	fresh := func() string {
+		t.Helper()
+		m, err := MethodOf(Proof).Fresh(t.Context(), s.Client(), s.box())
+		if err != nil {
+			t.Error(err)
+		}
+		return m.Code()
+	}
+	now := time.Now()
+	s.code("111111", now)
+	s.read()
+	s.code("222222", now)
+	if got := fresh(); got != "222222" || s.times() != 2 {
+		t.Fatal("took what was known before", got, s.times())
+	}
+	if m, _ := s.read(); m.Code() != "222222" || s.times() != 2 {
+		t.Fatal("others do not get the new answer", m, s.times())
+	}
+	// Nor does it wait for a question from before, whose answer changes nothing.
+	hold := make(chan struct{})
+	s.mu.Lock()
+	s.hold = hold
+	s.mu.Unlock()
+	s.code("333333", now)
+	old := make(chan string)
+	go func() { old <- fresh() }()
+	for s.times() < 3 {
+		time.Sleep(time.Millisecond)
+	}
+	s.mu.Lock()
+	s.hold = nil
+	s.mu.Unlock()
+	s.code("444444", now)
+	if got := fresh(); got != "444444" || s.times() != 4 {
+		t.Fatal("joined the question from before", got, s.times())
+	}
+	close(hold)
+	if got := <-old; got != "333333" {
+		t.Fatal(got)
+	}
+	if m, _ := s.read(); m.Code() != "444444" || s.times() != 4 {
+		t.Fatal("the older answer counts", m, s.times())
+	}
+	// But a pause that the website wants is one.
+	ProofPause = 0
+	s.answer(429, "{}", "Retry-After", "60")
+	s.read()
+	var later Later
+	if _, err := MethodOf(Proof).Fresh(t.Context(), s.Client(), s.box()); !errors.As(err, &later) || later.In() < 50*time.Second || s.times() != 5 {
+		t.Fatal("asked during the pause", err, s.times())
 	}
 }
 
@@ -263,7 +322,7 @@ func TestRegistered(t *testing.T) {
 
 func TestProofStaysPublic(t *testing.T) {
 	s := newProofSite(t)
-	if _, err := readProof(t.Context(), Client(), s.box()); err == nil || s.times() != 0 {
+	if _, err := readProof(t.Context(), Client(), s.box(), false); err == nil || s.times() != 0 {
 		t.Error("reached a private address", err)
 	}
 }

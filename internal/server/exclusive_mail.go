@@ -193,18 +193,37 @@ func (s *signinFlows) add(device string, f signinFlow) bool {
 	return true
 }
 
-// gave ends the wait for a code, until the page asks for another one.
-func (s *signinFlows) gave(device, id, code string, entered bool, now time.Time) {
+// entered says whether the administrator has entered a code meanwhile.
+func (s *signinFlows) entered(device, id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.open[device]
+	return ok && f.id == id && f.mail.code != ""
+}
+
+// hand ends the wait for a code, until the page asks for another one, and returns
+// the code for the computer: that of the administrator, or else the one of m.
+func (s *signinFlows) hand(device, id string, m inbox.Mail, now time.Time) string {
+	code := m.Code()
 	s.change(func(d string, f *signinFlow) bool {
 		if d != device || f.id != id {
 			return false
 		}
-		m := &f.mail
-		f.used = append(f.used, code)
+		w := &f.mail
+		entered := w.code != ""
+		if entered {
+			code = w.code
+		} else if code == "" {
+			return false // it was forgotten a moment ago
+		} else {
+			f.seen = m
+		}
+		f.used = append(f.used, usedCode{code, now, w.sent})
 		// Asking again after this means that OpenAI did not take it.
-		m.asked, m.seen, m.code, m.resent, m.wrong, m.gave = time.Time{}, entered, "", false, entered, now
+		w.asked, w.seen, w.code, w.resent, w.wrong, w.gave = time.Time{}, entered, "", false, entered, now
 		return true
 	})
+	return code
 }
 
 // enter takes a code from the administrator, for the computer to fetch. Without
@@ -353,7 +372,7 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 	f, ok := s.signins.ask(d.ID, flow, box, in, now)
 	if !ok {
 		// This server may have been started since, and the page of OpenAI still waits.
-		if began, err := s.store.SigninBegan(d.ID, card, flow); err == nil && s.signins.add(d.ID, signinFlow{id: flow, card: card, device: d.Name, start: began}) {
+		if began, err := s.store.SigninBegan(d.ID, card, flow); err == nil && s.signins.add(d.ID, signinFlow{id: flow, card: card, device: d.Name, start: began, blind: true}) {
 			f, ok = s.signins.ask(d.ID, flow, box, in, now)
 		}
 	}
@@ -361,15 +380,23 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 		writeCodedErr(w, http.StatusConflict, "flow_missing", "这次登录已经过期，请重新开始", nil)
 		return
 	}
-	out, entered := mailAnswer{Value: f.mail.code}, f.mail.code != ""
+	var out mailAnswer
+	var found inbox.Mail
 	reading := false
-	if !entered && readsMail(box.Kind) && !f.closed {
-		m, err := s.readInbox(r.Context(), box)
+	if f.mail.code == "" && readsMail(box.Kind) && !f.closed {
+		ctx, cancel := s.untilGone(r.Context(), mailAnswerIn)
+		m, err := inbox.Mail{}, error(inbox.Later{})
+		known := false
+		if f, known = s.signins.compare(ctx, d.ID, f); f.closed {
+			err = inbox.ErrClosed
+		} else if known {
+			m, err = s.readInbox(ctx, box)
+		}
+		cancel()
 		var later inbox.Later
 		switch {
-		case err == nil && m.Since(f.seen, f.start) && !slices.Contains(f.used, m.Code()):
-			s.signins.saw(d.ID, flow, m)
-			out.Value = m.Code()
+		case err == nil && f.isNew(m):
+			found = m
 		case errors.Is(err, inbox.ErrClosed):
 			s.signins.close(d.ID, flow)
 		case err == nil:
@@ -377,16 +404,19 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 		case errors.As(err, &later):
 			reading = now.Sub(f.mail.asked)+later.In()+mailProofAnswer < f.readFirst()
 		}
+		// It says nothing about the mailbox that this server ends.
+		reading = reading || s.gone.Err() != nil
 	}
+	entered := s.signins.entered(d.ID, flow)
 	if !entered && box.Kind == inbox.Visit && in.Visit == "able" && f.mail.visits < mailVisits && now.Sub(f.mail.asked) < mailVisitFirst {
 		out.Visit, reading = true, true
 	}
-	if out.Value != "" {
+	if entered || found.Code() != "" {
 		if err = s.store.RecordAudit(d.TenantID, store.DeviceOwner(d.ID), "exclusive.mail_code", "exclusive", card, "设备读取了邮箱验证码"); err != nil {
 			writeStoreErr(w, err)
 			return
 		}
-		s.signins.gave(d.ID, flow, out.Value, entered, s.store.Now())
+		out.Value = s.signins.hand(d.ID, flow, found, s.store.Now())
 	} else if !reading {
 		if s.signins.needPerson(d.ID, flow) {
 			// Without this note the sign-in only is not listed later on.
@@ -487,7 +517,9 @@ func (s *Server) handleMailCheck(w http.ResponseWriter, r *http.Request, a authC
 	var out struct {
 		Matched *bool `json:"matched"` // null if the website did not say
 	}
-	if ok, err := inbox.Registered(r.Context(), s.inbox, box.Box()); err == nil {
+	ctx, cancel := s.untilGone(r.Context(), 20*time.Second)
+	defer cancel()
+	if ok, err := inbox.Registered(ctx, s.inbox, box.Box()); err == nil {
 		out.Matched = &ok
 	}
 	writeJSON(w, http.StatusOK, out)

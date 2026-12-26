@@ -53,6 +53,9 @@ func (Later) Error() string { return "取码网站暂时没有回答" }
 // In is how long until asking again makes sense.
 func (l Later) In() time.Duration { return max(0, time.Until(l.until)) }
 
+// proofEmail is the address as the website knows it, and as the proof has it.
+func proofEmail(email string) string { return strings.ToLower(strings.TrimSpace(email)) }
+
 // ProofOf is what the website wants instead of the key itself, or empty if the
 // key is none.
 func ProofOf(email, seed string) string {
@@ -62,19 +65,33 @@ func ProofOf(email, seed string) string {
 		return ""
 	}
 	h := sha256.New()
-	io.WriteString(h, "reflash-mailbox-v1\x00"+strings.ToLower(strings.TrimSpace(email))+"\x00")
+	io.WriteString(h, "reflash-mailbox-v1\x00"+proofEmail(email)+"\x00")
 	h.Write(key)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// proofBox is a mailbox that somebody waits for. Everybody who does gets the
-// same answer.
+// proofQuestion is one request to the website. Everybody who waits for it gets
+// the same answer.
+type proofQuestion struct {
+	done chan struct{} // closed with the answer
+	mail Mail
+	err  error
+	next time.Time // until then the answer has to do
+}
+
+func (q *proofQuestion) answered() bool {
+	select {
+	case <-q.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// proofBox is a mailbox that somebody waits for.
 type proofBox struct {
-	asking chan struct{} // closed with the answer to the question under way, nil without one
-	used   time.Time
-	next   time.Time // until then the last answer has to do
-	mail   Mail
-	err    error
+	used time.Time
+	last *proofQuestion
 }
 
 var (
@@ -85,11 +102,11 @@ var (
 
 func proofBoxLocked(box Box, now time.Time) *proofBox {
 	for k, b := range proofBoxes {
-		if b.asking == nil && now.Sub(b.used) > proofIdle {
+		if (b.last == nil || b.last.answered()) && now.Sub(b.used) > proofIdle {
 			delete(proofBoxes, k)
 		}
 	}
-	k := sha256.Sum256([]byte(box.URL + "\x00" + strings.ToLower(strings.TrimSpace(box.Email)) + "\x00" + box.Proof))
+	k := sha256.Sum256([]byte(box.URL + "\x00" + proofEmail(box.Email) + "\x00" + box.Proof))
 	b := proofBoxes[k]
 	if b == nil {
 		b = &proofBox{}
@@ -100,49 +117,45 @@ func proofBoxLocked(box Box, now time.Time) *proofBox {
 }
 
 // readProof returns the latest code. The question goes on if the caller cannot
-// wait for the answer, which is there for the next one then.
-func readProof(ctx context.Context, hc *http.Client, box Box) (Mail, error) {
+// wait for the answer, which is there for the next one then. A fresh answer is to
+// a question from now on, only a pause that the website wants still counts.
+func readProof(ctx context.Context, hc *http.Client, box Box, fresh bool) (Mail, error) {
 	proofMu.Lock()
 	now := time.Now()
 	b := proofBoxLocked(box, now)
-	if b.asking == nil && !now.Before(b.next) {
+	if fresh || b.last == nil || b.last.answered() && !now.Before(b.last.next) {
 		if rest := proofRest[box.URL]; now.Before(rest) {
 			proofMu.Unlock()
 			return Mail{}, Later{rest}
 		}
-		b.asking = make(chan struct{})
-		go b.ask(hc, box)
+		b.last = &proofQuestion{done: make(chan struct{})}
+		go b.last.ask(hc, box, ProofPause)
 	}
-	asking := b.asking
-	if asking == nil {
-		defer proofMu.Unlock()
-		return b.mail, b.err
-	}
+	q := b.last
 	proofMu.Unlock()
 	select {
-	case <-asking:
+	case <-q.done:
+		return q.mail, q.err
+	default:
+	}
+	select {
+	case <-q.done:
+		return q.mail, q.err
 	case <-ctx.Done():
 		return Mail{}, Later{}
 	}
-	proofMu.Lock()
-	defer proofMu.Unlock()
-	return b.mail, b.err
 }
 
-func (b *proofBox) ask(hc *http.Client, box Box) {
+func (q *proofQuestion) ask(hc *http.Client, box Box, pause time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), proofLimit)
 	defer cancel()
-	m, err := latestProof(ctx, hc, box)
-	proofMu.Lock()
-	defer proofMu.Unlock()
-	b.next = time.Now().Add(ProofPause)
+	q.mail, q.err = latestProof(ctx, hc, box)
+	q.next = time.Now().Add(pause)
 	var later Later
-	if errors.As(err, &later) && later.until.Before(b.next) {
-		err = Later{b.next}
+	if errors.As(q.err, &later) && later.until.Before(q.next) {
+		q.err = Later{q.next}
 	}
-	b.mail, b.err = m, err
-	close(b.asking)
-	b.asking = nil
+	close(q.done)
 }
 
 type proofItem struct {
@@ -155,7 +168,7 @@ func latestProof(ctx context.Context, hc *http.Client, box Box) (Mail, error) {
 		Status, Code string
 		ReceivedAt   string `json:"received_at"`
 	}
-	if err := callProof(ctx, hc, box.URL, "code", proofItem{box.Email, box.Proof}, &out); err != nil {
+	if err := callProof(ctx, hc, box.URL, "code", proofItem{proofEmail(box.Email), box.Proof}, &out); err != nil {
 		return Mail{}, err
 	}
 	if out.Status == "pending" {
@@ -180,7 +193,7 @@ func Registered(ctx context.Context, hc *http.Client, box Box) (bool, error) {
 		return false, Later{rest}
 	}
 	var out struct{ Matches []bool }
-	if err := callProof(ctx, hc, box.URL, "match", map[string]any{"items": []proofItem{{box.Email, box.Proof}}}, &out); err != nil {
+	if err := callProof(ctx, hc, box.URL, "match", map[string]any{"items": []proofItem{{proofEmail(box.Email), box.Proof}}}, &out); err != nil {
 		return false, err
 	}
 	if len(out.Matches) != 1 {
@@ -233,8 +246,8 @@ func callProof(ctx context.Context, hc *http.Client, site, what string, body, ou
 		}
 		proofMu.Unlock()
 		return Later{until}
-	case no.Retryable != nil && *no.Retryable || no.Retryable == nil && res.StatusCode >= 500:
-		return Later{}
+	case no.Retryable != nil && *no.Retryable, no.Retryable == nil && (res.StatusCode >= 500 || res.StatusCode == http.StatusForbidden):
+		return Later{} // such a 403 may come from what protects the website
 	case res.StatusCode < 400: // a redirect: this is not the website, or not anymore
 		return errProofFormat
 	}

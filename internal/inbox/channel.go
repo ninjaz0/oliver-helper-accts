@@ -14,6 +14,9 @@ type Method struct {
 	// Read gets the latest mail. It is nil if only a person can do that, say
 	// because a website wants to know that it is one.
 	Read func(ctx context.Context, hc *http.Client, box Box) (Mail, error)
+	// Fresh is the same without anything that was known or asked before, for the
+	// latest mail when a sign-in begins. If it is nil, Read has nothing of that.
+	Fresh func(ctx context.Context, hc *http.Client, box Box) (Mail, error)
 }
 
 // Box is a mailbox as a method needs it.
@@ -43,8 +46,12 @@ var methods = map[string]Method{
 	}},
 	Site:   {Check: CheckURL},
 	Person: {},
-	Proof:  {Read: readProof},
-	Visit:  {},
+	Proof: {Read: func(ctx context.Context, hc *http.Client, box Box) (Mail, error) {
+		return readProof(ctx, hc, box, false)
+	}, Fresh: func(ctx context.Context, hc *http.Client, box Box) (Mail, error) {
+		return readProof(ctx, hc, box, true)
+	}},
+	Visit: {},
 }
 
 func MethodOf(name string) Method { return methods[name] }

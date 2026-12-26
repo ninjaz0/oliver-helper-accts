@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,8 +43,12 @@ type signinFlow struct {
 	device   string // its name
 	start    time.Time
 	seen     inbox.Mail
-	used     []string // codes that the computer has got
-	closed   bool     // the website has nothing for this account
+	used     []usedCode
+	closed   bool // the website has nothing for this account
+	// compared is closed once seen is known, or blind: it never will be. It is nil
+	// if nobody looks for it anymore.
+	compared chan struct{}
+	blind    bool
 	owner    store.MailSource
 	mail     mailWait
 }
@@ -71,13 +76,61 @@ func (s *signinFlows) set(device string, f signinFlow) {
 	s.changedLocked()
 }
 
-func (s *signinFlows) saw(device, id string, m inbox.Mail) {
+// usedCode is a code that the computer has got.
+type usedCode struct {
+	code string
+	at   time.Time
+	sent int // how often the computer had a new mail sent before
+}
+
+// saw notes what the latest mail was when a sign-in began.
+func (s *signinFlows) saw(device, id string, m inbox.Mail, err error) {
+	s.change(func(d string, f *signinFlow) bool {
+		if d != device || f.id != id {
+			return false
+		}
+		f.seen, f.blind, f.closed = m, err != nil, errors.Is(err, inbox.ErrClosed)
+		return true
+	})
+}
+
+// compare waits until it is known what the latest mail was when the sign-in f
+// began, and returns that sign-in as it is then.
+func (s *signinFlows) compare(ctx context.Context, device string, f signinFlow) (signinFlow, bool) {
+	if f.compared != nil {
+		select {
+		case <-f.compared:
+		case <-ctx.Done():
+			return f, false
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if f, ok := s.open[device]; ok && f.id == id {
-		f.seen = m
-		s.open[device] = f
+	if at, ok := s.open[device]; ok && at.id == f.id {
+		return at, true
 	}
+	return f, true
+}
+
+// isNew tells whether a mail has the code that this sign-in waits for.
+func (f *signinFlow) isNew(m inbox.Mail) bool {
+	if !m.Since(f.seen, f.start) {
+		return false
+	}
+	if f.owner.Kind != inbox.Proof {
+		return true
+	}
+	if f.blind && m.Sent().Before(f.start) {
+		return false
+	}
+	for _, u := range slices.Backward(f.used) {
+		if u.code == m.Code() {
+			// OpenAI has refused it. Only if it was asked for another mail since then,
+			// and sent the same code once more, that may be good.
+			return f.mail.sent > u.sent && m.Sent().After(u.at)
+		}
+	}
+	return true
 }
 
 // readsMail reports whether the server gets the codes of a method by itself.
@@ -85,10 +138,49 @@ func readsMail(kind string) bool {
 	return inbox.MethodOf(kind).Read != nil
 }
 
+// mailAnswerIn is how long a computer waits for what a mailbox says. It is a
+// variable for tests.
+var mailAnswerIn = 8 * time.Second
+
+// untilGone is for requests to others: nobody waits for those when the server
+// ends.
+func (s *Server) untilGone(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	stop := context.AfterFunc(s.gone, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
 func (s *Server) readInbox(ctx context.Context, from store.MailSource) (inbox.Mail, error) {
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 	return inbox.MethodOf(from.Kind).Read(ctx, s.inbox, from.Box())
+}
+
+// beginSignin looks for the latest mail before a sign-in goes on. Without it, only
+// its time tells an old code from a new one.
+func (s *Server) beginSignin(ctx context.Context, device string, f signinFlow, from store.MailSource) signinFlow {
+	ctx, cancel := s.untilGone(ctx, mailAnswerIn)
+	defer cancel()
+	fresh := inbox.MethodOf(from.Kind).Fresh
+	if fresh == nil {
+		if readsMail(from.Kind) {
+			f.seen, _ = s.readInbox(ctx, from)
+		}
+		s.signins.set(device, f)
+		return f
+	}
+	// An answer that comes too late for the computer is still about the time
+	// before, and must not pass for a new mail.
+	id, compared := f.id, make(chan struct{})
+	f.compared = compared
+	s.signins.set(device, f)
+	go func() {
+		ctx, cancel := s.untilGone(context.Background(), time.Minute)
+		defer cancel()
+		m, err := fresh(ctx, s.inbox, from.Box())
+		s.signins.saw(device, id, m, err)
+		close(compared)
+	}()
+	f, _ = s.signins.compare(ctx, device, f)
+	return f
 }
 
 func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
@@ -117,12 +209,7 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := signinFlow{id: start.Flow, card: body.ID, device: d.Name, start: s.store.Now()}
-	if readsMail(start.Mail.Kind) {
-		// Without the latest mail, only its time tells an old code from a new one.
-		f.seen, err = s.readInbox(r.Context(), start.Mail)
-		f.closed = errors.Is(err, inbox.ErrClosed)
-	}
-	s.signins.set(d.ID, f)
+	f = s.beginSignin(r.Context(), d.ID, f, start.Mail)
 	// Codes that no mailbox gives come from the administrator.
 	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": readsMail(start.Mail.Kind) && !f.closed}
 	if start.Rules != "" {
