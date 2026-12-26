@@ -29,6 +29,7 @@ type updating struct {
 	home    string
 	mode    string
 	skipped atomic.Int64 // uptime and clock moved forward
+	wall    atomic.Int64 // the clock alone was set
 	reset   atomic.Bool  // the computer was restarted
 	stop    context.CancelFunc
 	done    chan struct{}
@@ -58,7 +59,7 @@ func (u *updating) boot(build string) {
 	c.DesktopRunning = u.app.running.Load
 	c.Desktop = agent.NewDesktopManager(u.app)
 	c.HostMode = u.mode
-	c.Now, c.NowMono, c.Steady = u.clock, u.clock, u.clock
+	c.Now, c.NowMono, c.Steady = func() time.Time { return u.clock().Add(time.Duration(u.wall.Load())) }, u.clock, u.clock
 	agent.Uptime(c, u.uptime)
 	c.AskFirst = time.Second
 	ctx, stop := context.WithCancel(context.Background())

@@ -34,7 +34,9 @@ type likeBefore struct {
 	runs bool              // the program, on a Mac without the service it need not
 
 	streams, lists, choices atomic.Value
+	asked                   atomic.Int64 // how often the program has asked for the list
 	paused                  bool
+	failed                  string // what the last step should have done
 }
 
 func newLikeBefore(t *testing.T, mode string, fresh bool) *likeBefore {
@@ -70,6 +72,9 @@ func newLikeBefore(t *testing.T, mode string, fresh bool) *likeBefore {
 	between := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Header.Get("X-Asked-Before") != "" {
 			return false
+		}
+		if r.URL.Path == "/agent/v1/state" {
+			l.asked.Add(1)
 		}
 		switch path := r.URL.Path; {
 		case path == "/agent/v1/state" && l.lists.Load() != "good":
@@ -234,7 +239,8 @@ func (l *likeBefore) do(step string) {
 			}
 		}
 		if err != nil {
-			return // It waits for a better moment.
+			l.failed = "no update" // It waits for a better moment.
+			return
 		}
 		l.ends()
 		l.must(agent.ClearUpdateRecord(l.dir))
@@ -242,11 +248,16 @@ func (l *likeBefore) do(step string) {
 		l.start(build)
 	case "withdrawn": // the update has been prepared, and does not take place
 		if l.runs {
-			if _, err := l.u.prepare(false); err == nil {
+			if _, err := l.u.prepare(false); err != nil {
+				l.failed = "no update"
+			} else {
 				l.must(agent.ClearUpdateRecord(l.dir))
 				_, _ = l.u.core.Call(l.t.Context(), "export_diagnostics", nil)
 			}
 		}
+	case "clock": // the system corrects it, name is by how many minutes
+		n, _ := strconv.Atoi(name)
+		l.u.wall.Add(int64(n) * int64(time.Minute))
 	case "lock", "unlock":
 		if l.runs {
 			_, _ = l.u.core.Call(l.t.Context(), "set_update_lock", json.RawMessage(fmt.Sprintf(`{"locked":%v}`, what == "lock")))
@@ -256,43 +267,65 @@ func (l *likeBefore) do(step string) {
 	}
 }
 
-// now is what counts for its user: whose login is in place.
-func (l *likeBefore) now() string {
-	raw, _ := readLive(l.path)
+// place is whose login Codex would use.
+func (l *likeBefore) place() string {
+	raw, err := readLive(l.path)
 	var doc struct{ Tokens agent.CodexAuthTokens }
-	place := "own"
-	if json.Unmarshal(raw, &doc) == nil {
-		for name := range l.ids {
-			if doc.Tokens.AccountID == "ws-"+name {
-				place = name
-			}
+	switch {
+	case string(raw) == l.personal:
+		return "own"
+	case err != nil:
+		return "missing"
+	case json.Unmarshal(raw, &doc) != nil:
+		return "broken"
+	}
+	for name := range l.ids {
+		if doc.Tokens.AccountID == "ws-"+name {
+			return name
 		}
 	}
-	if !l.runs {
-		return place + ", not running"
-	}
-	s := l.u.core.Snapshot()
-	return place + ", " + s.ConnectionState
+	return "unknown"
 }
 
-// settles waits until nothing changes any more. While the server can be reached,
-// a connection that is under way still has to come to an end.
+// now is what counts for its user: whose login is in place, and whether that goes
+// on. It is empty if that has changed while it was read: the state waits for a
+// login that is just being written.
+func (l *likeBefore) now() string {
+	place, state := l.place(), "not running"
+	if l.runs {
+		state = l.u.core.Snapshot().ConnectionState
+	}
+	if place != l.place() {
+		return ""
+	}
+	if l.failed != "" {
+		place = l.failed + ", " + place
+	}
+	return place + ", " + state
+}
+
+// settles waits until nothing changes any more. On a slow computer everything takes
+// longer, this too: only what has been looked at counts, and the program has to
+// have asked the server meanwhile. While the server can be reached, a connection
+// that is under way still has to come to an end.
 func (l *likeBefore) settles() string {
-	was, since := "", time.Now()
-	for until := time.Now().Add(50 * time.Second); ; time.Sleep(30 * time.Millisecond) {
+	was, quiet, asked := "", time.Duration(0), l.asked.Load()
+	last := time.Now()
+	for until := last.Add(50 * time.Second); ; time.Sleep(30 * time.Millisecond) {
 		if l.runs {
 			l.u.core.TriggerGrantsRefresh()
 		}
 		now := l.now()
-		if now != was {
-			was, since = now, time.Now()
+		quiet += min(time.Since(last), 60*time.Millisecond)
+		last = time.Now()
+		if now != was || now == "" {
+			was, quiet, asked = now, 0, l.asked.Load()
 		}
-		busy := strings.HasSuffix(now, "ing") && l.runs && l.streams.Load() == "good"
-		wait := 900 * time.Millisecond
-		if l.paused && !strings.HasPrefix(now, "own") {
+		busy := strings.HasSuffix(now, "ing") && l.runs && l.streams.Load() == "good" || l.runs && l.asked.Load() < asked+3
+		if l.paused && !strings.Contains(now, "own") {
 			busy = true // It hears of that with the next heartbeat.
 		}
-		if quiet := time.Since(since); !busy && quiet > wait || time.Now().After(until) {
+		if !busy && now != "" && quiet > 900*time.Millisecond || time.Now().After(until) {
 			if strings.HasSuffix(was, "connecting") { // which of the two is a matter of the moment
 				was = strings.Replace(was, "reconnecting", "connecting", 1)
 			}
@@ -304,6 +337,7 @@ func (l *likeBefore) settles() string {
 func (l *likeBefore) play(steps []string) []string {
 	out := []string{l.settles()}
 	for _, step := range steps {
+		l.failed = ""
 		l.do(step)
 		out = append(out, l.settles())
 	}
@@ -326,6 +360,12 @@ func likeScripts() map[string][]string {
 			for _, end := range []string{"crash", "shell-crash", "update orderly", "update forced", "update undone", "withdrawn"} {
 				all[fmt.Sprintf("%s fresh=%v %s, %s", mode, state == "never connected", state, end)] =
 					slices.Concat(before, []string{end, "stream good", "unlock", "over", "click two"})
+				for _, by := range []string{"clock 2", "clock -2"} {
+					if state == "hosting" || state == "never connected" {
+						all[fmt.Sprintf("%s fresh=%v %s, %s, %s", mode, state == "never connected", state, by, end)] =
+							slices.Concat(before, []string{by, end, "stream good", "click two"})
+					}
+				}
 			}
 		}
 		for seed := range 40 {
@@ -364,10 +404,13 @@ func TestWithoutQuittingLikeBefore(t *testing.T) {
 	names := slices.Sorted(maps.Keys(scripts))
 	for n, name := range names {
 		// Always the same few of them, unless somebody wants all.
-		if how == "" && (was[name] == "" || n%24 != 0) || how == "all" && was[name] == "" || n%parts != part || !strings.Contains(name, os.Getenv("LIKE073_ONLY")) {
+		if how == "" && (was[name] == "" || n%24 != 0) || n%parts != part || !strings.Contains(name, os.Getenv("LIKE073_ONLY")) {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {
+			if how != "record" && was[name] == "" {
+				t.Fatal("nobody has recorded that")
+			}
 			mode, _, _ := strings.Cut(name, " ")
 			got := newLikeBefore(t, mode, strings.Contains(name, "fresh=true")).play(scripts[name])
 			if how == "record" {
