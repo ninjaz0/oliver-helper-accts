@@ -88,6 +88,9 @@ type signinController struct {
 	cancel context.CancelCauseFunc // nil if none is running
 	done   chan struct{}
 	window signinWindow
+	flow   string // the core's name for the latest sign-in
+	card   string // that it is for, set before the core knows of it
+	spare  bool   // nobody has clicked on that card
 }
 
 func (c *signinController) current() signinState {
@@ -304,6 +307,27 @@ func (c *signinController) makeWay(force bool) bool {
 // login any more.
 func (c *signinController) stop() { c.end(errSigninStopped) }
 
+// cancelled is what a person does: the card shall not come by itself after that,
+// however far its installation has got. The core hears of it first. Closing a
+// window or a notice is something else, see stop.
+func (c *signinController) cancelled(click context.Context) error {
+	c.mu.Lock()
+	flow, card, spare := c.flow, c.card, c.spare
+	c.mu.Unlock()
+	var err error
+	if card != "" && !spare {
+		cancelledNow(click, card)
+		ctx, stop := context.WithTimeout(context.WithoutCancel(click), 3*time.Second)
+		_, err = c.ask(ctx, "exclusive_login_cancel", map[string]any{"flow": flow, "id": card, "person": true})
+		stop()
+	}
+	c.stop()
+	if err != nil && err.Error() == agent.CancelNotSaved {
+		return err
+	}
+	return nil // Whatever else it was, the sign-in is over.
+}
+
 // leave does the same because this program ends. A login that OpenAI has given by
 // then is kept.
 func (c *signinController) leave() { c.end(errSigninLeft) }
@@ -397,7 +421,7 @@ func (c *signinController) meanwhile(ctx context.Context, events <-chan string, 
 			case signinClosed:
 				return agent.CardSignin{}, errSigninClosed
 			case signinCancel:
-				go c.stop()
+				go c.cancelled(clicked(ctx))
 			}
 		}
 	}
@@ -466,7 +490,7 @@ func (c *signinController) offerRetry(ctx context.Context, why string) bool {
 			case signinClosed:
 				return false
 			case signinCancel:
-				go c.stop()
+				go c.cancelled(clicked(ctx))
 			}
 		}
 	}
@@ -502,8 +526,11 @@ func (c *signinController) showPause(ctx context.Context, why *signinPaused) {
 		case <-end.C:
 			return
 		case event := <-w.events():
-			if event == signinClosed || event == signinCancel {
+			switch event {
+			case signinClosed:
 				go c.stop()
+			case signinCancel:
+				go c.cancelled(clicked(ctx))
 			}
 		case <-tick.C:
 			if asked == nil {
@@ -553,7 +580,11 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 		}
 		_, _ = c.ask(end, "exclusive_login_cancel", params)
 	}
-	begun := c.later(context.WithoutCancel(ctx), "exclusive_login_start", map[string]any{"id": id})
+	c.mu.Lock()
+	c.flow, c.card, c.spare = "", id, c.state.Spare
+	spare := c.spare
+	c.mu.Unlock()
+	begun := c.later(context.WithoutCancel(ctx), "exclusive_login_start", map[string]any{"id": id, "spare": spare})
 	s, err := c.meanwhile(ctx, events, begun)
 	if errors.Is(err, errSigninStopped) || errors.Is(err, errSigninClosed) {
 		go func() {
@@ -565,6 +596,9 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	if err != nil {
 		return fail("", err)
 	}
+	c.mu.Lock()
+	c.flow = s.Flow
+	c.mu.Unlock()
 	flow := map[string]any{"flow": s.Flow}
 	over := false // the core knows how it ended
 	defer func() {
@@ -688,7 +722,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				events, closed = nil, time.Now()
 				c.set(func(s *signinState) { s.Phase, s.Status = "saving", signin.Status{Step: "正在处理"} })
 			case signinCancel:
-				go c.stop() // like the button on the card, which leaves nothing behind
+				go c.cancelled(clicked(ctx)) // like the button on the card, which leaves nothing behind
 			case signinRetry:
 				w.say(signin.Status{Step: "正在重新打开登录页"})
 				g.Retry()

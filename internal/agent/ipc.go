@@ -842,8 +842,8 @@ func (c *Core) forgetStopReceipt() {
 func (c *Core) refreshAfterLogin(ctx context.Context) {
 	// Hold even a hosting intent left over from the previous login.
 	c.lifeMu.Lock()
-	if !c.life.ExclusiveHold {
-		c.life.ExclusiveHold = true
+	if !c.life.ExclusiveHold || len(c.life.NotNow) > 0 {
+		c.life.ExclusiveHold, c.life.NotNow = true, nil
 		if err := c.saveLife(); err != nil {
 			c.mu.Lock()
 			c.lastError = UserErrorText(err.Error())
@@ -934,7 +934,7 @@ func (c *Core) startStream(selected string) error {
 				if c.connectionState != "cert_expired" && c.connectionState != "revoked" {
 					c.connectionState = "disconnected"
 				}
-				if c.lastError = localError(err); errors.Is(err, errSessionQuit) {
+				if c.lastError = localError(err); errors.Is(err, errSessionQuit) || errors.Is(err, errNotNow) {
 					c.lastError = ""
 				}
 				// Without this a report shows only that connecting began.
@@ -1330,6 +1330,16 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		c.lifeMu.Lock()
 		c.endedAt(clickOf(raw))
 		c.lifeMu.Unlock()
+	}
+	if method == "stop_hosting" {
+		// Somebody has cancelled the installation of this card. It stays away also
+		// when they go on with another one.
+		var p struct{ Cancel string }
+		if json.Unmarshal(raw, &p) == nil && p.Cancel != "" {
+			if err := c.cancelled(p.Cancel, clickOf(raw)); err != nil {
+				return nil, err
+			}
+		}
 	}
 	c.opMu.Lock()
 	defer c.opMu.Unlock()

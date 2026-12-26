@@ -33,6 +33,8 @@ type signinCore struct {
 	paused  string                      // why this computer may not use an account
 	refuse  error                       // to use the card in the end
 	settled func(context.Context) error // like settledCore
+	person  []string                    // the cards that somebody has cancelled, with the flow
+	spares  []string                    // the cards that nobody has clicked on
 
 	secretErr error // for the password, the code and the website
 }
@@ -48,9 +50,20 @@ func (c *signinCore) Call(ctx context.Context, method string, raw json.RawMessag
 	}
 	var p struct {
 		ID, Flow, Field, Fault, Visit string
-		Leaving                       bool
+		Leaving, Person, Spare        bool
 	}
 	_ = json.Unmarshal(raw, &p)
+	c.mu.Lock()
+	if p.Person {
+		c.person = append(c.person, p.ID+" "+p.Flow)
+	}
+	if p.Spare {
+		c.spares = append(c.spares, p.ID)
+	}
+	c.mu.Unlock()
+	if method == "exclusive_login_cancel" {
+		p.ID = ""
+	}
 	if p.Leaving {
 		p.ID = "leaving"
 	}

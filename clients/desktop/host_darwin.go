@@ -681,7 +681,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 			if raw, err = withHostingIntent(raw, intent); err != nil {
 				return nil, err
 			}
-		} else if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, intent)); err != nil {
+		} else if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, intent, raw)); err != nil {
 			return nil, err
 		}
 	}
@@ -781,7 +781,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		if !h.ownsSession() {
 			return agent.ErrCoreLocked
 		}
-		if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto")); err != nil {
+		if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto", nil)); err != nil {
 			return err
 		}
 		h.detach()
@@ -811,7 +811,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		return errors.New("尚未确认后台运行，请检查系统设置")
 	}
 	if h.Snapshot().Lifecycle.Intent == "stopped" {
-		_, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto"))
+		_, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto", nil))
 		return err
 	}
 	return nil
@@ -839,6 +839,11 @@ func (h *macHost) stopWithVersion(ctx context.Context, method string, raw json.R
 	var p struct {
 		ExpectedVersion string `json:"expectedVersion,omitempty"`
 		OpID            string `json:"opId"`
+		Cancel          string `json:"cancel,omitempty"` // the card whose installation is given up
+	}
+	if method == "stop_hosting" && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &p)
+		p.ExpectedVersion = ""
 	}
 	if method == "stop_hosting_if_match" && (json.Unmarshal(raw, &p) != nil || p.ExpectedVersion == "") {
 		return agent.StopResult{}, errors.New("请刷新后重新确认退出方式")

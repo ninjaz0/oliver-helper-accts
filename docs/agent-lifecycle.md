@@ -203,7 +203,7 @@ macOS 复用随应用签名分发的 `accts-agent serve-local`。它独占 [Core
 
 ## 点击的先后
 
-每次点击在界面收到的那一刻取号，之后只带着走，不重新取。号码是 `run`（这次运行的界面）和 `n`（只增不减）。比最后一次停止或退出早的点号作废，晚到也一样。后台在 `lifeMu` 里比较并写盘。Mac 上后台进程可能换过，所以界面自己也记住最后一次停止的号，每次等待之后、发出之前先比一次。旧界面不带号，按 0.7.3 的办法处理。
+每次点击在界面收到的那一刻取号，之后只带着走，不重新取。号码是 `run`（这次运行的界面）和 `n`（只增不减）。比最后一次停止或退出早的点号作废，晚到也一样。取消同理，但只管那一个账号。后台在 `lifeMu` 里比较并写盘。Mac 上后台进程可能换过，所以界面自己也记住最后一次停止的号，每次等待之后、发出之前先比一次。旧界面不带号，按 0.7.3 的办法处理。
 
 | 点击 | 取号 | 经过 | 比较 |
 | --- | --- | --- | --- |
@@ -216,6 +216,8 @@ macOS 复用随应用签名分发的 `accts-agent serve-local`。它独占 [Core
 | 关闭后台托管 | 同上 | `macHost.disable` → `stopWithVersion` | 同上 |
 | 退出程序，包括先归还、先停止 | `Bridge.Call`，`quitApp` 里 `endedNow` | `quitSession`，不等任何锁；没有会话进程而上次被中断时，先启动它 | 后台 `QuitSession` |
 | 注销、关机 | `Shell.userLeaves` | `quitSession` | 后台 `QuitSession` |
+| 取消登录（卡片上的按钮，登录窗口里的按钮） | `Bridge.Call`；窗口按钮在收到时取号 | `cancelled`，`cancelledNow` 按账号记在界面 → `settledCore.Call` | 后台 `dropSignin`、`cancelled`；这个账号更早的点号由 `stillWanted`、`wants`、`set_hosting_intent` 作废 |
+| 取消上号 | `Bridge.Call`，`endedNow` 加 `cancelledNow` | 同停止，带 `cancel` | 后台到达时先记 `cancelled`，再排队停止 |
 | 关掉退出提示 | 不比先后，按提示的名字 | `keepSession` | 后台 `KeepSession` 只删同名的一条 |
 
 不是点击的都不带号，也不解除退出：更新锁、更新交接、崩溃后继续、跟随服务器换号、自动登录备用账号（只登录，不选账号）。

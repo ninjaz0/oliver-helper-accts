@@ -102,8 +102,12 @@ type Lifecycle struct {
 	// its own name. Until they ask for an account again, or take all of them back, no
 	// program hosts, however this one ends, see QuitSession.
 	Quit []string `json:"quit,omitempty"`
+	// NotNow are cards whose sign-in, or whose installation, the user has cancelled.
+	// Nothing installs these, others are, until somebody asks for one again or
+	// another one has been installed here. See cancelled.
+	NotNow []string `json:"notNow,omitempty"`
 	// HoldsOlder is only on the disk: ExclusiveHold is there for programs up to
-	// 0.7.3, which do not know Quit.
+	// 0.7.3, which do not know Quit and NotNow.
 	HoldsOlder bool `json:"holdsOlder,omitempty"`
 }
 type LifecycleSnapshot struct {
@@ -235,8 +239,10 @@ func (c *Core) writeLife() error {
 		c.life.SessionBoot, c.life.SessionUp = c.bootTime(), int64(c.uptime()/time.Second)
 	}
 	disk := c.life
-	if len(disk.Quit) > 0 {
+	if len(disk.Quit) > 0 || len(disk.NotNow) > 0 && !c.usesAccount() {
 		disk.TargetGrant = nil // Those would go on with it once an update is over.
+	}
+	if len(disk.Quit) > 0 || len(disk.NotNow) > 0 {
 		disk.HoldsOlder = !disk.ExclusiveHold
 		disk.ExclusiveHold = true
 	}

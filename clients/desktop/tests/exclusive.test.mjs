@@ -316,7 +316,7 @@ test('a sign-in that has not finished can be cancelled', async () => {
   const m = mount({ exclusiveAccounts: [plus()], exclusiveSwitching: true });
   assert.ok(m.text().includes('取消上号'));
   await m.click('xc:login');
-  assert.ok(calls.some(c => c[0] === 'stop_hosting'));
+  assert.deepEqual(calls.at(-1), ['stop_hosting', { cancel: 'a' }], 'and that card shall not come by itself');
 });
 
 test('an exhausted account is not offered, and one past its reset is', () => {
@@ -565,7 +565,7 @@ test('the card follows the sign-in in its window', async () => {
   assert.ok(m.text().includes('761 983'), 'for a step that has to be done by hand');
   await m.click('xc:signin-show');
   await m.click('xc:login');
-  assert.deepEqual(calls.filter(c => c[0] !== 'exclusive_secret').map(c => c[0]), ['show_card_signin', 'stop_card_signin']);
+  assert.deepEqual(calls.filter(c => c[0] !== 'exclusive_secret').map(c => c[0]), ['show_card_signin', 'cancel_card_signin']);
   Object.assign(signin, { phase: 'browser', step: '请在浏览器里登录', note: '用下面的按钮复制', ask: true });
   m.draw();
   assert.ok(m.text().includes('用下面的按钮复制') && !m.find('xc:signin-show'));
@@ -577,7 +577,7 @@ test('the card follows the sign-in in its window', async () => {
   assert.ok(/等待换 IP.*后自动上号/.test(m.text()) && !m.text().includes('正在上号') && !m.nodes().some(n => /spinner/.test(n.className)));
   calls = [];
   await m.click('xc:login');
-  assert.deepEqual(calls.map(c => c[0]), ['stop_card_signin'], 'nobody has to wait for that');
+  assert.deepEqual(calls.map(c => c[0]), ['cancel_card_signin'], 'nobody has to wait for that');
   Object.assign(signin, { note: '', ask: false });
   Object.assign(signin, { phase: 'done', step: '' });
   m.draw();
@@ -592,7 +592,7 @@ test('a sign-in under way can always be cancelled', async () => {
     const m = mount(view, { signin });
     assert.ok(m.text().includes('取消登录') && !m.text().includes('一键上号') && !m.find('xc:go-on'), m.text());
     await m.click('xc:login');
-    assert.ok(calls.some(c => c[0] === 'stop_card_signin'));
+    assert.ok(calls.some(c => c[0] === 'cancel_card_signin'));
   }
   // The window says why it has stopped. Here the notice above does.
   const stopped = { id: 'a', phase: 'window', step: '已暂停', note: '停用时 IP 评分 41，低于 60。', ask: true, show: 'paused' };
@@ -641,7 +641,7 @@ test('a failed sign-in says what happens next', async () => {
   const m = mount({ exclusiveAccounts: [unseen()] }, { signin });
   assert.ok(m.text().includes('已经自动换了一个新账号') && m.text().includes('一键上号') && !m.find('xc:signin-old'));
   await m.click('xc:signin-ok');
-  assert.ok(calls.some(c => c[0] === 'stop_card_signin'));
+  assert.ok(calls.some(c => c[0] === 'stop_card_signin') && !calls.some(c => c[0] === 'cancel_card_signin'), 'nobody has cancelled anything');
   // While the server can still deliver the card, that way stays open.
   const old = mount({ exclusiveAccounts: [{ ...plus(), login: 'server' }], exclusiveClientLogin: true }, { signin: { id: 'a', phase: 'failed', error: '没有登录成功' } });
   await old.click('xc:signin-old');

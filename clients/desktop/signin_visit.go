@@ -150,7 +150,7 @@ func (c *signinController) visitMail(ctx context.Context, flow string, used []st
 			case event := <-w.events():
 				switch event {
 				case signinCancel:
-					go c.stop()
+					go c.cancelled(clicked(ctx))
 				case signinClosed: // the first window is still there, and the administrator can help
 					leave()
 				}

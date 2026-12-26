@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -255,12 +256,34 @@ func endedNow(ctx context.Context) {
 	}
 }
 
-var errStoppedSince = errors.New("已停止托管，请重新选择账号")
+// lastCancel is the same for each card, by its id: when somebody has cancelled it.
+var lastCancel sync.Map
 
-// stillWanted is asked after each wait, before something begins to host.
+func cancelledNow(ctx context.Context, card string) {
+	if n, ok := ctx.Value(clickKey{}).(uint64); ok {
+		lastCancel.Store(card, n)
+	}
+}
+
+var (
+	errStoppedSince   = errors.New("已停止托管，请重新选择账号")
+	errCancelledSince = errors.New("已取消上号")
+)
+
+// stillWanted is asked after each wait, before something begins to host, or to
+// sign in.
 func stillWanted(ctx context.Context, method string, raw json.RawMessage) error {
-	if n, ok := ctx.Value(clickKey{}).(uint64); ok && startsHosting(method, raw) && n < lastEnd.Load() {
+	n, ok := ctx.Value(clickKey{}).(uint64)
+	if !ok || !startsHosting(method, raw) && method != "exclusive_login_start" {
+		return nil
+	}
+	if startsHosting(method, raw) && n < lastEnd.Load() {
 		return errStoppedSince
+	}
+	var p struct{ ID string }
+	_ = json.Unmarshal(raw, &p)
+	if at, ok := lastCancel.Load(p.ID); ok && n < at.(uint64) {
+		return errCancelledSince
 	}
 	return nil
 }
@@ -314,8 +337,14 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 }
 
 // hostingFor asks for hosting ahead of a choice. Both belong to one click.
-func hostingFor(ctx context.Context, intent string) json.RawMessage {
-	raw, _ := json.Marshal(map[string]string{"intent": intent})
+func hostingFor(ctx context.Context, intent string, choice json.RawMessage) json.RawMessage {
+	var p struct{ ID string }
+	_ = json.Unmarshal(choice, &p)
+	params := map[string]string{"intent": intent}
+	if p.ID != "" {
+		params["id"] = p.ID
+	}
+	raw, _ := json.Marshal(params)
 	return numbered(ctx, raw)
 }
 
