@@ -54,6 +54,9 @@ func newLikeBefore(t *testing.T, mode string, fresh bool) *likeBefore {
 		l.u.app.running.Store(false)
 	}
 	l.u.app.cannotAsk.Store(false)
+	// After a crash a program keeps the login for that long without an answer. If it
+	// were only a second, it would be a matter of chance what each step finds.
+	l.u.asks = time.Minute
 	two := l.u.sell("two", 28)
 	l.u.until("no second card", func() bool { return l.u.signinGateway.card(two).ID != "" })
 	l.u.signIn(two, "two")
