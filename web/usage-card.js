@@ -77,7 +77,7 @@ const body = `<div class="usage-card">
     </div>
     <label class="checkbox-row" hidden><input type="checkbox" checked>附上邀请码</label>
   </div>
-  <div class="usage-card__preview" role="status"></div>
+  <div class="usage-card__preview" role="status" data-sensitive></div>
 </div>`;
 
 const foot = `<div class="usage-card__actions">
@@ -86,8 +86,18 @@ const foot = `<div class="usage-card__actions">
   <button type="button" class="btn btn--primary" data-save><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>保存 PNG</button>
 </div>`;
 
+// The portal allows data: images but not blob: URLs or data: fetches.
+// Encode once for long-press and download. Decode those same bytes only on copy.
+function pngBlob(src) {
+  const raw = atob(src.slice(src.indexOf(',') + 1));
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return new Blob([bytes], { type: 'image/png' });
+}
+
 export function showUsageCard({ modal, openModal, trigger, now }) {
-  openModal('Codex 战报', body, foot, trigger);
+  let period, style = pickStyle(), stats, invite, frame;
+  openModal('Codex 战报', body, foot, trigger, { onClose: release });
   const dialog = document.querySelector('#portal-modal');
   const preview = dialog.querySelector('.usage-card__preview');
   const checkbox = dialog.querySelector('input');
@@ -96,10 +106,18 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
   const copy = dialog.querySelector('[data-copy-card]');
   const save = dialog.querySelector('[data-save]');
   const tabs = dialog.querySelectorAll('[data-period]');
-  let period, style = pickStyle(), stats, invite, frame;
+
+  function release() {
+    if (!frame) return;
+    frame.onerror = null;
+    frame.removeAttribute('src');
+    frame.removeAttribute('alt');
+    frame.remove();
+    frame = null;
+  }
 
   function clear(message) {
-    frame = null;
+    release();
     actions.hidden = true;
     copy.disabled = save.disabled = change.disabled = true;
     preview.textContent = message;
@@ -114,16 +132,24 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
   }
 
   function draw() {
+    release();
     modal.announce('');
     try {
       const attached = checkbox.checked && invite;
       const canvas = drawCard(stats, style, attached);
-      canvas.setAttribute('role', 'img');
-      canvas.setAttribute('aria-label', [stats.dates, stats.number + ' ' + stats.unit,
+      const image = new Image();
+      try {
+        image.src = canvas.toDataURL('image/png');
+      } finally {
+        // Drop the full backing store promptly on memory-constrained phones.
+        canvas.width = 0;
+      }
+      image.alt = [stats.dates, stats.number + ' ' + stats.unit,
         stats.single || '最忙的一天 ' + stats.busiest, stats.streak && '最长连续使用 ' + stats.streak,
-        attached && '邀请码 ' + attached.code].filter(Boolean).join('，'));
-      preview.replaceChildren(canvas);
-      frame = canvas;
+        attached && '邀请码 ' + attached.code].filter(Boolean).join('，');
+      image.onerror = () => { if (frame === image) fail(); };
+      preview.replaceChildren(image);
+      frame = image;
       actions.hidden = false;
       change.disabled = copy.disabled = save.disabled = false;
     } catch { fail(); }
@@ -160,12 +186,10 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
   };
   change.onclick = () => { style = pickStyle(style); draw(); };
   checkbox.onchange = draw;
-  // Encode only the displayed frame on demand. Eager toBlob calls can wait
-  // several seconds for idle time when the user switches styles quickly.
   save.onclick = () => {
     try {
       const a = document.createElement('a');
-      a.href = frame.toDataURL('image/png');
+      a.href = frame.src;
       a.download = 'Codex-' + stats.dates.slice(0, 10).replaceAll('.', '-') + '.png';
       a.click();
     } catch { modal.announce('保存失败，请复制图片'); }
@@ -174,11 +198,7 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
     const image = frame, task = modal.taskToken;
     try {
       if (!navigator.clipboard?.write || !globalThis.ClipboardItem) throw new Error('Unsupported clipboard');
-      // Hand the promise to the clipboard during the user gesture (Safari).
-      const blob = new Promise((resolve, reject) => image.toBlob(value => {
-        if (value && image.isConnected) resolve(value);
-        else reject(new Error('No image'));
-      }, 'image/png'));
+      const blob = pngBlob(image.src);
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       if (frame === image) modal.announce('图片已复制', task);
     } catch {

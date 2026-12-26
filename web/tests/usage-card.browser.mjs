@@ -10,12 +10,13 @@ import { fileURLToPath } from 'node:url';
 const shots = process.env.USAGE_CARD_SHOTS;
 const code = 'K7M9W2XB4R';
 const site = 'https://example.invalid';
-const time = '2026-12-26T21:10:00+08:00';
+const defaultTime = '2026-12-26T21:10:00+08:00';
 const totals = n => ({ observedTotal: n, input: n * .9, cachedInput: n * .6, output: n * .1, reasoningOutput: n * .03, eventCount: Math.ceil(n * .00003) });
-function report(values, by) {
+function report(values, by, time) {
+  const last = Date.parse(time.slice(0, 10));
   const formal = totals(values.reduce((a, b) => a + b, 0));
   return { available: true, enabled: true, by, summary: { formal },
-    daily: values.map((n, i) => ({ bucket: '2026-12-' + (27 - values.length + i), formal: totals(n) })),
+    daily: values.map((n, i) => ({ bucket: new Date(last - (values.length - i - 1) * 86400000).toISOString().slice(0, 10), formal: totals(n) })),
     breakdown: [{ label: '示例', key: 'private', formal }] };
 }
 
@@ -29,7 +30,7 @@ before(async () => {
 });
 after(() => browser?.close());
 
-async function portal(t, { role = 'tenant', ...options } = {}) {
+async function portal(t, { role = 'tenant', time = defaultTime, ...options } = {}) {
   const page = await browser.newPage({ offline: true, serviceWorkers: 'block', reducedMotion: 'reduce',
     viewport: { width: 1280, height: 900 }, ...options });
   page.setDefaultTimeout(6000);
@@ -80,7 +81,7 @@ async function portal(t, { role = 'tenant', ...options } = {}) {
         if (q.get('tz') !== 'Asia/Shanghai' || q.has('tenantId') || q.get('view') !== 'customer') errors.push('unexpected scope');
         mock.from = Number(q.get('from'));
       }
-      json = report(mock.values, q.get('by') || 'model');
+      json = report(mock.values, q.get('by') || 'model', time);
     }
     return route.fulfill({ json });
   });
@@ -88,7 +89,14 @@ async function portal(t, { role = 'tenant', ...options } = {}) {
   await page.locator('[data-home-go=usage]').first().click();
   assert.ok(!reads.some(p => p.startsWith('/usage-')));
   const click = selector => page.locator(selector).click();
-  const ready = () => page.waitForSelector('[data-save]:enabled');
+  const ready = async () => {
+    await page.waitForSelector('[data-save]:enabled');
+    const size = await page.locator('.usage-card img').evaluate(async image => {
+      await image.decode();
+      return [image.naturalWidth, image.naturalHeight];
+    });
+    assert.deepEqual(size, [1080, 1440]);
+  };
   const open = async () => { await click('#pu-card'); await ready(); };
   const screenshot = name => shots && page.screenshot({ path: join(shots, name + '.png') });
   return { page, mock, click, ready, open, screenshot };
@@ -100,18 +108,10 @@ async function exportCard(page, name) {
   const bytes = await readFile(await download.path());
   assert.equal(bytes.readUInt32BE(16), 1080);
   assert.equal(bytes.readUInt32BE(20), 1440);
-  // A different encoder can produce different PNG bytes for the same pixels.
-  assert.ok(await page.evaluate(async data => {
-    const image = new Image();
-    image.src = 'data:image/png;base64,' + data;
-    await image.decode();
-    const preview = document.querySelector('.usage-card canvas');
-    const canvas = preview.cloneNode();
-    canvas.getContext('2d').drawImage(image, 0, 0);
-    const pixels = c => c.getContext('2d').getImageData(0, 0, 1080, 1440).data;
-    const actual = pixels(canvas);
-    return pixels(preview).every((value, i) => actual[i] === value);
-  }, bytes.toString('base64')));
+  // Long-press preview and download must share the exact same PNG.
+  const matches = await page.locator('.usage-card img').evaluate((img, data) =>
+    img.currentSrc === 'data:image/png;base64,' + data, bytes.toString('base64'));
+  assert.ok(matches);
   return bytes;
 }
 
@@ -123,8 +123,8 @@ test('actual portal, all styles, one frame for preview, download and copy', asyn
   await ready();
   assert.equal(mock.from, Date.parse('2026-12-21T00:00:00+08:00'));
   await screenshot('dialoglight');
-  const canvas = page.locator('.usage-card canvas');
-  const label = () => canvas.getAttribute('aria-label');
+  const image = page.locator('.usage-card img');
+  const label = () => image.getAttribute('alt');
   assert.equal(await label(), '2026.12.21 – 12.26，1.2 亿 Token，最忙的一天 12 月 24 日，最长连续使用 6 天，邀请码 ' + code);
   const painted = () => page.evaluate(() => window.labels.splice(0));
   const allowed = ['Codex 战报', '2026.12.21 – 12.26', '1.2', '亿 Token', '最忙的一天', '12 月 24 日',
@@ -159,7 +159,7 @@ test('actual portal, all styles, one frame for preview, download and copy', asyn
   assert.ok(!await page.isChecked('.usage-card input'));
   assert.ok(!(await label()).includes(code));
   await page.keyboard.press('Escape');
-  assert.equal(await canvas.count(), 0);
+  assert.equal(await image.count(), 0);
   mock.values = [8642];
   mock.invite = { code };
   await open();
@@ -179,7 +179,7 @@ test('no stale exports during loading, empty or failed reads, retry and session 
   mock.block = gate.promise;
   await click('[data-period=month]');
   assert.ok(await page.isDisabled('[data-save]'));
-  assert.equal(await page.locator('.usage-card canvas').count(), 0);
+  assert.equal(await page.locator('.usage-card img').count(), 0);
   mock.block = null;
   mock.values = [];
   await click('[data-period=week]');
@@ -217,4 +217,57 @@ test('administrator preview has no share entry and does not read invitations', a
   const { page, mock } = await portal(t, { role: 'platform' });
   assert.equal(await page.locator('#pu-card').isVisible(), false);
   assert.ok(!mock.reads.includes('/api/invite'));
+});
+
+test('New Year dates leave room for the title in all three styles with a wide fallback font', async t => {
+  const { page, click, ready, open } = await portal(t, { time: '2027-01-02T21:10:00+08:00' });
+  await page.evaluate(() => {
+    const proto = CanvasRenderingContext2D.prototype;
+    const font = Object.getOwnPropertyDescriptor(proto, 'font');
+    const paint = proto.fillText;
+    // Exercise the same rendering code with a wide system face.
+    Object.defineProperty(proto, 'font', { ...font, set(value) {
+      font.set.call(this, value.replace(/px .+$/, 'px monospace'));
+    } });
+    window.header = [];
+    proto.fillText = function (value, x, y, maxWidth) {
+      if (this.canvas.width === 1080 && y < 160) {
+        const width = this.measureText(value).width;
+        window.header.push({ value, x, width, maxWidth });
+      }
+      return paint.apply(this, arguments);
+    };
+  });
+  await open();
+  for (const style of ['mountain', 'poster', 'arcade']) {
+    if (style !== 'mountain') { await click('[data-change]'); await ready(); }
+    const [title, date] = await page.evaluate(() => window.header.splice(0));
+    assert.equal(title.value, 'Codex 战报');
+    assert.equal(date.value, '2026.12.28 – 2027.01.02');
+    const gap = date.x - Math.min(date.width, date.maxWidth) - title.x - title.width;
+    assert.ok(gap >= 24, style + ' title/date gap: ' + gap);
+    assert.ok(date.width <= date.maxWidth + 1, style + ' date is squeezed');
+  }
+});
+
+test('New Year poster uses the actual cross-year week in the exported PNG', async t => {
+  const { page, click, ready, open } = await portal(t, { time: '2027-01-02T21:10:00+08:00' });
+  await open();
+  await click('[data-change]');
+  await ready();
+  assert.match(await page.locator('.usage-card img').getAttribute('alt'), /^2026\.12\.28 – 2027\.01\.02，/);
+  await exportCard(page, 'newyear');
+});
+
+test('changing the card and closing the dialog discard image data, including the exit animation', async t => {
+  const { page, click, ready, open } = await portal(t, { reducedMotion: 'no-preference' });
+  await open();
+  for (const button of ['[data-change]', '[data-period=month]', '.usage-card input', '#pm-close']) {
+    const old = await page.locator('.usage-card img').elementHandle();
+    await click(button);
+    assert.ok(await old.evaluate(el => !el.isConnected && !el.hasAttribute('src') && !el.hasAttribute('alt')));
+    await old.dispose();
+    if (button !== '#pm-close') await ready();
+  }
+  assert.equal(await page.locator('.usage-card img').count(), 0);
 });

@@ -297,7 +297,7 @@ dialog.modal:has(.usage-card) { width: min(440px, calc(100vw - 24px)); }
 .usage-card { display: grid; gap: 18px; }
 .usage-card__settings { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .usage-card__preview { width: min(100%, max(196px, calc(75dvh - 204px))); aspect-ratio: 3/4; justify-self: center; display: grid; place-items: center; }
-.usage-card__preview canvas { display: block; width: 100%; border-radius: 12px; }
+.usage-card__preview img { display: block; width: 100%; border-radius: 12px; }
 .usage-card__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; width: 100%; }
 .usage-card__actions .btn { flex: 1; }
 .usage-card__actions .link-btn { margin-right: auto; min-height: 44px; }

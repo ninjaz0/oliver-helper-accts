@@ -57,6 +57,22 @@ export function drawCard(stats, style, invite, badges = []) {
     g.fillStyle = color;
     g.fillText(s, x, y, maxWidth);
   }
+  function header(ink, title, date) {
+    const name = 'Codex 战报';
+    text(name, title.x, title.y, title.size, ink, title.weight, 'left', title.family, title.spacing);
+    // Use the actual font selected by the browser, including the Chinese
+    // fallback. A week spanning New Year prints the year at both ends.
+    const measured = g.measureText(name);
+    const titleWidth = Math.max(measured.width, measured.actualBoundingBoxRight || 0);
+    const available = Math.max(1, date.x - title.x - titleWidth - 32);
+    let size = date.size;
+    font(size, 500, undefined, date.spacing);
+    while (size > 1 && g.measureText(dates).width > available) {
+      font(--size, 500, undefined, date.spacing);
+    }
+    text(dates, date.x, date.y, size, ink, 500, 'right', undefined, date.spacing, available);
+  }
+
   function noise(amp) {
     const d = g.getImageData(0, 0, 1080, 1440);
     for (let i = 0; i < d.data.length; i += 4) {
@@ -250,8 +266,7 @@ export function drawCard(stats, style, invite, badges = []) {
     forest([0, 847, 219, 885, 534, 925, 827, 897, 1080, 839], '#0c1c48', 114);
     if (single) g.translate(0, -117);
     noise(17);
-    text('Codex 战报', 72, 115, 56, white, 700);
-    text(dates, 1008, 111, 39, white, 500, 'right', undefined, 0, 555);
+    header(white, { x: 72, y: 115, size: 56, weight: 700 }, { x: 1008, y: 111, size: 39 });
     const z = single ? 200 : 256;
     font(78, 600);
     const unitWidth = g.measureText(unit).width;
@@ -271,8 +286,8 @@ export function drawCard(stats, style, invite, badges = []) {
       k = '#191918',
       red = '#ec3b1c';
     rect(0, 0, 1080, 1440, bg);
-    text('Codex 战报', 68, 138, 85, k, 800, 'left', 'Helvetica Neue', -2);
-    text(dates, 1008, 132, 40, k, 500, 'right', 'Helvetica Neue', -0.6, 485);
+    header(k, { x: 68, y: 138, size: 85, weight: 800, spacing: -2 },
+      { x: 1008, y: 132, size: 40, spacing: -0.6 });
     rect(72, 184, 936, 8, k);
     rect(72, 201, 936, 2, k);
     for (let j = 0; j < 48; j++) {
@@ -444,8 +459,8 @@ export function drawCard(stats, style, invite, badges = []) {
         p: '#32a5d5',
         k: '#28215b',
       });
-    text('Codex 战报', 68, 119, 62, w, 700, 'left', 'Menlo', -2);
-    text(dates, 1010, 115, 39, w, 500, 'right', undefined, 0, 550);
+    header(w, { x: 68, y: 119, size: 62, weight: 700, family: 'Menlo', spacing: -2 },
+      { x: 1010, y: 115, size: 39 });
     rect(73, 160, 934, 4, '#8461bb');
 
     pixelTotal(9, 13, '#61339a');
