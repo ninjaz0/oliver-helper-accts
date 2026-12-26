@@ -1168,7 +1168,8 @@ func reviseRebateTx(tx *sql.Tx, order, actor string, now int64) error {
 	return err
 }
 
-// ShopPass ends finished orders, pays due rebates and gives out coupons. It is safe to repeat.
+// ShopPass ends finished orders, pays due rebates and rewards and gives out coupons.
+// It is safe to repeat.
 func (s *Store) ShopPass() error {
 	if err := s.endOrders(); err != nil {
 		return err
@@ -1179,7 +1180,7 @@ func (s *Store) ShopPass() error {
 			return err
 		}
 		if !more {
-			return s.issueCoupons()
+			return errors.Join(s.issueCoupons(), s.payInvites())
 		}
 	}
 }
@@ -1217,25 +1218,30 @@ func (s *Store) payRebate() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	w, err := walletTx(tx, tenant)
-	if err != nil {
-		return false, err
-	}
-	offset := min(w.Owed, amount)
-	note := "好友下单返利"
-	if offset > 0 {
-		note = fmt.Sprintf("好友下单返利，已抵扣待扣回的 %s 元", Yuan(offset))
-	}
-	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "rebate", ref: order, note: note, actor: "system", bonus: amount - offset}, now); err != nil {
-		return false, err
-	}
-	if _, err = tx.Exec(`UPDATE wallets SET owed=owed-? WHERE tenant_id=?`, offset, tenant); err != nil {
+	if err = giveRebateTx(tx, tenant, order, "好友下单返利", amount, now); err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(`UPDATE rebates SET status='paid' WHERE order_id=?`, order); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// giveRebateTx pays into the balance from rebates. What is owed is settled first.
+func giveRebateTx(tx *sql.Tx, tenant, ref, note string, amount, now int64) error {
+	w, err := walletTx(tx, tenant)
+	if err != nil {
+		return err
+	}
+	offset := min(w.Owed, amount)
+	if offset > 0 {
+		note += fmt.Sprintf("，已抵扣待扣回的 %s 元", Yuan(offset))
+	}
+	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "rebate", ref: ref, note: note, actor: "system", bonus: amount - offset}, now); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE wallets SET owed=owed-? WHERE tenant_id=?`, offset, tenant)
+	return err
 }
 
 // ShopOverview is the administrator's summary.

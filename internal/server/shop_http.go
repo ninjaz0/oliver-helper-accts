@@ -55,6 +55,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/wallet/topups/{no}", user(s.handleTopup))
 	mux.HandleFunc("POST /api/wallet/topups/{no}/check", user(s.handleTopupCheck))
 	mux.HandleFunc("GET /api/invite", user(s.handleInvite))
+	mux.HandleFunc("POST /api/invite/seen", user(s.handleInviteSeen))
 	mux.HandleFunc("GET /pay/{no}", s.handlePayPage)
 	mux.HandleFunc("GET /pay/result", s.handlePayResult)
 	mux.HandleFunc("GET /api/payments/zpay/notify", s.handleZPayNotice)
@@ -81,6 +82,9 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/shop/invites", s.requireAuth(true, s.handleInvites))
 	mux.HandleFunc("POST /api/admin/shop/invites", s.requireAuth(true, s.handleInviteSave))
 	mux.HandleFunc("PUT /api/admin/shop/invites/{code}", s.requireAuth(true, s.handleInviteSave))
+	mux.HandleFunc("GET /api/admin/shop/goal", s.requireAuth(true, s.handleInviteGoals))
+	mux.HandleFunc("PUT /api/admin/shop/goal", s.requireFresh(s.handleInviteGoalSave))
+	mux.HandleFunc("POST /api/admin/shop/goal/try", s.requireAuth(true, s.handleInviteGoalTry))
 	mux.HandleFunc("GET /api/admin/shop/groups", s.requireAuth(true, s.handleGroups))
 	mux.HandleFunc("POST /api/admin/shop/groups", s.requireFresh(s.handleGroupSave))
 	mux.HandleFunc("DELETE /api/admin/shop/groups/{id}", s.requireFresh(s.handleGroupDelete))
@@ -140,6 +144,9 @@ func (s *Server) handleShop(w http.ResponseWriter, r *http.Request, a authCtx) {
 	if v.Coupons != nil {
 		// Whatever else can be redeemed says so in the same field.
 		out["coupons"], out["redeem"] = v.Coupons, true
+	}
+	if v.Invite != nil {
+		out["invite"] = v.Invite
 	}
 	reply(w, out, err)
 }

@@ -71,6 +71,8 @@ type Shop struct {
 	Level *LevelView
 	// Coupons is nil while they are not open to this user.
 	Coupons []CouponView
+	// Invite is nil while there is nothing to say about rewards for inviting.
+	Invite *InviteNews
 }
 
 // ClientShop adds what the page of a client shows besides.
@@ -86,7 +88,11 @@ func (s *Store) Shop(tenant string) (v Shop, err error) {
 		return v, err
 	}
 	defer tx.Rollback()
-	return s.shopTx(tx, tenant)
+	if v, err = s.shopTx(tx, tenant); err != nil {
+		return v, err
+	}
+	v.Invite, err = inviteNews(tx, tenant, s.Now().Unix()) // clients do not know about it
+	return v, err
 }
 
 func (s *Store) shopTx(tx *sql.Tx, tenant string) (v Shop, err error) {
