@@ -143,6 +143,14 @@ func (c *Coordinator) readOwnQuota(ctx context.Context, l store.OwnLogin) error 
 		}
 		return c.store.SaveOwnQuota(l, res.Quota, "额度暂时读取失败，请稍后重试")
 	}
+	switch {
+	case namesAccount(res, l.Email):
+		if err := c.store.LoginChecked(l, true); err != nil {
+			return err
+		}
+	case res.Email != "":
+		return c.store.SaveOwnQuota(l, res.Quota, "额度与登录的账号不匹配，请重新登录")
+	}
 	if res.PlanType != "" && store.ExclusivePlan(res.PlanType) != l.Plan {
 		if stands, err := c.store.ConfirmFault(l, "plan"); err != nil || !stands {
 			return err
@@ -192,7 +200,10 @@ func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor stri
 		defer cancel()
 		res, err := c.oauth.Refresh(exchange, l.Bundle.RefreshToken, "")
 		if blocked(err) {
-			if _, err := c.store.ConfirmFault(l, "blocked"); err != nil {
+			// Only the access token of this version has been seen working.
+			unproven := l
+			unproven.Version = 0
+			if _, err := c.store.ConfirmFault(unproven, "blocked"); err != nil {
 				return err
 			}
 			return fmt.Errorf("%w: %s", store.ErrConflict, store.NoteBlocked)
@@ -207,13 +218,23 @@ func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor stri
 			return fmt.Errorf("%w: 暂时无法续签，请稍后重试", store.ErrConflict)
 		}
 		in := OwnLoginInput(res)
+		named := strings.EqualFold(in.Email, l.Email)
 		in.Email = cmp.Or(in.Email, l.Email)
 		in.AccountID, in.UserID = cmp.Or(in.AccountID, l.AccountID), cmp.Or(in.UserID, l.UserID)
 		in.Bundle.IDToken = cmp.Or(in.Bundle.IDToken, l.Bundle.IDToken)
 		in.Bundle.ChatGPTAccountID = cmp.Or(in.Bundle.ChatGPTAccountID, l.AccountID)
 		// The new login counts in any case. The old one is used up.
-		if err = c.store.RenewOwnLogin(l, in, actor); err != nil || in.PlanType == "" || store.ExclusivePlan(in.PlanType) == l.Plan {
+		if err = c.store.RenewOwnLogin(l, in, actor); err != nil {
 			return err
+		}
+		if l.Version++; named {
+			// These tokens come from OpenAI itself.
+			if err = c.store.LoginChecked(l, true); err != nil {
+				return err
+			}
+		}
+		if in.PlanType == "" || store.ExclusivePlan(in.PlanType) == l.Plan {
+			return nil
 		}
 		_, err = c.store.ConfirmFault(l, "plan")
 		return err

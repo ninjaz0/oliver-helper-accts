@@ -381,6 +381,8 @@ test('a card that its owner signs in to shows its computers, and what went wrong
     'data-login-act="revoke" data-login="l1"', 'data-login-act="renew" data-login="l2"', 'data-login-act="revoke" data-login="l2"',
     'data-login-act="revoke" data-login="l3"']);
   assert.match(list, /服务到期 · 已撤销/);
+  assert.doesNotMatch(list, /待核实/);
+  assert.match(loginList({ logins: [{ ...login, unchecked: true }] }, now), /待核实/);
   assert.match(loginList({}), /还没有电脑登录过/);
   assert.equal(openLogins({ logins: [login, { ...login, state: 'ending' }] }).length, 1);
 });

@@ -783,7 +783,7 @@ func (f *shopFixture) autoReissue(on bool, daily int64) {
 	exclusiveOK(f.t, f.st.SaveShopSettings(set, "platform"))
 }
 
-// lose reports a used card as gone, like a computer or the server does.
+// lose reports a used card as gone, like the server does.
 func (f *shopFixture) lose(card string, lost bool) FaultOutcome {
 	f.t.Helper()
 	tx, err := f.st.db.Begin()
@@ -792,7 +792,7 @@ func (f *shopFixture) lose(card string, lost bool) FaultOutcome {
 	now := f.unix(0)
 	_, err = tx.Exec(`UPDATE exclusive_accounts SET fault='blocked',fault_at=? WHERE id=?`, now, card)
 	exclusiveOK(f.t, err)
-	out, err := f.st.loseOrderTx(tx, card, "OpenAI 已停用这个账号", lost, now)
+	out, err := f.st.loseOrderTx(tx, card, "OpenAI 已停用这个账号", lost, true, now)
 	exclusiveOK(f.t, err)
 	exclusiveOK(f.t, f.st.commitExclusive(tx, loadOwner(f.t, tx, card), "", true))
 	return out
@@ -960,39 +960,50 @@ func TestEveryWayToLoseAnAccount(t *testing.T) {
 		name string
 		mode string
 		lose func(f *shopFixture, u, d, card string) error
-		lost bool
+		lost bool // the switch may replace the card
+		held bool // otherwise the order waits for the administrator
 	}{
 		{"a computer is told that it is blocked", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
 			_, err := f.refuse(u, d, card, "blocked")
 			return err
-		}, true},
+		}, false, true},
 		{"a computer finds another plan", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
 			_, err := f.refuse(u, d, card, "plan")
 			return err
-		}, true},
+		}, false, true},
 		{"a password does not work any more", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
 			_, err := f.refuse(u, d, card, "password")
 			return err
-		}, false},
+		}, false, false},
 		{"the server asks with a computer's login", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
+			l, err := f.st.OwnLogins(card)
+			if err == nil {
+				err = f.st.LoginChecked(l[0], true)
+			}
+			if err == nil {
+				_, err = f.st.ConfirmFault(l[0], "plan")
+			}
+			return err
+		}, true, true},
+		{"the server asks with a login it has not seen working", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
 			l, err := f.st.OwnLogins(card)
 			if err == nil {
 				_, err = f.st.ConfirmFault(l[0], "plan")
 			}
 			return err
-		}, true},
+		}, false, true},
 		{"the server finds another plan", ClientLoginOff, func(f *shopFixture, _, _, card string) error {
 			_, err := f.st.SaveExclusiveQuota(loadExclusiveTest(f.t, f.st, card), "free", plain, "", true)
 			return err
-		}, true},
+		}, true, true},
 		{"the server is told that it is blocked", ClientLoginOff, func(f *shopFixture, _, _, card string) error {
 			_, err := f.st.SaveExclusiveQuota(loadExclusiveTest(f.t, f.st, card), "", plain, NoteBlocked, true)
 			return err
-		}, true},
+		}, true, true},
 		{"the server's login stopped working", ClientLoginOff, func(f *shopFixture, _, _, card string) error {
 			_, err := f.st.SaveExclusiveQuota(loadExclusiveTest(f.t, f.st, card), "", plain, "授权已失效，请重新授权", true)
 			return err
-		}, false},
+		}, false, true},
 	} {
 		for _, on := range []bool{false, true} {
 			t.Run(fmt.Sprint(tc.name, on), func(t *testing.T) {
@@ -1018,7 +1029,7 @@ func TestEveryWayToLoseAnAccount(t *testing.T) {
 					if got.AutoReissues != 1 || loadExclusiveTest(t, f.st, one).Status == "assigned" {
 						t.Fatalf("%+v", got)
 					}
-				case tc.lost || tc.mode == ClientLoginOff:
+				case tc.held:
 					if got.Status != OrderAftersale || got.CardID != one || got.paused != f.unix(0) || got.AutoReissues != 0 || loadExclusiveTest(t, f.st, two).TenantID != "" {
 						t.Fatalf("%+v", got)
 					}

@@ -521,7 +521,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeCode(w, http.StatusUnauthorized, "totp_required", "请输入两步验证码")
 			return
 		default:
-			if err := s.store.CheckTOTP(tid, body.Code); err != nil {
+			wait, err := s.store.CheckTOTP(tid, body.Code)
+			if wait > 0 {
+				tooMany(w, wait)
+				return
+			}
+			if err != nil {
 				_ = s.store.RecordAuth(body.Username, "web", false, src, r.UserAgent())
 				writeStoreErr(w, err)
 				return
@@ -532,7 +537,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if temporary {
 		restricted = store.RestrictPassword
 	}
-	if err := s.store.LoginSucceeded(body.Username, src); err != nil {
+	if err := s.store.LoginSucceeded(body.Username, src, true); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -949,11 +954,20 @@ func (s *Server) handleAccountsCheckUsageBatch(w http.ResponseWriter, r *http.Re
 		}
 	}
 	minAge := 30 * time.Second
-	if body.Force {
-		minAge = 0
-	}
 	var checked, failed, skipped int
-	if err == nil {
+	often := false
+	if a.role == "platform" {
+		if body.Force {
+			minAge = 0
+		}
+	} else {
+		// The page shows the latest reading. Many clicks do not make it newer.
+		ok, _ := s.usageLimits.allow(usageQuota{"check-usage:" + tenant, 4, time.Minute})
+		often = !ok
+	}
+	if often {
+		skipped = len(allowIDs)
+	} else if err == nil {
 		checked, failed, skipped, err = s.coord.RefreshUsageBatchResult(r.Context(), allowIDs, minAge)
 	}
 	out := map[string]any{"ok": err == nil && (checked > 0 || failed == 0), "checked": checked, "failed": failed, "skipped": skipped, "scope": scope, "candidateError": ""}

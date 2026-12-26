@@ -83,6 +83,8 @@ type Coordinator struct {
 	soon     []soonRead // exclusive cards to read now, see wantReading
 	soonWake chan struct{}
 
+	checkWake chan struct{} // see WakeLoginChecks
+
 	healthOnce   sync.Once
 	health       *healthState
 	afterL2Probe func() // test hook invoked between L2 and L3 in probeAccount
@@ -120,6 +122,7 @@ func New(st *store.Store, oa *oauth.Client, h *hub.Hub, cfg Config) *Coordinator
 		backoffs:    make(map[string]backoffState),
 		usageActive: make(map[string]struct{}),
 		soonWake:    make(chan struct{}, exclusiveConcurrency),
+		checkWake:   make(chan struct{}, 1),
 	}
 	st.OnExclusiveDelivery = c.deliverExclusive
 	st.OnExclusiveWanted = c.wantReading
@@ -866,6 +869,12 @@ func (c *Coordinator) Run(ctx context.Context) {
 	})
 	start(c.cfg.RefreshInterval, func() { c.runRefreshPass(ctx) })
 	start(c.cfg.RefreshInterval, func() { c.runExclusivePass(ctx) })
+	wg.Go(func() {
+		if c.Recorder != nil {
+			defer c.Recorder.RecoverGo("scheduler")
+		}
+		c.runLoginChecks(ctx)
+	})
 	for range exclusiveConcurrency {
 		wg.Go(func() {
 			if c.Recorder != nil {

@@ -170,6 +170,7 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		in.PasswordRefused = body.PasswordRefused
 		err := s.store.SaveDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, in)
 		if err == nil {
+			s.coord.WakeLoginChecks()
 			s.signins.end(func(device string, f signinFlow) bool { return device == d.ID && f.id == body.Flow })
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
@@ -231,6 +232,7 @@ func (s *Server) handleLoginTokens(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.coord.WakeLoginChecks()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

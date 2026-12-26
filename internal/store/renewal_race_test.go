@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func TestAutoReissueFromDeviceReport(t *testing.T) {
+func TestDeviceReportWaitsForTheAdministrator(t *testing.T) {
 	f := newShop(t)
 	f.signsIn(ClientLoginOn)
 	f.autoReissue(true, 5)
@@ -20,14 +20,26 @@ func TestAutoReissueFromDeviceReport(t *testing.T) {
 	o := f.buy(u, f.plus(1000), "")
 	f.signIn(u, d, card, "a")
 	f.now = f.now.Add(day)
+	own, err := f.st.OwnLogins(card)
+	exclusiveOK(t, err)
+	exclusiveOK(t, f.st.LoginChecked(own[0], true))
 	exclusiveOK(t, f.st.LoseDeviceLogin(u, d, card, 1))
 	next := f.unseen("two", "plus")
 	out, err := f.refuse(u, d, card, "blocked")
 	exclusiveOK(t, err)
-	if out.Outcome != FaultReplaced || out.CardID != next || f.order(o.ID).AutoReissues != 1 {
-		t.Fatalf("report: %+v, order: %+v", out, f.order(o.ID))
+	if got := f.order(o.ID); out.Outcome != FaultManual || out.CardID != "" || got.Status != OrderAftersale || got.paused != f.unix(0) || got.AutoReissues != 0 {
+		t.Fatalf("report: %+v, order: %+v", out, got)
 	}
-	f.is(o.ID, OrderActive, next, o.started, o.ends)
+	f.unsold(next)
+	if note := loadExclusiveTest(t, f.st, card).LoginNote; note != NoteBlocked+noteReported {
+		t.Fatal(note)
+	}
+	// The administrator sends another one, as before.
+	exclusiveOK(t, f.st.ReissueOrder(o.ID, card, "", "platform"))
+	f.dispatch()
+	if got := f.order(o.ID); got.Status != OrderActive || got.CardID != next {
+		t.Fatalf("%+v", got)
+	}
 	f.wallet(u, 0, 0)
 	f.checkRenewalOrders()
 }
@@ -100,7 +112,7 @@ func (f *shopFixture) reportLoss(o Order) (out FaultOutcome, err error) {
 		if _, err := tx.Exec(`UPDATE exclusive_accounts SET fault='blocked',fault_at=? WHERE id=?`, now, o.CardID); err != nil {
 			return err
 		}
-		out, err = f.st.loseOrderTx(tx, o.CardID, "blocked", true, now)
+		out, err = f.st.loseOrderTx(tx, o.CardID, "blocked", true, true, now)
 		return err
 	})
 	return out, err

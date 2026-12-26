@@ -17,7 +17,7 @@ function loginRow(l, now) {
   const lapsed = l.state === 'active' && Date.parse(l.atExpiresAt) <= now;
   const facts = l.state === 'active' || l.state === 'broken'
     ? [`${fmtDateTime(l.createdAt)} 登录`, l.usedAt ? `最近使用 ${fmtDateTime(l.usedAt)}` : '', l.version > 1 ? `续签 ${l.version - 1} 次` : '',
-      l.state === 'active' ? `${lapsed ? '已于' : '有效到'} ${fmtDateTime(l.atExpiresAt)}${lapsed ? ' 过期' : ''}` : '']
+      l.state === 'active' ? `${lapsed ? '已于' : '有效到'} ${fmtDateTime(l.atExpiresAt)}${lapsed ? ' 过期' : ''}` : '', l.unchecked ? '待核实' : '']
     : [`${fmtDateTime(l.endedAt || l.createdAt)} 结束`, l.endReason, revoked[l.revokeStatus]];
   const actions = l.state === 'active' || l.state === 'broken' ? `
     ${lapsed ? `<button type="button" class="btn btn--sm" data-login-act="renew" data-login="${esc(l.id)}">代为续签</button>` : ''}

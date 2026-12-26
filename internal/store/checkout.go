@@ -256,6 +256,16 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 	return v, nil
 }
 
+const (
+	// closedMax new numbers can be ended by one computer within closedWindow
+	// seconds. Asking about the same one again always works.
+	closedMax    = 30
+	closedWindow = 600
+	// closedKept is for how long an ended number is remembered. Nothing that was
+	// sent before can still arrive after that.
+	closedKept = 90 * 86400
+)
+
 // CloseRequest settles a request whose answer was lost. Either it went through,
 // then this is the answer, or it never will: if it is still on its way, Checkout
 // refuses it from now on. This spends nothing, so it works for suspended users
@@ -276,7 +286,14 @@ func (s *Store) CloseRequest(b Buyer, idem string) (CheckoutResult, error) {
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return v, err
 	}
-	if _, err = tx.Exec(`INSERT INTO client_requests(tenant_id,idem,device_id,created_at) VALUES(?,?,?,?)`, b.Tenant, idem, b.Device, s.Now().Unix()); err != nil {
+	now, recent := s.Now().Unix(), 0
+	if err = tx.QueryRow(`SELECT count(*) FROM client_requests WHERE tenant_id=? AND device_id=? AND order_id='' AND topup_no='' AND created_at>?`, b.Tenant, b.Device, now-closedWindow).Scan(&recent); err != nil {
+		return CheckoutResult{}, err
+	}
+	if recent >= closedMax {
+		return CheckoutResult{}, coded(ErrConflict, "too_many_requests", "操作过于频繁，请过几分钟再试")
+	}
+	if _, err = tx.Exec(`INSERT INTO client_requests(tenant_id,idem,device_id,created_at) VALUES(?,?,?,?)`, b.Tenant, idem, b.Device, now); err != nil {
 		return CheckoutResult{}, err
 	}
 	return CheckoutResult{Ended: true}, tx.Commit()

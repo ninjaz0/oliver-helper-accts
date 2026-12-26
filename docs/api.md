@@ -455,7 +455,7 @@
 
 ### 3.5 批量查额（平台和租户）
 
-`POST /api/portal/check-usage` 和 `POST /api/accounts/check-usage` 接受空请求或 `{"force":true}`。默认跳过 30 秒内已查的账号，强制查询仅取消时间限制。租户只能查本人可见账号，查询参数 `tenantId` 指向他人返回 403。平台调用门户路径须指定 `tenantId`，调用账号路径时省略该参数查全平台，显式传空返回 400。
+`POST /api/portal/check-usage` 和 `POST /api/accounts/check-usage` 接受空请求或 `{"force":true}`。默认跳过 30 秒内已查的账号，强制查询仅取消时间限制，只对平台有效。租户每分钟最多查 4 次，超过的全部计入 `skipped`。租户只能查本人可见账号，查询参数 `tenantId` 指向他人返回 403。平台调用门户路径须指定 `tenantId`，调用账号路径时省略该参数查全平台，显式传空返回 400。
 
 返回 `{ok, checked, failed, skipped, scope, candidateError}`。成功数、失败数和跳过数分开统计。`scope=tenant` 以可见账号为基数，`platform` 以筛过时效的候选为基数。部分失败或全部跳过仍为 200 和 `ok:true`。有失败且无成功时为 200 和 `ok:false`。候选列表读取失败返回 503，附 `error` 和 `candidateError`。
 
@@ -873,7 +873,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /agent/v1/shop/orders` | 用余额购买：`productId`、`price`、`parentId`、`seen`、`idem`、`proof`。返回 `order` |
 | `POST /agent/v1/shop/topups` | 充值：`amount`、`idem`。返回 `payment`，已有同样金额、未付款、剩余 5 分钟以上的就返回那一张。`codes` 为真时可以带 `way: "code"`，`payment` 里就有 `byCode`、`code`（二维码内容）和 `codeSeconds`（还能显示几秒），没有 `path`；拿不到二维码时和不带一样返回 `path`。`instead` 是二维码已过期的那张单号，已经付了就返回它，状态 `paid`。旧单查不清返回 409 `payment_unclear`。最多等 25 秒。电脑不能直接付款购买，多出的字段一律拒绝 |
 | `GET /agent/v1/shop/topups/{no}`、`POST …/check` | 一张付款单。停用后仍可查询 |
-| `POST /agent/v1/shop/requests/{idem}/close` | 回复丢失后问结果：返回 `order` 或 `payment`，都没有就作废这个编号，返回 `ended: true`。停用后仍可使用 |
+| `POST /agent/v1/shop/requests/{idem}/close` | 回复丢失后问结果：返回 `order` 或 `payment`，都没有就作废这个编号，返回 `ended: true`。停用后仍可使用。每台电脑 10 分钟最多作废 30 个编号，超过返回 409 `too_many_requests`，重复问同一个不算。作废的编号保留 90 天 |
 
 - `payment` 在充值单之外另有 `path`（付款页，拼在服务器地址后面，不需要网页登录）。不能再付时没有。
 - `seen` 是用户点购买时看到的：`after`（打开确认窗口时的 `lastOrder`）和 `version`（商品的 `version`）。那之后买过同一商品返回 `already_bought`，商品被改过返回 `product_changed`，价格不同先返回 `price_changed`。
