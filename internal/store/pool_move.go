@@ -261,6 +261,9 @@ func (s *Store) expireCardTx(tx *sql.Tx, id string, now int64) (events []GrantAc
 	return events, nil
 }
 
+// unusedLogin is why DropLogin ends a sign-in.
+const unusedLogin = "没有转入号池"
+
 // DropLogin has a sign-in revoked that a move did not use. A move whose answer
 // got lost may have used it after all, so the database decides.
 func (s *Store) DropLogin(card string, in AccountUpsertInput) (bool, error) {
@@ -286,7 +289,7 @@ func (s *Store) DropLogin(card string, in AccountUpsertInput) (bool, error) {
 	}
 	// The same queue as for a login of the server, see EndServerLogin.
 	if _, err = tx.Exec(`INSERT INTO exclusive_logins(id,card_id,device_id,tenant_id,version,state,enc_tokens,rt_fingerprint,chatgpt_account_id,chatgpt_user_id,at_expires_at,created_at,uploaded_at,ended_at,end_reason,revoke_status,next_attempt_at)
- VALUES(?1,?2,'','',1,'ending',?3,?4,?5,?6,?7,?8,?8,?8,'没有转入号池','pending',?8)`, id, card, sealed, fp, in.ChatGPTAccountID, in.ChatGPTUserID, in.ATExpiresAt, now); err != nil {
+ VALUES(?1,?2,'','',1,'ending',?3,?4,?5,?6,?7,?8,?8,?8,?9,'pending',?8)`, id, card, sealed, fp, in.ChatGPTAccountID, in.ChatGPTUserID, in.ATExpiresAt, now, unusedLogin); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -299,4 +302,15 @@ func movedHistoryTx(tx *sql.Tx, t *TenantSnapshot) error {
 		return nil
 	}
 	return tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM account_deletions WHERE json_extract(impact_json,'$.ownerId')=? AND json_extract(impact_json,'$.movedTo') IS NOT NULL)`, t.ID).Scan(&t.HasExclusiveHistory)
+}
+
+// movedCardTx stands in for a card that a computer still has selected although
+// it went into a pool. To the choice of the next one it is an expired card.
+func movedCardTx(tx *sql.Tx, tenant, stored string) (*ExclusiveCard, error) {
+	var moved bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM account_deletions WHERE account_id=? AND json_extract(impact_json,'$.ownerId')=? AND json_extract(impact_json,'$.movedTo') IS NOT NULL)`, stored, tenant).Scan(&moved)
+	if err != nil || !moved {
+		return nil, err
+	}
+	return &ExclusiveCard{ID: stored, TenantID: tenant, Status: "expired"}, nil
 }

@@ -232,7 +232,7 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 	}
 	defer tx.Rollback()
 	if role == "platform" {
-		err = tx.QueryRow(`SELECT count(*) FROM account_deletions WHERE revoke_status IN ('retry','failed')`).Scan(&snap.Summary.DeletionAttention)
+		err = tx.QueryRow(`SELECT count(*) FROM account_deletions WHERE ` + attentionSQL).Scan(&snap.Summary.DeletionAttention)
 		if err != nil {
 			return snap, err
 		}

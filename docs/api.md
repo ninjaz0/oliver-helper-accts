@@ -341,7 +341,7 @@
 
 之后和其他独享授权一样：链接用 `/api/admin/exclusive/{id}/pkce/complete` 回填，进度、取消和重试用同一组接口，每张卡同时只有一个授权。`completed` 时 `accountId` 是新的号池账号。`failed` 且 `reason` 为 `not_moved` 表示没有转入，`error` 是原因，独享记录不变，这次得到的登录会撤销。
 
-转入在一个事务里移除独享卡并新建号池账号。`/api/account-deletions` 的记录带 `movedTo`（`accountId`、`poolId`、`poolName`）和可选的 `serviceStartedAt`，`reason` 为「转入号池」。
+转入在一个事务里移除独享卡并新建号池账号。`/api/account-deletions` 的记录带 `movedTo`（`accountId`、`poolId`、`poolName`）和可选的 `serviceStartedAt`，`reason` 为「转入号池」。`revokeStatus` 和需处理数把这张卡到期时开始撤销的登录也算进去。
 
 ### 3.1 设备码登录
 

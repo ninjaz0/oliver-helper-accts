@@ -601,3 +601,145 @@ func TestMoveSurvivesEveryFault(t *testing.T) {
 		t.Logf("%d steps failed, crash %v", steps, crash)
 	}
 }
+
+// The logins of a card begin to be revoked when it expires, before it can go
+// into a pool. If that does not work out, its record says so.
+func TestMoveFollowsTheEarlierLogins(t *testing.T) {
+	for _, holder := range []string{"server", "computer"} {
+		for _, c := range []struct {
+			name          string
+			before, after string // what happens to the login around the move
+			want          string
+			attention     int
+		}{
+			{"failed before", "fail", "", "failed", 1},
+			{"fails afterwards", "", "fail", "failed", 1},
+			{"tried once before", "try", "", "retry", 1},
+			{"tried once afterwards", "", "try", "retry", 1},
+			{"waits", "", "", "pending", 0},
+			{"accepted before", "accept", "", "accepted", 0},
+			{"accepted at last", "try", "accept", "accepted", 0},
+		} {
+			t.Run(holder+" "+c.name, func(t *testing.T) {
+				f := newPoolFixture(t)
+				if holder == "computer" {
+					f.signsIn(ClientLoginOn)
+				}
+				u := exclusiveUser(t, f.st, "owner")
+				pool := f.pool("main")
+				var id string
+				if holder == "computer" {
+					id = f.unseen("card", "plus")
+					exclusiveOK(t, f.st.AssignExclusive(id, u, "platform"))
+					f.signIn(u, f.laptop(u), id, "own")
+				} else {
+					id = f.assign(u, "card", "plus")
+				}
+				f.now = time.Unix(loadExclusiveTest(t, f.st, id).endsUnix, 0)
+				var queued bool
+				var err error
+				if holder == "computer" {
+					queued, err = f.st.EndDeviceLogins()
+				} else {
+					queued, err = f.st.EndServerLogin(id)
+				}
+				if !queued || err != nil {
+					t.Fatal(queued, err)
+				}
+				step := func(what string) {
+					t.Helper()
+					if what == "" {
+						return
+					}
+					if what == "fail" {
+						f.now = f.now.Add(25 * time.Hour)
+					} else {
+						f.now = f.now.Add(time.Hour)
+					}
+					did, err := f.st.ProcessLoginRevocation(t.Context(), func(context.Context, string) error {
+						if what == "accept" {
+							return nil
+						}
+						return errors.New("down")
+					})
+					if !did || err != nil {
+						t.Fatal(what, did, err)
+					}
+				}
+				step(c.before)
+				_, err = f.st.MoveToPool(id, f.moveInput(id, pool, "1"))
+				exclusiveOK(t, err)
+				step(c.after)
+
+				all, err := f.st.ListAccountDeletions(0, 10, false)
+				exclusiveOK(t, err)
+				some, err := f.st.ListAccountDeletions(0, 10, true)
+				exclusiveOK(t, err)
+				snap := mustSnap(t, f.st, "platform", "")
+				again, err := f.st.PreviewAccountDeletion(id)
+				exclusiveOK(t, err)
+				if all.Records[0].RevokeStatus != c.want || again.RevokeStatus != c.want || all.Attention != c.attention || some.Total != c.attention || len(some.Records) != c.attention || snap.Summary.DeletionAttention != c.attention {
+					t.Fatal(all.Records[0].RevokeStatus, again.RevokeStatus, all.Attention, some.Total, len(some.Records), snap.Summary.DeletionAttention)
+				}
+			})
+		}
+	}
+}
+
+// A sign-in that nobody used is not one of the earlier logins.
+func TestUnusedLoginIsNoConcernOfTheRecord(t *testing.T) {
+	f := newPoolFixture(t)
+	u := exclusiveUser(t, f.st, "owner")
+	id, pool := f.assign(u, "card", "plus"), f.pool("main")
+	f.now = f.now.Add(7 * day)
+	if did, err := f.st.DropLogin(id, f.moveInput(id, pool, "unused").Login); !did || err != nil {
+		t.Fatal(did, err)
+	}
+	f.now = f.now.Add(25 * time.Hour)
+	if did, err := f.st.ProcessLoginRevocation(t.Context(), func(context.Context, string) error { return nil }); !did || err != nil {
+		t.Fatal(did, err)
+	}
+	_, err := f.st.MoveToPool(id, f.moveInput(id, pool, "1"))
+	exclusiveOK(t, err)
+	page, err := f.st.ListAccountDeletions(0, 10, false)
+	exclusiveOK(t, err)
+	if page.Attention != 0 || page.Records[0].RevokeStatus != "pending" {
+		t.Fatal(page.Attention, page.Records[0].RevokeStatus)
+	}
+}
+
+// The next account of a computer comes because the last one expired, whether or
+// not that one is in a pool by then.
+func TestSwitchAfterAMove(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		f := newPoolFixture(t)
+		f.signsIn(ClientLoginOn)
+		u := exclusiveUser(t, f.st, "owner")
+		d, pool := f.laptop(u), f.pool("main")
+		one := f.assign(u, "one", "plus") // the server signs in to this one
+		f.now = f.now.Add(day)
+		two := f.unseen("two", "plus")
+		exclusiveOK(t, f.st.AssignExclusive(two, u, "platform"))
+		exclusiveOK(t, f.st.SetExclusiveAutoSwitch(u, true, "platform"))
+		if f.text(`SELECT exclusive_current_id FROM devices WHERE id=?`, d) != one {
+			t.Fatal("not in use")
+		}
+		f.now = time.Unix(loadExclusiveTest(t, f.st, one).endsUnix, 0)
+		_, _, _, err := f.st.ExpireGrants(0)
+		exclusiveOK(t, err)
+		exclusiveOK(t, f.st.EvaluateExclusive(u))
+		if moved {
+			_, err = f.st.MoveToPool(one, f.moveInput(one, pool, "1"))
+			exclusiveOK(t, err)
+			exclusiveOK(t, f.st.EvaluateExclusive(u))
+		}
+		f.signIn(u, d, two, "own")
+		got := f.text(`SELECT exclusive_switch_reason FROM devices WHERE id=?`, d)
+		if f.text(`SELECT exclusive_current_id FROM devices WHERE id=?`, d) != two || got != "自动切换，账号到期" {
+			t.Fatal("moved:", moved, got)
+		}
+		if log := f.text(`SELECT detail FROM audit_logs WHERE action='exclusive.auto_switch' ORDER BY rowid DESC LIMIT 1`); !strings.Contains(log, "from="+one+" to="+two) {
+			t.Fatal(log)
+		}
+	}
+}
