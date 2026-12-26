@@ -515,17 +515,20 @@ func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSet
 	// The administrator may have turned codes off during generation.
 	// In that case leave the reservation expired and use a separate page.
 	if c.Made != "" && c.wantsCode(set) {
-		// Nobody was quicker on another computer. Its money has counted from the
-		// moment the number was reserved.
-		if _, err = tx.Exec(`UPDATE topups SET status='pending' WHERE no=? AND tenant_id=? AND amount=? AND status='expired'`, c.Made, b.Tenant, c.Amount); err != nil {
-			return v, err
-		}
 		for _, old := range open {
 			if old.No == c.Instead {
 				if err = endPaymentTx(tx, old.No, ""); err != nil {
 					return v, err
 				}
 			}
+		}
+		if err = checkOpenTopupsTx(tx, b.Tenant, now, ""); err != nil {
+			return v, err
+		}
+		// Nobody was quicker on another computer. Its money has counted from the
+		// moment the number was reserved.
+		if _, err = tx.Exec(`UPDATE topups SET status='pending' WHERE no=? AND tenant_id=? AND amount=? AND status='expired'`, c.Made, b.Tenant, c.Amount); err != nil {
+			return v, err
 		}
 		t, err := topupTx(tx, c.Made)
 		t.ByCode = true // noted with the request, at the end of this

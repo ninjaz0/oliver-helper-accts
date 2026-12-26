@@ -78,6 +78,19 @@ func IsTopupNo(no string) bool {
 	return len(no) == topupNoDigits && strings.HasPrefix(no, topupNoPrefix) && strings.Trim(no, "0123456789") == ""
 }
 
+// Reservations do not occupy a place until their code is ready. Check both
+// before asking the provider and in the transaction that opens the payment.
+func checkOpenTopupsTx(tx *sql.Tx, tenant string, now int64, replaces string) error {
+	var open int
+	if err := tx.QueryRow(`SELECT count(*) FROM topups WHERE tenant_id=? AND status='pending' AND created_at>? AND no<>?`, tenant, now-topupTTL, replaces).Scan(&open); err != nil {
+		return err
+	}
+	if open >= maxOpenTopups {
+		return conflict("too_many_topups", "未付款的充值单过多，请先完成付款或等待超时")
+	}
+	return nil
+}
+
 // createTopupTx records a payment that is about to be made, see Checkout. As
 // expired it is not shown or counted, but its money is credited all the same.
 // replaces does not count, it is still open and about to end.
@@ -87,12 +100,8 @@ func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider str
 	}
 	at := s.Now()
 	now := at.Unix()
-	var open int
-	if err := tx.QueryRow(`SELECT count(*) FROM topups WHERE tenant_id=? AND status='pending' AND created_at>? AND no<>?`, tenant, now-topupTTL, replaces).Scan(&open); err != nil {
+	if err := checkOpenTopupsTx(tx, tenant, now, replaces); err != nil {
 		return Topup{}, err
-	}
-	if open >= maxOpenTopups {
-		return Topup{}, conflict("too_many_topups", "未付款的充值单过多，请先完成付款或等待超时")
 	}
 	no, err := newTopupNo(at.UnixMilli())
 	if err != nil {

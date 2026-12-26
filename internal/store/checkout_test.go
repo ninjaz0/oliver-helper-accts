@@ -1075,3 +1075,26 @@ func TestClientTopupPaidBetweenQueryAndReservation(t *testing.T) {
 	}
 	f.wallet(b.Tenant, 100, 0)
 }
+
+// Two computers both saw one place left when they started making codes.
+func TestCodeActivationRespectsOpenLimit(t *testing.T) {
+	f, b, _ := newClientShop(t)
+	exclusiveOK(t, f.st.setClientCodes(1))
+	for i := range maxOpenTopups - 1 {
+		f.mustCheckout(b, Checkout{Amount: 1000 + int64(i)})
+	}
+	first := Checkout{Idem: newIdem(), Way: WayCode, Amount: 100}
+	second := Checkout{Idem: newIdem(), Way: WayCode, Amount: 200}
+	first.Made = f.mustCheckout(b, first).Topup.No
+	second.Made = f.mustCheckout(b, second).Topup.No
+	f.mustCheckout(b, first)
+	_, err := f.checkout(b, second)
+	wantCode(t, err, "too_many_topups")
+	reserved, err := f.st.Topup(second.Made, b.Tenant)
+	exclusiveOK(t, err)
+	if reserved.Status != TopupExpired {
+		t.Fatal(reserved)
+	}
+	f.arrive(reserved)
+	f.wallet(b.Tenant, 200, 0)
+}
