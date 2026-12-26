@@ -4,6 +4,7 @@ export function drawCard(stats, style, invite, badges = []) {
   const pins = badges.slice(0, 3);
   const withPins = pins.length > 0;
   const dividerY = withPins && !invite ? 1258 : 1131;
+  const columns = [76, [634, 614, 635][style]];
   const canvas = document.createElement('canvas');
   canvas.width = 1080;
   canvas.height = 1440;
@@ -126,7 +127,7 @@ export function drawCard(stats, style, invite, badges = []) {
     text(invite.code, 221, 1343, 53, ink, 700, 'left', 'Menlo', 1, 480);
     qr(invite.matrix);
   }
-  // A dedicated row above the footer. Center one or two pairs as a group.
+  // One or two pins use the data columns. Three span the whole row.
   // Only the local collection supplies labels and images, in selection order.
   function drawBadges(ink) {
     if (!withPins) return;
@@ -137,11 +138,12 @@ export function drawCard(stats, style, invite, badges = []) {
     const widths = pins.map(({ name }) => Math.min(166, Math.ceil(g.measureText(name).width)));
     const gap = pins.length === 3 ? 14 : 20;
     const total = widths.reduce((sum, width) => sum + size + gap + width, 0);
-    const space = pins.length === 3 ? (936 - total) / 2 : 116;
-    let x = (1080 - total - (pins.length - 1) * space) / 2;
+    const space = (936 - total) / 2;
+    let x = 72;
     g.save();
     g.textBaseline = 'middle';
     pins.forEach(({ image, name }, i) => {
+      if (pins.length < 3) x = columns[i] - 4; // transparent edge around the gold rim
       g.drawImage(image, Math.round(x), y - size / 2, size, size);
       x += size + gap;
       text(name, Math.round(x), y, labelSize, ink, 600, 'left', undefined, 0, widths[i]);
@@ -150,7 +152,7 @@ export function drawCard(stats, style, invite, badges = []) {
     g.restore();
   }
 
-  function details(labelY, valueY, labelColor, ink, size, secondX, labelSize) {
+  function details(labelY, valueY, labelColor, ink, size, labelSize) {
     if (withPins) {
       labelY = dividerY - 246;
       valueY = dividerY - 172;
@@ -161,13 +163,13 @@ export function drawCard(stats, style, invite, badges = []) {
       text(single, 540, (labelY + valueY) / 2 + 15, 48, ink, 500, 'center');
       return;
     }
-    const x = streak ? 76 : 540,
+    const x = streak ? columns[0] : 540,
       align = streak ? 'left' : 'center';
     text('最忙的一天', x, labelY, labelSize, labelColor, 500, align);
     text(busiest, x, valueY, size, ink, 600, align, undefined, 0, 510);
     if (streak) {
-      text('最长连续使用', secondX, labelY, labelSize, labelColor, 500);
-      text(streak, secondX, valueY, size, ink);
+      text('最长连续使用', columns[1], labelY, labelSize, labelColor, 500);
+      text(streak, columns[1], valueY, size, ink);
     }
   }
   function mountain() {
@@ -291,8 +293,9 @@ export function drawCard(stats, style, invite, badges = []) {
     forest([0, 790, 190, 838, 427, 876, 661, 857, 841, 811, 1080, 784], '#1c316b', 65);
     forest([0, 847, 219, 885, 534, 925, 827, 897, 1080, 839], '#0c1c48', 114);
     if (tall) g.translate(0, -117);
+    // Fade the forest into the footer before applying one continuous grain.
+    if (withPins) rect(0, 725, 1080, 715, grad(725, dividerY - 278, '#0c1c4800', '#0c1c48'));
     noise(17);
-    if (withPins) rect(0, 725, 1080, dividerY - 725, grad(725, dividerY - 278, '#11204700', '#112047'));
     header(white, { x: 72, y: 115, size: 56, weight: 700 }, { x: 1008, y: 111, size: 39 });
     const z = single ? 200 : 256;
     font(78, 600);
@@ -303,7 +306,7 @@ export function drawCard(stats, style, invite, badges = []) {
     text(number, start, 373, z, white, 700, 'left', undefined, -6, width);
     text(unit, start + width + 30, 365, 78, white);
     if (tall) text(single, 540, invite ? 1090 : 1194, 48, white, 500, 'center');
-    else details(987, 1091, '#b7d2ff', white, 73, 634, 40);
+    else details(987, 1091, '#b7d2ff', white, 73, 40);
     drawBadges(milk);
     const divider = tall && !invite ? 1264 : dividerY;
     line(76, divider, 1004, divider, 2, '#ffffff48');
@@ -362,7 +365,7 @@ export function drawCard(stats, style, invite, badges = []) {
     rect(72, withPins && invite ? 828 : 884, 936, 4, k);
     rect(72, withPins ? dividerY : 1110, 936, 4, k);
 
-    details(961, 1060, k, red, 80, 614, 42);
+    details(961, 1060, k, red, 80, 42);
     noise(16);
     drawBadges(k);
     footer(k, k, red, bg);
@@ -500,7 +503,7 @@ export function drawCard(stats, style, invite, badges = []) {
 
     pixelTotal(9, shift + 13, '#61339a');
     pixelTotal(0, shift, green);
-    details(976, 1078, '#c4b5ef', w, 76, 635, 43);
+    details(976, 1078, '#c4b5ef', w, 76, 43);
     drawBadges('#fff1bc');
     for (let x = 78; x < 1000; x += 32) rect(x, dividerY, 18, 4, '#8461bb');
     footer(w, '#c4b5ef', green, k);
