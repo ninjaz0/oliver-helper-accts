@@ -3,6 +3,7 @@
 import { api, createLatestRequest } from './api.js';
 import { copyFrom, esc, fmtDateTime, labelled, setBusy } from './format.js';
 import { costOf, couponList, couponRow, couponSelect, fitOf, redeemLink, ticket, untold } from './coupons.js';
+import { goalPage } from './invites.js';
 import { levelLine, levelTable, priceParts } from './levels.js';
 import { menu, menuItem } from './menu.js';
 import { morph } from './motion.js';
@@ -198,7 +199,7 @@ export async function ordersWith(status, opts) {
  * root holds the five views. open(modal arguments) is the page's own dialog,
  * modal its controller. refresh reloads the account snapshot.
  */
-export function createShop({ root, open, modal, toast, refresh, now = Date.now, go, onMoney = () => {} }) {
+export function createShop({ root, open, modal, toast, refresh, now = Date.now, go, onMoney = () => {}, onInvite = () => {} }) {
   const requests = createLatestRequest();
   let view = '', shop, orders = [], orderNext = 0, bills = null, kind = 'all', watching, returning, draws = 0, session = 0;
   let request, wanted; // a purchase to open in the shop, and one that waits for a top-up
@@ -353,6 +354,13 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       if (returning) { returning = false; lookUp(); }
     }),
     invite: () => load('invite', task => api.invite(task), (v) => {
+      if (v.goal) {
+        const html = goal => goalPage({ ...v, goal }, { now: now(), link: inviteLink, yuan, panel }), { fresh, ...rest } = v.goal;
+        paint(html(v.goal), html(rest));
+        // Said here, it need not be said on the first page. If this gets lost, it is once more.
+        if (fresh) { onInvite(); api.inviteSeen('got', fresh.need).catch(() => {}); }
+        return;
+      }
       const ready = v.code && v.status === 'active';
       paint(`<div class="band"><div class="wrap lead">${ready ? `<div class="lead__label">我的邀请码</div><div class="lead__code" id="invite-code">${esc(v.code)}</div>
           <div class="lead__do"><button type="button" class="btn btn--primary btn--lg" data-copy="${esc(inviteLink(v.code))}">复制邀请链接</button><button type="button" class="btn btn--lg" data-copy="${esc(v.code)}">复制邀请码</button></div>

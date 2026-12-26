@@ -3,6 +3,7 @@ import {
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
 import { couponNews, untold } from './coupons.js';
+import { inviteNews } from './invites.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { levelTable, levelUp, moon, newsOf } from './levels.js';
 import { createShop, inviteFrom, yuan } from './shop.js';
@@ -84,7 +85,7 @@ function startPortal() {
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
-  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance });
+  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance, onInvite: () => { invited = null; } });
   $('#site-level').onclick = showLevels;
   $('#level-up').onclick = (e) => {
     if (e.target.closest('[data-levels]')) showLevels();
@@ -94,6 +95,11 @@ function startPortal() {
       api.couponsSeen(untold(coupons).map(c => c.id)).catch(() => {});
       for (const c of coupons) delete c.tell;
       drawReached();
+    } else if (invited && e.target.closest('[data-invite-go], [data-invite-close]')) {
+      const { kind, need } = invited, go = !!e.target.closest('[data-invite-go]');
+      // The page says itself that a step was reached, and then tells the server.
+      if (!go || kind === 'near') { api.inviteSeen(kind, need).catch(() => {}); invited = null; }
+      if (go) setPage('invite'); else drawReached();
     }
   };
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
@@ -635,12 +641,14 @@ function showBalance(wallet, shop) {
 }
 // The level beside the balance, and the news about it. That stays where it is
 // until it is closed or its page is left, and the server is told that it was seen.
-// News about a coupon take the same place, after those about a level.
-let levelled = null, reached = null, coupons = [];
+// News about a coupon take the same place, after those about a level, and those
+// about an invitation come last.
+let levelled = null, reached = null, coupons = [], invited = null;
 const showLevels = () => { if (levelled) openModal('会员等级', levelTable(levelled)); };
 function showLevel(shop) {
   levelled = shop?.level ? shop : null;
   coupons = shop?.coupons || [];
+  invited = shop?.invite || null;
   const level = levelled?.level, button = $('#site-level');
   button.hidden = !level?.rank;
   if (level?.rank) {
@@ -654,7 +662,7 @@ function showLevel(shop) {
 function drawReached() {
   const slot = $('#level-up');
   if (reached?.seen && view !== 'service') reached = null;
-  const html = reached ? levelUp(reached.shop) : view === 'service' ? couponNews(coupons, clock.now()) : '';
+  const html = reached ? levelUp(reached.shop) : view === 'service' ? couponNews(coupons, clock.now()) || inviteNews(invited) : '';
   slot.hidden = !html;
   if (!html) { slot.innerHTML = ''; return; }
   if (!reached) { if (slot.innerHTML !== html) slot.innerHTML = html; return; }

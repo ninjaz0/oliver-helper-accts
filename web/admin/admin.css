@@ -490,6 +490,9 @@ button.ip-step:hover { background: var(--state-hover); }
 .form-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 @media (max-width: 720px) { .level-cards { grid-template-columns: minmax(0, 1fr); gap: 10px; } }
 
+/* ---------- rewards for inviting ---------- */
+.goal-rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; }
+
 /* ---------- coupons ---------- */
 #shop-body .kpi-grid + .coupon-tools { margin-top: 28px; }
 .unit { position: relative; display: block; }

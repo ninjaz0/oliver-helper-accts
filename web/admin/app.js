@@ -649,7 +649,7 @@ const AUDIT_ACTIONS = {
   'wallet.adjust': '调整余额', 'wallet.topup_refund': '充值退款', 'wallet.topup_refund_result': '确认退款结果',
   'client_report.create': '提交反馈', 'client_report.update': '更新反馈', 'client_report.delete': '删除反馈',
   'server_error.resolve': '解决服务端错误', 'server_error.reopen': '撤回已解决', 'server_error.delete': '删除服务端错误',
-  'invite.create': '新建邀请码', 'invite.update': '修改邀请码',
+  'invite.create': '新建邀请码', 'invite.update': '修改邀请码', 'invite.goal': '修改邀请奖励',
   'price_group.add': '新建价格组', 'price_group.update': '修改价格组', 'price_group.delete': '删除价格组', 'price_group.members': '调整价格组成员', 'price_group.keep_old': '现有用户保留原价',
   'levels.open': '会员开放范围', 'levels.update': '修改会员等级', 'levels.prices': '修改会员价', 'levels.user': '给用户定级',
   'coupons.open': '优惠券开放范围', 'coupons.add': '新建优惠券活动', 'coupons.update': '修改优惠券活动', 'coupons.stop': '停用优惠券活动', 'coupons.give': '发优惠券', 'coupons.take': '收回优惠券',
