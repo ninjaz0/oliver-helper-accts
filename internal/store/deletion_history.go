@@ -6,7 +6,20 @@ import (
 	"errors"
 )
 
-const deletionSelect = `SELECT impact_json,deleted_at,actor,reason,revoke_status FROM account_deletions`
+// A card that went into a pool has expired before, and its logins began to be
+// revoked then, in exclusive_logins. Its record follows them. Whatever is worst
+// counts. unusedLogin is about the new account and not one of them.
+const (
+	cardLoginsSQL = `SELECT card_id FROM exclusive_logins WHERE end_reason<>'` + unusedLogin + `' AND `
+	movedSQL      = `json_extract(impact_json,'$.movedTo') IS NOT NULL AND account_id IN `
+	revokeSQL     = `CASE WHEN revoke_status='failed' OR ` + movedSQL + `(` + cardLoginsSQL + `revoke_status='failed') THEN 'failed'
+ WHEN revoke_status='retry' OR ` + movedSQL + `(` + cardLoginsSQL + `revoke_status='pending' AND revoke_attempts>0) THEN 'retry'
+ WHEN revoke_status='pending' OR ` + movedSQL + `(` + cardLoginsSQL + `revoke_status='pending') THEN 'pending'
+ WHEN revoke_status='unavailable' AND ` + movedSQL + `(` + cardLoginsSQL + `revoke_status='accepted') THEN 'accepted'
+ ELSE revoke_status END`
+	attentionSQL   = `(` + revokeSQL + `) IN ('retry','failed')`
+	deletionSelect = `SELECT impact_json,deleted_at,actor,reason,` + revokeSQL + ` FROM account_deletions`
+)
 
 func readDeletion(row interface{ Scan(...any) error }) (AccountDeletion, error) {
 	var r AccountDeletion
@@ -38,13 +51,13 @@ func (s *Store) ListAccountDeletions(offset, limit int, attentionOnly bool) (Del
 		return out, err
 	}
 	defer tx.Rollback()
-	if err = tx.QueryRow(`SELECT COUNT(*),COUNT(*) FILTER(WHERE revoke_status IN ('retry','failed')) FROM account_deletions`).Scan(&out.Total, &out.Attention); err != nil {
+	if err = tx.QueryRow(`SELECT COUNT(*),COUNT(*) FILTER(WHERE `+attentionSQL+`) FROM account_deletions`).Scan(&out.Total, &out.Attention); err != nil {
 		return out, err
 	}
 	query := deletionSelect
 	if attentionOnly {
 		out.Total = out.Attention
-		query += ` WHERE revoke_status IN ('retry','failed')`
+		query += ` WHERE ` + attentionSQL
 	}
 	rows, err := tx.Query(query+` ORDER BY deleted_at DESC,account_id LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {

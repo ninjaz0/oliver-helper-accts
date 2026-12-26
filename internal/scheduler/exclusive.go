@@ -471,7 +471,7 @@ func (c *Coordinator) checkExclusiveLocked(ctx context.Context, id string, mayRe
 		// An explicit other plan is a verdict, not an outage. Stop delivery
 		// until the administrator confirms the subscription again.
 		if usage.PlanType != "" && store.ExclusivePlan(usage.PlanType) == "" {
-			return save(usage.PlanType, store.QuotaSnapshot{}, "额度返回的套餐不是 Plus 或 Pro，请确认订阅后重新授权", true)
+			return save(usage.PlanType, store.QuotaSnapshot{}, store.NoteOtherPlan, true)
 		}
 		return save(usage.PlanType, usage.Quota, "", false)
 	}

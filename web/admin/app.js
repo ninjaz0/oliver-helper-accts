@@ -151,7 +151,8 @@ const dialogs = createModalController({
   dialog: modal, title: modalTitle, body: modalBody, foot: modalFoot, close: $('#modal-close'),
 }, { fallbackFocus: () => $('#page-title') });
 
-function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, accountId = '' } = {}) {
+let targetRemoved; // of the open dialog, see onSnapshot
+function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, accountId = '', onRemoved } = {}) {
   if (dialogs.pending) return;
   const trigger = modal.open ? undefined : document.activeElement;
   const key = controlKey(trigger);
@@ -162,10 +163,14 @@ function openModal(title, bodyHTML, footHTML = '', { locked = false, onClose, ac
     onClose() {
       modalBody.inert = false;
       delete modal.dataset.accountId;
+      targetRemoved = null;
       closeResult = onClose?.();
     },
   });
-  if (task && accountId) modal.dataset.accountId = accountId;
+  if (task && accountId) {
+    modal.dataset.accountId = accountId;
+    targetRemoved = onRemoved;
+  }
   return task;
 }
 
@@ -210,7 +215,8 @@ function syncStatus(status) {
 
 const poller = createStatePoller({
   clock, onStatusChange: syncStatus,
-  // A dialog about one account closes when that account is removed.
+  // A dialog about one account closes when that account is removed, unless it
+  // may have done that itself and finds out first.
   canPoll: () => !document.hidden && (!modal.open || (!modalLocked && !dialogs.pending && Boolean(modal.dataset.accountId))),
   onSnapshot(snap) {
     if (snap.role !== 'platform') {
@@ -227,7 +233,7 @@ const poller = createStatePoller({
     }
     const target = modal.dataset.accountId;
     if (modal.open && !modalLocked && target &&
-        !snap.accounts.some(a => a.id === target) && !snap.exclusiveAccounts?.some(a => a.id === target)) {
+        !snap.accounts.some(a => a.id === target) && !snap.exclusiveAccounts?.some(a => a.id === target) && !targetRemoved?.()) {
       closeModal();
       toast('账号已移除，已关闭相关窗口。');
     }
@@ -244,7 +250,7 @@ const deletions = createDeletionAdmin({
 });
 const openLogin = createAccountLogin({
   openModal, closeModal, snapshot: () => state.snap, refreshState, toast,
-  async onSaved({ card, accountId, imported }) {
+  async onSaved({ card, accountId, imported, moved }) {
     const previous = state.snap;
     if (!previous) return;
     if (card) {
@@ -283,7 +289,8 @@ const openLogin = createAccountLogin({
       const saved = state.snap.accounts?.find((a) => a.id === accountId);
       if (imported) {
         toast(`已导入 ${imported.length} 个账号`, 'success');
-      } else toast(`已保存 ${saved?.email || saved?.label || '号池账号'}`, 'success');
+      } else if (moved) toast(`${saved?.email || '账号'} 已转入「${(saved?.poolIds || []).map(id => state.snap.pools.find(p => p.id === id)?.name).filter(Boolean).join('、') || '号池'}」`, 'success');
+      else toast(`已保存 ${saved?.email || saved?.label || '号池账号'}`, 'success');
     }
   },
 });
@@ -624,6 +631,7 @@ $('#btn-refresh').addEventListener('click', async () => {
 // already stored in Chinese. Unknown values are shown as stored.
 const AUDIT_ACTIONS = {
   'exclusive.add': '添加独享账号', 'exclusive.login': '独享账号授权', 'exclusive.refresh': '独享账号续签',
+  'exclusive.move': '转入号池', 'exclusive.move_failed': '没有转入号池',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
   'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
   'exclusive.password_view': '查看独享账号密码', 'exclusive.mail_code': '读取独享账号的邮箱验证码', 'exclusive.mail_enter': '填写独享账号的邮箱验证码', 'exclusive.mail_visit': '取得查邮件用的资料', 'exclusive.mail_site': '修改取件网站',

@@ -169,6 +169,15 @@ func ownerCardsTx(tx *sql.Tx, tenant, device, stored string, now int64) ([]*Excl
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
+	if stored != "" && !slices.ContainsFunc(cards, func(a *ExclusiveCard) bool { return a.ID == stored }) {
+		moved, err := movedCardTx(tx, tenant, stored)
+		if err != nil {
+			return nil, err
+		}
+		if moved != nil {
+			cards = append(cards, moved)
+		}
+	}
 	return cards, reachTx(tx, device, cards...)
 }
 
@@ -191,6 +200,14 @@ func ownerChoiceTx(tx *sql.Tx, tenant, device, stored string, auto bool, visible
 			cards = append(cards, &a)
 		case !errors.Is(err, ErrNotFound):
 			return exclusiveChoice{}, err
+		default:
+			moved, err := movedCardTx(tx, tenant, stored)
+			if err != nil {
+				return exclusiveChoice{}, err
+			}
+			if moved != nil {
+				cards = append(cards, moved)
+			}
 		}
 	}
 	choice := effectiveExclusive(cards, stored, auto, now)

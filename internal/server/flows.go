@@ -33,6 +33,7 @@ type loginWork struct {
 	actor              string
 	generation         int64
 	verifier, redirect string
+	move               *store.MoveTarget // an expired card goes into a pool
 }
 
 type loginFlow struct {
@@ -44,6 +45,7 @@ type loginFlow struct {
 	status, reason, message          string
 	accountID, email, plan           string
 	work                             loginWork
+	move                             *store.MoveTarget
 	state, userCode, verificationURL string
 	cancel                           context.CancelFunc
 	timer                            *time.Timer

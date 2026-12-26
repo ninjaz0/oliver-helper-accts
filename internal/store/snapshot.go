@@ -232,7 +232,7 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 	}
 	defer tx.Rollback()
 	if role == "platform" {
-		err = tx.QueryRow(`SELECT count(*) FROM account_deletions WHERE revoke_status IN ('retry','failed')`).Scan(&snap.Summary.DeletionAttention)
+		err = tx.QueryRow(`SELECT count(*) FROM account_deletions WHERE ` + attentionSQL).Scan(&snap.Summary.DeletionAttention)
 		if err != nil {
 			return snap, err
 		}
@@ -249,6 +249,9 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 			return snap, err
 		}
 		if err = addNotesTx(tx, snap.ExclusiveAccounts); err != nil {
+			return snap, err
+		}
+		if err = movableTx(tx, snap.ExclusiveAccounts); err != nil {
 			return snap, err
 		}
 		if err = tx.QueryRow(`SELECT ` + clientLoginModeSQL).Scan(&snap.ClientLogin); err != nil {
@@ -342,6 +345,11 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 	}
 	if err := tRows.Err(); err != nil {
 		return snap, err
+	}
+	if role != "platform" && len(snap.Tenants) == 1 {
+		if err = movedHistoryTx(tx, &snap.Tenants[0]); err != nil {
+			return snap, err
+		}
 	}
 	snap.Summary.TotalTenants = len(snap.Tenants)
 

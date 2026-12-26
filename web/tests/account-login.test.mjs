@@ -79,6 +79,9 @@ function createLoginHarness(t, initialSnapshot) {
   let refreshes = 0;
   const saves = [];
   let onCloseCb = null;
+  let shown;
+  let onRemoved;
+  const toasts = [];
 
   const mkEl = (id, init = {}) => ({
     id,
@@ -112,6 +115,7 @@ function createLoginHarness(t, initialSnapshot) {
       mkEl('', { dataset: { dm }, attrs: { 'aria-pressed': pressed } }));
     const root = elements.get('#account-login');
     const stage = elements.get('#login-stage');
+    if (!root) return;
     let stageHTML = '';
     Object.defineProperty(stage, 'innerHTML', {
       get: () => stageHTML,
@@ -146,8 +150,10 @@ function createLoginHarness(t, initialSnapshot) {
   t.after(() => { globalThis.document = priorDoc; });
 
   const openLogin = createAccountLogin({
-    openModal(_title, body, footer, opts = {}) {
+    openModal(title, body, footer, opts = {}) {
+      shown = { title, body };
       onCloseCb = opts.onClose || null;
+      onRemoved = opts.onRemoved;
       parseModal(body, footer);
     },
     closeModal() {
@@ -157,12 +163,16 @@ function createLoginHarness(t, initialSnapshot) {
     },
     snapshot: () => currentSnap,
     refreshState: async () => { refreshes++; },
-    toast() {},
+    toast(text) { toasts.push(text); },
     onSaved(result) { saves.push(result); },
   });
 
   return {
     saved: () => saves,
+    shown: () => shown,
+    removed: () => !!onRemoved?.(),
+    toasts: () => toasts,
+    dispatchButton: (m) => dmButtons.find((b) => b.dataset.dm === m),
     openLogin,
     $: (sel) => elements.get(sel),
     methodButton: (m) => methodButtons.find((b) => b.dataset.loginMethod === m),
@@ -310,3 +320,173 @@ for (const lost of [false, true]) {
     assert.deepEqual(h.saved(), [{ card: undefined, accountId: 'acc-1' }]);
   });
 }
+
+const expired = { id: 'card-1', email: 'long.address@example.test', status: 'expired', canMove: true };
+const pools = [{ id: 'p1', name: '主池' }, { id: 'p2', name: '<b>备用</b>' }];
+
+function secure(t) {
+  const prior = globalThis.window;
+  globalThis.window = { ...prior, isSecureContext: true, location: { protocol: 'https:' } };
+  t.after(() => { globalThis.window = prior; });
+}
+
+async function copies(h, t) {
+  const written = [];
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async (text) => { written.push(text); } } } });
+  const button = h.$('#move-copy');
+  button.querySelector = () => null;
+  button.isConnected = false; // no words on the button in this test
+  await button.onclick({ currentTarget: button });
+  Object.defineProperty(globalThis, 'navigator', prior);
+  assert.deepEqual(written, [expired.email]);
+}
+
+test('a move sends the pool and the mode, and only what the administrator chose', async (t) => {
+  secure(t);
+  const h = createLoginHarness(t, { accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools });
+  const starts = [];
+  t.mock.method(api, 'startMoveToPool', async (id, body) => {
+    starts.push([id, body]);
+    return { flowId: 'flow-1', method: body.method, status: 'pending', authorizeUrl: link, verificationUrl: device, userCode: 'CODE', expiresAt: '2027-01-01T00:00:00Z' };
+  });
+  t.mock.method(api, 'loginProgress', async (id) => ({ flowId: id, method: 'device', status: 'completed', accountId: 'acc-new' }));
+  h.openLogin({ card: expired, move: true });
+  const { title, body } = h.shown();
+  assert.equal(title, '转入号池');
+  assert.match(body, /long.address@example.test[^]*复制邮箱/);
+  await copies(h, t);
+  assert.match(body, /<option value="p1">主池<[^]*&lt;b&gt;备用/);
+  assert.doesNotMatch(body, /<b>|ob-label|ob-proxy|JSON|密码|type="number"|checkbox/);
+  h.$('#move-pool').value = 'p2';
+  h.dispatchButton('lease').onclick();
+  h.dispatchButton('share').setAttribute('aria-pressed', 'false');
+  await h.$('#login-start').onclick();
+  assert.equal(starts[0][0], 'card-1');
+  const { requestId, ...sent } = starts[0][1];
+  assert.match(requestId, /^[0-9a-f]{32}$/);
+  assert.deepEqual(sent, { poolId: 'p2', dispatchMode: 'lease', replaceFlowId: '', method: 'pkce' });
+  await h.$('#login-switch').onclick();
+  assert.equal(starts[1][1].method, 'device');
+  assert.equal(starts[1][1].replaceFlowId, 'flow-1');
+  h.$('#login-close').onclick();
+});
+
+test('a move that worked leads to the new account, one that did not says why', async (t) => {
+  secure(t);
+  for (const failed of [false, true]) {
+    const h = createLoginHarness(t, { accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools });
+    t.mock.method(api, 'startMoveToPool', async () => ({ flowId: 'flow-1', method: 'pkce', status: 'pending', authorizeUrl: link, expiresAt: '2027-01-01T00:00:00Z' }));
+    t.mock.method(api, 'completeExclusivePKCE', async () => failed
+      ? { flowId: 'flow-1', method: 'pkce', status: 'completing' } : { flowId: 'flow-1', method: 'pkce', status: 'completed', accountId: 'acc-new' });
+    t.mock.method(api, 'loginProgress', async () => ({ flowId: 'flow-1', method: 'pkce', status: 'failed', reason: 'not_moved', error: '这个账号现在是<免费版>。' }));
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    h.openLogin({ card: expired, move: true });
+    await h.$('#login-start').onclick();
+    h.$('#login-callback').value = 'http://localhost:1455/auth/callback?code=a&state=b';
+    h.$('#account-login-submit').onsubmit({ preventDefault() {} });
+    await new Promise((done) => setImmediate(done));
+    t.mock.timers.tick(6000);
+    await new Promise((done) => setImmediate(done));
+    t.mock.timers.reset();
+    if (!failed) {
+      assert.deepEqual(h.saved(), [{ accountId: 'acc-new', moved: true }]);
+      continue;
+    }
+    assert.deepEqual(h.saved(), []);
+    assert.equal(h.shown().title, '没有转入号池');
+    assert.match(h.shown().body, /long.address@example.test[^]*这个账号现在是&lt;免费版&gt;。/);
+    await copies(h, t);
+    h.$('#move-done').onclick();
+  }
+});
+
+test('a pool that is gone is taken off the list, and without any there is nothing to choose', async (t) => {
+  secure(t);
+  const h = createLoginHarness(t, { accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools: [] });
+  h.openLogin({ card: expired, move: true });
+  assert.equal(h.shown(), undefined);
+  h.setSnapshot({ accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools });
+  h.openLogin({ card: expired, move: true });
+  t.mock.method(api, 'startMoveToPool', async () => {
+    h.setSnapshot({ accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools: pools.slice(1) });
+    throw new APIError('这个号池已经不在了，请另选一个', 409, { reason: 'target_changed' });
+  });
+  h.$('#move-pool').value = 'p1';
+  await h.$('#login-start').onclick();
+  assert.equal(h.$('#account-login-error').textContent, '这个号池已经不在了，请另选一个');
+  assert.doesNotMatch(h.$('#move-pool').innerHTML, /主池/);
+  assert.equal(h.$('#login-config').hidden, false);
+});
+
+const settle = () => new Promise((done) => setImmediate(done));
+
+test('the list knows of a move before its progress was read', async (t) => {
+  secure(t);
+  const before = { accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools };
+  const flow = { flowId: 'flow-1', method: 'device', verificationUrl: device, userCode: 'CODE', expiresAt: '2027-01-01T00:00:00Z' };
+  t.mock.method(api, 'startMoveToPool', async () => ({ ...flow, status: 'pending' }));
+  let answer, asked = 0, slow = Promise.resolve();
+  t.mock.method(api, 'loginProgress', async () => { asked++; await slow; return { flowId: 'flow-1', method: 'device', ...answer }; });
+
+  const h = createLoginHarness(t, before);
+  h.openLogin({ card: expired, move: true });
+  assert.equal(h.removed(), false, 'nothing has begun, so somebody else did it');
+  h.methodButton('device').onclick();
+  await h.$('#login-start').onclick();
+  h.setSnapshot({ ...before, exclusiveAccounts: [] });
+  answer = { status: 'completing' };
+  assert.equal(h.removed(), true, 'the dialog stays and asks');
+  await settle();
+  assert.deepEqual([h.saved(), h.stats().closes, h.toasts()], [[], 0, []]);
+  // The list comes again and again. It must not start a slow question over.
+  answer = { status: 'completed', accountId: 'acc-new' };
+  let arrives;
+  slow = new Promise((done) => { arrives = done; });
+  asked = 0;
+  assert.deepEqual([h.removed(), h.removed(), h.removed()], [true, true, true]);
+  assert.equal(asked, 1);
+  arrives();
+  await settle();
+  await settle();
+  assert.deepEqual(h.saved(), [{ accountId: 'acc-new', moved: true }]);
+  assert.deepEqual(h.toasts(), []);
+
+  // Somebody else deleted the card meanwhile.
+  const other = createLoginHarness(t, before);
+  other.openLogin({ card: expired, move: true });
+  other.methodButton('device').onclick();
+  await other.$('#login-start').onclick();
+  other.setSnapshot({ ...before, exclusiveAccounts: [] });
+  answer = { status: 'cancelled', reason: 'target_changed', error: '账号已删除，请刷新列表' };
+  assert.equal(other.removed(), true);
+  await settle();
+  await settle();
+  assert.deepEqual([other.saved(), other.stats().closes, other.toasts()], [[], 1, ['账号已移除，已关闭相关窗口。']]);
+
+  // Any other sign-in keeps to the rule: the dialog closes.
+  const plain = createLoginHarness(t, before);
+  plain.openLogin({ card: { ...expired, status: 'pending' } });
+  assert.equal(plain.removed(), false);
+  plain.$('#login-close').onclick();
+});
+
+test('a device code that did not lead to a move is not cancelled as well', async (t) => {
+  secure(t);
+  const h = createLoginHarness(t, { accountLoginFlows: true, exclusiveAccounts: [expired], accounts: [], pools });
+  t.mock.method(api, 'startMoveToPool', async () => ({ flowId: 'flow-1', method: 'device', status: 'pending', verificationUrl: device, userCode: 'CODE', expiresAt: '2027-01-01T00:00:00Z' }));
+  t.mock.method(api, 'loginProgress', async () => ({ flowId: 'flow-1', method: 'device', status: 'failed', reason: 'not_moved', error: '这个账号现在是免费版。' }));
+  const cancelled = [];
+  t.mock.method(api, 'cancelLogin', async (id) => { cancelled.push(id); throw new APIError('当前授权已不能取消', 409); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  h.openLogin({ card: expired, move: true });
+  h.methodButton('device').onclick();
+  await h.$('#login-start').onclick();
+  t.mock.timers.tick(2500);
+  await settle();
+  await settle();
+  t.mock.timers.reset();
+  assert.equal(h.shown().title, '没有转入号池');
+  assert.deepEqual([cancelled, h.toasts()], [[], []]);
+  h.$('#move-done').onclick();
+});

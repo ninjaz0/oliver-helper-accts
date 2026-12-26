@@ -22,6 +22,7 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/pkce/start", s.requireAuth(true, s.loginStart(linkMethod)))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/pkce/complete", s.requireAuth(true, s.handlePKCEComplete))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/check", s.requireAuth(true, s.handleExclusiveCheck))
+	mux.HandleFunc("POST /api/admin/exclusive/{id}/pool/start", s.requireAuth(true, s.handleMoveStart))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/assign", s.requireAuth(true, s.handleExclusiveAssign))
 	mux.HandleFunc("GET /api/admin/mail-codes", s.requireAuth(true, s.handleMailWaits))
 	mux.HandleFunc("POST /api/admin/mail-codes/{flow}", s.requireAuth(true, s.handleMailEnter))

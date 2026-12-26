@@ -144,3 +144,13 @@ test('deletion history pagination is not overwritten by a concurrent auto-refres
   await backToFirst;
   assert.equal(slot.dataset.offset, 0);
 });
+
+test('an account that went into a pool shows where, whose it was and for how long', () => {
+  const p = { ...preview, id: 'exc', kind: 'exclusive', actor: 'platform', deletedAt: new Date(now).toISOString(), ownerId: 'u', users: [{ tenantId: 'u', name: '林<青>', devices: [] }],
+    movedTo: { accountId: 'acc', poolId: 'p', poolName: '主<池>' }, serviceStartedAt: '2025-10-03T04:00:00Z', serviceEndsAt: '2025-10-31T04:00:00Z', revokeStatus: 'accepted' };
+  const page = over => deletionHistory({ records: [{ ...p, ...over }], total: 1 }, 0, []);
+  assert.match(page(), /badge--neutral">已转入号池<[^]*转入 · 主&lt;池&gt;<[^]*用户 · 林&lt;青&gt;<[^]*服务期 · 2025 年 10 月 3 日 至 2025 年 10 月 31 日</);
+  assert.doesNotMatch(page(), /原因|删除时的影响|设备回执|<池>|<青>/);
+  assert.match(page({ ownerId: '', users: [], serviceStartedAt: '' }), /服务期 · 到 2025 年 10 月 31 日/);
+  assert.match(page({ revokeStatus: 'failed' }), /撤销未成功[^]*重新登录这个账号/);
+});
