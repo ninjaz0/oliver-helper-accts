@@ -632,6 +632,7 @@ function render(snapshot = false) {
       '<button type="button" class="btn" data-modal-cancel>关闭</button>', $('#btn-portal-refresh'));
   }
   state.context = tenant ? tenantContext(source, tenant) : null;
+  $('#pu-card').hidden = source.role !== 'tenant' || !scope;
   $('#btn-back-admin').hidden = !isPlatform;
   $('#portal-context').hidden = !isPlatform;
   $('#portal-brand-tenant').hidden = !tenant;
@@ -1327,10 +1328,26 @@ async function openDownloadModal(trigger) {
   });
 }
 
+async function openUsageCard(trigger, scope) {
+  if (state.snap?.role !== 'tenant' || modal.pending) return;
+  const task = openModal('Codex 战报', '<div class="empty">正在生成…</div>', '', trigger);
+  try {
+    const { showUsageCard } = await import('./usage-card.js');
+    if (state.scope === scope && modal.isCurrent(task)) {
+      showUsageCard({ modal, openModal, trigger, now: () => clock.now() });
+    }
+  } catch {
+    modal.update(task, () => {
+      $('#pm-body').textContent = '战报加载失败，请关闭后重试';
+    });
+  }
+}
+
 function usageClick(e) {
   const s = state.scope;
   const btn = e.target.closest('button');
   if (!btn || !s) return;
+  if (btn.id === 'pu-card') return openUsageCard(btn, s);
   const { puRange, puBy, retry } = btn.dataset;
   if (!puRange && !puBy && retry !== 'report') return;
   const days = Number(puRange) || s.days, by = puBy || s.by;
