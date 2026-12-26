@@ -220,6 +220,8 @@ export const api = {
   checkTopup: (no) => request('POST', `/api/wallet/topups/${encodeURIComponent(no)}/check`, {}),
   invite: (opts) => request('GET', '/api/invite', undefined, opts),
   // Shop administration, path relative to /api/admin/shop.
+  visits: (view, offset, opts) => request('GET', '/api/admin/churn?view=' + view + '&offset=' + offset, undefined, opts),
+  visitAction: (id, action, version, opts) => request('POST', '/api/admin/churn/' + encodeURIComponent(id), { action, version }, opts),
   shopAdmin: (path = '', opts) => request('GET', '/api/admin/shop' + path, undefined, opts),
   shopChange: (method, path, body = {}) => request(method, '/api/admin/shop' + path, body),
   logout: (opts) => request('POST', '/api/auth/logout', {}, opts),

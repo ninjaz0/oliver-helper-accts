@@ -65,7 +65,7 @@ export function endingWeek(snap, now) {
   });
 }
 
-export function overviewHTML(snap, more, clock) {
+export function overviewHTML(snap, more, clock, visits = '') {
   const now = clock.now(), list = todos(snap, more, clock), o = more.shop?.overview;
   const week = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   return `<div class="today" data-key="today"><section class="todo-list" aria-label="要处理的">${list.map((t, i) => t.html || `<div class="todo" data-key="${esc(t.key)}"><div><div class="row-title">${esc(t.title)}</div>${t.about ? `<div class="row-note">${esc(t.about)}</div>` : ''}</div>
@@ -74,7 +74,7 @@ export function overviewHTML(snap, more, clock) {
       <section class="today__side"><h2 class="panel__title">要交付</h2>${o ? delivery(o) : ''}
         <div class="today__sums">${o ? `<div><span>今天充值</span><strong class="num">${yuan(o.todayTopups).replace(/\.00$/, '')}</strong></div><div><span>今天订单</span><strong class="num">${yuan(o.todayOrders).replace(/\.00$/, '')}</strong></div>` : ''}
           <div><span>在线电脑</span><strong class="num">${snap.summary?.onlineDevices ?? 0}</strong></div></div></section></div>
-    <section class="ending" data-key="ending"><h2 class="panel__title">7 天内到期</h2><div class="ending__days">${endingWeek(snap, now).map((d, i) => `<div class="ending__day${i ? '' : ' is-today'}" data-key="${d.date.getDate()}"><div><strong>${i ? d.date.getDate() : '今天'}</strong><span>${week[d.date.getDay()]}</span></div>
+    ${visits}<section class="ending" data-key="ending"><h2 class="panel__title">7 天内到期</h2><div class="ending__days">${endingWeek(snap, now).map((d, i) => `<div class="ending__day${i ? '' : ' is-today'}" data-key="${d.date.getDate()}"><div><strong>${i ? d.date.getDate() : '今天'}</strong><span>${week[d.date.getDay()]}</span></div>
       ${d.who.slice(0, 3).map(w => `<p>${esc(w.name)}${w.n > 1 ? ` ${w.n}` : ''}</p>`).join('')}${d.who.length > 3 ? `<p class="row-note">还有 ${d.who.length - 3} 人</p>` : ''}</div>`).join('')}</div></section>`;
 }
 
@@ -95,7 +95,7 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
     onCount(n);
     if (!shown) return;
     onTitle(n ? `${n} 件事要处理` : more.loaded ? '今天没有要处理的' : '总览', `${today.getMonth() + 1} 月 ${today.getDate()} 日，${'周日 周一 周二 周三 周四 周五 周六'.split(' ')[today.getDay()]}`, !n && !!more.loaded);
-    morph(workspace(), overviewHTML(snap, more, clock));
+    morph(workspace(), overviewHTML(snap, more, clock, visits?.()));
   };
   async function load() {
     const task = requests.next('overview');
@@ -117,7 +117,7 @@ export function createOverview({ workspace, snapshot, clock, checks, onCount, on
     /** Called with every snapshot. shows: whether this is the page on screen. */
     render(shows) { shown = shows; codes.start(); draw(); if (Date.now() - readAt > (shows ? 30000 : 120000)) load(); },
     setErrors(n) { if (more.errors !== n) { more.errors = n; draw(); } },
-    reload: load,
+    draw, reload: load,
     order: id => more.help?.find(o => o.id === id),
     codes,
     /** Whom another account can still be given to: by sign-in, or by card once it is over. */
