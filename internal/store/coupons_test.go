@@ -900,6 +900,20 @@ func TestLapsedCoupon(t *testing.T) {
 		pass(w, 2*day)
 		w.has(u, 1)
 	})
+	t.Run("不知道什么时候成为内测用户", func(t *testing.T) {
+		for _, open := range []int64{FeatureInsiders, FeatureOn} {
+			w := start(t)
+			activity(w)
+			w.openCoupons(open)
+			u := served(w, "alice")
+			markInsider(t, w.st, u, true)
+			exclusiveOK(t, w.shopFixture.exec(`DELETE FROM audit_logs WHERE action='tenant.insider'`))
+			pass(w, 28*day)
+			pass(w, 3*day)
+			pass(w, day)
+			w.has(u, int(open-FeatureInsiders)) // everybody has one, insider or not
+		}
+	})
 	t.Run("改天数", func(t *testing.T) {
 		for _, c := range []struct {
 			name                 string
@@ -1494,6 +1508,29 @@ func TestCouponsAfterAnOlderServer(t *testing.T) {
 	exclusiveOK(t, f.st.Close())
 }
 
+// older runs something as a server does that knows nothing of coupons.
+func (f *shopFixture) older(do func()) {
+	f.t.Helper()
+	for _, q := range []string{`CREATE TEMP TABLE was_uses AS SELECT * FROM coupon_uses`, `CREATE TEMP TABLE was_coupons AS SELECT id,expires_at FROM coupons`, `CREATE TEMP TABLE was_quotes AS SELECT ref FROM price_quotes`} {
+		exclusiveOK(f.t, f.exec(q))
+	}
+	do()
+	for _, q := range []string{`DELETE FROM coupon_uses`, `INSERT INTO coupon_uses SELECT * FROM was_uses`, `UPDATE coupons SET expires_at=(SELECT w.expires_at FROM was_coupons w WHERE w.id=coupons.id)`,
+		`DELETE FROM price_quotes WHERE ref LIKE 'ord_%' AND ref NOT IN (SELECT ref FROM was_quotes)`, `DROP TABLE was_uses`, `DROP TABLE was_coupons`, `DROP TABLE was_quotes`} {
+		exclusiveOK(f.t, f.exec(q))
+	}
+}
+
+// usedTwice counts how often the administrator was told of a coupon in two orders.
+func (f *shopFixture) usedTwice(want int64) {
+	f.t.Helper()
+	var n int64
+	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT COALESCE(sum(n),0) FROM security_alerts WHERE kind='coupon_twice'`).Scan(&n))
+	if n != want {
+		f.t.Fatal(n, "alerts, want", want)
+	}
+}
+
 // The older server may have been the last one to write after this one has started.
 func TestCouponUsedByAnOlderServerMeanwhile(t *testing.T) {
 	f := newShop(t)
@@ -1502,24 +1539,15 @@ func TestCouponUsedByAnOlderServerMeanwhile(t *testing.T) {
 	a, b := f.product(Product{Name: "a", Effect: EffectManual, Price: 3000}), f.product(Product{Name: "b", Effect: EffectManual, Price: 5000})
 	f.openCoupons(FeatureOn)
 	id, other := f.coupon(u, 1000, 0, 14), f.coupon(u, 1000, 0, 14)
-	top := f.mustCheckout(web, Checkout{Amount: 2000}.with(a, "").using(a, id, 1000)).Topup
-	f.arrive(*top)
-	exclusiveOK(t, f.st.SettlePurchases())
-	sold := f.purchase(*top).OrderID
-	forget := func(order string) {
-		t.Helper()
-		exclusiveOK(t, f.exec(`DELETE FROM coupon_uses WHERE order_id=?`, order))
-		exclusiveOK(t, f.exec(`DELETE FROM price_quotes WHERE ref=?`, order))
+	exclusiveOK(t, f.st.ShopPass())
+	settle := func(t Topup) string {
+		f.older(func() {
+			f.arrive(t)
+			exclusiveOK(f.t, f.st.SettlePurchases())
+		})
+		return f.purchase(t).OrderID
 	}
-	alerts := func(want int64) {
-		t.Helper()
-		var n int64
-		exclusiveOK(t, f.st.db.QueryRow(`SELECT COALESCE(sum(n),0) FROM security_alerts WHERE kind='coupon_twice'`).Scan(&n))
-		if n != want {
-			t.Fatal(n, "alerts, want", want)
-		}
-	}
-	forget(sold)
+	sold := settle(*f.mustCheckout(web, Checkout{Amount: 2000}.with(a, "").using(a, id, 1000)).Topup)
 	f.fund(u, 4000, 0)
 	_, err := f.request(web, Checkout{}.with(b, "").using(b, id, 1000))
 	wantCode(t, err, "coupon_used")
@@ -1532,30 +1560,127 @@ func TestCouponUsedByAnOlderServerMeanwhile(t *testing.T) {
 	if f.couponState(u, id) != CouponUsed || f.quoteFor(sold).CouponOff != 1000 || f.orders(u, 1)[0].CouponOff != 1000 {
 		t.Fatal("not noted")
 	}
-	// It has cancelled that order as well: the coupon is back.
-	forget(sold)
-	exclusiveOK(t, f.exec(`UPDATE shop_orders SET status='cancelled',refunded_cash=cash,refunded_bonus=bonus,closed_at=? WHERE id=?`, f.unix(0), sold))
-	o := *f.mustCheckout(web, Checkout{Amount: 1000}.with(b, "").using(b, id, 1000)).Topup
-	f.arrive(o)
-	exclusiveOK(t, f.st.SettlePurchases())
-	alerts(0)
 
 	// Both have sold something with one coupon. That should not happen, but if it
 	// does it is said, once, and the coupon does not come back.
-	forget(f.purchase(o).OrderID)
-	f.fund(u, 2000, 0)
-	last := f.mustCheckout(web, Checkout{}.with(a, "").using(a, other, 1000)).Order
-	exclusiveOK(t, f.exec(`UPDATE coupon_uses SET coupon_id=? WHERE order_id=?`, id, last.ID))
+	f.fund(u, -1000, 0)
+	last := settle(*f.mustCheckout(web, Checkout{Amount: 2000}.with(b, "").using(b, other, 1000)).Topup)
+	exclusiveOK(t, f.exec(`UPDATE price_quotes SET coupon_id=? WHERE ref=(SELECT topup_no FROM topup_purchases WHERE order_id=?)`, id, last))
 	for range 3 {
 		exclusiveOK(t, f.st.ShopPass())
 	}
-	alerts(1)
-	if f.couponState(u, id) != CouponUsed || f.quoteFor(f.purchase(o).OrderID).CouponOff != 1000 {
+	f.usedTwice(1)
+	if f.couponState(u, id) != CouponUsed || f.quoteFor(last).CouponOff != 1000 {
 		t.Fatal("not noted")
 	}
-	exclusiveOK(t, f.st.CancelOrder(last.ID, u, "tenant:"+u, ""))
+	exclusiveOK(t, f.st.CancelOrder(sold, u, "tenant:"+u, ""))
 	if state := f.couponState(u, id); state != CouponTaken {
 		t.Fatal("one coupon for two orders, and it is", state)
+	}
+}
+
+// The older server cancels an order, and sells a renewal with the coupon that came
+// back, all before this one has looked again. Nothing is wrong with that.
+func TestOlderServerCancelsAndSellsAgain(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// The older server has also sold the first order.
+		first, byUser, restart bool
+	}{{name: "第一单已补记"}, {name: "第一单也是旧版成交", first: true}, {name: "用户自己取消", byUser: true}, {name: "重启以后", first: true, restart: true}} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newShop(t)
+			u := f.quickUser("alice")
+			web := Buyer{Tenant: u}
+			a, r := f.product(Product{Name: "a", Effect: EffectManual, Price: 3000}), f.renewal(9000)
+			f.readyCard("one", "plus")
+			f.fund(u, 10000, 0)
+			parent := f.buy(u, f.plus(10000), "")
+			f.openCoupons(FeatureOn)
+			id := f.coupon(u, 1000, 0, 14)
+			ends := f.has(u, 1)[0].expires
+			exclusiveOK(t, f.st.ShopPass())
+			older := func(yes bool, do func()) {
+				if yes {
+					f.older(do)
+				} else {
+					do()
+				}
+			}
+			settle := func(v Topup) {
+				f.arrive(v)
+				exclusiveOK(t, f.st.SettlePurchases())
+			}
+			one := *f.mustCheckout(web, Checkout{Amount: 2000}.with(a, "").using(a, id, 1000)).Topup
+			older(c.first, func() { settle(one) })
+			sold := f.purchase(one).OrderID
+			f.now = f.now.Add(2 * 24 * time.Hour)
+			actor, least := "platform", int64(0)
+			if c.byUser {
+				actor = "tenant:" + u
+			}
+			f.older(func() { exclusiveOK(t, f.st.CancelOrder(sold, "", actor, "")) })
+			f.fund(u, -2000, 0)
+			two := *f.mustCheckout(web, Checkout{Amount: 8000}.with(r, parent.ID).using(r, id, 1000)).Topup
+			f.older(func() { settle(two) })
+			if c.restart {
+				f.st.couponEvents.Store(0)
+			}
+			for range 2 {
+				exclusiveOK(t, f.st.ShopPass())
+			}
+			f.usedTwice(0)
+			renewal := f.purchase(two).OrderID
+			if state := f.couponState(u, id); state != CouponUsed || f.quoteFor(renewal).CouponOff != 1000 || f.quoteFor(sold).CouponOff != 1000 {
+				t.Fatal("the coupon is", state)
+			}
+			if o := f.listed(renewal); o.CouponOff != 1000 || o.CouponTaken {
+				t.Fatalf("%+v", o)
+			}
+			// It works as any other coupon from here on.
+			if !c.byUser {
+				least = f.unix(7 * 24 * time.Hour)
+			}
+			exclusiveOK(t, f.st.CancelOrder(renewal, u, "tenant:"+u, ""))
+			if got := f.has(u, 1)[0]; got.view(f.unix(0)).State != CouponOpen || got.expires != max(ends+2*86400, least) {
+				t.Fatalf("%+v, ends %d", got, ends)
+			}
+		})
+	}
+}
+
+// Only what has happened since the last time is looked at, and nothing at all
+// before the first coupon.
+func TestCatchingUpLooksAtWhatIsNew(t *testing.T) {
+	f := newShop(t)
+	u := f.quickUser("alice")
+	p := f.product(Product{Effect: EffectManual, Price: 3000})
+	f.fund(u, 9000, 0)
+	seen := func() {
+		t.Helper()
+		exclusiveOK(t, f.st.ShopPass())
+		var last int64
+		exclusiveOK(t, f.st.db.QueryRow(`SELECT max(id) FROM shop_order_events`).Scan(&last))
+		if got := f.st.couponEvents.Load(); got != last {
+			t.Fatal("goes on from", got, "of", last)
+		}
+	}
+	f.buy(u, p, "")
+	seen()
+	f.openCoupons(FeatureOn)
+	id := f.coupon(u, 1000, 0, 14)
+	o := f.mustCheckout(Buyer{Tenant: u}, Checkout{}.with(p, "").using(p, id, 1000)).Order
+	seen()
+	// A purchase that fails does not count as having looked.
+	f.older(func() { exclusiveOK(t, f.st.CancelOrder(o.ID, "", "platform", "")) })
+	before := f.st.couponEvents.Load()
+	_, err := f.request(Buyer{Tenant: u}, Checkout{Amount: 1}.with(p, "").using(p, id, 1000))
+	wantCode(t, err, "balance_enough")
+	if f.st.couponEvents.Load() != before {
+		t.Fatal("moved on")
+	}
+	seen()
+	if f.couponState(u, id) != CouponOpen {
+		t.Fatal("not back")
 	}
 }
 
