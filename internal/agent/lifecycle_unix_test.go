@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -97,7 +98,7 @@ func TestLifecycleSessionParent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return l.Quit
+		return strings.Join(l.Quit, " ")
 	}
 	if request(QuitSession, `{"name":"x"}`).OK || quit() != "" {
 		t.Fatal("somebody else quits")

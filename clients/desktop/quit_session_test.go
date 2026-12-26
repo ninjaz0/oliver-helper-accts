@@ -36,36 +36,30 @@ func TestQuitIsNotedFirst(t *testing.T) {
 		host.bg.Kind = tc.kind
 		core.errs["prepare_shutdown"], core.errs["return_if_match"] = errors.New("cleanup pending"), errors.New("no answer")
 		core.results["stop_hosting_if_match"] = agent.StopResult{}
-		quit := func() {
+		quit := func(prompt string) {
 			t.Helper()
-			if _, err := bcall(t, b, "quit_app", `{"choice":"`+tc.choice+`","expectedVersion":"v"}`); err != nil {
+			if _, err := bcall(t, b, "quit_app", `{"choice":"`+tc.choice+`","expectedVersion":"v","prompt":"`+prompt+`"}`); err != nil {
 				t.Fatal(tc, err)
 			}
 		}
-		quit()
+		quit("one")
 		if !tc.says {
 			if len(host.session) != 0 {
 				t.Fatal(tc, host.session)
 			}
 			continue
 		}
-		if len(host.session) != 1 || !strings.HasPrefix(host.session[0], "quit ") {
+		if !slices.Equal(host.session, []string{"quit asked one"}) {
 			t.Fatal(tc, host.session)
 		}
-		// However often it is tried again, it is one end, and staying takes it back.
-		first := host.session[0]
-		quit()
-		for range 2 {
-			if _, err := bcall(t, b, "stay", ""); err != nil {
-				t.Fatal(err)
-			}
+		// Every window has a question of its own, and closing one is about that.
+		quit("one")
+		quit("two")
+		if _, err := bcall(t, b, "stay", `{"prompt":"one"}`); err != nil {
+			t.Fatal(err)
 		}
-		if want := []string{first, "late", first, strings.Replace(first, "quit", "keep", 1)}; !slices.Equal(host.session, want) {
+		if want := []string{"quit asked one", "late", "quit asked one", "late", "quit asked two", "keep asked one"}; !slices.Equal(host.session, want) {
 			t.Fatal(tc, host.session)
-		}
-		quit()
-		if last := host.session[len(host.session)-1]; last == first {
-			t.Fatal("the next end has the name of one that was taken back")
 		}
 	}
 }
@@ -108,6 +102,8 @@ func TestClicksKeepTheirNumbers(t *testing.T) {
 	}()
 	<-b.install.(*waitingInstall).begun
 	signin := clicked(context.Background())
+	f := newSigninFixture(t)
+	b.signin = f.signinController
 	if _, err := bcall(t, b, "stop_hosting", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -116,15 +112,33 @@ func TestClicksKeepTheirNumbers(t *testing.T) {
 		t.Fatal("turning the background off", err)
 	}
 	close(wait)
-	if err := <-done; err != nil || number(core.last().at) >= stop {
-		t.Fatal("the click has become a new one", err)
+	if err := <-done; !errors.Is(err, errStoppedSince) {
+		t.Fatal("still counts", err)
 	}
 	c := settledCore{core, b}
-	if _, err := c.Call(signin, "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`)); err != nil || number(core.last().at) >= stop {
-		t.Fatal("the end of the sign-in has", err)
+	if _, err := c.Call(signin, "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`)); !errors.Is(err, errStoppedSince) {
+		t.Fatal("the end of a sign-in still counts", err)
 	}
-	if !strings.Contains(string(core.last().at), `"id":"exc_1"`) || number(hostingFor(signin, "session")) >= stop {
-		t.Fatal(string(core.last().at))
+	if _, err := c.Call(signin, "exclusive_login_status", nil); err != nil {
+		t.Fatal("the sign-in itself goes on", err)
+	}
+	if number(numbered(signin, nil)) >= stop || number(hostingFor(signin, "session")) >= stop {
+		t.Fatal("has become a new one")
+	}
+	// The controller has the number of the click that began the sign-in.
+	if err := f.startAt(signin, "card"); err != nil {
+		t.Fatal(err)
+	}
+	f.core.mu.Lock()
+	f.core.settled = func(ctx context.Context) error {
+		return stillWanted(ctx, "set_exclusive_current", json.RawMessage(`{"id":"card"}`))
+	}
+	f.core.mu.Unlock()
+	f.opens("card")
+	f.wait("window")
+	f.core.phase(agent.SigninDone)
+	if s := f.wait("failed"); !strings.Contains(s.Error, "已停止") {
+		t.Fatal(s)
 	}
 	if _, err := bcall(t, b, "set_exclusive_current", `{"id":"exc_1"}`); err != nil || number(core.last().at) <= stop {
 		t.Fatal("the next one has not", err)

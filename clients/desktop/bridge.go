@@ -161,7 +161,6 @@ type Bridge struct {
 	codex   installJob // the Codex command line
 
 	revision     atomic.Uint64
-	quitting     string // the name of the end that somebody has asked for, see quitSession
 	sessionTheme string
 	mu           sync.Mutex
 	lastExport   string
@@ -242,6 +241,9 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		}
 		return res, nil
 	}
+	if endsHosting(method) {
+		endedNow(ctx)
+	}
 	seq := b.revision.Add(1)
 	if shellMethods[method] {
 		result, err = b.callShell(ctx, method, params)
@@ -275,15 +277,13 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 	case "login", "login_at_server", "register", "register_at_server":
 		b.signin.stop()
 	}
+	if err := stillWanted(ctx, method, params); err != nil {
+		return nil, err
+	}
 	if startsHosting(method, params) || endsHosting(method) {
 		params = numbered(ctx, params)
 	}
 	res, err := b.core.Call(ctx, method, params)
-	if err == nil && startsHosting(method, params) { // They have stayed, and the next end is another one.
-		b.mu.Lock()
-		b.quitting = ""
-		b.mu.Unlock()
-	}
 	if err == nil && (method == "logout" || method == "logout_if_match" || method == "reset_identity") {
 		b.signin.stop()
 	}
@@ -325,6 +325,9 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if err := b.updates.allowHosting(); err != nil && *p.Enabled {
 			return nil, err
 		}
+		if !*p.Enabled {
+			endedNow(ctx)
+		}
 		return b.host.setBackground(ctx, *p.Enabled)
 	case "open_login_items_settings":
 		if err := b.host.openLoginItems(); err != nil {
@@ -354,7 +357,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		if err := b.updates.allowHosting(); err != nil {
 			return nil, err
 		}
-		if err := b.signin.start(p.ID); err != nil {
+		if err := b.signin.startAt(ctx, p.ID); err != nil {
 			return nil, err
 		}
 		return b.signin.current(), nil
@@ -601,7 +604,11 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return b.quitApp(ctx, params)
 
 	case "stay":
-		b.keepSession()
+		var p struct{ Prompt string }
+		if decodeParams(params, &p) != nil {
+			return nil, errors.New("参数格式无效")
+		}
+		b.host.keepSession(quitName(p.Prompt))
 		return map[string]bool{"ok": true}, nil
 	}
 	return nil, fmt.Errorf("未知操作: %q", truncateForError(method))

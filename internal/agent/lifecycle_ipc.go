@@ -32,7 +32,7 @@ func (c *Core) hello(raw json.RawMessage) (any, error) {
 	return handshake(c.HostMode, p.ProtocolVersion, p.SchemaVersion), nil
 }
 func (c *Core) permitted() bool {
-	return (c.HostMode != "session" || c.parent.Load()) && !c.invalidLife && !c.updateLocked && c.life.Quit == "" && len(c.life.Conflicts) == 0 && c.life.PendingReturn == nil && c.life.Op == nil &&
+	return (c.HostMode != "session" || c.parent.Load()) && !c.invalidLife && !c.updateLocked && len(c.life.Quit) == 0 && len(c.life.Conflicts) == 0 && c.life.PendingReturn == nil && c.life.Op == nil &&
 		(c.life.Intent == "auto" || c.life.Intent == "session" && (c.HostMode == "embedded" || c.HostMode == "session" && c.parent.Load()))
 }
 func (c *Core) canResume(cfg UIConfig) bool {
@@ -137,7 +137,7 @@ func (c *Core) clearChoice(release bool) error {
 	c.lifeMu.Lock()
 	c.life.Epoch++
 	c.life.TargetGrant = nil
-	c.life.ExclusiveHold, c.life.Quit = true, "" // That says more.
+	c.life.ExclusiveHold, c.life.Quit = true, nil // That says more.
 	err := c.saveLife()
 	c.lifeMu.Unlock()
 	if err != nil {
@@ -210,7 +210,7 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		}
 		c.life.LastStopID = ""
 		c.life.Receipt = ""
-		c.life.Quit = ""
+		c.life.Quit = nil
 		// A live session may be promoted without losing its verified target.
 		// If that got stuck on the way, a retry goes on with the same target.
 		// Any other choice since then has moved the epoch.

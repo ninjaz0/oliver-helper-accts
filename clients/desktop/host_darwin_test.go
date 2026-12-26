@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -667,11 +668,11 @@ func TestQuitOvertakesTheShell(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var l struct{ Quit string }
+		var l struct{ Quit []string }
 		if err := json.Unmarshal(raw, &l); err != nil {
 			t.Fatal(err)
 		}
-		return l.Quit
+		return strings.Join(l.Quit, " ")
 	}
 	if _, err := h.Call(clicked(t.Context()), "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
 		t.Fatal(err)
@@ -696,5 +697,15 @@ func TestQuitOvertakesTheShell(t *testing.T) {
 	h.keepSession("a")
 	if quit() != "" || srv.Snapshot().Lifecycle.Intent != "session" {
 		t.Fatal(quit())
+	}
+	// This program remembers the last end as well. The process that has heard of it
+	// may be gone, like that of a background that was turned off.
+	before = clicked(t.Context())
+	endedNow(clicked(t.Context()))
+	if _, err := h.Call(before, "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`)); !errors.Is(err, errStoppedSince) {
+		t.Fatal(err)
+	}
+	if err := stillWanted(clicked(t.Context()), "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`)); err != nil {
+		t.Fatal(err)
 	}
 }

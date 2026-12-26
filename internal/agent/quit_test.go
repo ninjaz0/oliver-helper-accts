@@ -188,11 +188,21 @@ func TestQuitTakenBack(t *testing.T) {
 	}
 	l.must(core.QuitSession("c", nil))
 	l.must(core.QuitSession("system", nil))
-	for _, name := range []string{"c", "system", "b"} {
-		l.must(core.KeepSession(name))
+	l.must(core.KeepSession("c"))
+	if quit() != "system" {
+		t.Fatal("takes back an end that was not meant", quit())
 	}
-	if quit() == "" {
-		t.Fatal("takes back an end that was not meant")
+	// Two windows have asked. Each answer is about its own question.
+	l.do("click two")
+	l.must(core.QuitSession("settings", nil))
+	l.must(core.QuitSession("tray", nil))
+	l.must(core.KeepSession("settings"))
+	if quit() != "tray" {
+		t.Fatal("takes back that of another window", quit())
+	}
+	l.must(core.KeepSession("tray"))
+	if quit() != "" {
+		t.Fatal("both have stayed", quit())
 	}
 	l.do("click two")
 	l.must(core.QuitSession("d", nil))
@@ -232,13 +242,17 @@ func TestStoppingOvertakesAClick(t *testing.T) {
 			stop(l)
 			l.settles()
 			for _, call := range [][2]string{{"set_hosting_intent", `,"intent":"session"`}, {"set_exclusive_current", `,"id":"` + l.ids["two"] + `"`}, {"connect", ""},
-				{"switch_account", `,"source":"cloud","id":"` + l.ids["two"] + `"`}} {
+				{"switch_account", `,"source":"cloud","id":"` + l.ids["two"] + `"`},
+				{"switch_account_if_match", `,"source":"cloud","id":"` + l.ids["two"] + `","hostingIntent":"session","expectedVersion":"` + l.u.core.Snapshot().Version + `"`}} {
 				if _, err := l.u.core.Call(t.Context(), call[0], at(5, call[1])); err == nil {
 					t.Fatal("still counts", call)
 				}
 			}
 			if got := l.settles(); got != "own, disconnected" {
 				t.Fatal(got)
+			}
+			if intent := l.u.core.Snapshot().Lifecycle.Intent; name != "quits" && intent != "stopped" {
+				t.Fatal("hosts again", intent)
 			}
 			if name == "quits" && l.quit() != "a" {
 				t.Fatal("takes the end back", l.quit())
@@ -265,9 +279,9 @@ func (l *likeBefore) quit() string {
 	l.t.Helper()
 	raw, err := readLive(filepath.Join(l.dir, "lifecycle.json"))
 	l.must(err)
-	var life struct{ Quit string }
+	var life struct{ Quit []string }
 	l.must(json.Unmarshal(raw, &life))
-	return life.Quit
+	return strings.Join(life.Quit, " and ")
 }
 
 // The disk does not take it. Its user hears of that, and nothing is installed any
@@ -358,11 +372,8 @@ func TestUpdateIsNoQuit(t *testing.T) {
 // The system has corrected the clock since the last save. That is no restart, and
 // what an update has left goes on. Signing out settles everything.
 func TestQuitIsNotGuessed(t *testing.T) {
-	for _, by := range []time.Duration{-2 * time.Minute, 2 * time.Minute, time.Hour} {
+	for _, by := range []time.Duration{-2 * time.Minute, 11 * time.Minute, 12 * time.Hour} {
 		for _, what := range []string{"update", "crash before the first connection"} {
-			if by == time.Hour && what != "update" {
-				continue // Nothing but the ticket of an update knows better then.
-			}
 			l := newLikeBefore(t, "embedded", what != "update")
 			if what != "update" {
 				l.do("stream off")

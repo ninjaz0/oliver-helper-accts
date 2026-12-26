@@ -98,10 +98,10 @@ type Lifecycle struct {
 	SessionBoot int64 `json:"sessionBoot,omitempty"`
 	SessionUp   int64 `json:"sessionUp,omitempty"` // how long it was on when this was saved
 	SessionLost bool  `json:"sessionLost,omitempty"`
-	// Quit names the end that the user of a session has asked for. Until they ask
-	// for an account again, no program hosts, however this one ends, see
-	// QuitSession.
-	Quit string `json:"quit,omitempty"`
+	// Quit are the ends that the user of a session has asked for, each question by
+	// its own name. Until they ask for an account again, or take all of them back, no
+	// program hosts, however this one ends, see QuitSession.
+	Quit []string `json:"quit,omitempty"`
 	// HoldsOlder is only on the disk: ExclusiveHold is there for programs up to
 	// 0.7.3, which do not know Quit.
 	HoldsOlder bool `json:"holdsOlder,omitempty"`
@@ -231,11 +231,11 @@ func (c *Core) saveLife() error {
 // writeLife is saveLife for what can be tried again. Called with lifeMu held.
 func (c *Core) writeLife() error {
 	c.life.SessionBoot, c.life.SessionUp = 0, 0
-	if c.life.Intent == "session" && c.life.Quit == "" {
+	if c.life.Intent == "session" && len(c.life.Quit) == 0 {
 		c.life.SessionBoot, c.life.SessionUp = c.bootTime(), int64(c.uptime()/time.Second)
 	}
 	disk := c.life
-	if disk.Quit != "" {
+	if len(disk.Quit) > 0 {
 		disk.TargetGrant = nil // Those would go on with it once an update is over.
 		disk.HoldsOlder = !disk.ExclusiveHold
 		disk.ExclusiveHold = true
@@ -383,7 +383,7 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 		c.life.SessionLost, c.life.RecoveryCheck = false, false
 		return c.cleanup(d, false)
 	}
-	if c.life.Quit != "" {
+	if len(c.life.Quit) > 0 {
 		return ended()
 	}
 	// The ticket of an update knows how much of an unfinished check is left.
@@ -391,8 +391,8 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	if err != nil || handled && c.asking == nil {
 		return err
 	}
-	if !handled && (c.HostMode == "embedded" || c.HostMode == "session") && l.restarted(c.bootTime(), c.uptime()) {
-		c.life.Quit = "restart" // Turning the computer off ends a session as well.
+	if !handled && (c.HostMode == "embedded" || c.HostMode == "session") && l.restarted(c.uptime()) {
+		c.life.Quit = []string{"restart"} // Turning the computer off ends a session as well.
 		return ended()
 	}
 	if !handled && (c.life.RecoveryCheck || !c.askFirstAtStart(d) && !(same && c.askFirstInSession(d))) {

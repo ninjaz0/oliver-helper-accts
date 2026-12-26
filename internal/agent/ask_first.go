@@ -133,11 +133,11 @@ func (l *Lifecycle) hostedSince(boot int64) bool {
 }
 
 // restarted reports that the computer was started again since a session has
-// hosted. Unlike hostedSince it has to be sure: the clock may have been set by some
-// minutes meanwhile, and that ends nothing.
-func (l *Lifecycle) restarted(boot int64, up time.Duration) bool {
-	return l.Intent == "session" && l.SessionBoot != 0 &&
-		(int64(up/time.Second) < l.SessionUp || max(l.SessionBoot-boot, boot-l.SessionBoot) > 10*60)
+// hosted. It says so only if that is certain: the computer has been on for a
+// shorter time than back then. The clock may have been set meanwhile, and says
+// nothing.
+func (l *Lifecycle) restarted(up time.Duration) bool {
+	return l.Intent == "session" && int64(up/time.Second) < l.SessionUp
 }
 
 // InterruptedSession tells the shell for macOS whether a session has ended that
@@ -160,7 +160,7 @@ func interruptedSession(dir string, boot int64, up time.Duration) bool {
 	var st LocalState
 	raw, err := readOptionalFile(filepath.Join(dir, "agent-state.json"))
 	left := err == nil && json.Unmarshal(raw, &st) == nil && st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped
-	if l.Quit != "" || l.restarted(boot, up) {
+	if len(l.Quit) > 0 || l.restarted(up) {
 		return left // Nobody else gives the user their own login back. It does not go on.
 	}
 	return l.hostedSince(boot) && l.TargetGrant != nil && (l.SessionLost || left && st.GrantID == l.TargetGrant.GrantID && l.Op == nil)
@@ -207,10 +207,6 @@ func (c *Core) endedAt(at click) {
 	}
 }
 
-// quitTwice is the Quit of a session that has been ended for two reasons. Whoever
-// takes one of them back leaves the other.
-const quitTwice = "twice"
-
 // QuitSession notes that the user of this session has quit, before anything is
 // done about it, and never behind an operation that is under way. From then on
 // nothing is installed. It is only done once it is on the disk: until then this
@@ -223,26 +219,23 @@ func (c *Core) QuitSession(name string, raw json.RawMessage) error {
 	if name == "" || c.life.Intent != "session" || c.handoff.Load() || c.invalidLife && !c.unsaved {
 		return nil // An update has its own way to go on.
 	}
-	switch c.life.Quit {
-	case "", name:
-		c.life.Quit = name
-	default:
-		c.life.Quit = quitTwice
+	if !slices.Contains(c.life.Quit, name) {
+		c.life.Quit = append(c.life.Quit, name)
 	}
 	c.life.SessionLost = false
 	c.freezeUsage()
 	return c.writeLife()
 }
 
-// KeepSession takes that back, unless there was another reason, or somebody has
-// asked for something else since.
+// KeepSession takes that back. If there was another reason to end, that stays.
 func (c *Core) KeepSession(name string) error {
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
-	if name == "" || c.life.Quit != name || c.handoff.Load() {
+	n := slices.Index(c.life.Quit, name)
+	if n < 0 || c.handoff.Load() {
 		return nil
 	}
-	c.life.Quit = ""
+	c.life.Quit = slices.Delete(c.life.Quit, n, n+1)
 	return c.saveLife()
 }
 
@@ -254,10 +247,10 @@ func (c *Core) asksAgain(raw json.RawMessage) error {
 	if clickOf(raw).before(c.lastEnd) {
 		return errStoppedSince
 	}
-	if c.life.Quit == "" {
+	if len(c.life.Quit) == 0 {
 		return nil
 	}
-	c.life.Quit = ""
+	c.life.Quit = nil
 	return c.saveLife()
 }
 

@@ -426,6 +426,7 @@ test('only a person who closes the question stays after all', async () => {
   const session = shared.createSession(() => {});
   session.take(snap(1));
   const stays = () => calls.filter(([m]) => m === 'stay').length;
+  const prompts = () => calls.filter(([m]) => m === 'quit_app' || m === 'stay').map(([, p]) => p.prompt);
   const flow = shared.createQuitFlow(() => {}, session, () => false);
   await flow.start();
   flow.stay();
@@ -438,6 +439,10 @@ test('only a person who closes the question stays after all', async () => {
     assert.equal(flow.open, false);
     assert.equal(stays(), n, close);
   }
+  assert.ok(prompts()[0] && new Set(prompts()).size === 1, 'one question, however often it is asked');
+  await flow.start();
+  await flow.choose('quit');
+  assert.ok(!prompts().slice(0, -1).includes(prompts().at(-1)), 'and the next one is another');
 });
 
 test('a cleanup that failed can be tried again or left behind', async () => {

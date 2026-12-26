@@ -356,19 +356,44 @@ func (h *macHost) leaveSession() {
 // quitSession has the process of this session note that its user quits. Without
 // one, nothing is hosted for this session.
 func (h *macHost) quitSession(name string, at json.RawMessage) error {
+	if !h.hasSession() && agent.InterruptedSession(h.dir) {
+		// The last one was cut off and nobody has gone on with it yet. The next program
+		// would, so it has to hear of this first.
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := h.op.lock(ctx); err != nil {
+			return err
+		}
+		var err error
+		if !h.hasSession() {
+			err = h.startSession(ctx)
+		}
+		h.op.Unlock()
+		if err != nil {
+			return err
+		}
+	}
 	return h.tellSession(agent.QuitSession, name, at)
+}
+
+func (h *macHost) hasSession() bool {
+	p := h.session.Load()
+	if p == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
 }
 func (h *macHost) keepSession(name string) { _ = h.tellSession(agent.KeepSession, name, nil) }
 
 func (h *macHost) tellSession(method, name string, at json.RawMessage) error {
 	p := h.session.Load()
-	if p == nil {
+	if !h.hasSession() {
 		return nil
-	}
-	select {
-	case <-p.done:
-		return nil // It has crashed.
-	default:
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -594,6 +619,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	if h.closed {
 		return nil, agent.ErrCoreNotReady
 	}
+	if err := stillWanted(ctx, m, raw); err != nil {
+		return nil, err
+	}
 	s := h.Snapshot()
 	if m == "get_snapshot" {
 		if h.client != nil {
@@ -749,7 +777,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		if !h.ownsSession() {
 			return agent.ErrCoreLocked
 		}
-		if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {
+		if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto")); err != nil {
 			return err
 		}
 		h.detach()
@@ -779,7 +807,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		return errors.New("尚未确认后台运行，请检查系统设置")
 	}
 	if h.Snapshot().Lifecycle.Intent == "stopped" {
-		_, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`))
+		_, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto"))
 		return err
 	}
 	return nil

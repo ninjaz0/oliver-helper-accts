@@ -108,6 +108,7 @@ func (b *Bridge) snapshot() agent.LocalSnapshot {
 func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		Choice, ExpectedVersion string
+		Prompt                  string // the question that this answers
 		AcceptPending           bool
 	}
 	if err := decodeParams(raw, &p); err != nil {
@@ -149,10 +150,13 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second) // see desktopStart
 	defer cancel()
 	localCore := bg.Kind == "session" || bg.Kind == "embedded"
-	if localCore && (p.Choice == "quit" || p.Choice == "return_first") {
+	if p.Choice != "ui_only" {
+		endedNow(ctx)
+	}
+	if p.Choice == "quit" || p.Choice == "return_first" {
 		// This comes first. However the program ends from here on, the next one
 		// does not host by itself.
-		if err := b.quitSession(ctx); err != nil && !p.AcceptPending {
+		if err := b.host.quitSession(quitName(p.Prompt), numbered(ctx, nil)); err != nil && !p.AcceptPending {
 			return pending(quitNotSaved)
 		}
 	}
@@ -226,29 +230,9 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 
 const quitNotSaved = "退出没有存上，再打开时可能会自己上号。请检查磁盘空间后重试"
 
-// quitSession has the session note that its user quits. However often that is tried
-// again, it is one end with one name, until they stay after all.
-func (b *Bridge) quitSession(ctx context.Context) error {
-	b.mu.Lock()
-	if b.quitting == "" {
-		b.quitting = rand.Text()
-	}
-	name := b.quitting
-	b.mu.Unlock()
-	return b.host.quitSession(name, numbered(ctx, nil))
-}
-
-// keepSession takes that back. Its user has closed the question that was left
-// because something could not be finished.
-func (b *Bridge) keepSession() {
-	b.mu.Lock()
-	name := b.quitting
-	b.quitting = ""
-	b.mu.Unlock()
-	if name != "" {
-		b.host.keepSession(name)
-	}
-}
+// quitName is what a question about quitting is called in the session. Every
+// window has its own, and keeps it however often that is tried again.
+func quitName(prompt string) string { return "asked " + prompt }
 
 // Everything that somebody clicks on gets its number right then. It goes along to
 // the Core, however long that takes, and there the order of the clicks counts, not
@@ -257,6 +241,29 @@ var (
 	clickRun = rand.Text()
 	clicks   atomic.Uint64
 )
+
+// lastEnd is the last one that ends hosting. The Core compares as well, but on a
+// Mac another one may have taken its place since, which has not heard of it.
+var lastEnd atomic.Uint64
+
+func endedNow(ctx context.Context) {
+	n, _ := ctx.Value(clickKey{}).(uint64)
+	for {
+		if was := lastEnd.Load(); n <= was || lastEnd.CompareAndSwap(was, n) {
+			return
+		}
+	}
+}
+
+var errStoppedSince = errors.New("已停止托管，请重新选择账号")
+
+// stillWanted is asked after each wait, before something begins to host.
+func stillWanted(ctx context.Context, method string, raw json.RawMessage) error {
+	if n, ok := ctx.Value(clickKey{}).(uint64); ok && startsHosting(method, raw) && n < lastEnd.Load() {
+		return errStoppedSince
+	}
+	return nil
+}
 
 type clickKey struct{}
 

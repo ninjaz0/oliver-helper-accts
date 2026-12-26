@@ -873,6 +873,7 @@ export function createQuitFlow(render, session, blocked) {
     optionsFailed: false,
     lastChoice: '',
     seq: 0,
+    prompt: '',        // the name of this question once it was answered with an end
     validate() {
       if (!q.open || q.busy || q.optionsFailed) return;
       if (q.binding !== confirmationKey(session.snap)) {
@@ -939,6 +940,7 @@ export function createQuitFlow(render, session, blocked) {
         return;
       }
       const epoch = session.epoch;
+      q.prompt ||= Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
       q.busy = choice;
       q.lastChoice = choice;
       q.error = '';
@@ -959,7 +961,7 @@ export function createQuitFlow(render, session, blocked) {
           else throw new Error('请重新确认退出方式');
           q.opts = latest;
         }
-        res = await call('quit_app', { choice, expectedVersion: q.opts?.expectedVersion, acceptPending });
+        res = await call('quit_app', { choice, expectedVersion: q.opts?.expectedVersion, acceptPending, prompt: q.prompt });
       } catch (e) {
         q.busy = '';
         if (epoch !== session.epoch) return q.cancel();
@@ -1015,7 +1017,8 @@ export function createQuitFlow(render, session, blocked) {
     /** Somebody closes the question: they stay, and what they had begun to end goes on. */
     stay() {
       if (q.busy || q.quitting) return;
-      if (q.pending || q.error) call('stay').catch(() => {});
+      if (q.prompt) call('stay', { prompt: q.prompt }).catch(() => {});
+      q.prompt = '';
       q.cancel();
     },
     reset() {

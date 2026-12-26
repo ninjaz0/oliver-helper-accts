@@ -1074,7 +1074,9 @@ func (s *Shell) keepSession(name string) { s.core.keepSession(name) }
 // ends a session like quitting does. The end of this program alone says nothing
 // about its user: an update ends it, and so does a failure.
 func (s *Shell) userLeaves() {
-	_ = s.core.quitSession("system", numbered(clicked(context.Background()), nil))
+	ctx := clicked(context.Background())
+	endedNow(ctx)
+	_ = s.core.quitSession("system", numbered(ctx, nil))
 }
 
 func (s *Shell) setBackground(ctx context.Context, on bool) (backgroundState, error) {

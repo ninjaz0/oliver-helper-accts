@@ -375,7 +375,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 					return ctx.Err()
 				}
 			}
-			quit := c.life.Quit != ""
+			quit := len(c.life.Quit) > 0
 			c.lifeMu.Unlock()
 			if quit {
 				return errSessionQuit
@@ -452,7 +452,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			c.lifeMu.Unlock()
 			return errVerdict
 		}
-		if c.life.Quit != "" {
+		if len(c.life.Quit) > 0 {
 			c.lifeMu.Unlock()
 			return errSessionQuit // Whoever quits also takes the login back.
 		}
