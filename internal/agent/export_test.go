@@ -63,6 +63,9 @@ func SaveWait(d time.Duration) (undo func()) {
 // SessionInterrupted is InterruptedSession with the clocks of a core.
 func SessionInterrupted(c *Core) bool { return interruptedSession(c.stateDir, c.bootTime()) }
 
+// LeaveInOrder is what the shell of a session says before it ends.
+func LeaveInOrder(c *Core) { c.leaveSession() }
+
 // LoseSessionParent is what follows when the shell of a session has gone.
 func LoseSessionParent(c *Core) { c.lostParent(); c.parent.Store(false) }
 

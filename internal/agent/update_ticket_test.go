@@ -115,7 +115,8 @@ func (u *updating) online() {
 	}
 }
 
-func newUpdating(t *testing.T, mode string) *updating {
+// newUnused has signed in to its card, and nobody has used it yet.
+func newUnused(t *testing.T, mode string) *updating {
 	old := agent.Build
 	t.Cleanup(func() { agent.Build = old })
 	u := &updating{signinGateway: newSigninGateway(t), mode: mode}
@@ -125,6 +126,11 @@ func newUpdating(t *testing.T, mode string) *updating {
 	u.card = u.sell("one", 5)
 	u.login()
 	u.signIn(u.card, "one")
+	return u
+}
+
+func newUpdating(t *testing.T, mode string) *updating {
+	u := newUnused(t, mode)
 	u.app.running.Store(true)
 	u.app.cannotAsk.Store(true)
 	intent := "auto"
