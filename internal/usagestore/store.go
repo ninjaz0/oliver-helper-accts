@@ -68,6 +68,7 @@ type Store struct {
 	quotaCh    chan QuotaSample
 	activityCh chan GrantActivityRecord
 	readingCh  chan QuotaReading
+	forecasts  forecastCache
 	// Who no longer exists, by the column of quota_history that names them.
 	missing map[string]func(context.Context, []string) ([]string, error)
 	// erasureWake nudges the maintenance loop to process a newly requested

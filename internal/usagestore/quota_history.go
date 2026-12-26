@@ -111,7 +111,11 @@ func (s *Store) RecordQuotaReading(r QuotaReading) error {
 			return errors.New("usagestore: invalid quota window")
 		}
 	}
-	return s.writeHistory(context.Background(), func(tx *sql.Tx) error { return s.recordReadingTx(tx, r) })
+	if err := s.writeHistory(context.Background(), func(tx *sql.Tx) error { return s.recordReadingTx(tx, r) }); err != nil {
+		return err
+	}
+	s.updateForecast(r)
+	return nil
 }
 
 func (s *Store) recordReadingTx(tx *sql.Tx, r QuotaReading) error {
