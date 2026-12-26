@@ -646,6 +646,27 @@ func TestCancelAndRefundWithACoupon(t *testing.T) {
 	if got := f.has(u, 2); got[0].expires+got[1].expires != 2*ends+3*86400 {
 		t.Fatal("the time in the queue counted", got)
 	}
+	// Cancelled at once, the end of the day stays the end of the day.
+	end := int64(0)
+	exclusiveOK(t, f.st.db.QueryRow(`SELECT expires_at FROM coupons WHERE id=?`, b).Scan(&end))
+	o = order(p, "", b, 1000)
+	f.now = f.now.Add(59 * time.Minute)
+	exclusiveOK(t, f.st.CancelOrder(o.ID, u, "tenant:"+u, ""))
+	var same bool
+	exclusiveOK(t, f.st.db.QueryRow(`SELECT expires_at=? FROM coupons WHERE id=?`, end, b).Scan(&same))
+	if !same {
+		t.Fatal("an odd time")
+	}
+	// But its last minutes are its last minutes.
+	exclusiveOK(t, f.exec(`UPDATE coupons SET expires_at=? WHERE id=?`, f.unix(10*time.Minute), b))
+	o = order(p, "", b, 1000)
+	f.now = f.now.Add(30 * time.Minute)
+	exclusiveOK(t, f.st.CancelOrder(o.ID, u, "tenant:"+u, ""))
+	exclusiveOK(t, f.st.db.QueryRow(`SELECT expires_at=? FROM coupons WHERE id=?`, f.unix(10*time.Minute), b).Scan(&same))
+	if !same {
+		t.Fatal("nothing left of ten minutes")
+	}
+	exclusiveOK(t, f.exec(`UPDATE coupons SET expires_at=? WHERE id=?`, ends+3*86400, b))
 	// The administrator cancels one that was used in its last hour.
 	exclusiveOK(t, f.exec(`UPDATE coupons SET expires_at=? WHERE id=?`, f.unix(time.Hour), a))
 	o = order(p, "", a, 1000)
@@ -653,7 +674,6 @@ func TestCancelAndRefundWithACoupon(t *testing.T) {
 	if state := f.couponState(u, a); state != CouponOpen {
 		t.Fatal(state)
 	}
-	var end int64
 	exclusiveOK(t, f.st.db.QueryRow(`SELECT expires_at FROM coupons WHERE id=?`, a).Scan(&end))
 	if end != f.unix(7*24*time.Hour) {
 		t.Fatal(end)

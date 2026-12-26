@@ -15,6 +15,7 @@ test('a coupon holds until the end of its last day', () => {
   assert.equal(untilText(at(2026, 12, 28), now), '明天到期');
   assert.equal(untilText(at(2026, 12, 27), now), '今天到期');
   assert.equal(untilText(at(2026, 12, 26, 20, 31), now), '今天 20:30 到期', 'one that came back ends at any time');
+  assert.equal(untilText(at(2027, 1, 26, 9), now), '1 月 26 日 08:59 到期');
   assert.equal(untilText(at(2027, 12, 1), now), '2027 年 11 月 30 日到期');
 });
 

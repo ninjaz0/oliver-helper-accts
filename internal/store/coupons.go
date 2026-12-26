@@ -140,7 +140,9 @@ func returnCouponTx(tx *sql.Tx, order string, byUser bool, now int64) error {
 	if !byUser {
 		least = now + couponKept
 	}
-	_, err = tx.Exec(`UPDATE coupons SET expires_at=max(expires_at+?,?) WHERE id=?`, max(now-used, 0), least, id)
+	// Coupons end with a day. A few minutes are not worth an odd time, unless they
+	// were its last.
+	_, err = tx.Exec(`UPDATE coupons SET expires_at=max(CASE WHEN ?1<3600 AND expires_at>?2 THEN expires_at ELSE expires_at+?1 END,?3) WHERE id=?4`, max(now-used, 0), now, least, id)
 	return err
 }
 

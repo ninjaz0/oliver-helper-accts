@@ -16,7 +16,7 @@ export function untilText(iso, now) {
   const end = new Date(Date.parse(iso) - 1000), today = new Date(now), start = d => new Date(d).setHours(0, 0, 0, 0);
   const days = Math.round((start(end) - start(today)) / DAY);
   const time = end.getHours() === 23 && end.getMinutes() === 59 ? '' : ` ${String(end.getHours()).padStart(2, '0')}:${String(end.getMinutes()).padStart(2, '0')}`;
-  return days === 0 ? `今天${time && time + ' '}到期` : days === 1 ? '明天到期' : `${end.getFullYear() === today.getFullYear() || days < 180 ? '' : end.getFullYear() + ' 年 '}${end.getMonth() + 1} 月 ${end.getDate()} 日到期`;
+  return days === 0 ? `今天${time && time + ' '}到期` : days === 1 ? `明天${time && time + ' '}到期` : `${end.getFullYear() === today.getFullYear() || days < 180 ? '' : end.getFullYear() + ' 年 '}${end.getMonth() + 1} 月 ${end.getDate()} 日${time && time + ' '}到期`;
 }
 const dayText = iso => { const d = new Date(Date.parse(iso) - 1000); return `${d.getMonth() + 1} 月 ${d.getDate()} 日`; };
 

@@ -497,6 +497,7 @@ button.ip-step:hover { background: var(--state-hover); }
 .unit > span { position: absolute; right: 14px; top: 50%; translate: 0 -50%; color: var(--ink-muted); pointer-events: none; }
 .coupon-limit { margin: -4px 0 0; }
 .coupon-only .shop-members { margin-top: 10px; }
+.coupon-only .segmented__item { justify-content: center; }
 .picked { display: flex; flex-wrap: wrap; gap: 8px; }
 .picked:empty { display: none; }
 .chip { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 10px 0 14px; border: 0; border-radius: 999px; background: var(--accent-container); color: var(--on-accent-container); font: inherit; font-weight: 500; cursor: pointer; }
