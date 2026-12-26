@@ -382,8 +382,8 @@ func levelReach(q reader, levels []Level, users []LevelUser, products []Product,
 	return out, err
 }
 
-func eachRow(q reader, query string, scan func(*sql.Rows) error) error {
-	rows, err := q.Query(query)
+func eachRow(q reader, query string, scan func(*sql.Rows) error, args ...any) error {
+	rows, err := q.Query(query, args...)
 	if err != nil {
 		return err
 	}

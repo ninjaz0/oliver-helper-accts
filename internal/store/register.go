@@ -101,6 +101,9 @@ func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) 
 	if err = s.recordAuditTx(tx, id, "tenant:"+id, "注册", "tenant", id, "邀请码 "+code, now); err != nil {
 		return err
 	}
+	if err = welcomeTx(tx, id, now); err != nil {
+		return err
+	}
 	if err = also(tx, id); err != nil {
 		return err
 	}

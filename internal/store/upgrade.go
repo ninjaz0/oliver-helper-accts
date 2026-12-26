@@ -34,6 +34,9 @@ var tablesAdded070 = map[string]bool{
 	"member_users":       true,
 	"product_floors":     true,
 	"price_quotes":       true,
+	"coupon_kinds":       true,
+	"coupons":            true,
+	"coupon_uses":        true,
 }
 
 var columnsAdded070 = strings.Fields(`
@@ -53,7 +56,7 @@ var columnsAdded070 = strings.Fields(`
 const addNoteColumn = `ALTER TABLE exclusive_accounts ADD COLUMN note TEXT NOT NULL DEFAULT '';`
 
 func installSchema(tx *sql.Tx) error {
-	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, clientUpdateSchema, shopSchema, authSchema, clientShopSchema, ipPauseSchema, levelsSchema} {
+	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, clientUpdateSchema, shopSchema, authSchema, clientShopSchema, ipPauseSchema, levelsSchema, couponsSchema} {
 		if _, err := tx.Exec(ddl); err != nil {
 			return accountWriteError(err)
 		}
@@ -118,7 +121,7 @@ func checkLayout(tx *sql.Tx) (int, error) {
 		// Added after 0.7.1 without a new version, because earlier servers do
 		// not mind these tables. Not in an empty database: that would look like
 		// an old one.
-		if _, err := tx.Exec(clientShopSchema + ipPauseSchema + levelsSchema); err != nil {
+		if _, err := tx.Exec(clientShopSchema + ipPauseSchema + levelsSchema + couponsSchema); err != nil {
 			return 0, err
 		}
 	}
@@ -350,7 +353,8 @@ func (s *Store) checkQueuedRenewals(tx *sql.Tx, now int64) error {
 		return err
 	}
 	for _, o := range extra {
-		if err = s.cancelOrderTx(tx, o, "重复续费或原订单不匹配，已取消并退回余额", "upgrade-0.7.0", now); err != nil {
+		// Before there are tables for coupons, so none of these has one.
+		if err = s.payBackTx(tx, o, "重复续费或原订单不匹配，已取消并退回余额", "upgrade-0.7.0", now); err != nil {
 			return err
 		}
 	}

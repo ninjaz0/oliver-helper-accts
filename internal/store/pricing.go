@@ -42,14 +42,19 @@ type Quote struct {
 	CouponOff  int64  `json:"couponOff,omitempty"`
 }
 
-// offer is what a purchase claims besides the user's own price. Coupons and
-// teams are not sold yet: whoever adds them says here what they need.
+// offer is what a purchase claims besides the user's own price. Teams are not
+// sold yet: whoever adds them says here what they need.
 type offer struct {
 	gift   bool
 	coupon *couponOffer
 	team   *teamOffer
 }
-type couponOffer struct{}
+
+// couponOffer is a coupon that this user may use for this product, see couponOfferTx.
+type couponOffer struct {
+	id, name string
+	amount   int64
+}
 type teamOffer struct{}
 
 // pricing is what the prices of one user depend on.
@@ -57,12 +62,14 @@ type pricing struct {
 	group, groupName string
 	groupPrices      map[string]int64
 
-	// Levels, their prices and the floors only count while levels are open to
-	// this user. Until then everybody pays exactly what they paid before.
+	// No offer goes below these: prices of levels and coupons.
+	floors map[string]int64
+
+	// Levels and their prices only count while levels are open to this user.
+	// Until then everybody pays exactly what they paid before.
 	open        bool
 	levels      []Level
 	levelPrices map[string]memberPrices
-	floors      map[string]int64
 	spent       int64
 	rank, told  int
 }
@@ -86,6 +93,9 @@ func (s *Store) pricingTx(q reader, tenant string) (v pricing, err error) {
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return v, err
 	}
+	if v.floors, err = floorsOf(q); err != nil {
+		return v, err
+	}
 	if v.open, err = featureOpen(q, levelsKey, tenant); err != nil || !v.open {
 		return v, err
 	}
@@ -93,9 +103,6 @@ func (s *Store) pricingTx(q reader, tenant string) (v pricing, err error) {
 		return v, err
 	}
 	if v.levelPrices, err = levelPricesOf(q); err != nil {
-		return v, err
-	}
-	if v.floors, err = floorsOf(q); err != nil {
 		return v, err
 	}
 	if v.spent, err = spentTx(q, tenant); err != nil {
@@ -114,7 +121,7 @@ func (s *Store) pricingTx(q reader, tenant string) (v pricing, err error) {
 // price. Of prices that are the same the first counts: the normal one, that of
 // the group, that of the level.
 func (v pricing) quote(p Product, o offer) (Quote, error) {
-	if o.coupon != nil || o.team != nil {
+	if o.team != nil || o.coupon != nil && o.gift {
 		return Quote{}, conflict("offer_conflict", "这几种优惠不能一起使用")
 	}
 	q := Quote{List: p.Price, Own: p.Price}
@@ -131,7 +138,33 @@ func (v pricing) quote(p Product, o offer) (Quote, error) {
 		}
 	}
 	q.Pay = q.Own
+	if c := o.coupon; c != nil {
+		// The price of a group may be below the floor already. Then it stays there.
+		low := min(max(v.floors[p.ID], 1), q.Own)
+		if q.Pay = max(q.Own-c.amount, low); q.Pay == q.Own {
+			return Quote{}, errCouponNoUse
+		}
+		q.CouponID, q.CouponName, q.CouponOff = c.id, c.name, q.Own-q.Pay
+	}
 	return q, nil
+}
+
+// priceTx is what this user pays for a product at its normal price, with a coupon
+// if there is one. agreed says that a payment was opened with that coupon.
+func (s *Store) priceTx(q reader, tenant string, p Product, coupon string, agreed bool) (Quote, error) {
+	v, err := s.pricingTx(q, tenant)
+	if err != nil {
+		return Quote{}, err
+	}
+	quote, err := v.quote(p, offer{})
+	if err != nil || coupon == "" {
+		return quote, err
+	}
+	c, err := s.couponOfferTx(q, tenant, coupon, p.ID, quote.Own, agreed)
+	if err != nil {
+		return Quote{}, err
+	}
+	return v.quote(p, offer{coupon: c})
 }
 
 // bare reports whether the price of a level has to stand alone: this user's group
@@ -139,6 +172,21 @@ func (v pricing) quote(p Product, o offer) (Quote, error) {
 func (v pricing) bare(p Product) bool {
 	price, set := v.groupPrices[p.ID]
 	return set && price > p.Price
+}
+
+// ownName is what the price of this user is called where a coupon is taken off it.
+// Whoever has a price of a group never learns that something is the normal price.
+func (v pricing) ownName(product string, q Quote) string {
+	_, grouped := v.groupPrices[product]
+	switch {
+	case q.Kind == KindLevel:
+		return q.KindName + "价"
+	case q.Kind == KindGroup:
+		return "老用户价"
+	case grouped:
+		return "原价"
+	}
+	return "普通价"
 }
 
 // group is what an order says about it, for older servers too.

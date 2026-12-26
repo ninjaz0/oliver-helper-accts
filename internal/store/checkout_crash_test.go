@@ -129,6 +129,8 @@ type crashWorld struct {
 	codes  map[string]bool // in the memory of the server
 	noCode bool            // the provider makes none
 	paid   string          // the provider knows that somebody has paid this
+
+	coupons []string // of the buyer, in the order in which they were given
 }
 
 func (w *crashWorld) boot() {
@@ -219,7 +221,7 @@ func (w *crashWorld) serve(c Checkout) (v CheckoutResult, err error, lost bool) 
 		}
 		var open *OpenPaymentError
 		if errors.As(err, &open) {
-			if c.Checked = open; open.No != w.paid {
+			if c.ask(open); open.No != w.paid {
 				continue
 			}
 			t, err := w.st.Topup(open.No, "")
@@ -237,7 +239,7 @@ func (w *crashWorld) serve(c Checkout) (v CheckoutResult, err error, lost bool) 
 		if v.Instead != "" {
 			c.Instead = v.Instead
 		}
-		c.Checked = nil // making a code takes time, so the server asks again
+		c.Checked, c.Asked = nil, nil // making a code takes time, so the server asks again
 		if c.NoCode = w.noCode; !c.NoCode {
 			c.Made, w.codes[v.Topup.No] = v.Topup.No, true
 		}
@@ -293,6 +295,10 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 		"a request with two results":                `SELECT idem FROM client_requests WHERE order_id<>'' AND topup_no<>''`,
 		"an order at another price than was agreed": `SELECT o.id FROM shop_orders o LEFT JOIN price_quotes q ON q.ref=o.id WHERE q.ref IS NULL OR q.pay<>o.cash+o.bonus`,
 		"a payment at another price":                `SELECT p.topup_no FROM topup_purchases p LEFT JOIN price_quotes q ON q.ref=p.topup_no WHERE q.ref IS NULL OR q.pay<>p.price`,
+		"a coupon in two orders":                    `SELECT coupon_id FROM coupon_uses WHERE returned_at=0 GROUP BY coupon_id HAVING count(*)>1`,
+		"an order that says too much of a coupon":   `SELECT o.id FROM shop_orders o LEFT JOIN price_quotes q ON q.ref=o.id LEFT JOIN coupon_uses u ON u.order_id=o.id WHERE COALESCE(q.coupon_id,'')<>COALESCE(u.coupon_id,'')`,
+		"a coupon that did not come back":           `SELECT o.id FROM shop_orders o JOIN coupon_uses u ON u.order_id=o.id WHERE (o.status='cancelled')<>(u.returned_at<>0)`,
+		"a coupon that waits for two payments":      `SELECT q.coupon_id FROM topup_purchases p JOIN price_quotes q ON q.ref=p.topup_no JOIN topups u ON u.no=p.topup_no WHERE q.coupon_id<>'' AND p.status='waiting' GROUP BY q.coupon_id HAVING count(*)>1`,
 		"a quote for nothing":                       `SELECT ref FROM price_quotes WHERE ref NOT IN (SELECT id FROM shop_orders UNION SELECT topup_no FROM topup_purchases)`,
 	} {
 		ids, err := w.st.queryIDs(q)
@@ -369,6 +375,21 @@ func crashCases() []crashCase {
 			return list
 		}
 	}
+	// The buyer has some coupons for 10.00 each.
+	couponed := func(before func(*shopFixture, string) []Product, n int) func(*shopFixture, string) []Product {
+		return func(f *shopFixture, u string) []Product {
+			list := before(f, u)
+			f.openCoupons(FeatureOn)
+			for range n {
+				f.coupon(u, 1000, 0, 14)
+			}
+			return list
+		}
+	}
+	couple := func(f *shopFixture, u string) []Product {
+		f.readyCard("one", "plus")
+		return []Product{f.plus(10000), f.product(Product{Effect: EffectManual, Price: 3000})}
+	}
 	return []crashCase{
 		{"balance at a level price", levelled(stocked(12000, 500)), func(w *crashWorld, p []Product) {
 			_, err := w.submit(Checkout{}.with(p[0], ""))
@@ -388,6 +409,72 @@ func crashCases() []crashCase {
 			w.promote(0)
 			w.pay(v.Topup)
 			w.finish(2, 0, 0)
+		}},
+		{"balance with a coupon", couponed(stocked(12000, 500), 1), func(w *crashWorld, p []Product) {
+			_, err := w.submit(Checkout{}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.finish(1, 3500, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"payment with a coupon that runs out", couponed(stocked(2000, 500), 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 6500}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.takeBack(w.coupons[0])
+			w.pay(v.Topup)
+			w.finish(1, 0, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"renewal paid with a coupon", couponed(owned(0), 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 8000}.with(p[0], w.parent()).using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(2, 0, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"coupon moved to the balance, then the payment arrives", couponed(couple, 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.more(2000)
+			_, err = w.submit(Checkout{}.with(p[1], "").using(p[1], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(1, 9000, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"coupon moved to another payment, both paid", couponed(couple, 1), func(w *crashWorld, p []Product) {
+			a, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			b, err := w.submit(Checkout{Amount: 2000}.with(p[1], "").using(p[1], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(b.Topup)
+			w.pay(a.Topup)
+			w.finish(1, 9000, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"two payments make room for one", couponed(couple, 2), func(w *crashWorld, p []Product) {
+			_, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			_, err = w.submit(Checkout{Amount: 2000}.with(p[1], "").using(p[1], w.coupons[1], 1000))
+			exclusiveOK(w.t, err)
+			c, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[1], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(c.Topup)
+			w.finish(1, 0, 0)
+			w.couponIs(0, CouponOpen)
+			w.couponIs(1, CouponUsed)
+		}},
+		{"cancelled in the queue", couponed(func(f *shopFixture, u string) []Product { f.fund(u, 9000, 0); return []Product{f.plus(10000)} }, 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			for w.after(w.st.CancelOrder(v.Order.ID, w.buyer.Tenant, "tenant:"+w.buyer.Tenant, "")) {
+			}
+			w.faults.at = 0
+			w.wallet(w.buyer.Tenant, 9000, 0)
+			w.couponIs(0, CouponOpen)
+			v, err = w.submit(Checkout{}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.finish(2, 0, 0)
+			w.couponIs(0, CouponUsed)
 		}},
 		{"balance", stocked(12000, 500), func(w *crashWorld, p []Product) {
 			v, err := w.submit(Checkout{}.with(p[0], ""))
@@ -617,6 +704,11 @@ func TestCheckoutSurvivesEveryFault(t *testing.T) {
 				}
 				exclusiveOK(t, os.WriteFile(w.path, image, 0o600))
 				w.boot()
+				at := plan.at
+				plan.at = 0
+				w.coupons, err = w.st.queryIDs(`SELECT id FROM coupons ORDER BY rowid`)
+				exclusiveOK(t, err)
+				plan.n, plan.at = 0, at
 				defer func() { _ = w.st.db.Close() }()
 				defer func() {
 					if t.Failed() {

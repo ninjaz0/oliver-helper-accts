@@ -124,7 +124,7 @@ func TestQuote(t *testing.T) {
 			if gift, err := v.quote(Product{ID: "p", Price: 1000}, offer{gift: true}); err != nil || gift != q {
 				t.Fatal(gift, err)
 			}
-			for _, o := range []offer{{coupon: &couponOffer{}}, {team: &teamOffer{}}} {
+			for _, o := range []offer{{gift: true, coupon: &couponOffer{}}, {team: &teamOffer{}}} {
 				_, err = v.quote(Product{ID: "p", Price: 1000}, o)
 				wantCode(t, err, "offer_conflict")
 			}
