@@ -4,7 +4,7 @@
 import { exclusiveDevices, exclusivePlan } from '../exclusive.js';
 import { accountFreshness } from '../freshness.js';
 import { accountModeMeta, accountUse, dispatchModeMeta, esc, fmtDateTime, fmtPlan, fmtRelative, fmtRemaining, healthMeta, probeLevelLabel } from '../format.js';
-import { cardWindows, fmtDay, poolWindows, remains, small, urgent } from '../home.js';
+import { cardWindows, fmtDay, forecastHTML, poolWindows, remains, small, urgent } from '../home.js';
 import { openLogins } from './card-logins.js';
 
 const HOUR = 3600000;
@@ -86,7 +86,7 @@ export function accountList(items, chosen, { empty = '没有匹配的账号' } =
 
 const fact = (name, value, attrs = '') => value ? `<div class="fact"><span>${name}</span>${attrs ? `<button type="button" class="fact__go" ${attrs}>${value}<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>` : `<span>${value}</span>`}</div>` : '';
 const op = (icon, attrs, text, danger = false) => `<button type="button" class="menu__item${danger ? ' menu__item--danger' : ''}" ${attrs}><svg class="icon" aria-hidden="true"><use href="#${icon}"></use></svg><span>${text}</span></button>`;
-const reading = (i, updated, now) => i.windows.length ? `<div class="detail__windows">${i.windows.map(w => `<div>${small(w)}<div class="row-note">${w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : ''}</div></div>`).join('')}</div>${updated ? `<div class="row-note">${esc(fmtDateTime(updated))} 读取${i.windows.some(w => w.old) ? `，${esc(fmtRelative(updated, now))}` : ''}</div>` : ''}` : '';
+const reading = (i, updated, now) => i.windows.length ? `<div class="detail__windows">${i.windows.map(w => `<div>${small(w)}<div class="row-note">${w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : ''}</div>${forecastHTML(w)}</div>`).join('')}</div>${updated ? `<div class="row-note">${esc(fmtDateTime(updated))} 读取${i.windows.some(w => w.old) ? `，${esc(fmtRelative(updated, now))}` : ''}</div>` : ''}` : '';
 
 function soldDetail(i, { clock, busy, chart }) {
   const a = i.raw, own = openLogins(a), lost = own.filter(l => l.state === 'broken').length, now = at(clock), over = a.status === 'expired';

@@ -382,7 +382,14 @@ func TestQuotaHistoryFollowsACard(t *testing.T) {
 	st.SetClock(func() time.Time { return now })
 	us, _ := openUsageStore(dir, st.InstallationID(), v.UsageDedupKeyCheck, usagestore.Config{MissingAccounts: st.MissingAccounts, MissingTenants: st.MissingTenants}, true)
 	defer us.Close()
-	st.SetOnQuotaRead(func(r store.QuotaReading) { ok(us.RecordQuotaReading(cardReading(r))) })
+	var assigned int64
+	st.SetOnQuotaRead(func(r store.QuotaReading) {
+		reading := cardReading(r)
+		if reading.StartedAt != assigned {
+			t.Errorf("history assignment start %d, want %d", reading.StartedAt, assigned)
+		}
+		ok(us.RecordQuotaReading(reading))
+	})
 
 	const mail = "card@example.test"
 	id, err := st.CreateExclusive(store.ExclusiveInput{Email: mail, Password: "pw", TOTPSecret: "JBSWY3DPEHPK3PXP"}, "platform")
@@ -421,6 +428,7 @@ func TestQuotaHistoryFollowsACard(t *testing.T) {
 	owner, err := st.CreateTenant(store.TenantInput{Name: "owner", Username: "owner", Password: "demo-password-1", UserKind: store.UserKindExclusive, MaxDevices: 1, MaxSharedGrants: 1}, "platform")
 	ok(err)
 	ok(st.AssignExclusive(id, owner, "platform"))
+	assigned = now.Unix()
 	read(10)
 	read(10)
 	read(25)

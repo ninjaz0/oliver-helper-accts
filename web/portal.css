@@ -297,3 +297,23 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
 .announcement-entry i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin: 0 9px 2px 0; }
 .announcement-entry time { font-size: var(--text-xs); color: var(--ink-muted); }
 .announcement-entry:hover { color: var(--brand); }
+
+/* Usage card */
+.usage-heading { display: flex; align-items: center; gap: 20px; }
+dialog.modal:has(.usage-card) { width: min(440px, calc(100vw - 24px)); }
+.usage-card { display: grid; gap: 18px; }
+.usage-card__settings { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.usage-card__preview { width: min(100%, max(196px, calc(75dvh - 204px))); aspect-ratio: 3/4; justify-self: center; display: grid; place-items: center; }
+.usage-card__preview img { display: block; width: 100%; border-radius: 12px; }
+.usage-card__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; width: 100%; }
+.usage-card__actions .btn { flex: 1; }
+.usage-card__actions .link-btn { margin-right: auto; min-height: 44px; }
+@media (max-width: 560px) {
+  .usage-heading { width: 100%; justify-content: space-between; }
+  .modal:has(.usage-card) :is(.modal__head, .modal__body, .modal__foot) { padding-inline: 18px; }
+  .modal:has(.usage-card) .modal__foot { padding-bottom: 18px; }
+  .usage-card { gap: 12px; }
+  .usage-card .segmented__item { padding-inline: 12px; }
+  .usage-card__actions .btn { padding-inline: 8px; }
+  .usage-card__actions .icon { display: none; }
+}

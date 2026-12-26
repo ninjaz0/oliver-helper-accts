@@ -56,11 +56,39 @@ export function cardWindows(card, clock) {
   const known = !card.quotaError && windowFreshness(card.quotaValidUntil, clock).state === 'current';
   return (card.planType === 'plus' ? [18000, 604800] : [604800]).map(seconds => {
     const name = seconds === 18000 ? '5 小时' : '本周', w = known && card.quota?.find(q => q.seconds === seconds);
-    if (w) return { name, seconds, remaining: w.remaining, resetAt: w.resetAt || '' };
+    if (w) {
+      const row = { name, seconds, remaining: w.remaining, resetAt: w.resetAt || '' };
+      const p = card.quotaForecast;
+      if (p?.seconds === seconds && card.status === 'assigned' && card.autoCandidate && !card.signinLost &&
+          windowFreshness(p.validUntil, clock).state === 'current' && windowFreshness(p.emptyAt, clock).state === 'current' &&
+          Date.parse(p.emptyAt) < Math.min(Date.parse(w.resetAt), Date.parse(card.endsAt)) &&
+          card.quota.every(q => q.remaining > 0 && windowFreshness(q.resetAt, clock).state === 'current')) {
+        row.forecast = forecastText(seconds, Date.parse(p.emptyAt), w.resetAt, at(clock));
+      }
+      return row;
+    }
     const last = card.quotaUpdatedAt && card.lastQuota?.find(q => q.seconds === seconds);
     return last ? oldWindow(name, seconds, last.remaining, last.resetAt, card.quotaUpdatedAt, clock) : { name, seconds, remaining: null, resetAt: '' };
   });
 }
+
+const weekday = date => '周' + '日一二三四五六'[date.getDay()];
+
+function forecastText(seconds, empty, reset, now) {
+  const delta = empty - now;
+  if (delta <= 1800000) return '半小时内用完';
+  if (delta > 2 * DAY) return '撑不到' + weekday(new Date(reset)) + '重置';
+  if (delta > DAY) return weekday(new Date(empty)) + '用完';
+  const short = seconds === 18000;
+  const d = new Date(empty);
+  if (short) d.setMinutes(d.getMinutes() + 30);
+  const h = d.getHours(), today = d.toDateString() === new Date(now).toDateString();
+  const day = today ? '今天' : '明天';
+  const when = h >= 18 ? (today ? '今晚' : '明晚') : day + (h < 6 ? '凌晨' : h < 12 ? '上午' : h < 13 ? '中午' : '下午');
+  return when + (short ? ` ${h > 12 ? h - 12 : h} 点左右` : '') + '用完';
+}
+
+export const forecastHTML = w => w.forecast ? `<div class="quota-forecast">照现在的速度，<span>${esc(w.forecast)}</span></div>` : '';
 
 /** The windows of an account of a pool, which counts what has been used. */
 export function poolWindows(account, clock) {
@@ -83,7 +111,7 @@ const bar = (w, cls) => `<progress class="meter ${cls}" aria-label="${esc(w.name
 const figure = (w, now, i) => `<div class="figure${w.old ? ' is-old' : ''}" data-key="${esc(w.name)}"><div class="figure__name">${esc(w.name)}还剩</div>
   <div class="figure__value num">${shown(w) === null ? '—' : `<span>${whole(shown(w))}</span><small>%</small>`}</div>
   ${bar(w, tone(shown(w) ?? 100) || (i ? 'meter--second' : 'meter--first'))}
-  <div class="figure__note">${w.old ? w.old.remaining === null ? '已重置' : esc(w.old.age) : w.remaining === null ? '还没有读数' : w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : '&nbsp;'}</div></div>`;
+  <div class="figure__note">${w.old ? w.old.remaining === null ? '已重置' : esc(w.old.age) : w.remaining === null ? '还没有读数' : w.resetAt ? `${esc(fmtDay(w.resetAt, now))} 重置` : '&nbsp;'}</div>${forecastHTML(w)}</div>`;
 export const small = w => `<div class="mini${w.old ? ' is-old' : ''}" data-key="${esc(w.name)}"><div class="mini__head"><span>${esc(w.name)}</span><strong class="num">${
   shown(w) !== null ? `${whole(shown(w))}%${w.old ? `<span class="mini__age"> · ${esc(w.old.age)}</span>` : ''}` : w.old ? '已重置' : '—'}</strong></div>${bar(w, tone(shown(w) ?? 100))}</div>`;
 

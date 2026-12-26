@@ -233,6 +233,7 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		resp["exclusiveAutoSwitch"] = state.ExclusiveAutoSwitch
 		resp["exclusiveCurrentId"] = state.ExclusiveCurrentID
 		resp["exclusiveAllExhausted"] = state.ExclusiveAllExhausted
+		s.addQuotaForecasts(state.ExclusiveAccounts, dev.TenantID, nil)
 		resp["exclusiveAccounts"] = state.ExclusiveAccounts
 		resp["exclusiveClientLogin"] = state.ExclusiveClientLogin
 		if err := s.addRenewals(resp, dev); err != nil {

@@ -750,6 +750,9 @@ tbody tr:last-child :is(td, th) {
 .mini.is-old .mini__head { white-space: nowrap; }
 .mini.is-old strong { font-weight: 400; color: var(--ink-muted); }
 :is(.mini, .figure).is-old .meter { opacity: .45; }
+.quota-forecast { margin-top: var(--sp-2); color: var(--warn-ink); font-size: var(--text-sm); font-weight: 500; line-height: 1.5; }
+.quota-forecast span { display: inline-block; }
+.is-stale-snapshot .quota-forecast { display: none; }
 
 /* ---------- signing in ---------- */
 .auth { min-height: 100dvh; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 20px; background: var(--surface-1); }
