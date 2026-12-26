@@ -256,3 +256,86 @@ func TestChurnExpiredOrderHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestChurnExpiredReplacementRemoved(t *testing.T) {
+	for _, op := range []string{"move", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			f := newShop(t)
+			id := f.user("visit", "")
+			f.fund(id, 1000, 0)
+			f.readyCard("old", "plus")
+			o := f.buy(id, f.plus(1000), "")
+			f.now = f.now.Add(6 * day)
+			exclusiveOK(t, f.st.ReissueOrder(o.ID, o.CardID, "", "platform"))
+			card := f.readyCard("next", "plus")
+			f.dispatch()
+			f.now = time.Unix(f.order(o.ID).ends, 0).Add(3 * day)
+			exclusiveOK(t, f.st.ShopPass())
+			if op == "move" {
+				_, err := f.st.MoveToPool(card.ID, f.moveInput(card.ID, f.pool("main"), "1"))
+				exclusiveOK(t, err)
+			} else {
+				p, err := f.st.PreviewAccountDeletion(card.ID)
+				exclusiveOK(t, err)
+				_, err = f.st.ConfirmAccountDeletion(card.ID, "platform", DeletionInput{ImpactVersion: p.ImpactVersion})
+				exclusiveOK(t, err)
+			}
+			if v := f.churn(id); v.Blocked || v.Order != o.ID || v.End != v.Expiry || v.Renewed {
+				t.Fatal(v)
+			}
+		})
+	}
+}
+
+func TestChurnManualCardMovedAfterLastOrder(t *testing.T) {
+	f := newShop(t)
+	id := f.user("visit", "")
+	other := f.user("other", "")
+	p := f.plus(1000)
+	f.readyCard("first", "plus")
+	f.readyCard("second", "plus")
+	for _, owner := range []string{id, other} {
+		f.fund(owner, 1000, 0)
+		f.buy(owner, p, "")
+	}
+	f.now = f.now.Add(29 * day)
+	exclusiveOK(t, f.st.ShopPass())
+	card := f.readyCard("manual", "plus")
+	f.days(card.ID, 7)
+	exclusiveOK(t, f.st.AssignExclusive(card.ID, id, "platform"))
+	f.now = f.now.Add(8 * day)
+	_, err := f.st.MoveToPool(card.ID, f.moveInput(card.ID, f.pool("main"), "1"))
+	exclusiveOK(t, err)
+	if v := f.churn(id); !v.Blocked || v.Renewed {
+		t.Fatal("manual service was forgotten", v)
+	}
+	if v := f.churn(other); v.Blocked || v.Order == "" {
+		t.Fatal("unrelated customer suppressed", v)
+	}
+}
+
+func TestChurnRepairedCardGrace(t *testing.T) {
+	f := newShop(t)
+	id := f.user("visit", "")
+	f.fund(id, 1000, 0)
+	f.readyCard("first", "plus")
+	o := f.buy(id, f.plus(1000), "")
+	f.now = f.now.Add(6 * day)
+	f.breakCard(o.CardID)
+	f.now = f.now.Add(4 * day)
+	f.relogin(o.CardID)
+	if f.order(o.ID).Status != OrderActive || !f.churn(id).Blocked {
+		t.Fatal("reminder on recovery")
+	}
+	f.now = f.now.Add(3*day - time.Second)
+	if !f.churn(id).Blocked {
+		t.Fatal("grace ended early")
+	}
+	// A support reply also has status active but is not a recovery.
+	exclusiveOK(t, f.st.RequestHelp(o.ID, id, "test"))
+	exclusiveOK(t, f.st.AnswerHelp(o.ID, 1, "done", "platform"))
+	f.now = f.now.Add(time.Second)
+	if v := f.churn(id); v.Blocked || !v.First || v.Order != o.ID || v.Since != o.started {
+		t.Fatal(v)
+	}
+}

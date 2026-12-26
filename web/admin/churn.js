@@ -146,6 +146,28 @@ export function createVisits({ workspace, navigate, redraw, toast }) {
     draw();
     if (id) workspace.querySelector(`[data-visit="detail"][data-id="${CSS.escape(id)}"]`)?.focus();
   }
+  async function copy(row) {
+    const page = state;
+    // Safari needs the write in the click handler. The audit runs independently
+    // of the action lock, even if the administrator leaves the page.
+    const writing = copyText(scripts[row.kind]).catch(() => false);
+    const audit = api.visitAction(row.id, 'copy', row.version).then(() => null, err => err);
+    const copied = await writing;
+    if (state !== page) return;
+    toast(copied ? '已复制' : '请打开详情手动复制', copied ? 'success' : 'error');
+    audit.then(err => {
+      if (!err || state !== page) return;
+      if (err.status !== 409) {
+        toast(copied ? '已复制，操作记录写入失败' : '操作记录写入失败', 'error');
+        return;
+      }
+      // A later mark, page change or another customer's details take priority.
+      if (!state.data?.items.some(v => v.id === row.id && v.version === row.version)) return;
+      toast('客户状态已变化，请核对后再联系', 'error');
+      if (state.chosen?.id === row.id) state.chosen = null;
+      load(state.data.offset);
+    });
+  }
   async function click(button) {
     const { visit: action, id } = button.dataset;
     if (busy) return;
@@ -169,28 +191,10 @@ export function createVisits({ workspace, navigate, redraw, toast }) {
     }
     const row = action === 'undo' && mark?.id === id ? mark : data.items.find(v => v.id === id);
     if (!row) return;
+    if (action === 'copy') return copy(row);
     busy = true;
     const request = actions.next(id);
     try {
-      if (action === 'copy') {
-        // Safari needs the clipboard call in the click handler. Leaving this
-        // page may cancel reads, but must not cancel the audit request.
-        const [copy, audit] = await Promise.allSettled([
-          copyText(scripts[row.kind]), api.visitAction(id, action, row.version),
-        ]);
-        if (!actions.isCurrent(request)) return;
-        const copied = copy.status === 'fulfilled' && copy.value;
-        if (audit.status === 'rejected' && audit.reason?.status === 409) {
-          toast('客户状态已变化，请核对后再联系', 'error');
-          state.chosen = null;
-          await load(data.offset);
-        } else if (audit.status === 'rejected') {
-          toast(copied ? '已复制，操作记录写入失败' : '复制失败，请重试', 'error');
-        } else {
-          toast(copied ? '已复制' : '请打开详情手动复制', copied ? 'success' : 'error');
-        }
-        return;
-      }
       const result = await api.visitAction(id, action, row.version, request);
       if (!actions.isCurrent(request)) return;
       clearMark();

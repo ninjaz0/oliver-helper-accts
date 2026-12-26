@@ -86,9 +86,11 @@ test('clipboard write starts during the click before the audit request', async t
   mockGlobal('window', { isSecureContext: true });
   mockGlobal('navigator', { clipboard: { writeText: async text => calls.push(text) } });
   t.mock.method(api, 'visits', async () => ({ ...data, items: [row] }));
-  let failure;
+  let failure, rejectAudit;
   t.mock.method(api, 'visitAction', async (id, action, version) => {
     calls.push([id, action, version]);
+    if (action === 'mark') return { mark: 'contact', until: ago(-14) };
+    if (failure === 'slow') return new Promise((_, reject) => { rejectAudit = reject; });
     if (failure) throw { status: failure };
     return row;
   });
@@ -106,4 +108,16 @@ test('clipboard write starts during the click before the audit request', async t
   failure = 503;
   await visits.click({ dataset: { visit: 'copy', id: row.id } });
   assert.match(calls.at(-1), /已复制，操作记录写入失败/);
+
+  failure = 'slow';
+  const copying = visits.click({ dataset: { visit: 'copy', id: row.id } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1), '已复制');
+  await visits.click({ dataset: { visit: 'mark', id: row.id } });
+  assert.deepEqual(calls.at(-1), [row.id, 'mark', row.version]);
+  assert.match(visits.summary(), /已联系「/);
+  rejectAudit({ status: 503 });
+  await copying;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(calls.at(-1), /操作记录写入失败/);
 });

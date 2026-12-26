@@ -134,13 +134,15 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 	}
 	target := active
 	if target.id == "" {
-		if last.id == "" || f.Renewed || latestRefundStart > last.start {
+		// Older expiries can still contribute to the month, but don't need
+		// a search through later account transfers.
+		if last.id == "" || f.Renewed || latestRefundStart > last.start || now-last.end > 30*86400 {
 			return f, nil
 		}
 		target = last
 	}
 	f.Order, f.Plan, f.Start, f.Since, f.End = target.id, target.plan, target.start, target.start, target.end
-	if target.replaced {
+	if target.replaced && active.id != "" {
 		// Reissues keep the original order start. Restart the grace period,
 		// but keep the history for usage and successful sign-ins.
 		err = tx.QueryRowContext(ctx, `SELECT coalesce((SELECT service_started_at FROM exclusive_accounts WHERE id=? AND tenant_id=?),0)`, target.card, id).Scan(&f.Start)
@@ -172,8 +174,15 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 	if active.id == "" {
 		// A manually assigned card can outlast the last paid service,
 		// even when both have expired by the time this scan runs.
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM exclusive_accounts
- WHERE tenant_id=? AND ends_at>?)`, id, last.end).Scan(&f.Blocked)
+		// Moves preserve the service dates as UTC RFC3339 strings. Restrict
+		// the indexed search to moves after expiry and exclude this order's card.
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM exclusive_accounts WHERE tenant_id=?1 AND ends_at>?2
+ UNION ALL
+ SELECT 1 FROM account_deletions WHERE deleted_at>?2 AND account_id<>?3
+ AND json_extract(impact_json,'$.ownerId')=?1 AND json_extract(impact_json,'$.movedTo') IS NOT NULL
+ AND json_extract(impact_json,'$.serviceStartedAt')>?4 AND json_extract(impact_json,'$.serviceEndsAt')>?5
+)`, id, last.end, last.card, FormatTime(last.start), FormatTime(last.end)).Scan(&f.Blocked)
 		return f, err
 	}
 	var cards int
@@ -186,6 +195,15 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 	f.Blocked = cards != 1 || !validCard
 	if f.Blocked {
 		return f, nil
+	}
+	// The first active event after the last pause is the recovery. Later
+	// help replies also carry the active status and must not reset the clock.
+	err = tx.QueryRowContext(ctx, `SELECT coalesce((
+ SELECT at FROM shop_order_events WHERE order_id=?1 AND status='active'
+ AND id>(SELECT max(id) FROM shop_order_events WHERE order_id=?1 AND status='aftersale')
+ ORDER BY id LIMIT 1), 0)>?2`, active.id, now-3*86400).Scan(&f.Blocked)
+	if err != nil || f.Blocked {
+		return f, err
 	}
 	err = tx.QueryRowContext(ctx, `SELECT count(*)>0,coalesce(max(CASE WHEN status='active' THEN max(last_seen_at,last_client_seen_at) ELSE 0 END),0)
  FROM devices WHERE tenant_id=?`, id).Scan(&f.HasDevice, &f.Seen)
