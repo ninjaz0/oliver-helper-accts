@@ -1049,3 +1049,29 @@ func TestTwoComputersBuyTheSame(t *testing.T) {
 		f.wallet(b.Tenant, p.Price, 0)
 	})
 }
+
+// A reopened window does not know the old number. The provider said unpaid,
+// but a notice reached us before we could reserve a replacement.
+func TestClientTopupPaidBetweenQueryAndReservation(t *testing.T) {
+	f, b, _ := newClientShop(t)
+	exclusiveOK(t, f.st.setClientCodes(1))
+	c := Checkout{Idem: newIdem(), Amount: 100, Way: WayCode}
+	c.Made = f.mustCheckout(b, c).Topup.No
+	old := f.mustCheckout(b, c).Topup
+	f.now = f.now.Add(3 * time.Minute)
+	next := Checkout{Idem: newIdem(), Amount: old.Amount, Way: WayCode}
+	_, err := f.checkout(b, next)
+	if !errors.As(err, &next.Checked) || next.Checked.No != old.No {
+		t.Fatal(err)
+	}
+	f.arrive(*old)
+	for range 2 {
+		v, err := f.checkout(b, next)
+		exclusiveOK(t, err)
+		if v.Reserved || v.Topup.No != old.No || v.Topup.Status != TopupPaid {
+			t.Fatalf("offered another payment: %+v", v.Topup)
+		}
+		next.Checked = nil
+	}
+	f.wallet(b.Tenant, 100, 0)
+}

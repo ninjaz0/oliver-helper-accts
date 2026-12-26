@@ -470,6 +470,11 @@ func (c Checkout) wantsCode(set ShopSettings) bool {
 // goes on with that. If it cannot be shown any more, it may still have been paid,
 // so the provider is asked before there is another one.
 func clientTopupTx(tx *sql.Tx, b Buyer, provider string, c Checkout, set ShopSettings, now int64) (v CheckoutResult, err error) {
+	// A reopened window may not know the number we just checked. Keep it
+	// in the lookup even if a notice has moved it out of pending meanwhile.
+	if c.Instead == "" && c.Checked != nil {
+		c.Instead = c.Checked.No
+	}
 	usable := func(t Topup) bool {
 		switch {
 		case t.Status != TopupPending:
