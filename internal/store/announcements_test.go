@@ -274,3 +274,40 @@ func TestAnnouncementAuditAndBody(t *testing.T) {
 		}
 	}
 }
+
+func TestAnnouncementLinkOnlyAudit(t *testing.T) {
+	s := openTestStore(t)
+	const first = "https://example.org/old?code=demo"
+	const next = "https://example.org/new?lang=zh"
+	in := AnnouncementInput{Announcement: Announcement{Title: "维护", Body: "详情见链接", Link: first, Level: "normal", ExpiresAt: s.Now().Add(time.Hour)}, Audience: "all", RequestID: NewID("req")}
+	if err := s.ChangeAnnouncement("create", in, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.AdminAnnouncements(0)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	edit := rows[0].AnnouncementInput
+	for _, link := range []string{next, ""} {
+		edit.Link = link
+		if err := s.ChangeAnnouncement("edit", edit, "admin"); err != nil {
+			t.Fatal(err)
+		}
+		edit.Revision++
+	}
+	logs, n, err := s.AuditLogsPage(HistoryFilter{TargetType: "announcement"})
+	if err != nil || n != 3 || len(logs) != 3 {
+		t.Fatal(logs, n, err)
+	}
+	if !strings.Contains(logs[2].Detail, "https://example.org/old") || strings.Contains(logs[2].Detail, "code=demo") {
+		t.Fatal("missing or unredacted link on create", logs[2].Detail)
+	}
+	before, after, ok := strings.Cut(logs[1].Detail, "修改后")
+	if !ok || !strings.Contains(before, "https://example.org/old") || strings.Contains(before, "code=demo") || !strings.Contains(after, next) {
+		t.Fatal("missing or unredacted link change", logs[1].Detail)
+	}
+	before, after, ok = strings.Cut(logs[0].Detail, "修改后")
+	if !ok || !strings.Contains(before, "链接已更改") || !strings.Contains(before, next) || strings.Contains(after, next) {
+		t.Fatal("missing link removal", logs[0].Detail)
+	}
+}

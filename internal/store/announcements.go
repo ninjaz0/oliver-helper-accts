@@ -11,6 +11,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/redact"
 )
 
 const announcementSchema = `
@@ -138,6 +140,17 @@ func (s *Store) AdminAnnouncements(offset int) ([]AdminAnnouncement, error) {
 
 var errAnnouncementChanged = fmt.Errorf("%w: 公告已变化，请刷新后重试", ErrConflict)
 
+func (a Announcement) auditDetail() string {
+	detail := "《" + a.Title + "》"
+	if a.Body != "" {
+		detail += "\n" + a.Body
+	}
+	if a.Link != "" {
+		detail += "\n链接 " + redact.Text(a.Link)
+	}
+	return detail
+}
+
 // Revision check, schedule boundary and audit share one write transaction.
 // The creation key survives edits and withdrawal, including a lost first reply.
 func (s *Store) ChangeAnnouncement(action string, in AnnouncementInput, actor string) error {
@@ -224,13 +237,16 @@ func (s *Store) ChangeAnnouncement(action string, in AnnouncementInput, actor st
 	if err != nil {
 		return err
 	}
-	detail := in.Title
-	if in.Body != "" {
-		detail += "\n" + in.Body
-	}
+	var detail string
 	switch action {
+	case "create":
+		detail = in.auditDetail()
 	case "edit":
-		detail = fmt.Sprintf("修改前《%s》\n%s\n修改后《%s》\n%s", old.Title, old.Body, in.Title, in.Body)
+		detail = "修改前" + old.auditDetail() + "\n修改后" + in.auditDetail()
+		if old.Link != in.Link {
+			// Two links can look identical after their query values are redacted.
+			detail = "链接已更改\n" + detail
+		}
 	case "withdraw":
 		detail = old.Title
 	}
