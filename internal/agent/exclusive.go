@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -93,7 +94,150 @@ func (c *Core) followsLocked() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	mine := c.HostMode != "session" || c.life.Intent == "session"
-	return c.exclusive != nil && c.pauseLocked() == nil && mine && c.HostMode != "none" && c.life.Intent != "stopped" && !c.life.ExclusiveHold && !c.updateLocked
+	return c.exclusive != nil && c.pauseLocked() == nil && mine && c.HostMode != "none" && c.life.Intent != "stopped" && !c.life.ExclusiveHold && !c.updateLocked &&
+		!slices.Contains(c.life.NotNow, c.exclusive.ExclusiveCurrentID)
+}
+
+// errNotNow ends a connection quietly that would install a card whose user has
+// cancelled.
+var errNotNow = errors.New("已取消上号")
+
+// CancelNotSaved is for whoever has cancelled when the disk does not take it.
+const CancelNotSaved = "取消没有存上，重新打开后可能会自己上号。请检查磁盘空间后重试"
+
+// cancelled is what follows when somebody cancels a sign-in to a card, or its
+// installation. From then on nothing installs that card, whatever this computer
+// knows about what the server has selected. That is settled where the server names
+// the account of a connection, and once more before the login is written, see
+// refuses.
+//
+// While an account is in use here, the server decides which one comes next.
+// Otherwise this computer would be left without any later on.
+func (c *Core) cancelled(card string, at click) error {
+	release, err := c.enter() // Run waits for it
+	if err != nil {
+		return err
+	}
+	c.lifeMu.Lock()
+	if card == "" || at.before(c.wantedAt[card]) {
+		c.lifeMu.Unlock()
+		release()
+		return nil
+	}
+	// What that click still has to do is void in any case.
+	if c.cancelledAt == nil {
+		c.cancelledAt = map[string]click{}
+	}
+	c.cancelledAt[card] = at
+	if c.invalidLife || c.usesAccount() {
+		c.lifeMu.Unlock()
+		release()
+		return nil
+	}
+	if !slices.Contains(c.life.NotNow, card) {
+		c.life.NotNow = append(c.life.NotNow, card)
+	}
+	aside := c.life.Op == nil && c.life.Intent != "stopped" && c.mayBring(card)
+	if aside {
+		c.life.Epoch++ // a connection that waits for the login installs nothing any more
+		c.life.TargetGrant = nil
+		c.confirm, c.asking = nil, nil
+		// An installation that waits for ChatGPT to quit is given up as well.
+		c.desk.phase, c.desk.personal, c.desk.cloud, c.desk.retry = "", "", "", false
+		c.desk.firstLease = nil
+	}
+	epoch := c.life.Epoch
+	if !c.handoff.Load() && c.saveLife() != nil {
+		err = errors.New(CancelNotSaved)
+	}
+	c.lifeMu.Unlock()
+	if !aside {
+		release()
+		return err
+	}
+	go func() {
+		defer release()
+		c.opMu.Lock()
+		defer c.opMu.Unlock()
+		c.lifeMu.Lock()
+		still := c.life.Epoch == epoch // Nothing else has begun since.
+		c.lifeMu.Unlock()
+		if !still {
+			return
+		}
+		c.stopDaemonLocked()
+		c.Desktop.CancelPending()
+		c.lifeMu.Lock()
+		c.reopenSoonLocked() // if it was closed for that
+		c.lifeMu.Unlock()
+		c.mu.Lock()
+		if c.isEnrolledLocked() {
+			c.connectionState, c.lastError = "disconnected", ""
+		}
+		c.mu.Unlock()
+		c.refreshIdlePresence()
+		c.publishSnapshot()
+	}()
+	return err
+}
+
+// usesAccount reports that the login of an account is in place here, and stays.
+// Called with lifeMu held.
+func (c *Core) usesAccount() bool {
+	d := c.currentDaemon()
+	if d == nil {
+		return false
+	}
+	st := d.CurrentState()
+	return st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped && c.life.Op == nil
+}
+
+// mayBring reports whether what is under way here could install the card. Before
+// the server has named the account, that is what the last list says, and a
+// connection that turns out to bring it after all ends then. Called with lifeMu
+// held.
+func (c *Core) mayBring(card string) bool {
+	if c.confirm != nil {
+		return c.confirm.accountID == card
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.exclusive == nil || c.exclusive.ExclusiveCurrentID == "" || c.exclusive.ExclusiveCurrentID == card
+}
+
+// refuses reports that an account must not be installed, because its user has
+// cancelled. One that is in place already stays. Called with lifeMu held.
+func (c *Core) refuses(account string, st LocalState) bool {
+	return slices.Contains(c.life.NotNow, account) && (st.AccountID != account || st.OfflineWiped || st.ReturnWiped)
+}
+
+// wantedSince reports that somebody has asked for the card after that.
+func (c *Core) wantedSince(card string, at click) bool {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	return at.before(c.wantedAt[card])
+}
+
+// wants notes a click that asks for a card. It brings no other one back that was
+// cancelled. It reports false if its user has cancelled since the click.
+func (c *Core) wants(card string, at click) (bool, error) {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if at.before(c.cancelledAt[card]) {
+		return false, nil
+	}
+	if c.wantedAt == nil {
+		c.wantedAt = map[string]click{}
+	}
+	if !at.before(c.wantedAt[card]) {
+		c.wantedAt[card] = at
+	}
+	n := slices.Index(c.life.NotNow, card)
+	if n < 0 {
+		return true, nil
+	}
+	c.life.NotNow = slices.Delete(c.life.NotNow, n, n+1)
+	return true, c.saveLife()
 }
 
 func (c *Core) followExclusiveLocked() (started bool) {
@@ -109,6 +253,9 @@ func (c *Core) followExclusiveLocked() (started bool) {
 	// session process that only shows card details must not host for it.
 	mine := c.HostMode != "session" || c.life.Intent == "session"
 	start := mine && c.permitted() && c.life.TargetGrant == nil && c.desk.phase == "" && !c.life.ExclusiveHold
+	c.mu.Lock()
+	start = start && c.exclusive != nil && !slices.Contains(c.life.NotNow, c.exclusive.ExclusiveCurrentID)
+	c.mu.Unlock()
 	c.lifeMu.Unlock()
 	if !start {
 		return false
@@ -336,11 +483,19 @@ func (c *Core) changeExclusive(ctx context.Context, method string, raw json.RawM
 		return nil, err
 	}
 	// The shell sets the hosting intent before it calls this method.
+	if err := c.asksAgain(raw); err != nil {
+		return nil, err
+	}
 	c.lifeMu.Lock()
 	allowed := c.permitted()
 	c.lifeMu.Unlock()
 	if !allowed {
 		return nil, errors.New("请先明确开启托管并处理待办")
+	}
+	if yes, err := c.wants(id, clickOf(raw)); err != nil {
+		return nil, err
+	} else if !yes {
+		return nil, errNotNow
 	}
 	if err := c.exclusiveRequest(rctx, http.MethodPost, "current", map[string]string{"id": id}, nil); err != nil {
 		return nil, err
@@ -361,6 +516,10 @@ func (c *Core) changeExclusive(ctx context.Context, method string, raw json.RawM
 	// A connection without a confirmed grant still asks for the previous
 	// choice, which the server has withdrawn: start again on this one.
 	c.lifeMu.Lock()
+	if slices.Contains(c.life.NotNow, id) {
+		c.lifeMu.Unlock()
+		return nil, errNotNow // meanwhile
+	}
 	confirmed := c.life.TargetGrant != nil
 	if !idle && confirmed {
 		st := c.daemon.CurrentState()

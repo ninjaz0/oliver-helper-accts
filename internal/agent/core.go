@@ -142,8 +142,12 @@ type Core struct {
 	keepHosted atomic.Bool
 	resumed    bool // guarded by lifeMu
 	// The last session ended because its shell crashed, see Lifecycle.SessionLost.
-	sessionLost bool // guarded by lifeMu
-	leaving     bool // guarded by lifeMu, the shell quits in order
+	sessionLost bool  // guarded by lifeMu
+	leaving     bool  // guarded by lifeMu, the shell quits in order
+	lastEnd     click // guarded by lifeMu, when somebody has last stopped hosting or quit
+	// The same for each card: when it was cancelled, and when asked for.
+	cancelledAt, wantedAt map[string]click // guarded by lifeMu
+	unsaved               bool             // guarded by lifeMu, the state is good, but the disk has not taken it
 	// moved is the Epoch in which the server had another account, see followMoved.
 	moved uint64 // guarded by lifeMu
 	// updateLocked ends hosting until this program has been updated.

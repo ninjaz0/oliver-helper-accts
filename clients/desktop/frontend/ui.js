@@ -873,6 +873,7 @@ export function createQuitFlow(render, session, blocked) {
     optionsFailed: false,
     lastChoice: '',
     seq: 0,
+    prompt: '',        // the name of this question once it was answered with an end
     validate() {
       if (!q.open || q.busy || q.optionsFailed) return;
       if (q.binding !== confirmationKey(session.snap)) {
@@ -939,6 +940,7 @@ export function createQuitFlow(render, session, blocked) {
         return;
       }
       const epoch = session.epoch;
+      q.prompt ||= Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
       q.busy = choice;
       q.lastChoice = choice;
       q.error = '';
@@ -959,7 +961,7 @@ export function createQuitFlow(render, session, blocked) {
           else throw new Error('请重新确认退出方式');
           q.opts = latest;
         }
-        res = await call('quit_app', { choice, expectedVersion: q.opts?.expectedVersion, acceptPending });
+        res = await call('quit_app', { choice, expectedVersion: q.opts?.expectedVersion, acceptPending, prompt: q.prompt });
       } catch (e) {
         q.busy = '';
         if (epoch !== session.epoch) return q.cancel();
@@ -1012,6 +1014,13 @@ export function createQuitFlow(render, session, blocked) {
       q.reset();
       render('close');
     },
+    /** Somebody closes the question: they stay, and what they had begun to end goes on. */
+    stay() {
+      if (q.busy || q.quitting) return;
+      if (q.prompt) call('stay', { prompt: q.prompt }).catch(() => {});
+      q.prompt = '';
+      q.cancel();
+    },
     reset() {
       q.seq++;
       Object.assign(q, { open: false, loading: false, opts: null, busy: '', pending: false, pendingText: '',
@@ -1049,7 +1058,7 @@ export function quitContent(q, { size, prefix, hint, titleId }) {
   }
   const s = sm ? 'sm' : undefined;
   const btns = [btn({ label: q.acceptPending && q.pending ? '留在界面' : '取消', variant: sm ? 'ghost' : 'secondary', size: s, fkey: prefix + 'cancel',
-    disabled: busyNow, onClick: () => q.cancel() })];
+    disabled: busyNow, onClick: () => q.stay() })];
   // Whatever could not be finished is no reason to keep somebody in the program.
   if (q.pending) {
     btns.push(btn({ label: '仍然退出', variant: q.acceptPending ? 'danger' : 'danger-ghost', size: s, fkey: prefix + 'anyway', disabled: busyNow,
@@ -1075,7 +1084,7 @@ export function quitContent(q, { size, prefix, hint, titleId }) {
 /** Settings-window presenter: a modal driven by the shared quit flow (§5.11). */
 export function quitDialog(q, { hint } = {}) {
   const titleId = 'modal-title-' + ++modalSeq;
-  const m = openModal({ role: 'alertdialog', labelledby: titleId, onCancel: () => q.cancel() });
+  const m = openModal({ role: 'alertdialog', labelledby: titleId, onCancel: () => q.stay() });
   const api = {
     render() {
       preserveFocus(m.dialog, () => fill(m.dialog, quitContent(q, { size: '', prefix: 'quitm:', hint: hint(), titleId })));

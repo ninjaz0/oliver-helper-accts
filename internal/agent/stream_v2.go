@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ import (
 var errVerdict = errors.New("无法核准当前授权，已暂停托管")
 var errConfirmExpired = errors.New("确认已超时，已暂停托管")
 var errDeviceRevoked = errors.New("设备授权已撤销，请重新登录")
+
+// errSessionQuit ends a connection because the user has quit. It is no failure.
+var errSessionQuit = errors.New("已退出")
 
 // errNoGrant ends an interactive start without a chosen account when the
 // server has nothing to assign automatically (e.g. a pool_free tenant).
@@ -64,6 +68,8 @@ type confirmation struct {
 	// The part of serverEndsAt that is not the grant's term: usage has to be
 	// verified again by then. A renewal does not move it.
 	verifyBy time.Time
+	// The account that comes with the grant, for exclusive cards the card.
+	accountID string
 }
 
 // A computer that lost contact must stop hosting after this time. With a login
@@ -79,7 +85,7 @@ func confirmed(m hub.ServerMessage, send sentAt) (*confirmation, error) {
 		return nil, errVerdict
 	}
 	grace := max(usualGrace, time.Duration(min(m.GraceSeconds, int64(maxGrace/time.Second)))*time.Second)
-	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, mode: m.Mode, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(grace), deadlineWall: send.wall.Add(grace)}
+	a := &confirmation{connID: m.ConnID, reqID: m.ReqID, grantID: m.GrantID, accountID: m.AccountID, mode: m.Mode, deviceSeq: m.DeviceSeq, generation: m.Generation, sent: send, last: send, serverTime: server, deadlineMono: send.mono.Add(grace), deadlineWall: send.wall.Add(grace)}
 	a.secondsOnly = !strings.ContainsAny(m.ServerTime, ".,")
 	if !a.shorten(m.EndsAt) {
 		return nil, errVerdict
@@ -372,7 +378,11 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 					return ctx.Err()
 				}
 			}
+			quit := len(c.life.Quit) > 0
 			c.lifeMu.Unlock()
+			if quit {
+				return errSessionQuit
+			}
 			return errVerdict
 		}
 		c.mu.Lock()
@@ -426,7 +436,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 			return ctx.Err()
 		}
 		budgetStop := errors.Is(err, errBudgetWait) || errors.Is(err, errBudgetExhausted) || errors.Is(err, errBudgetUnavailable)
-		terminal := budgetStop || errors.Is(err, errVerdict) || errors.Is(err, errReturning) || errors.Is(err, errNoGrant)
+		terminal := budgetStop || errors.Is(err, errVerdict) || errors.Is(err, errReturning) || errors.Is(err, errNoGrant) || errors.Is(err, errNotNow)
 		var status int
 		if res != nil {
 			status = res.StatusCode
@@ -444,6 +454,10 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 		if c.life.Epoch != epoch {
 			c.lifeMu.Unlock()
 			return errVerdict
+		}
+		if len(c.life.Quit) > 0 {
+			c.lifeMu.Unlock()
+			return errSessionQuit // Whoever quits also takes the login back.
 		}
 		if websocket.CloseStatus(err) == hub.CloseCodeReplaced {
 			terminal = true
@@ -533,7 +547,7 @@ func (c *Core) runV2(ctx context.Context, d *Daemon, selected string, epoch uint
 				c.queueReturn(d.CurrentState(), "user_return")
 				c.life.TargetGrant = nil
 			}
-			if errors.Is(err, errVerdict) && len(c.life.Conflicts) == 0 || denied || budgetStop {
+			if (errors.Is(err, errVerdict) || errors.Is(err, errNotNow)) && len(c.life.Conflicts) == 0 || denied || budgetStop {
 				c.life.TargetGrant = nil
 			}
 			c.moved = 0
@@ -701,6 +715,12 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 	}
 	if v.Decision != "active" || v.Generation <= 0 || v.GrantID == "" || v.AccountID == "" || v.Mode != "lease" && v.Mode != "share" || q.GrantID != "" && q.GrantID != v.GrantID || q.Mode != "" && q.Mode != v.Mode || st.Mode == "lease" && st.GrantID != "" && st.GrantID != v.GrantID || st.GrantID == v.GrantID && st.AccountID != v.AccountID {
 		return errVerdict
+	}
+	c.lifeMu.Lock()
+	refused := c.refuses(v.AccountID, st)
+	c.lifeMu.Unlock()
+	if refused {
+		return errNotNow
 	}
 	if v.Mode == "lease" && st.GrantID == v.GrantID {
 		if st.OfflineWiped && !d.validateReturn(st, st.Generation) {
@@ -927,7 +947,7 @@ func (s *v2Stream) active(ctx context.Context) error {
 		case a := <-applying:
 			abort()
 			applying = nil
-			if errors.Is(a.err, errDesktopBusy) || errors.Is(a.err, errConfirmExpired) || errors.Is(a.err, errCardTokens) {
+			if errors.Is(a.err, errDesktopBusy) || errors.Is(a.err, errConfirmExpired) || errors.Is(a.err, errCardTokens) || errors.Is(a.err, errNotNow) {
 				return a.err
 			}
 			if a.err != nil {
@@ -1110,8 +1130,8 @@ func (s *v2Stream) active(ctx context.Context) error {
 				s.target = TargetGrant{s.cfg.ServerURL, m.TenantID, m.DeviceID, m.GrantID, m.Mode}
 				s.change = &m
 				if err := s.handshake(ctx, ""); err != nil {
-					if errors.Is(err, errConfirmExpired) {
-						return errConfirmExpired
+					if errors.Is(err, errConfirmExpired) || errors.Is(err, errNotNow) {
+						return err
 					}
 					if v.GrantID == m.GrantID && !errors.Is(err, errVerdict) && !errors.Is(err, errReturning) {
 						return err // Only the connection failed. It is still the same grant.
@@ -1245,6 +1265,9 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 			}
 		}
 	}
+	if c.refuses(m.AccountID, st) {
+		return ack, errNotNow // since ChatGPT was asked to quit for it
+	}
 	if err := c.beginOp("applying", m.GrantID, d.Writer.Homes); err != nil {
 		return ack, err
 	}
@@ -1269,6 +1292,8 @@ func (s *v2Stream) apply(ctx context.Context, m hub.ServerMessage) (hub.AgentMes
 		return ack, err
 	}
 	c.life.Op = nil
+	// Another account is in use now, and the server may come back to these.
+	c.life.NotNow = slices.DeleteFunc(c.life.NotNow, func(card string) bool { return card != m.AccountID })
 	c.desk.firstLease = nil
 	c.desk.chosen = false
 	c.confirm.generation = m.Generation

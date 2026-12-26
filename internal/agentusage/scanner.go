@@ -286,7 +286,13 @@ func (r *round) commit(j *candidate, c cursor, events []usage.ParsedEvent) error
 		if c.state.MetaStatus == usage.MetaUnreadable {
 			status = usage.MetaUnreadable
 		}
-		c.state = usage.CodexParserState{MetaStatus: status, DiscardUntilLF: c.state.DiscardUntilLF}
+		next := usage.CodexParserState{MetaStatus: status, DiscardUntilLF: c.state.DiscardUntilLF}
+		if c.state.LedgerMode == usage.LedgerRequest {
+			// This belongs to the file. Otherwise a repeated total would count as a
+			// new response once the first account is back.
+			next.LedgerMode = usage.LedgerRequest
+		}
+		c.state = next
 	} else {
 		m.ForkedFromID, m.ParentThreadID, m.CLIVersion = "", "", ""
 		if !usage.IsFirstPartyOriginator(m.Originator) {

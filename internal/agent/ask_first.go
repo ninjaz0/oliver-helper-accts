@@ -132,26 +132,38 @@ func (l *Lifecycle) hostedSince(boot int64) bool {
 	return l.Intent == "session" && l.SessionBoot != 0 && max(l.SessionBoot-boot, boot-l.SessionBoot) <= 60
 }
 
+// restarted reports that the computer was started again since a session has
+// hosted. It says so only if that is certain: the computer has been on for a
+// shorter time than back then. The clock may have been set meanwhile, and says
+// nothing.
+func (l *Lifecycle) restarted(up time.Duration) bool {
+	return l.Intent == "session" && int64(up/time.Second) < l.SessionUp
+}
+
 // InterruptedSession tells the shell for macOS whether a session has ended that
 // its user did not end. Only the shell can start its process again, which then
 // decides what comes of it.
 func InterruptedSession(dir string) bool {
-	return interruptedSession(dir, time.Now().Add(-computerUptime()).Unix())
+	up := computerUptime()
+	return interruptedSession(dir, time.Now().Add(-up).Unix(), up)
 }
 
-func interruptedSession(dir string, boot int64) bool {
+func interruptedSession(dir string, boot int64, up time.Duration) bool {
 	// An update ends it too, and has its own way to go on.
 	if r, err := ReadUpdateRecord(dir); err != nil || r != nil || pendingTicket(dir, "") {
 		return false
 	}
 	l, err := loadLifecycle(dir)
-	if err != nil || !l.hostedSince(boot) || l.TargetGrant == nil || l.PendingReturn != nil || len(l.Conflicts) > 0 {
+	if err != nil || l.Intent != "session" || l.PendingReturn != nil || len(l.Conflicts) > 0 {
 		return false
 	}
 	var st LocalState
 	raw, err := readOptionalFile(filepath.Join(dir, "agent-state.json"))
-	left := err == nil && json.Unmarshal(raw, &st) == nil && st.GrantID == l.TargetGrant.GrantID && !st.OfflineWiped && !st.ReturnWiped
-	return l.SessionLost || left && l.Op == nil
+	left := err == nil && json.Unmarshal(raw, &st) == nil && st.GrantID != "" && !st.OfflineWiped && !st.ReturnWiped
+	if len(l.Quit) > 0 || l.restarted(up) {
+		return left // Nobody else gives the user their own login back. It does not go on.
+	}
+	return l.hostedSince(boot) && l.TargetGrant != nil && (l.SessionLost || left && st.GrantID == l.TargetGrant.GrantID && l.Op == nil)
 }
 
 // LeaveSession is what the shell sends on its lifetime connection before it ends
@@ -164,6 +176,85 @@ func (c *Core) leaveSession() {
 	defer c.lifeMu.Unlock()
 	c.leaving = true
 }
+
+// What the shell sends there when its user quits, turns the computer off or logs
+// out of it, and when they have thought better of it. Nothing but these ends a
+// session for good: the shell also ends for an update, and when it fails.
+const (
+	QuitSession = "quit_session"
+	KeepSession = "keep_session"
+)
+
+// click is when somebody has clicked, as the shell counts. Each shell begins anew,
+// so that only two from the same Run can be compared. Older shells do not say.
+type click struct {
+	Run string `json:"run"`
+	N   uint64 `json:"n"`
+}
+
+func clickOf(raw json.RawMessage) (at click) {
+	_ = json.Unmarshal(raw, &at)
+	return at
+}
+
+func (a click) before(b click) bool { return a.Run != "" && a.Run == b.Run && a.N < b.N }
+
+// endedAt notes that somebody stops hosting. Whatever they had clicked on before
+// that is void, however long it still has to wait. Called with lifeMu held.
+func (c *Core) endedAt(at click) {
+	if at.Run != "" && !at.before(c.lastEnd) {
+		c.lastEnd = at
+	}
+}
+
+// QuitSession notes that the user of this session has quit, before anything is
+// done about it, and never behind an operation that is under way. From then on
+// nothing is installed. It is only done once it is on the disk: until then this
+// can be repeated. The name is for KeepSession. A service in the background goes on
+// without its shell.
+func (c *Core) QuitSession(name string, raw json.RawMessage) error {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	c.endedAt(clickOf(raw))
+	if name == "" || c.life.Intent != "session" || c.handoff.Load() || c.invalidLife && !c.unsaved {
+		return nil // An update has its own way to go on.
+	}
+	if !slices.Contains(c.life.Quit, name) {
+		c.life.Quit = append(c.life.Quit, name)
+	}
+	c.life.SessionLost = false
+	c.freezeUsage()
+	return c.writeLife()
+}
+
+// KeepSession takes that back. If there was another reason to end, that stays.
+func (c *Core) KeepSession(name string) error {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	n := slices.Index(c.life.Quit, name)
+	if n < 0 || c.handoff.Load() {
+		return nil
+	}
+	c.life.Quit = slices.Delete(c.life.Quit, n, n+1)
+	return c.saveLife()
+}
+
+// asksAgain is a click that asks for an account. It is on the disk before the
+// server hears of it.
+func (c *Core) asksAgain(raw json.RawMessage) error {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	if clickOf(raw).before(c.lastEnd) {
+		return errStoppedSince
+	}
+	if len(c.life.Quit) == 0 {
+		return nil
+	}
+	c.life.Quit = nil
+	return c.saveLife()
+}
+
+var errStoppedSince = errors.New("已停止托管，请重新选择账号")
 
 // lostParent notes that the shell of this session has gone without quitting. The
 // session ends all the same, but the next one goes on with its account.

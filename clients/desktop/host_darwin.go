@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -119,7 +120,8 @@ type macHost struct {
 	ready          chan struct{}
 	op             operationGate // host transitions, including ownership of parent and child
 	client, parent *ipcClient
-	inspectSeq     uint64 // protected by op, rejects obsolete read-only snapshots
+	session        atomic.Pointer[ipcClient] // parent, for what must not wait for op
+	inspectSeq     uint64                    // protected by op, rejects obsolete read-only snapshots
 	nextCloudCheck time.Time
 	sessionUntil   time.Time // see continueSession
 	sessionAgain   time.Time
@@ -351,6 +353,62 @@ func (h *macHost) leaveSession() {
 	_, _ = h.parent.request(ctx, agent.LeaveSession, nil)
 }
 
+// quitSession has the process of this session note that its user quits. Without
+// one, nothing is hosted for this session.
+func (h *macHost) quitSession(name string, at json.RawMessage) error {
+	if !h.hasSession() && agent.InterruptedSession(h.dir) {
+		// The last one was cut off and nobody has gone on with it yet. The next program
+		// would, so it has to hear of this first.
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := h.op.lock(ctx); err != nil {
+			return err
+		}
+		var err error
+		if !h.hasSession() {
+			err = h.startSession(ctx)
+		}
+		h.op.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return h.tellSession(agent.QuitSession, name, at)
+}
+
+func (h *macHost) hasSession() bool { return h.liveSession() != nil }
+
+// liveSession is the connection to the process of this session, nil if there is
+// none any more. It may change at any moment: use what this has returned.
+func (h *macHost) liveSession() *ipcClient {
+	p := h.session.Load()
+	if p == nil {
+		return nil
+	}
+	select {
+	case <-p.done:
+		return nil
+	default:
+		return p
+	}
+}
+func (h *macHost) keepSession(name string) { _ = h.tellSession(agent.KeepSession, name, nil) }
+
+func (h *macHost) tellSession(method, name string, at json.RawMessage) error {
+	p := h.liveSession()
+	if p == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	params := map[string]any{}
+	_ = json.Unmarshal(at, &params)
+	params["name"] = name
+	raw, _ := json.Marshal(params)
+	_, err := p.request(ctx, method, raw)
+	return err
+}
+
 // sessionPatience is how long the process of the last session may take to end.
 const sessionPatience = 30 * time.Second
 
@@ -419,6 +477,7 @@ func (h *macHost) detach() {
 			h.childTail.expected.Store(true)
 		}
 		h.parent = nil
+		h.session.Store(nil)
 		p.conn.Close()
 	}
 	h.refresh()
@@ -517,6 +576,7 @@ func (h *macHost) claimSession(ctx context.Context) error {
 		return errIncompatible
 	}
 	h.parent = p
+	h.session.Store(p)
 	return nil
 }
 
@@ -534,6 +594,17 @@ func (h *macHost) callClient(ctx context.Context, method string, raw json.RawMes
 	return result, err
 }
 
+// callDirectly asks on a connection of its own. Everything else has to wait until
+// the last request is over, and whoever cancels means just that one.
+func (h *macHost) callDirectly(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	c, err := dialIPC(ctx, agent.DefaultSocketPath(h.dir), false, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { c.conn.Close(); <-c.done }()
+	return c.Call(ctx, method, raw)
+}
+
 // How long a page waits for its turn before it is told that the core is busy.
 const snapshotPatience = 1500 * time.Millisecond
 
@@ -546,6 +617,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if p := (struct{ Person bool }{}); m == "exclusive_login_cancel" && json.Unmarshal(raw, &p) == nil && p.Person {
+		return h.callDirectly(ctx, m, raw)
 	}
 	if m == "get_snapshot" {
 		// The pages show an older state and stop their buttons when this fails.
@@ -562,6 +636,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	}
 	if h.closed {
 		return nil, agent.ErrCoreNotReady
+	}
+	if err := stillWanted(ctx, m, raw); err != nil {
+		return nil, err
 	}
 	s := h.Snapshot()
 	if m == "get_snapshot" {
@@ -618,7 +695,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 			if raw, err = withHostingIntent(raw, intent); err != nil {
 				return nil, err
 			}
-		} else if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"`+intent+`"}`)); err != nil {
+		} else if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, intent, raw)); err != nil {
 			return nil, err
 		}
 	}
@@ -718,7 +795,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		if !h.ownsSession() {
 			return agent.ErrCoreLocked
 		}
-		if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`)); err != nil {
+		if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto", nil)); err != nil {
 			return err
 		}
 		h.detach()
@@ -748,7 +825,7 @@ func (h *macHost) enable(ctx context.Context) error {
 		return errors.New("尚未确认后台运行，请检查系统设置")
 	}
 	if h.Snapshot().Lifecycle.Intent == "stopped" {
-		_, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"auto"}`))
+		_, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, "auto", nil))
 		return err
 	}
 	return nil
@@ -785,7 +862,7 @@ func (h *macHost) stopWithVersion(ctx context.Context, method string, raw json.R
 	}
 	p.OpID = h.stopID
 	params, _ := json.Marshal(p)
-	result, err := h.callClient(ctx, method, params)
+	result, err := h.callClient(ctx, method, numbered(ctx, params))
 	if err != nil {
 		if strings.Contains(err.Error(), "操作冲突") {
 			h.stopID = ""

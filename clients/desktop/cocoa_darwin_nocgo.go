@@ -16,5 +16,6 @@ func nativeRoundWindow(unsafe.Pointer, float64)         {}
 func nativeService(int) int                             { return -1 }
 func bundledAgentReady(string) bool                     { return false }
 func userQuitEvent() bool                               { return false }
+func systemEndEvent() bool                              { return false }
 
 func notifyIntervention() {}

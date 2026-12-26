@@ -668,7 +668,9 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 	if line > 0 && s.reporting(c) {
 		resp["ip"] = ipQualityOf(c, line)
 	}
-	resp["ipSignin"] = s.ipSigninOf(r.Context(), dev)
+	if v := s.ipSigninOf(r.Context(), dev); v != nil {
+		resp["ipSignin"] = v
+	}
 	held, err := s.store.IPHoldsOf(dev.ID)
 	if err != nil {
 		return err
@@ -689,18 +691,27 @@ func (s *Server) addAgentIP(resp map[string]any, r *http.Request, dev store.Devi
 
 // ipSigninOf is why a sign-in on this computer is refused, as far as it has tried
 // one lately. Clients up to 0.7.2 leave it alone. It is empty if nothing is wrong,
-// so that a client can tell that from a server that does not say.
+// and nil if that is not known: a client forgets the reason only for the former.
 func (s *Server) ipSigninOf(ctx context.Context, dev store.Device) any {
 	if v, ok := s.signinAsksOf(dev.TenantID, nil)[dev.ID]; ok {
 		return v
 	}
-	if s.signins.latest(dev.ID, s.store.Now()) {
-		if hold, line, err := s.ipRefusal(ctx, dev); err == nil && hold != nil {
-			return ipRefused(hold, line)
-		}
+	if lately, err := s.store.SigninSince(dev.ID, s.store.Now().Add(-ipSigninTold)); err != nil || !lately {
+		return nil
+	}
+	hold, line, err := s.ipRefusal(ctx, dev)
+	switch {
+	case err != nil:
+		return nil
+	case hold != nil:
+		return ipRefused(hold, line)
 	}
 	return struct{}{}
 }
+
+// ipSigninTold is for how long after it began a client may want to know how a
+// sign-in stands. It gives up after 18 minutes, and shows why for ten more.
+const ipSigninTold = 40 * time.Minute
 
 // featureIPPause is what a client says that leaves its own logins alone while
 // it is paused.

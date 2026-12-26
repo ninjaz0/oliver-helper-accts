@@ -61,7 +61,15 @@ func SaveWait(d time.Duration) (undo func()) {
 }
 
 // SessionInterrupted is InterruptedSession with the clocks of a core.
-func SessionInterrupted(c *Core) bool { return interruptedSession(c.stateDir, c.bootTime()) }
+func SessionInterrupted(c *Core) bool {
+	return interruptedSession(c.stateDir, c.bootTime(), c.uptime())
+}
+
+// HoldOperations is an operation that takes until done is called.
+func HoldOperations(c *Core) (done func()) { c.opMu.Lock(); return c.opMu.Unlock }
+
+// LeaveInOrder is what the shell of a session says before it ends.
+func LeaveInOrder(c *Core) { c.leaveSession() }
 
 // LoseSessionParent is what follows when the shell of a session has gone.
 func LoseSessionParent(c *Core) { c.lostParent(); c.parent.Store(false) }
@@ -114,6 +122,23 @@ func RefusesWrites(c *Core, refuse func(path string) error) {
 	c.mu.Lock()
 	c.daemon.Writer.beforeWrite = refuse
 	c.mu.Unlock()
+}
+
+// HearsWrites does that for a program that has not started yet, or is Frozen.
+func HearsWrites(c *Core, hear func(path string) error) {
+	c.beforeWrite = hear
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.daemon != nil && c.daemon.Writer != nil {
+		c.daemon.Writer.beforeWrite = hear
+	}
+}
+
+// Frozen runs f while nothing on this computer changes.
+func Frozen(c *Core, f func()) {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	f()
 }
 
 // SteadyClock makes the clock for terms out of the parts of a test.

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -92,6 +93,16 @@ func TestLifecycleSessionParent(t *testing.T) {
 		defer srv.lifeMu.Unlock()
 		return srv.leaving
 	}
+	quit := func() string {
+		l, err := loadLifecycle(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(l.Quit, " ")
+	}
+	if request(QuitSession, `{"name":"x"}`).OK || quit() != "" {
+		t.Fatal("somebody else quits")
+	}
 	if request(LeaveSession, "").OK || leaving() {
 		t.Fatal("somebody else ends the session")
 	}
@@ -100,6 +111,17 @@ func TestLifecycleSessionParent(t *testing.T) {
 	}
 	if !request("set_hosting_intent", `{"intent":"session"}`).OK {
 		t.Fatal("intent")
+	}
+	srv.opMu.Lock() // It does not wait for another operation.
+	if !request(QuitSession, `{"name":"x"}`).OK || quit() != "x" || !request(KeepSession, `{"name":"y"}`).OK || quit() != "x" ||
+		!request(KeepSession, `{"name":"x"}`).OK || quit() != "" || !request(QuitSession, `{"name":"z"}`).OK || quit() != "z" {
+		t.Fatal("the shell cannot say that its user quits", quit())
+	}
+	srv.opMu.Unlock()
+	// A click from before arrives late, one after it does not.
+	if !request(QuitSession, `{"name":"z","run":"r","n":4}`).OK || request("set_hosting_intent", `{"intent":"session","run":"r","n":3}`).OK || quit() != "z" ||
+		!request("set_hosting_intent", `{"intent":"session","run":"r","n":5}`).OK || quit() != "" {
+		t.Fatal("the order of the clicks does not count", quit())
 	}
 	if !request(LeaveSession, "").OK || !leaving() {
 		t.Fatal("the shell cannot say that it ends in order")
