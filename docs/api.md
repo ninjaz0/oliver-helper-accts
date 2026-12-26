@@ -851,7 +851,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
 | `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
 | `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
-| `GET /api/invite` | 自己的邀请码和返利 |
+| `GET /api/invite` | 自己的邀请码和返利。本人和邀请码均启用、码未过期且有剩余名额时，额外返回 `shareCode`，值同 `code`。字段缺失时战报不附邀请码。 |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
 | `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |

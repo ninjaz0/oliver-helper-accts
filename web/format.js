@@ -570,7 +570,7 @@ const DAY_MS = 86400000;
 function rfc3339(ms) {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
-function bjDate(ms) {
+export function bjDate(ms) {
   return new Date(ms + BJ_OFFSET_MS).toISOString().slice(0, 10);
 }
 function bjHour(ms) {
