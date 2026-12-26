@@ -1,7 +1,8 @@
 -- What the desktop clients and the website asked to buy. A client whose answer
 -- was lost asks again, and either learns what became of its request or ends it
--- for good. So these rows are never deleted: a request that was ended could
--- come through after all. An older server ignores this table.
+-- for good. A request that was ended could come through after all, so its row
+-- stays for 90 days. The others are never deleted. An older server ignores this
+-- table.
 CREATE TABLE IF NOT EXISTS client_requests (
     tenant_id TEXT NOT NULL REFERENCES tenants(id),
     idem TEXT NOT NULL,

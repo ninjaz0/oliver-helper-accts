@@ -734,7 +734,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 	}
 	switch {
 	case relogin && a.Status == "needs_relogin" && !openLogin:
-		if _, err = s.loseOrderTx(tx, a.ID, problem, lost, now); err != nil {
+		if _, err = s.loseOrderTx(tx, a.ID, problem, lost, true, now); err != nil {
 			return false, err
 		}
 	case lost && (a.Status == "assigned" || openLogin):
@@ -744,7 +744,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 		if !other {
 			fault = "blocked"
 		}
-		if err = s.faultTx(tx, a, fault, now); err != nil {
+		if err = s.faultTx(tx, a, fault, true, now); err != nil {
 			return false, err
 		}
 	}
