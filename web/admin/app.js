@@ -205,7 +205,8 @@ function leaveForPortal() {
 }
 
 function syncStatus(status) {
-  const { banner, badge } = snapshotFreshness({ ...status, lastSyncedAt: status.lastSyncedAt || lastSync });
+  const { banner, badge, stale } = snapshotFreshness({ ...status, lastSyncedAt: status.lastSyncedAt || lastSync });
+  $('#workspace').classList.toggle('is-stale-snapshot', stale);
   $('#sync-banner').hidden = !banner;
   $('#sync-banner').textContent = banner;
   lastSync = status.lastSyncedAt || lastSync;
@@ -1085,7 +1086,13 @@ const quota = createQuotaChart({
 });
 quota.listen();
 
+let forecastTimer;
 function showDetail(item) {
+  clearTimeout(forecastTimer);
+  const delay = Date.parse(item?.raw.quotaForecast?.validUntil) - clock.now() - clock.uncertaintyMs();
+  if (delay > 0) forecastTimer = setTimeout(() => {
+    if ($('#account-detail')) renderAccountManagement(state.snap);
+  }, Math.ceil(delay));
   const pane = $('#account-detail'), other = pane.dataset.shown !== (item?.key || '');
   pane.dataset.shown = item?.key || '';
   pane.classList.toggle('is-open', !!item && !!state.accountKey);

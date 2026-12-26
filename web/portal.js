@@ -337,6 +337,7 @@ async function boot() {
     },
     onStatusChange(status) {
       const health = snapshotFreshness(status);
+      $('#portal-content').classList.toggle('is-stale-snapshot', health.stale);
       $('#sync-warning').hidden = !health.banner;
       $('#sync-warning').textContent = health.banner;
     },
@@ -710,7 +711,7 @@ function scheduleDeadline(s) {
     ...ctx.pools.map(p => p.expiresAt), ...ctx.grants.map(g => g.endsAt),
     ...ctx.accounts.flatMap(a => [a.rateLimitResetAt, a.quota?.primaryResetAt, a.quota?.secondaryResetAt]),
     ...(state.snap.exclusiveAccounts || []).filter(a => a.tenantId === s.tenantId)
-      .flatMap(a => [a.endsAt, a.quotaValidUntil]),
+      .flatMap(a => [a.endsAt, a.quotaValidUntil, a.quotaForecast?.validUntil]),
     ...(s.budget?.budgets || []).flatMap(b => [b.resetAt, b.nextCheckAt, b.checkedAt && b.checkedAt + 60]),
     s.eligibleUntil,
   ];

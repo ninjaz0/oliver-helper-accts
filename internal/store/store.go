@@ -410,6 +410,7 @@ func (s *Store) InstallationID() string { return s.installationID }
 type QuotaReading struct {
 	CardID, TenantID string // no tenant while the card is in stock
 	At               int64  // unix seconds, when the check began
+	StartedAt        int64  // unix seconds, start of this assignment
 	Windows          []ExclusiveWindow
 }
 
@@ -424,7 +425,7 @@ func (s *Store) SetOnQuotaRead(fn func(QuotaReading)) {
 }
 
 // tellQuota must only be called after the reading has been committed.
-func (s *Store) tellQuota(card, tenant string, readMs int64, windows []ExclusiveWindow) {
+func (s *Store) tellQuota(card *ExclusiveCard, readMs int64, windows []ExclusiveWindow) {
 	hook := s.quotaRead.Load()
 	if hook == nil {
 		return
@@ -434,7 +435,7 @@ func (s *Store) tellQuota(card, tenant string, readMs int64, windows []Exclusive
 			log.Printf("quota reading hook panic: %v", r)
 		}
 	}()
-	(*hook)(QuotaReading{CardID: card, TenantID: tenant, At: readMs / 1000, Windows: windows})
+	(*hook)(QuotaReading{CardID: card.ID, TenantID: card.TenantID, At: readMs / 1000, StartedAt: card.startedAt, Windows: windows})
 }
 
 // Grant activity actions reported to OnGrantActivity hooks.

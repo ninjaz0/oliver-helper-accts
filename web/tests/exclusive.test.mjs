@@ -596,3 +596,32 @@ test('checking a card suspends assignment and editing in both the list and detai
   assert.match(page, /读取中/);
   assert.match(page, /data-acc-del=/);
 });
+
+test('exclusive forecast appears once, only by a live reading in the hero and detail', async () => {
+  const { quotaChart } = await import('../admin/quota-chart.js');
+  const time = new Date(2026, 11, 7, 20).getTime(), iso = minutes => new Date(time + minutes * 60000).toISOString();
+  const quota = [{ seconds: 18000, remaining: 18, resetAt: iso(150) }, { seconds: 604800, remaining: 64, resetAt: iso(7200) }];
+  const quotaForecast = { seconds: 18000, validUntil: iso(15), emptyAt: iso(60) };
+  const mine = { ...card, status: 'assigned', canAssign: false, autoCandidate: true, endsAt: iso(12000),
+    quotaUpdatedAt: iso(0), quotaValidUntil: iso(45), quota, quotaForecast };
+  const home = (over = {}, clock = time) => exclusivePortal([{ ...mine, ...over }], clock);
+  const [item] = accountItems({ exclusiveAccounts: [mine] }, { clock: time });
+  const chart = ({ windows }) => quotaChart({ now: time / 1000, windows: windows.map(w => ({ ...w, rows: [] })) });
+  for (const html of [home(), accountDetail(item, { clock: time }), accountDetail(item, { clock: time, chart })]) {
+    assert.match(html, /今晚 9 点左右用完/);
+    assert.equal(html.split('照现在的速度').length, 2);
+  }
+  assert.doesNotMatch(accountList([item]), /照现在的速度/);
+  for (const over of [{ quotaForecast: undefined }, { quotaError: '失败' }, { quotaValidUntil: iso(0) }, { autoCandidate: false },
+    { signinLost: true }, { quota: [{ ...quota[0], remaining: 0 }, quota[1]] }, { quota: [quota[0], { ...quota[1], resetAt: iso(-1) }] },
+    { quotaForecast: { ...quotaForecast, emptyAt: iso(151) } }, { quotaForecast: { ...quotaForecast, emptyAt: 'unknown' } },
+    { endsAt: iso(55) }]) assert.doesNotMatch(home(over), /照现在的速度/);
+  assert.doesNotMatch(home({}, time + 900000), /照现在的速度/);
+  assert.equal(cardWindows(mine, { now: () => time, inBand: t => t === time + 900000 })[0].forecast, undefined);
+  const weekly = minutes => home({ planType: 'pro', quota: [quota[1]], quotaForecast: { ...quotaForecast, seconds: 604800, emptyAt: iso(minutes) } });
+  assert.match(weekly(30), /半小时内用完/);
+  assert.match(weekly(1440), /明晚用完/);
+  assert.match(weekly(1441), /周二用完/);
+  assert.match(weekly(2880), /周三用完/);
+  assert.match(weekly(2881), /撑不到周六重置/);
+});

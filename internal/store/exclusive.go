@@ -240,6 +240,7 @@ type ExclusiveCard struct {
 	EndsAt          string            `json:"endsAt"`
 	ServiceDays     int64             `json:"serviceDays"`
 	Status          string            `json:"status"`
+	QuotaForecast   *QuotaForecast    `json:"quotaForecast,omitempty"`
 	Quota           []ExclusiveWindow `json:"quota,omitempty"`
 	AutoCandidate   bool              `json:"autoCandidate"`
 	QuotaValidUntil string            `json:"quotaValidUntil,omitempty"`
@@ -306,6 +307,16 @@ type ExclusiveCard struct {
 
 // serverReady: the server can deliver the card itself, once its token is current.
 func (a *ExclusiveCard) serverReady() bool { return a.Generation > 0 && !a.relogin }
+
+// ServiceStartedAt is used to exclude history from an earlier assignment.
+func (a ExclusiveCard) ServiceStartedAt() int64 { return a.startedAt }
+
+// QuotaForecast is for display only, never for automatic switching.
+type QuotaForecast struct {
+	Seconds    int64  `json:"seconds"`
+	EmptyAt    string `json:"emptyAt"`
+	ValidUntil string `json:"validUntil"`
+}
 
 type ExclusiveWindow struct {
 	Seconds   int64   `json:"seconds"`
@@ -739,7 +750,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 		return false, nil
 	}
 	s.forgetFailures(a.ID)
-	s.tellQuota(a.ID, before.TenantID, readAt, windows)
+	s.tellQuota(&before, readAt, windows)
 	return true, nil
 }
 
