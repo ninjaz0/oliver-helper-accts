@@ -2,6 +2,8 @@ package server
 
 import (
 	"fmt"
+	"io"
+	"net/http"
 	"testing"
 	"time"
 
@@ -19,8 +21,13 @@ func (f *loginFixture) unchecked() bool {
 	if err := f.store.CreateSession(f.sessionHash("later"), "platform", "", time.Hour); err != nil {
 		f.t.Fatal(err)
 	}
-	card := exclusiveRequest(f.t, f.gatewayFixture, "GET", "/api/state", "later", nil, 200)["exclusiveAccounts"].([]any)[0].(map[string]any)
-	return card["logins"].([]any)[0].(map[string]any)["unchecked"] == true
+	for _, card := range exclusiveRequest(f.t, f.gatewayFixture, "GET", "/api/state", "later", nil, 200)["exclusiveAccounts"].([]any) {
+		if logins, _ := card.(map[string]any)["logins"].([]any); len(logins) > 0 {
+			return logins[0].(map[string]any)["unchecked"] == true
+		}
+	}
+	f.t.Fatal("no sign-in")
+	return false
 }
 
 // A customer who signs in notices nothing of the look that the server takes,
@@ -175,5 +182,101 @@ func TestReportedFaultReplacesOneCard(t *testing.T) {
 	orders, _, _ := f.store.Orders("", "", 0, 10)
 	if len(orders) != 1 || orders[0].ID != order || orders[0].Status != store.OrderAftersale || orders[0].CardID != next || f.reads.Load() != 0 {
 		t.Fatalf("%+v", orders[0])
+	}
+}
+
+// checked is a customer whose computer has just uploaded a sign-in, and what
+// OpenAI answers from now on.
+func checked(t *testing.T, answer func(w http.ResponseWriter)) (f *loginFixture, order, card string) {
+	f, order, card = shopWithCards(t)
+	flow := f.agentCall("exclusive/login/start", map[string]any{"id": card}, 200)["flow"]
+	f.agentCall("exclusive/login/result", map[string]any{"id": card, "flow": flow, "version": 1, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": "device-rt-1"}, 200)
+	f.names("one@example.test", "plus")
+	f.answer.Store(&answer)
+	return f, order, card
+}
+
+func blockedAnswer(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusUnauthorized)
+	io.WriteString(w, `{"error":{"code":"account_deactivated"}}`)
+}
+
+// The computer renews its login while the server still asks about the old one.
+func TestLateAnswerAboutTheLoginBefore(t *testing.T) {
+	for _, by := range []string{"check", "report"} {
+		t.Run(by, func(t *testing.T) {
+			var f *loginFixture
+			var card string
+			var order string
+			f, order, card = checked(t, func(w http.ResponseWriter) {
+				f.answer.Store(nil)
+				f.agentCall("exclusive/login/tokens", map[string]any{"id": card, "version": 2, "accessToken": f.token("plus", 240*time.Hour), "refreshToken": "device-rt-2"}, 200)
+				blockedAnswer(w)
+			})
+			if by == "check" {
+				f.coord.CheckOwnLogins(t.Context())
+			} else if err := f.coord.VerifyOwnPlan(t.Context(), card, f.device.ID); err != nil {
+				t.Fatal(err)
+			}
+			if f.reads.Load() != 1 {
+				t.Fatal(f.reads.Load())
+			}
+			works := func() {
+				t.Helper()
+				orders, _, err := f.store.Orders("", "", 0, 10)
+				if a := f.only(); err != nil || a["status"] != "assigned" || a["login"] != "device" || a["loginVersion"] != 2.0 || a["quotaError"] != nil ||
+					orders[0].ID != order || orders[0].Status != store.OrderActive || orders[0].CardID != card {
+					t.Fatal(err, a, orders[0])
+				}
+			}
+			works()
+			f.coord.CheckOwnLogins(t.Context())
+			if works(); f.unchecked() || f.reads.Load() != 2 {
+				t.Fatal(f.reads.Load())
+			}
+		})
+	}
+}
+
+// Once the server knows that an account is blocked, it does not ask again.
+func TestBlockedLoginIsNotAskedAboutAgain(t *testing.T) {
+	f, _, card := checked(t, blockedAnswer)
+	now := time.Now()
+	f.store.SetClock(func() time.Time { return now })
+	f.coord.CheckOwnLogins(t.Context())
+	a, err := f.store.Exclusive(card)
+	orders, _, _ := f.store.Orders("", "", 0, 10)
+	if err != nil || a.Fault != "blocked" || orders[0].Status != store.OrderAftersale || f.reads.Load() != 1 {
+		t.Fatal(a.Fault, orders[0].Status, f.reads.Load(), err)
+	}
+	for range 5 {
+		now = now.Add(7 * time.Hour)
+		f.coord.CheckOwnLogins(t.Context())
+	}
+	if f.reads.Load() != 1 {
+		t.Fatal("asked again", f.reads.Load())
+	}
+}
+
+func TestLoginCheckWaitsAsAsked(t *testing.T) {
+	f, _, _ := checked(t, func(w http.ResponseWriter) {
+		w.Header().Set("Retry-After", "600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	now := time.Now()
+	f.store.SetClock(func() time.Time { return now })
+	f.coord.CheckOwnLogins(t.Context())
+	for range 9 {
+		now = now.Add(time.Minute)
+		f.coord.CheckOwnLogins(t.Context())
+	}
+	if n := f.reads.Load(); n != 1 {
+		t.Fatal("did not wait", n)
+	}
+	f.answer.Store(nil)
+	now = now.Add(time.Minute + time.Second)
+	f.coord.CheckOwnLogins(t.Context())
+	if f.reads.Load() != 2 || f.unchecked() {
+		t.Fatal(f.reads.Load())
 	}
 }

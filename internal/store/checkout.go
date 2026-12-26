@@ -264,6 +264,10 @@ const (
 	// closedKept is for how long an ended number is remembered. Nothing that was
 	// sent before can still arrive after that.
 	closedKept = 90 * 86400
+
+	// endedRequest is true for a row of client_requests that only says so. A
+	// registration has neither an order nor a payment, but it names what it was.
+	endedRequest = `what='' AND order_id='' AND topup_no=''`
 )
 
 // CloseRequest settles a request whose answer was lost. Either it went through,
@@ -287,7 +291,7 @@ func (s *Store) CloseRequest(b Buyer, idem string) (CheckoutResult, error) {
 		return v, err
 	}
 	now, recent := s.Now().Unix(), 0
-	if err = tx.QueryRow(`SELECT count(*) FROM client_requests WHERE tenant_id=? AND device_id=? AND order_id='' AND topup_no='' AND created_at>?`, b.Tenant, b.Device, now-closedWindow).Scan(&recent); err != nil {
+	if err = tx.QueryRow(`SELECT count(*) FROM client_requests WHERE tenant_id=? AND device_id=? AND `+endedRequest+` AND created_at>?`, b.Tenant, b.Device, now-closedWindow).Scan(&recent); err != nil {
 		return CheckoutResult{}, err
 	}
 	if recent >= closedMax {

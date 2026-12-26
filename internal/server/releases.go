@@ -32,6 +32,10 @@ func (s *Server) registerReleaseRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /downloads/{subpath...}", host.handleDownload)
 }
 
+// releaseTrust is how long the digest of a file that looks unchanged is used. A
+// file can also be damaged on the disk.
+const releaseTrust = time.Hour
+
 // verifiedObject is what is known about one file. mu is held while it is being
 // hashed, so that everybody else waits for that result.
 type verifiedObject struct {
@@ -110,9 +114,9 @@ func loadRelease(root *os.Root) (update.ReleaseManifest, error) {
 }
 
 // Check the open descriptor, not a second lookup by pathname. The digest of a
-// file is reused while the inode, size and modification time match.
-// Timestamps are coarse on Linux, so a file changed just before it was hashed
-// could change again without a visible difference. Hash it again instead.
+// file is reused while the inode, size and times match, for releaseTrust at
+// most. Timestamps are coarse on Linux, so a file changed just before it was
+// hashed could change again without a visible difference. Hash it again instead.
 func (s *releaseHost) digest(f *os.File, fi os.FileInfo) (string, error) {
 	s.mu.Lock()
 	known := s.verified[f.Name()]
@@ -127,7 +131,7 @@ func (s *releaseHost) digest(f *os.File, fi os.FileInfo) (string, error) {
 	known.mu.Lock()
 	defer known.mu.Unlock()
 	if known.info != nil && os.SameFile(fi, known.info) && fi.Size() == known.info.Size() && fi.ModTime().Equal(known.info.ModTime()) &&
-		known.checked.Sub(fi.ModTime()) > time.Second {
+		changedAt(fi).Equal(changedAt(known.info)) && known.checked.Sub(changedAt(fi)) > time.Second && time.Since(known.checked) < releaseTrust {
 		return known.sum, nil
 	}
 	started := time.Now()

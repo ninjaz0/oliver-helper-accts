@@ -141,11 +141,16 @@ func (c *Coordinator) readOwnQuota(ctx context.Context, l store.OwnLogin) error 
 				return err
 			}
 		}
+		if wait := askedToWait(err, c.store.Now()); wait > 0 {
+			if err := c.store.LoginChecked(l, false, wait); err != nil {
+				return err
+			}
+		}
 		return c.store.SaveOwnQuota(l, res.Quota, "额度暂时读取失败，请稍后重试")
 	}
 	switch {
 	case namesAccount(res, l.Email):
-		if err := c.store.LoginChecked(l, true); err != nil {
+		if err := c.store.LoginChecked(l, true, 0); err != nil {
 			return err
 		}
 	case res.Email != "":
@@ -200,11 +205,12 @@ func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor stri
 		defer cancel()
 		res, err := c.oauth.Refresh(exchange, l.Bundle.RefreshToken, "")
 		if blocked(err) {
-			// Only the access token of this version has been seen working.
-			unproven := l
-			unproven.Version = 0
-			if _, err := c.store.ConfirmFault(unproven, "blocked"); err != nil {
+			stands, err := c.store.ConfirmRenewalFault(l, "blocked")
+			if err != nil {
 				return err
+			}
+			if !stands {
+				return fmt.Errorf("%w: 登录或账号资料已更新，请刷新列表", store.ErrConflict)
 			}
 			return fmt.Errorf("%w: %s", store.ErrConflict, store.NoteBlocked)
 		}
@@ -229,7 +235,7 @@ func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor stri
 		}
 		if l.Version++; named {
 			// These tokens come from OpenAI itself.
-			if err = c.store.LoginChecked(l, true); err != nil {
+			if err = c.store.LoginChecked(l, true, 0); err != nil {
 				return err
 			}
 		}

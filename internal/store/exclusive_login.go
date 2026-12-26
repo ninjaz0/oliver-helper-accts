@@ -717,10 +717,10 @@ func (s *Store) failDeviceLogin(tenant, device, card, flow, fault string, life i
 		}
 		return out, s.commitExclusive(tx, tenant, "", true)
 	}
-	if err = s.reissueTx(tx, o, note+"，自动更换", "system", now); err != nil {
+	if err = s.reissueTx(tx, o, note+firstReplaced, "system", now); err != nil {
 		return out, err
 	}
-	if err = noteFirstReplacementTx(tx, o, card, now); err != nil {
+	if err = requireOne(tx.Exec(`UPDATE shop_orders SET auto_replaced=1 WHERE id=?`, o.ID)); err != nil {
 		return out, err
 	}
 	out.Outcome = FaultWaiting
@@ -748,11 +748,22 @@ func (s *Store) deliverWaitingTx(tx *sql.Tx, order string, now int64) (string, e
 
 // ConfirmFault takes a card out of use after the server itself found with a
 // computer's login that the subscription ended. The time that is left is kept
-// for the owner. It reports false if that login has ended meanwhile, or the
-// administrator has corrected the plan: then the answer is out of date, and
-// nothing changes. The switch may replace the card only if the server has seen
-// before that this version of the login belongs to it.
+// for the owner. It reports false if that login has been renewed or has ended
+// meanwhile, or the administrator has corrected the plan: then the answer is out
+// of date, and nothing changes. The switch may replace the card only if the
+// server has seen before that this version of the login belongs to it.
 func (s *Store) ConfirmFault(l OwnLogin, fault string) (bool, error) {
+	return s.confirmFault(l, fault, false)
+}
+
+// ConfirmRenewalFault does the same after OpenAI refused to renew a login. What
+// the server has seen working is its access token, not the one for renewals, so
+// an administrator decides about another card.
+func (s *Store) ConfirmRenewalFault(l OwnLogin, fault string) (bool, error) {
+	return s.confirmFault(l, fault, true)
+}
+
+func (s *Store) confirmFault(l OwnLogin, fault string, renewal bool) (bool, error) {
 	if !IsFault(fault) {
 		return false, ErrInvalid
 	}
@@ -765,7 +776,7 @@ func (s *Store) ConfirmFault(l OwnLogin, fault string) (bool, error) {
 	defer s.rollbackTx(tx)
 	now := s.Now().Unix()
 	var current bool
-	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE id=? AND card_id=? AND tenant_id=? AND state='active' AND NOT `+loginOverSQL+`)`, l.ID, l.CardID, l.TenantID, now).Scan(&current); err != nil || !current {
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_logins WHERE id=? AND version=? AND card_id=? AND tenant_id=? AND state='active' AND NOT `+loginOverSQL+`)`, l.ID, l.Version, l.CardID, l.TenantID, now).Scan(&current); err != nil || !current {
 		return false, err
 	}
 	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, l.CardID), now)
@@ -779,7 +790,7 @@ func (s *Store) ConfirmFault(l OwnLogin, fault string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if err = s.faultTx(tx, a, fault, proven, now); err != nil {
+	if err = s.faultTx(tx, a, fault, proven && !renewal, now); err != nil {
 		return false, err
 	}
 	err = s.commitExclusive(tx, a.TenantID, "", true)
@@ -1211,10 +1222,10 @@ func (s *Store) SaveOwnQuota(l OwnLogin, q QuotaSnapshot, problem string) error 
 	}
 	defer tx.Rollback()
 	now := s.Now().Unix()
-	// A late reading must not cross a change of holder or plan.
+	// A late reading must not cross a renewal or a change of holder or plan.
 	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=? AND tenant_id=? AND plan_type=?
- AND EXISTS(SELECT 1 FROM exclusive_logins WHERE id=? AND device_id=? AND card_id=exclusive_accounts.id
- AND tenant_id=exclusive_accounts.tenant_id AND state='active' AND NOT `+loginOverSQL+`)`, l.CardID, l.TenantID, l.Plan, l.ID, l.DeviceID, now), now)
+ AND EXISTS(SELECT 1 FROM exclusive_logins WHERE id=? AND version=? AND device_id=? AND card_id=exclusive_accounts.id
+ AND tenant_id=exclusive_accounts.tenant_id AND state='active' AND NOT `+loginOverSQL+`)`, l.CardID, l.TenantID, l.Plan, l.ID, l.Version, l.DeviceID, now), now)
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}

@@ -978,7 +978,7 @@ func TestEveryWayToLoseAnAccount(t *testing.T) {
 		{"the server asks with a computer's login", ClientLoginOn, func(f *shopFixture, u, d, card string) error {
 			l, err := f.st.OwnLogins(card)
 			if err == nil {
-				err = f.st.LoginChecked(l[0], true)
+				err = f.st.LoginChecked(l[0], true, 0)
 			}
 			if err == nil {
 				_, err = f.st.ConfirmFault(l[0], "plan")

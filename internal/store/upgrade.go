@@ -16,21 +16,20 @@ var errUnknownLayout = fmt.Errorf("%w，请使用完整的 0.6.0 备份（含直
 
 // Differences from 55f5a52, the last deployed 0.6.0 server.
 var tablesAdded070 = map[string]bool{
-	"exclusive_logins":        true,
-	"exclusive_signins":       true,
-	"client_devices":          true,
-	"client_refused":          true,
-	"shop_auto_reissues":      true,
-	"client_requests":         true,
-	"ip_holds":                true,
-	"ip_changes":              true,
-	"ip_passes":               true,
-	"ip_clients":              true,
-	"ip_waivers":              true,
-	"ip_uses":                 true,
-	"ip_exclusions":           true,
-	"exclusive_login_checks":  true,
-	"shop_first_replacements": true,
+	"exclusive_logins":       true,
+	"exclusive_signins":      true,
+	"client_devices":         true,
+	"client_refused":         true,
+	"shop_auto_reissues":     true,
+	"client_requests":        true,
+	"ip_holds":               true,
+	"ip_changes":             true,
+	"ip_passes":              true,
+	"ip_clients":             true,
+	"ip_waivers":             true,
+	"ip_uses":                true,
+	"ip_exclusions":          true,
+	"exclusive_login_checks": true,
 }
 
 var columnsAdded070 = strings.Fields(`

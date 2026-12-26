@@ -712,7 +712,7 @@ func (s *Store) PruneAuth() error {
 		{`DELETE FROM auth_limits WHERE max(since,until)<?`, now - 2*86400},
 		{`DELETE FROM auth_events WHERE at<?`, now - 90*86400},
 		{`DELETE FROM security_alerts WHERE seen=1 AND last_at<?`, now - 90*86400},
-		{`DELETE FROM client_requests WHERE order_id='' AND topup_no='' AND created_at<?`, now - closedKept},
+		{`DELETE FROM client_requests WHERE ` + endedRequest + ` AND created_at<?`, now - closedKept},
 	} {
 		if _, err := s.db.Exec(q.sql, q.at); err != nil {
 			return err

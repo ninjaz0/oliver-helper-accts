@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -252,23 +253,32 @@ func TestReleaseFilesAreHashedOnce(t *testing.T) {
 		}
 		return sum, !h.verified[path].checked.Equal(before)
 	}
-	write("first", old)
-	if sum, read := digest(); sum != hexSum([]byte("first")) || !read {
-		t.Fatal(sum, read)
-	}
-	h.verified[path].checked = time.Now().Add(-30 * time.Minute) // long ago
-	if sum, read := digest(); sum != hexSum([]byte("first")) || read {
-		t.Fatal("read a file that has not changed", sum)
-	}
-	write("other", old.Add(time.Second)) // of the same size
-	if sum, read := digest(); sum != hexSum([]byte("other")) || !read {
-		t.Fatal("a change went unnoticed", sum)
-	}
-	write("fresh", time.Now())
-	for range 2 {
-		if sum, read := digest(); sum != hexSum([]byte("fresh")) || !read {
-			t.Fatal("trusted a file that was just written", sum)
+	want := func(data string, reads bool) {
+		t.Helper()
+		if sum, read := digest(); sum != hexSum([]byte(data)) || read != reads {
+			t.Fatal(data, sum, read)
 		}
+	}
+	settle := func() { time.Sleep(1100 * time.Millisecond) } // see changedAt
+	write("first", old)
+	want("first", true)
+	if runtime.GOOS == "linux" {
+		want("first", true) // it was written just now
+		settle()
+		want("first", true)
+	}
+	want("first", false)
+	h.verified[path].checked = time.Now().Add(-releaseTrust)
+	want("first", true) // once in a while
+	want("first", false)
+	write("other", old.Add(time.Second)) // of the same size
+	want("other", true)
+	if runtime.GOOS == "linux" {
+		settle()
+		want("other", true)
+		want("other", false)
+		write("third", old.Add(time.Second)) // and of the same time
+		want("third", true)
 	}
 	var wg sync.WaitGroup
 	write("many!", old.Add(time.Minute))

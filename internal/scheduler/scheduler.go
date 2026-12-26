@@ -83,7 +83,10 @@ type Coordinator struct {
 	soon     []soonRead // exclusive cards to read now, see wantReading
 	soonWake chan struct{}
 
-	checkWake chan struct{} // see WakeLoginChecks
+	checkWake  chan struct{} // see WakeLoginChecks
+	checkMu    sync.Mutex
+	checkFrom  time.Time // the present round of CheckOwnLogins
+	checkAsked int       // how often it has asked in that round
 
 	healthOnce   sync.Once
 	health       *healthState

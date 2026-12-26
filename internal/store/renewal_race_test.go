@@ -22,7 +22,7 @@ func TestDeviceReportWaitsForTheAdministrator(t *testing.T) {
 	f.now = f.now.Add(day)
 	own, err := f.st.OwnLogins(card)
 	exclusiveOK(t, err)
-	exclusiveOK(t, f.st.LoginChecked(own[0], true))
+	exclusiveOK(t, f.st.LoginChecked(own[0], true, 0))
 	exclusiveOK(t, f.st.LoseDeviceLogin(u, d, card, 1))
 	next := f.unseen("two", "plus")
 	out, err := f.refuse(u, d, card, "blocked")
