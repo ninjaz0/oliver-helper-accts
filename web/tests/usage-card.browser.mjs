@@ -358,6 +358,61 @@ for (const [name, width, colorScheme] of [['light', 1250, 'light'], ['dark', 125
   });
 }
 
+test('badges: named row in every style with one to three pins and a single day', async t => {
+  const album = { ...sampleAlbum(), pending: false };
+  const { page, mock, open, click, ready } = await portal(t, { album });
+  const names = ['亿点高度', '月亮值班', '周末野营'];
+  const choose = name => page.locator('.medal-picker label').filter({ hasText: name }).click();
+  const painted = () => page.evaluate(() => window.labels.splice(0));
+  const src = () => page.locator('.usage-card__preview img').getAttribute('src');
+  const phone = shots && await browser.newPage({ offline: true, viewport: { width: 390, height: 520 } });
+  if (phone) t.after(() => phone.close());
+  async function check(name, count) {
+    await ready();
+    const labels = await painted();
+    assert.deepEqual(labels.filter(x => names.includes(x)), names.slice(0, count));
+    assert.ok(labels.indexOf(names[0]) < labels.indexOf('Oliver ACCTS'));
+    if (name.includes('single')) assert.ok(labels.includes('本周已记录 1 天'));
+    if (!shots) return;
+    const png = await exportCard(page, name);
+    await phone.setContent('<body style="margin:0"><img width="390" height="520"></body>');
+    await phone.locator('img').evaluate(async (el, data) => {
+      el.src = 'data:image/png;base64,' + data;
+      await el.decode();
+    }, png.toString('base64'));
+    await phone.screenshot({ path: join(shots, name + '-390.png') });
+  }
+  await open();
+  await artwork(page, '.medal-picker img');
+  for (const style of ['mountain', 'poster', 'arcade']) {
+    const original = await src();
+    for (const [i, name] of names.entries()) {
+      await painted();
+      await choose(name);
+      await check(style + '-' + (i + 1), i + 1);
+    }
+    for (const name of names) await choose(name);
+    assert.ok(await src() === original, 'deselecting all must restore the original PNG');
+    await click('[data-change]');
+    await ready();
+  }
+  await page.keyboard.press('Escape');
+  mock.values = [8642];
+  await open();
+  await artwork(page, '.medal-picker img');
+  for (const name of names.slice(0, 2)) await choose(name);
+  await painted();
+  await choose(names[2]);
+  for (const style of ['mountain', 'poster', 'arcade']) {
+    await check(style + '-single', 3);
+    await click('.usage-card__settings input');
+    await check(style + '-single-noinvite', 3);
+    await click('.usage-card__settings input');
+    await painted();
+    await click('[data-change]');
+  }
+});
+
 test('badges: the report is usable before badges arrive', async t => {
   const { page, open, mock } = await portal(t, { album: { ...sampleAlbum(), pending: false } });
   await page.waitForSelector('#pu-badges');

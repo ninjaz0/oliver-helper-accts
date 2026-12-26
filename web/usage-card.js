@@ -133,7 +133,8 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
     modal.announce('');
     try {
       const attached = checkbox.checked && invite;
-      const canvas = drawCard(stats, style, attached, picker.images());
+      const pins = picker.pins();
+      const canvas = drawCard(stats, style, attached, pins);
       const image = new Image();
       try {
         image.src = canvas.toDataURL('image/png');
@@ -143,7 +144,7 @@ export function showUsageCard({ modal, openModal, trigger, now }) {
       }
       image.alt = [stats.dates, stats.number + ' ' + stats.unit,
         stats.single || '最忙的一天 ' + stats.busiest, stats.streak && '最长连续使用 ' + stats.streak,
-        ...picker.names(), attached && '邀请码 ' + attached.code].filter(Boolean).join('，');
+        ...pins.map(pin => pin.name), attached && '邀请码 ' + attached.code].filter(Boolean).join('，');
       image.onerror = () => { if (frame === image) fail(); };
       preview.replaceChildren(image);
       frame = image;

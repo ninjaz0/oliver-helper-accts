@@ -1,12 +1,9 @@
 // All three backgrounds are local drawings. Coordinates are export pixels.
-// The optional badge strip sits beside the wordmark, left of the QR quiet zone.
-// Badge artwork is supplied by the achievements feature (at most three icons).
-function drawBadges(ctx, badges, y) {
-  badges.slice(0, 3).forEach((icon, i) => ctx.drawImage(icon, 472 + i * 90, y - 53, 76, 76));
-}
-
 export function drawCard(stats, style, invite, badges = []) {
   const { dates, number, unit, single, busiest, streak } = stats;
+  const pins = badges.slice(0, 3);
+  const withPins = pins.length > 0;
+  const dividerY = withPins && !invite ? 1258 : 1131;
   const canvas = document.createElement('canvas');
   canvas.width = 1080;
   canvas.height = 1440;
@@ -124,14 +121,42 @@ export function drawCard(stats, style, invite, badges = []) {
     circle(95, y - 15, 11, background);
     circle(133, y - 15, 8, dot);
     text('Oliver ACCTS', 160, y, 43, ink, 600, 'left', undefined, 0, 300);
-    drawBadges(g, badges, y);
     if (!invite) return;
     text('邀请码', 76, 1342, 39, dim, 500);
     text(invite.code, 221, 1343, 53, ink, 700, 'left', 'Menlo', 1, 480);
     qr(invite.matrix);
   }
+  // A dedicated row above the footer. Center one or two pairs as a group.
+  // Only the local collection supplies labels and images, in selection order.
+  function drawBadges(ink) {
+    if (!withPins) return;
+    const size = pins.length === 3 ? 112 : 124;
+    const labelSize = pins.length === 3 ? 36 : 40;
+    const y = dividerY - 76;
+    font(labelSize, 600);
+    const widths = pins.map(({ name }) => Math.min(166, Math.ceil(g.measureText(name).width)));
+    const gap = pins.length === 3 ? 14 : 20;
+    const total = widths.reduce((sum, width) => sum + size + gap + width, 0);
+    const space = pins.length === 3 ? (936 - total) / 2 : 116;
+    let x = (1080 - total - (pins.length - 1) * space) / 2;
+    g.save();
+    g.textBaseline = 'middle';
+    pins.forEach(({ image, name }, i) => {
+      g.drawImage(image, Math.round(x), y - size / 2, size, size);
+      x += size + gap;
+      text(name, Math.round(x), y, labelSize, ink, 600, 'left', undefined, 0, widths[i]);
+      x += widths[i] + space;
+    });
+    g.restore();
+  }
 
   function details(labelY, valueY, labelColor, ink, size, secondX, labelSize) {
+    if (withPins) {
+      labelY = dividerY - 246;
+      valueY = dividerY - 172;
+      labelSize = 36;
+      size = 62;
+    }
     if (single) {
       text(single, 540, (labelY + valueY) / 2 + 15, 48, ink, 500, 'center');
       return;
@@ -163,8 +188,9 @@ export function drawCard(stats, style, invite, badges = []) {
       [471, 135, 6],
     ])
       spark(x, y, r, milk);
-    const sx = single ? 627 : 738,
-      sy = single ? 740 : 619;
+    const tall = single && !withPins;
+    const sx = tall ? 627 : 738,
+      sy = tall ? 740 : 619;
     const halo = g.createRadialGradient(sx, sy, 110, sx, sy, 440);
     halo.addColorStop(0, '#ffda76cb');
     halo.addColorStop(1, '#ffb65b00');
@@ -196,7 +222,7 @@ export function drawCard(stats, style, invite, badges = []) {
       poly([...row, 1080, 1440, 0, 1440], fill);
       return row;
     }
-    if (single) g.translate(0, 117);
+    if (tall) g.translate(0, 117);
     ridge(
       [0, 542, 122, 616, 220, 589, 364, 664, 522, 636, 676, 713, 874, 618, 931, 640, 1080, 557],
       grad(550, 755, '#be7987', '#ffd397'),
@@ -264,8 +290,9 @@ export function drawCard(stats, style, invite, badges = []) {
     }
     forest([0, 790, 190, 838, 427, 876, 661, 857, 841, 811, 1080, 784], '#1c316b', 65);
     forest([0, 847, 219, 885, 534, 925, 827, 897, 1080, 839], '#0c1c48', 114);
-    if (single) g.translate(0, -117);
+    if (tall) g.translate(0, -117);
     noise(17);
+    if (withPins) rect(0, 725, 1080, dividerY - 725, grad(725, dividerY - 278, '#11204700', '#112047'));
     header(white, { x: 72, y: 115, size: 56, weight: 700 }, { x: 1008, y: 111, size: 39 });
     const z = single ? 200 : 256;
     font(78, 600);
@@ -275,9 +302,10 @@ export function drawCard(stats, style, invite, badges = []) {
     const start = (1080 - width - unitWidth - 32) / 2;
     text(number, start, 373, z, white, 700, 'left', undefined, -6, width);
     text(unit, start + width + 30, 365, 78, white);
-    if (single) text(single, 540, invite ? 1090 : 1194, 48, white, 500, 'center');
+    if (tall) text(single, 540, invite ? 1090 : 1194, 48, white, 500, 'center');
     else details(987, 1091, '#b7d2ff', white, 73, 634, 40);
-    const divider = single && !invite ? 1264 : 1131;
+    drawBadges(milk);
+    const divider = tall && !invite ? 1264 : dividerY;
     line(76, divider, 1004, divider, 2, '#ffffff48');
     footer(white, '#b7d2ff', '#ff9962', '#0c1c48');
   }
@@ -331,11 +359,12 @@ export function drawCard(stats, style, invite, badges = []) {
     g.lineWidth = 9;
     g.stroke();
     g.restore();
-    rect(72, 884, 936, 4, k);
-    rect(72, 1110, 936, 4, k);
+    rect(72, withPins && invite ? 828 : 884, 936, 4, k);
+    rect(72, withPins ? dividerY : 1110, 936, 4, k);
 
     details(961, 1060, k, red, 80, 614, 42);
     noise(16);
+    drawBadges(k);
     footer(k, k, red, bg);
   }
 
@@ -432,13 +461,19 @@ export function drawCard(stats, style, invite, badges = []) {
         rect(x, y + h, 16, 802 - y - h, ['#743ba5', '#492782', '#2a1955'][i]);
       }
     }
+    const shift = withPins && invite ? -62 : 0;
+    g.save();
+    g.translate(0, shift);
     for (let i = 0; i < 19; i++) {
       let u = i / 18;
       line(540 + (u - 0.5) * 1080, 682, 540 + (u - 0.5) * 2240, 874, 3, '#995bd8');
     }
     for (let y of [682, 698, 722, 757, 809, 878]) rect(0, y, 1080, 3, '#995bd8');
-    rect(0, 700, 1080, 180, grad(700, 872, '#17112d00', k, k));
-    icon(330, 230, 20, tiles, palette);
+    if (withPins) rect(0, 682, 1080, 202, grad(682, 830, '#17112d70', k, k));
+    else rect(0, 700, 1080, 180, grad(700, 872, '#17112d00', k, k));
+    g.restore();
+    if (withPins && invite) icon(340, 230, 19, tiles, palette);
+    else icon(330, 230, 20, tiles, palette);
     for (let [x, y, z, col] of [
       [272, 297, 10, green],
       [836, 396, 11, yellow],
@@ -463,10 +498,11 @@ export function drawCard(stats, style, invite, badges = []) {
       { x: 1010, y: 115, size: 39 });
     rect(73, 160, 934, 4, '#8461bb');
 
-    pixelTotal(9, 13, '#61339a');
-    pixelTotal(0, 0, green);
+    pixelTotal(9, shift + 13, '#61339a');
+    pixelTotal(0, shift, green);
     details(976, 1078, '#c4b5ef', w, 76, 635, 43);
-    for (let x = 78; x < 1000; x += 32) rect(x, 1131, 18, 4, '#8461bb');
+    drawBadges('#fff1bc');
+    for (let x = 78; x < 1000; x += 32) rect(x, dividerY, 18, 4, '#8461bb');
     footer(w, '#c4b5ef', green, k);
   }
   [mountain, poster, arcade][style]();

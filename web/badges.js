@@ -140,5 +140,5 @@ export function badgePicker(root, draw) {
     });
     update();
   }
-  return { load, hide, names: () => [...selected.values()].map(p => p.name), images: () => [...selected.values()].map(p => p.image) };
+  return { load, hide, pins: () => [...selected.values()] };
 }
