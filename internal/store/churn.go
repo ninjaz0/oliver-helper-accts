@@ -52,6 +52,7 @@ func (s *Store) ChurnFacts(ctx context.Context, id string, now int64) (ChurnFact
 type followOrder struct {
 	id, parent, plan, card, status string
 	paid, start, end, closed       int64
+	replaced                       bool
 }
 
 func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnFacts, err error) {
@@ -65,8 +66,8 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 		return f, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id,parent_id,plan,card_id,status,paid_at,started_at,ends_at,closed_at,
- status IN ('queued','aftersale') OR paused_at>0 OR reissue=1 OR help!='',
- effect IN ('exclusive','exclusive_renew') AND cash+bonus>refunded_cash+refunded_bonus,
+ status IN ('queued','aftersale') OR (status='active' AND (paused_at>0 OR reissue=1)) OR help!='',
+ effect IN ('exclusive','exclusive_renew'), cash+bonus>refunded_cash+refunded_bonus,
  last_card_id!='' OR auto_replaced=1
  FROM shop_orders WHERE tenant_id=? ORDER BY seq DESC LIMIT 257`, id)
 	if err != nil {
@@ -75,11 +76,12 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 	defer rows.Close()
 	var orders []followOrder
 	var last, active followOrder
+	var latestRefundStart int64
 	delivered, count := 0, 0
 	for rows.Next() {
 		var o followOrder
-		var block, paid, replaced bool
-		if err = rows.Scan(&o.id, &o.parent, &o.plan, &o.card, &o.status, &o.paid, &o.start, &o.end, &o.closed, &block, &paid, &replaced); err != nil {
+		var block, exclusive, paid bool
+		if err = rows.Scan(&o.id, &o.parent, &o.plan, &o.card, &o.status, &o.paid, &o.start, &o.end, &o.closed, &block, &exclusive, &paid, &o.replaced); err != nil {
 			return f, err
 		}
 		count++
@@ -87,15 +89,21 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 			return ChurnFacts{ID: id, Name: f.Name, Blocked: true, Mark: f.Mark, Contacted: f.Contacted, Until: f.Until}, nil
 		}
 		f.Blocked = f.Blocked || block
+		if !exclusive {
+			continue
+		}
 		if o.start > 0 {
 			delivered++
+			if o.status == OrderRefunded {
+				latestRefundStart = max(latestRefundStart, o.start)
+			}
 		}
 		if !paid || o.status == OrderCancelled || o.status == OrderRefunded {
 			continue
 		}
 		orders = append(orders, o)
 		if o.status == OrderActive {
-			f.Blocked = f.Blocked || active.id != "" || o.end <= now || o.start <= 0 || replaced
+			f.Blocked = f.Blocked || active.id != "" || o.end <= now || o.start <= 0
 			active = o
 		}
 		if o.status == OrderEnded && o.end == o.closed && o.end <= now && o.end > last.end && o.start > 0 {
@@ -108,8 +116,16 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 	if last.id != "" {
 		f.Expiry = last.end
 		for _, o := range orders {
-			if o.id != last.id && (o.parent == last.id || o.paid >= last.end) {
+			// Old renewals extended their parent in place. A queued renewal
+			// has no start yet and still counts as paid.
+			if o.id == last.id || (o.parent == last.id && o.start > 0 && o.start < last.end) {
+				continue
+			}
+			if o.parent == last.id || o.paid >= last.end {
 				f.Renewed = true
+			}
+			if active.id == "" && o.start > last.start {
+				f.Blocked = true
 			}
 		}
 	}
@@ -118,17 +134,24 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 	}
 	target := active
 	if target.id == "" {
-		if last.id == "" || f.Renewed {
+		if last.id == "" || f.Renewed || latestRefundStart > last.start {
 			return f, nil
 		}
 		target = last
-		for _, o := range orders {
-			if o.start > last.start && o.id != last.id {
-				f.Blocked = true
-			}
-		}
 	}
 	f.Order, f.Plan, f.Start, f.Since, f.End = target.id, target.plan, target.start, target.start, target.end
+	if target.replaced {
+		// Reissues keep the original order start. Restart the grace period,
+		// but keep the history for usage and successful sign-ins.
+		err = tx.QueryRowContext(ctx, `SELECT coalesce((SELECT service_started_at FROM exclusive_accounts WHERE id=? AND tenant_id=?),0)`, target.card, id).Scan(&f.Start)
+		if err != nil {
+			return f, err
+		}
+		if f.Start <= 0 || now-f.Start < 3*86400 {
+			f.Blocked = true
+			return f, nil
+		}
+	}
 	f.First = delivered == 1 && target.parent == ""
 	// Follow only a continuous chain of actually delivered renewals.
 	for target.parent != "" {
@@ -146,6 +169,13 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 		f.Renewals++
 		target = prev
 	}
+	if active.id == "" {
+		// A manually assigned card can outlast the last paid service,
+		// even when both have expired by the time this scan runs.
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM exclusive_accounts
+ WHERE tenant_id=? AND ends_at>?)`, id, last.end).Scan(&f.Blocked)
+		return f, err
+	}
 	var cards int
 	var validCard bool
 	err = tx.QueryRowContext(ctx, `SELECT count(*),coalesce(max(id=? AND fault='' AND needs_relogin=0 AND ends_at=?),0)
@@ -153,11 +183,7 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 	if err != nil {
 		return f, err
 	}
-	if active.id == "" {
-		f.Blocked = f.Blocked || cards != 0
-		return f, nil
-	}
-	f.Blocked = f.Blocked || cards != 1 || !validCard
+	f.Blocked = cards != 1 || !validCard
 	if f.Blocked {
 		return f, nil
 	}
@@ -170,7 +196,7 @@ func churnFacts(ctx context.Context, tx *sql.Tx, id string, now int64) (f ChurnF
 	// computers counts, including an acknowledged delivery on older clients.
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM devices d WHERE d.tenant_id=?1 AND (
  EXISTS(SELECT 1 FROM exclusive_logins l WHERE l.device_id=d.id AND l.tenant_id=?1 AND l.created_at>=?2)
- OR EXISTS(SELECT 1 FROM grants g WHERE g.device_id=d.id AND g.tenant_id=?1 AND g.last_ack_at>=?2)))`, id, f.Start).Scan(&f.SignedIn)
+ OR EXISTS(SELECT 1 FROM grants g WHERE g.device_id=d.id AND g.tenant_id=?1 AND g.last_ack_at>=?2)))`, id, f.Since).Scan(&f.SignedIn)
 	if err != nil || f.SignedIn {
 		return f, err
 	}
@@ -208,15 +234,13 @@ func (s *Store) ChurnAction(ctx context.Context, f ChurnFacts, actor, action str
 		}
 		_, err = tx.ExecContext(ctx, "DELETE FROM churn_contacts WHERE tenant_id=? AND mark=?", f.ID, f.Mark)
 		f.Mark, f.Contacted, f.Until = "", 0, 0
-	case "mark", "copy":
+	case "mark":
 		if f.Blocked || f.Order == "" || f.Until > now {
 			return f, ErrConflict
 		}
-		if action == "mark" {
-			f.Mark, f.Contacted, f.Until = NewID("visit"), now, now+14*86400
-			_, err = tx.ExecContext(ctx, `INSERT INTO churn_contacts(tenant_id,mark,contacted_at,until_at) VALUES(?,?,?,?)
+		f.Mark, f.Contacted, f.Until = NewID("visit"), now, now+14*86400
+		_, err = tx.ExecContext(ctx, `INSERT INTO churn_contacts(tenant_id,mark,contacted_at,until_at) VALUES(?,?,?,?)
  ON CONFLICT(tenant_id) DO UPDATE SET mark=excluded.mark,contacted_at=excluded.contacted_at,until_at=excluded.until_at`, f.ID, f.Mark, f.Contacted, f.Until)
-		}
 	default:
 		return f, ErrInvalid
 	}

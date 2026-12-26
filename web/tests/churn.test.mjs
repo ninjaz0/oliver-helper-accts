@@ -53,3 +53,57 @@ test('leaving the admin view discards an outstanding summary', async t => {
   await Promise.resolve();
   assert.equal(visits.summary(), '');
 });
+
+test('a failed summary recovers after a minute and stops retrying on exit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  t.mock.method(api, 'visits', async () => {
+    if (++calls === 1) throw Object.assign(new Error('unavailable'), { status: 503 });
+    return data;
+  });
+  const visits = createVisits({ workspace: new EventTarget(), redraw() {} });
+  visits.enter('overview');
+  await Promise.resolve();
+  assert.match(visits.summary(), /重试/);
+  t.mock.timers.tick(59999);
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.match(visits.summary(), /待回访/);
+  visits.enter('');
+  t.mock.timers.tick(60000);
+  assert.equal(calls, 2);
+});
+
+test('clipboard write starts during the click before the audit request', async t => {
+  const calls = [];
+  const row = { ...first, version: 'current' };
+  const mockGlobal = (name, value) => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => original ? Object.defineProperty(globalThis, name, original) : delete globalThis[name]);
+  };
+  mockGlobal('window', { isSecureContext: true });
+  mockGlobal('navigator', { clipboard: { writeText: async text => calls.push(text) } });
+  t.mock.method(api, 'visits', async () => ({ ...data, items: [row] }));
+  let failure;
+  t.mock.method(api, 'visitAction', async (id, action, version) => {
+    calls.push([id, action, version]);
+    if (failure) throw { status: failure };
+    return row;
+  });
+  const visits = createVisits({ workspace: new EventTarget(), redraw() {}, toast: msg => calls.push(msg) });
+  t.after(() => visits.enter(''));
+  visits.enter('overview');
+  await Promise.resolve();
+  const pending = visits.click({ dataset: { visit: 'copy', id: row.id } });
+  assert.equal(calls[0], scripts.first);
+  await pending;
+  assert.deepEqual(calls, [scripts.first, [row.id, 'copy', row.version], '已复制']);
+  failure = 409;
+  await visits.click({ dataset: { visit: 'copy', id: row.id } });
+  assert.match(calls.at(-1), /客户状态已变化/);
+  failure = 503;
+  await visits.click({ dataset: { visit: 'copy', id: row.id } });
+  assert.match(calls.at(-1), /已复制，操作记录写入失败/);
+});

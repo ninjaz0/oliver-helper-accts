@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 func TestChurnRoutes(t *testing.T) {
@@ -55,6 +57,15 @@ func TestChurnRoutes(t *testing.T) {
 	}
 	act("detail", v["version"], 200)
 	act("copy", v["version"], 200)
+	checkCopies := func(want int) {
+		t.Helper()
+		var got int
+		if err := db.QueryRow("SELECT count(*) FROM audit_logs WHERE action='churn.copy' AND target_id=? AND tenant_id=''", e.tenant).Scan(&got); err != nil || got != want {
+			t.Fatal("copy audit", got, err)
+		}
+	}
+	checkCopies(1)
+	one("")
 	mark := act("mark", v["version"], 200)
 	act("mark", v["version"], 409)
 	if call("", nil, 200)["total"] != float64(0) || one("?view=contacted")["version"] != mark["mark"] {
@@ -67,6 +78,7 @@ func TestChurnRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	act("copy", v["version"], 409)
+	checkCopies(2)
 	if call("", nil, 200)["total"] != float64(0) {
 		t.Fatal("stale reminder")
 	}
@@ -137,4 +149,21 @@ func TestChurnOrderingAndWindow(t *testing.T) {
 	if sorted[0].Errors != 2 || sorted[2].Kind != "idle" || sorted[3].Kind != "expired" {
 		t.Fatal(sorted)
 	}
+}
+
+func TestChurnRefreshFailureReported(t *testing.T) {
+	e := newUsageEnv(t, usageEnvOpts{})
+	db := rawDB(t, e.dbPath)
+	if _, err := db.Exec("DROP TABLE churn_contacts"); err != nil {
+		t.Fatal(err)
+	}
+	if e.refreshVisits(t.Context()) {
+		t.Fatal("scan succeeded without contacts")
+	}
+	e.errors.Close() // Flush the background error without any HTTP request.
+	list, err := e.store.ServerErrors(store.ReportFilter{Limit: 10})
+	if err != nil || len(list) != 1 || list[0].Component != "churn" || list[0].Level != "error" {
+		t.Fatal(list, err)
+	}
+	controlRequest(t, e.gatewayFixture, "admin-session", "GET", "/api/admin/churn", nil, 503)
 }

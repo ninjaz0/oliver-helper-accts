@@ -122,6 +122,7 @@ export function createVisits({ workspace, navigate, redraw, toast }) {
       if (!reads.isCurrent(task)) return;
       state.data = state.chosen = null;
       state.failed = err.status !== 404 || !state.summary;
+      if (state.failed) timer = setTimeout(() => load(offset, open), 60000);
     }
     draw();
     if (open && state.chosen) document.getElementById('visit-title')?.focus();
@@ -171,13 +172,27 @@ export function createVisits({ workspace, navigate, redraw, toast }) {
     busy = true;
     const request = actions.next(id);
     try {
-      const result = await api.visitAction(id, action, row.version, request);
-      if (!actions.isCurrent(request)) return;
       if (action === 'copy') {
-        const copied = await copyText(scripts[result.kind]);
-        if (actions.isCurrent(request)) toast(copied ? '已复制' : '请打开详情手动复制', copied ? 'success' : 'error');
+        // Safari needs the clipboard call in the click handler. Leaving this
+        // page may cancel reads, but must not cancel the audit request.
+        const [copy, audit] = await Promise.allSettled([
+          copyText(scripts[row.kind]), api.visitAction(id, action, row.version),
+        ]);
+        if (!actions.isCurrent(request)) return;
+        const copied = copy.status === 'fulfilled' && copy.value;
+        if (audit.status === 'rejected' && audit.reason?.status === 409) {
+          toast('客户状态已变化，请核对后再联系', 'error');
+          state.chosen = null;
+          await load(data.offset);
+        } else if (audit.status === 'rejected') {
+          toast(copied ? '已复制，操作记录写入失败' : '复制失败，请重试', 'error');
+        } else {
+          toast(copied ? '已复制' : '请打开详情手动复制', copied ? 'success' : 'error');
+        }
         return;
       }
+      const result = await api.visitAction(id, action, row.version, request);
+      if (!actions.isCurrent(request)) return;
       clearMark();
       if (action === 'detail') {
         if (state.summary) {

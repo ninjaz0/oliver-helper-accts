@@ -183,6 +183,9 @@ func (s *Server) refreshVisits(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	list, contacts, err := s.buildVisits(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		s.ReportProblem("churn", "回访名单计算失败："+err.Error())
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err != nil {
@@ -268,6 +271,14 @@ func (s *Server) handleVisit(w http.ResponseWriter, r *http.Request, a authCtx) 
 		writeStoreErr(w, err)
 		return
 	}
+	// The browser starts copying on the click. Audit that request even if
+	// the following recheck discovers a stale row.
+	if in.Action == "copy" && f.ID != "" {
+		if err := s.store.RecordAudit("", a.actor(), "churn.copy", "tenant", f.ID, ""); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
 	v, err := s.visitFor(ctx, f, now)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -283,7 +294,7 @@ func (s *Server) handleVisit(w http.ResponseWriter, r *http.Request, a authCtx) 
 		writeErr(w, 409, "客户状态已变化，已更新名单")
 		return
 	}
-	if in.Action == "detail" {
+	if in.Action == "detail" || in.Action == "copy" {
 		writeJSON(w, 200, v)
 		return
 	}
@@ -294,10 +305,6 @@ func (s *Server) handleVisit(w http.ResponseWriter, r *http.Request, a authCtx) 
 			return
 		}
 		writeStoreErr(w, err)
-		return
-	}
-	if in.Action == "copy" {
-		writeJSON(w, 200, v)
 		return
 	}
 	// A disconnected browser cannot undo a committed change.
