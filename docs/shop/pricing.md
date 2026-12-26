@@ -10,7 +10,7 @@
 2. 普通购买和续费：你的价格最多再减一张券。
 3. 拼团：按拼团价，不看会员价，不能用券，不能续费。
 4. 礼品码：按买的人的你的价格，不能用券，不能拼团。
-5. **最低成交价**限制会员价、券和拼团价，不限制价格组价：老用户的固定价格本来就低于它时照旧，只是不能再减。不设时是 1 分。
+5. **最低成交价**限制会员价、券和拼团价，拼团价按开团时的那个算。它不限制价格组价：老用户的固定价格本来就低于它时照旧，只是不能再减。不设时是 1 分。
 
 ## 函数
 
@@ -27,7 +27,7 @@ func (v pricing) quote(p Product, o offer) (Quote, error)
 type offer struct {
 	gift   bool
 	coupon *couponOffer // 23: id, name, off(own int64) int64
-	team   *teamOffer   // 22: id, name, price
+	team   *teamOffer   // 22: id, name, price, floor (as they were when the team was started)
 }
 
 type Quote struct {
@@ -46,10 +46,12 @@ type Quote struct {
 ```
 own   = min(普通价, 组价, max(会员价, 最低成交价))
 limit = min(最低成交价, own)
-拼团  pay = max(拼团价, 最低成交价)
+拼团  pay = max(拼团价, 开团时的最低成交价)
 用券  pay = max(own - 券, limit)，减不动就拒绝，券不消耗
 其他  pay = own
 ```
+
+开团时把拼团价和最低成交价（没设就是 1 分）存进团里，`teamOffer` 从那里取，不用当前的。这样开团后调高最低成交价，同一个团里的人付的仍一样多。`Own` 照旧按当前的算。
 
 `offer` 组合不允许时返回 `offer_conflict`，减不动返回 `coupon_no_use`。拼团价不低于 `Own` 时怎么提示由 22 决定。券是否属于这个人、过期、适用商品，在构造 `couponOffer` 时由 23 检查，拼团同理由 22 检查，`quote` 只管钱。
 
@@ -123,4 +125,5 @@ CREATE TABLE price_quotes (
 - **不要给 `tenants` 加字段。** 上一版服务端看到不认识的 `tenants` 字段会拒绝启动，就退不回去了。新数据都放新表，引用商品的外键写 `ON DELETE CASCADE` 或自己处理好，否则退回旧版后删不了商品。
 - 开关各自一个 `shop_settings` 键（0 不开放，1 只给内测用户，2 所有人），用 `featureOpen(q, key, tenant)` 判断，各走自己的接口，放在各自的后台页面里，不加进 `ShopSettings`，免得几个分支都改同一段。
 - 会员消费由 `spentTx(q, tenant)` 一处加总。礼品码接上时把付钱的人那一份加进这里。
+- 后台页面都放在「商店 → 优惠」里：价格组、会员、优惠券、拼团、礼品码，按这个顺序。21 做好外壳，各功能往 `web/admin/shop.js` 的 `deals` 里加一项和自己的页面，合并上线前不加。
 - 先合并 21。`offer` 的券和拼团字段先留着，传了就返回 `offer_conflict`，23 和 22 各自实现。
