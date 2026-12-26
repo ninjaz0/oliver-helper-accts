@@ -174,8 +174,12 @@ func TestCancelMeets(t *testing.T) {
 			})
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			_, g, one := signinTrial(t)
+		p, g, one := newSigninTrial(t)
+		defer t.Run(name, func(t *testing.T) { // once all of them are there, next to each other
+			t.Parallel()
+			p.ctx, g.ctx, g.t = t.Context(), t.Context(), t
+			p.judging(t)
+			g.login()
 			o := &trial{signinGateway: g, one: one, two: g.sell("two", 28)}
 			g.until("no second card", func() bool { return g.card(o.two).ID != "" })
 			g.signIn(o.two, "two")

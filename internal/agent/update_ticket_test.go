@@ -51,10 +51,24 @@ func (u *updating) uptime() time.Duration {
 	return time.Hour + time.Since(testsBegan) + time.Duration(u.skipped.Load())
 }
 
+// runsAs says which program runs from now on. A real one knows that before it
+// starts and never changes it, so all programs of a test must have ended before
+// another build begins.
+func runsAs(build string) {
+	if agent.Build != build {
+		agent.Build = build
+	}
+}
+
+func keepsBuild(t *testing.T) {
+	old := agent.Build
+	t.Cleanup(func() { runsAs(old) })
+}
+
 // boot starts the program of a build on the same folders.
 func (u *updating) boot(build string) {
 	u.t.Helper()
-	agent.Build = build
+	runsAs(build)
 	c, err := agent.NewCore(u.dir, []string{u.home})
 	u.must(err)
 	c.OpenAI.AuthBaseURL, c.OpenAI.ChatGPTBaseURL = u.openai.URL, u.openai.URL
@@ -69,7 +83,8 @@ func (u *updating) boot(build string) {
 	agent.Uptime(c, u.uptime)
 	c.AskFirst = cmp.Or(u.asks, time.Second)
 	ctx, stop := context.WithCancel(context.Background())
-	u.core, u.stop, u.done = c, stop, make(chan struct{})
+	done := make(chan struct{})
+	u.core, u.stop, u.done = c, stop, done
 	if limit := u.parent; limit > 0 { // like serve-local
 		go func() {
 			if !c.AwaitParent(ctx, limit) {
@@ -77,11 +92,11 @@ func (u *updating) boot(build string) {
 			}
 		}()
 	}
-	go func(done chan struct{}) { defer close(done); _ = c.Run(ctx) }(u.done)
+	go func() { defer close(done); _ = c.Run(ctx) }()
 	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	u.must(c.WaitReady(wait))
-	u.t.Cleanup(func() { stop(); <-u.done })
+	u.t.Cleanup(func() { stop(); <-done })
 }
 
 func (u *updating) end() { u.t.Helper(); u.stop(); <-u.done }
@@ -124,8 +139,7 @@ func (u *updating) online() {
 
 // newUnused has signed in to its card, and nobody has used it yet.
 func newUnused(t *testing.T, mode string) *updating {
-	old := agent.Build
-	t.Cleanup(func() { agent.Build = old })
+	keepsBuild(t)
 	u := &updating{signinGateway: newSigninGateway(t), mode: mode}
 	u.home = filepath.Dir(u.path)
 	u.ctx = t.Context()

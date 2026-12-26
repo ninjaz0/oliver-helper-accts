@@ -40,8 +40,7 @@ type likeBefore struct {
 }
 
 func newLikeBefore(t *testing.T, mode string, fresh bool) *likeBefore {
-	old := agent.Build
-	t.Cleanup(func() { agent.Build = old })
+	keepsBuild(t)
 	first := mode
 	if mode == "session" {
 		first = "embedded"
@@ -106,12 +105,23 @@ func newLikeBefore(t *testing.T, mode string, fresh bool) *likeBefore {
 	return l
 }
 
+// aside goes on with this computer in a test of its own, next to others. It is
+// deferred until all of them are ready. None of them may be updated: they all run
+// the same program.
+func (l *likeBefore) aside(t *testing.T, name string, run func(t *testing.T)) {
+	t.Run(name, func(t *testing.T) {
+		t.Parallel()
+		l.t, l.ctx = t, t.Context()
+		run(t)
+	})
+}
+
 // start is what the shell does when it starts. On a Mac without the service it
 // only starts the program if there is something to go on with.
 func (l *likeBefore) start(build string) {
 	if l.u.mode == "session" && !agent.SessionInterrupted(l.u.core) && !agent.PendingSession(l.dir) {
 		l.runs = false
-		agent.Build = build
+		runsAs(build)
 		return
 	}
 	l.opens(build)
@@ -406,8 +416,9 @@ func TestWithoutQuittingLikeBefore(t *testing.T) {
 	}
 	names := slices.Sorted(maps.Keys(scripts))
 	for n, name := range names {
-		// Always the same few of them, unless somebody wants all.
-		if how == "" && (was[name] == "" || n%24 != 0) || n%parts != part || !strings.Contains(name, os.Getenv("LIKE073_ONLY")) {
+		// Always the same five of them, unless somebody wants all: each takes up to
+		// twenty seconds, and an update changes the program, so only one runs at a time.
+		if how == "" && (was[name] == "" || n%60 != 0) || n%parts != part || !strings.Contains(name, os.Getenv("LIKE073_ONLY")) {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {

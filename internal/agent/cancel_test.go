@@ -17,9 +17,8 @@ import (
 // signedInAgain is a computer that hosted a card whose login has ended. Its user
 // has signed in once more, and right then the address is bad: the server does not
 // let the card be used.
-func signedInAgain(t *testing.T) (p *ipTrial, g *signinGateway, id, flow string) {
+func signedInAgain(t *testing.T, p *ipTrial, g *signinGateway, id string) (flow string) {
 	t.Helper()
-	p, g, id = signinTrial(t)
 	g.signIn(id, "one")
 	g.host(id)
 	g.until("not installed", func() bool { return g.installed("one") })
@@ -46,7 +45,7 @@ func signedInAgain(t *testing.T) (p *ipTrial, g *signinGateway, id, flow string)
 	if err := g.choose(id); err == nil {
 		t.Fatal("used at a bad address")
 	}
-	return p, g, id, s.Flow
+	return s.Flow
 }
 
 func (g *signinGateway) choose(id string) error {
@@ -68,10 +67,11 @@ func (g *signinGateway) cancel(flow, id, params string) {
 	g.must(err)
 }
 
-// staysOff fails if the card is installed, for longer than that would take.
+// staysOff fails if the card is installed, for longer than that would take: if
+// nobody cancels, it is there after about five seconds.
 func (g *signinGateway) staysOff(what string) {
 	g.t.Helper()
-	for from := time.Now(); time.Since(from) < 12*time.Second; time.Sleep(100 * time.Millisecond) {
+	for from := time.Now(); time.Since(from) < 10*time.Second; time.Sleep(100 * time.Millisecond) {
 		if g.installed("one") || g.installed("two") {
 			g.t.Fatal(what, "installed after", time.Since(from))
 		}
@@ -164,9 +164,13 @@ func TestCancelledAccountDoesNotComeByItself(t *testing.T) {
 			g.comes("the next click does nothing", "one")
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			p, g, id, flow := signedInAgain(t)
-			run(t, p, g, id, flow)
+		p, g, id := newSigninTrial(t)
+		defer t.Run(name, func(t *testing.T) { // once all of them are there, next to each other
+			t.Parallel()
+			p.ctx, g.ctx, g.t = t.Context(), t.Context(), t
+			p.judging(t)
+			g.login()
+			run(t, p, g, id, signedInAgain(t, p, g, id))
 		})
 	}
 }

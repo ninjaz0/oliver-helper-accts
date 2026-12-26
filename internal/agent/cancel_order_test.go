@@ -383,7 +383,7 @@ func TestCancellingInAnyOrder(t *testing.T) {
 	if testing.Short() {
 		t.Skip("takes some minutes")
 	}
-	from, to := 1, 10
+	from, to := 1, 3 // one for each kind of computer
 	if s := os.Getenv("ORDER_SEEDS"); s != "" {
 		if _, err := fmt.Sscanf(s, "%d-%d", &from, &to); err != nil {
 			t.Fatal(err)

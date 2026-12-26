@@ -46,16 +46,22 @@ func (p *ipTrial) keepsBreaking(t *testing.T) {
 // signinTrial is a computer that has not signed in to its card yet.
 func signinTrial(t *testing.T) (*ipTrial, *signinGateway, string) {
 	t.Helper()
+	p, g, id := newSigninTrial(t)
+	p.judging(t)
+	g.login()
+	return p, g, id
+}
+
+// newSigninTrial leaves out what takes some seconds, and may happen next to others.
+func newSigninTrial(t *testing.T) (*ipTrial, *signinGateway, string) {
+	t.Helper()
 	var g *signinGateway
 	p := ipTrialOn(t, nil, func() (*exclusiveGateway, []string) {
 		g = newSigninGateway(t)
 		return g.exclusiveGateway, nil
 	})
 	g.personal, g.ctx = p.personal, t.Context()
-	id := g.sell("one", 28)
-	p.judging(t)
-	g.login()
-	return p, g, id
+	return p, g, g.sell("one", 28)
 }
 
 func (g *signinGateway) signinNow(flow string) agent.CardSignin {

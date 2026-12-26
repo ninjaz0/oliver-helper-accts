@@ -78,8 +78,8 @@ func TestQuitStays(t *testing.T) {
 				if !few[name] && os.Getenv("QUIT") != "all" {
 					continue
 				}
-				t.Run(name, func(t *testing.T) {
-					l := newLikeBefore(t, mode, state == "never connected")
+				l := newLikeBefore(t, mode, state == "never connected")
+				defer l.aside(t, name, func(*testing.T) {
 					for _, step := range before {
 						l.do(step)
 						l.settles()
@@ -97,8 +97,8 @@ func TestQuitStays(t *testing.T) {
 // take the login back. The next one does that, and does not go on.
 func TestQuitWhileChatGPTIsOpen(t *testing.T) {
 	for _, mode := range []string{"embedded", "session"} {
-		t.Run(mode, func(t *testing.T) {
-			l := newLikeBefore(t, mode, false)
+		l := newLikeBefore(t, mode, false)
+		defer l.aside(t, mode, func(t *testing.T) {
 			l.u.app.running.Store(true)
 			l.u.app.refuse.Store(true)
 			l.must(l.u.core.QuitSession("a", nil))
@@ -291,36 +291,38 @@ func (l *likeBefore) quit() string {
 func TestQuitThatCannotBeSaved(t *testing.T) {
 	for _, other := range []bool{false, true} {
 		l := newLikeBefore(t, "embedded", true)
-		l.do("stream off")
-		l.do("click one")
-		agent.RefusesWrites(l.u.core, func(path string) error {
-			if strings.HasSuffix(path, "lifecycle.json") {
-				return errors.New("no space left on device")
+		defer l.aside(t, fmt.Sprintf("something else too: %v", other), func(t *testing.T) {
+			l.do("stream off")
+			l.do("click one")
+			agent.RefusesWrites(l.u.core, func(path string) error {
+				if strings.HasSuffix(path, "lifecycle.json") {
+					return errors.New("no space left on device")
+				}
+				return nil
+			})
+			if other {
+				_, _ = l.u.core.Call(t.Context(), "set_hosting_intent", json.RawMessage(`{"intent":"session"}`))
 			}
-			return nil
+			for range 2 {
+				if l.u.core.QuitSession("a", nil) == nil || l.quit() != "" {
+					t.Fatal("says that it is saved")
+				}
+			}
+			l.do("stream good")
+			for until := time.Now().Add(4 * time.Second); time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+				if l.u.installed("one") {
+					t.Fatal("installed after that")
+				}
+				l.u.core.TriggerGrantsRefresh()
+			}
+			agent.RefusesWrites(l.u.core, nil)
+			if err := l.u.core.QuitSession("a", nil); err != nil || l.quit() != "a" {
+				t.Fatal("is not tried again", err, l.quit())
+			}
+			l.u.crash()
+			l.start("700")
+			l.staysAway("saved at the second time")
 		})
-		if other {
-			_, _ = l.u.core.Call(t.Context(), "set_hosting_intent", json.RawMessage(`{"intent":"session"}`))
-		}
-		for range 2 {
-			if l.u.core.QuitSession("a", nil) == nil || l.quit() != "" {
-				t.Fatal("says that it is saved")
-			}
-		}
-		l.do("stream good")
-		for until := time.Now().Add(4 * time.Second); time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
-			if l.u.installed("one") {
-				t.Fatal("installed after that")
-			}
-			l.u.core.TriggerGrantsRefresh()
-		}
-		agent.RefusesWrites(l.u.core, nil)
-		if err := l.u.core.QuitSession("a", nil); err != nil || l.quit() != "a" {
-			t.Fatal("is not tried again", err, l.quit())
-		}
-		l.u.crash()
-		l.start("700")
-		l.staysAway("saved at the second time")
 	}
 }
 
@@ -345,27 +347,29 @@ func TestQuitKeepsAnOwnLogin(t *testing.T) {
 func TestUpdateIsNoQuit(t *testing.T) {
 	for _, mode := range []string{"embedded", "session"} {
 		for _, what := range []string{"orderly", "forced", "undone"} {
-			l := newLikeBefore(t, mode, false)
-			for until := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-				if _, err := l.u.prepare(what == "forced"); err == nil {
-					break
-				} else if time.Now().After(until) {
-					t.Fatal(err)
+			t.Run(mode+"/"+what, func(t *testing.T) { // which ends the last program too
+				l := newLikeBefore(t, mode, false)
+				for until := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+					if _, err := l.u.prepare(what == "forced"); err == nil {
+						break
+					} else if time.Now().After(until) {
+						t.Fatal(err)
+					}
 				}
-			}
-			l.must(l.u.core.QuitSession("system", nil))
-			l.ends()
-			l.must(agent.ClearUpdateRecord(l.dir))
-			l.start(map[bool]string{true: "700", false: "701"}[what == "undone"])
-			if got := l.settles(); got != "one, online" {
-				t.Fatal(mode, what, got)
-			}
-			// The new program does not work, and the old one comes back.
-			l.ends()
-			l.start("700")
-			if got := l.settles(); mode == "embedded" && got != "own, disconnected" { // as in 0.7.3, for it took the login back
-				t.Fatal(mode, what, got)
-			}
+				l.must(l.u.core.QuitSession("system", nil))
+				l.ends()
+				l.must(agent.ClearUpdateRecord(l.dir))
+				l.start(map[bool]string{true: "700", false: "701"}[what == "undone"])
+				if got := l.settles(); got != "one, online" {
+					t.Fatal(got)
+				}
+				// The new program does not work, and the old one comes back.
+				l.ends()
+				l.start("700")
+				if got := l.settles(); mode == "embedded" && got != "own, disconnected" { // as in 0.7.3, for it took the login back
+					t.Fatal(got)
+				}
+			})
 		}
 	}
 }
@@ -375,32 +379,34 @@ func TestUpdateIsNoQuit(t *testing.T) {
 func TestQuitIsNotGuessed(t *testing.T) {
 	for _, by := range []time.Duration{-2 * time.Minute, 11 * time.Minute, 12 * time.Hour} {
 		for _, what := range []string{"update", "crash before the first connection"} {
-			l := newLikeBefore(t, "embedded", what != "update")
-			if what != "update" {
-				l.do("stream off")
-				l.do("click one")
-				l.u.crash()
-				l.u.wall.Store(int64(by))
-				l.start("700")
-				l.do("stream good")
-			} else {
-				l.u.handOver()
-				l.ends()
-				l.must(agent.ClearUpdateRecord(l.dir))
-				// It was corrected after the state was saved, and before the update.
-				p := filepath.Join(l.dir, "lifecycle.json")
-				raw, err := os.ReadFile(p)
-				l.must(err)
-				life := map[string]any{}
-				l.must(json.Unmarshal(raw, &life))
-				life["sessionBoot"] = life["sessionBoot"].(float64) + by.Seconds()
-				raw, _ = json.Marshal(life)
-				l.must(os.WriteFile(p, raw, 0o600))
-				l.start("701")
-			}
-			if got := l.settles(); got != "one, online" || l.quit() != "" {
-				t.Fatal(what, by, got, l.quit())
-			}
+			t.Run(what+", "+by.String(), func(t *testing.T) { // which ends the last program too
+				l := newLikeBefore(t, "embedded", what != "update")
+				if what != "update" {
+					l.do("stream off")
+					l.do("click one")
+					l.u.crash()
+					l.u.wall.Store(int64(by))
+					l.start("700")
+					l.do("stream good")
+				} else {
+					l.u.handOver()
+					l.ends()
+					l.must(agent.ClearUpdateRecord(l.dir))
+					// It was corrected after the state was saved, and before the update.
+					p := filepath.Join(l.dir, "lifecycle.json")
+					raw, err := os.ReadFile(p)
+					l.must(err)
+					life := map[string]any{}
+					l.must(json.Unmarshal(raw, &life))
+					life["sessionBoot"] = life["sessionBoot"].(float64) + by.Seconds()
+					raw, _ = json.Marshal(life)
+					l.must(os.WriteFile(p, raw, 0o600))
+					l.start("701")
+				}
+				if got := l.settles(); got != "one, online" || l.quit() != "" {
+					t.Fatal(got, l.quit())
+				}
+			})
 		}
 	}
 	l := newLikeBefore(t, "embedded", false)
@@ -418,27 +424,29 @@ func TestQuitIsNotGuessed(t *testing.T) {
 func TestQuitThroughAnOlderProgram(t *testing.T) {
 	for _, fresh := range []bool{false, true} {
 		l := newLikeBefore(t, "embedded", fresh)
-		if fresh {
-			l.do("stream off")
-			l.do("click one")
-		}
-		l.must(l.u.core.QuitSession("a", nil))
-		l.u.crash()
-		p := filepath.Join(l.dir, "lifecycle.json")
-		raw, err := readLive(p)
-		l.must(err)
-		life := map[string]any{}
-		l.must(json.Unmarshal(raw, &life))
-		if life["targetGrant"] != nil || life["exclusiveHold"] != true || life["sessionBoot"] != nil {
-			t.Fatalf("older programs go on: %s", raw)
-		}
-		for _, k := range []string{"quit", "holdsOlder", "sessionUp"} {
-			delete(life, k)
-		}
-		life["sessionBoot"] = float64(l.u.core.Now().Add(-l.u.uptime()).Unix())
-		raw, _ = json.Marshal(life)
-		l.must(os.WriteFile(p, raw, 0o600))
-		l.start("700")
-		l.staysAway("an older program")
+		defer l.aside(t, fmt.Sprintf("never connected: %v", fresh), func(t *testing.T) {
+			if fresh {
+				l.do("stream off")
+				l.do("click one")
+			}
+			l.must(l.u.core.QuitSession("a", nil))
+			l.u.crash()
+			p := filepath.Join(l.dir, "lifecycle.json")
+			raw, err := readLive(p)
+			l.must(err)
+			life := map[string]any{}
+			l.must(json.Unmarshal(raw, &life))
+			if life["targetGrant"] != nil || life["exclusiveHold"] != true || life["sessionBoot"] != nil {
+				t.Fatalf("older programs go on: %s", raw)
+			}
+			for _, k := range []string{"quit", "holdsOlder", "sessionUp"} {
+				delete(life, k)
+			}
+			life["sessionBoot"] = float64(l.u.core.Now().Add(-l.u.uptime()).Unix())
+			raw, _ = json.Marshal(life)
+			l.must(os.WriteFile(p, raw, 0o600))
+			l.start("700")
+			l.staysAway("an older program")
+		})
 	}
 }
