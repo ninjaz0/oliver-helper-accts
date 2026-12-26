@@ -36,6 +36,11 @@ var tablesAdded070 = map[string]bool{
 	"ip_uses":                true,
 	"ip_exclusions":          true,
 	"exclusive_login_checks": true,
+	"member_levels":          true,
+	"level_prices":           true,
+	"member_users":           true,
+	"product_floors":         true,
+	"price_quotes":           true,
 }
 
 var columnsAdded070 = strings.Fields(`
@@ -55,7 +60,7 @@ var columnsAdded070 = strings.Fields(`
 const addNoteColumn = `ALTER TABLE exclusive_accounts ADD COLUMN note TEXT NOT NULL DEFAULT '';`
 
 func installSchema(tx *sql.Tx) error {
-	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, clientUpdateSchema, shopSchema, authSchema, clientShopSchema, ipPauseSchema, statusSchema, announcementSchema, churnSchema, badgeSchema, exclusiveCheckSchema} {
+	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, clientUpdateSchema, shopSchema, authSchema, clientShopSchema, ipPauseSchema, statusSchema, announcementSchema, churnSchema, badgeSchema, exclusiveCheckSchema, levelsSchema} {
 		if _, err := tx.Exec(ddl); err != nil {
 			return accountWriteError(err)
 		}
@@ -120,7 +125,7 @@ func checkLayout(tx *sql.Tx) (int, error) {
 		// Added after 0.7.1 without a new version, because earlier servers do
 		// not mind these tables. Not in an empty database: that would look like
 		// an old one.
-		if _, err := tx.Exec(clientShopSchema + ipPauseSchema + statusSchema + announcementSchema + churnSchema + badgeSchema + exclusiveCheckSchema); err != nil {
+		if _, err := tx.Exec(clientShopSchema + ipPauseSchema + statusSchema + announcementSchema + churnSchema + badgeSchema + exclusiveCheckSchema + levelsSchema); err != nil {
 			return 0, err
 		}
 	}
