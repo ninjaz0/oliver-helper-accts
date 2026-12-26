@@ -576,13 +576,16 @@ func run() error {
 	}
 
 	var coordWG sync.WaitGroup
+	coordWG.Go(func() { srv.RunBadges(ctx) })
 	coordWG.Go(func() { srv.RunBudgets(ctx) })
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { srv.RunEgress(ctx) })
 	coordWG.Go(func() { srv.RunIPWatch(ctx) })
 	coordWG.Go(func() { srv.RunIPRelease(ctx) })
 	coordWG.Go(func() { srv.RunShop(ctx) })
+	coordWG.Go(func() { srv.RunVisits(ctx) })
 	coordWG.Go(func() { srv.RunClientUpdates(ctx) })
+	coordWG.Go(func() { srv.RunOpenAIStatus(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
 	errCh := make(chan error, 1)
 	go func() {

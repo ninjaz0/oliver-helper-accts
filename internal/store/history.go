@@ -3,6 +3,8 @@ package store
 import (
 	"database/sql"
 	"strings"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/redact"
 )
 
 type HistoryFilter struct {
@@ -60,7 +62,12 @@ func (s *Store) auditLogsTx(tx *sql.Tx, f HistoryFilter, count bool) ([]AuditLog
 			return nil, 0, err
 		}
 		v.At = FormatTime(at)
-		v.Detail = s.sanitizeText(v.Detail)
+		if v.TargetType == "announcement" {
+			// Keep both 300-character bodies. Diagnostic summaries stop at 240.
+			v.Detail = redact.Text(v.Detail)
+		} else {
+			v.Detail = s.sanitizeText(v.Detail)
+		}
 		out = append(out, v)
 	}
 	return out, total, rows.Err()
