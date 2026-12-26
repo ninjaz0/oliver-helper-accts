@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -40,7 +41,7 @@ type desktopCore interface {
 	lockForUpdate(ctx context.Context, on bool) error
 	// quitSession and keepSession tell a session that its user quits, and that they
 	// have thought better of it. They never wait for another operation.
-	quitSession(name string) error
+	quitSession(name string, at json.RawMessage) error
 	keepSession(name string)
 	// works says what is wrong with a Core that is ready: one that cannot read
 	// the state on disk goes on without ever writing.
@@ -135,9 +136,6 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	if b.updates.busyUpdating() {
 		return nil, errors.New("更新正在进行中")
 	}
-	if p.Choice != "ui_only" {
-		b.stops.Add(1)
-	}
 	exit := agent.ExitStatus{CloudStatus: "not_applicable", SystemStatus: "not_applicable"}
 	if p.Choice == "ui_only" {
 		exit.SystemStatus = "unchanged"
@@ -151,15 +149,15 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second) // see desktopStart
 	defer cancel()
 	localCore := bg.Kind == "session" || bg.Kind == "embedded"
-	switch p.Choice {
-	case "quit":
+	if localCore && (p.Choice == "quit" || p.Choice == "return_first") {
 		// This comes first. However the program ends from here on, the next one
 		// does not host by itself.
-		if localCore && !s.View.Lifecycle.ReadOnly {
-			if err := b.quitSession(); err != nil && !p.AcceptPending {
-				return pending(quitNotSaved)
-			}
+		if err := b.quitSession(ctx); err != nil && !p.AcceptPending {
+			return pending(quitNotSaved)
 		}
+	}
+	switch p.Choice {
+	case "quit":
 		// After a cleanup that failed the person may leave all the same. The
 		// end of the program tries once more, and so does the next start.
 		if localCore && !p.AcceptPending && !s.View.Lifecycle.ReadOnly && (q.Confirm || s.Grant.GrantID != "" || s.Lifecycle.DesktopPhase != "") {
@@ -170,7 +168,7 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 	case "stop_and_quit":
 		exit.SystemStatus = "unconfirmed"
 		params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
-		res, err := b.core.Call(ctx, "stop_hosting_if_match", params)
+		res, err := b.core.Call(ctx, "stop_hosting_if_match", numbered(ctx, params))
 		if err != nil {
 			return nil, errors.New(agent.UserErrorText(err.Error()))
 		}
@@ -208,15 +206,12 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 			}
 		} else {
 			params, _ := json.Marshal(map[string]string{"expectedVersion": p.ExpectedVersion})
-			if _, err := b.core.Call(ctx, "return_if_match", params); err != nil {
+			if _, err := b.core.Call(ctx, "return_if_match", numbered(ctx, params)); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}
 		}
 		exit.CloudStatus = "confirmed"
 		if localCore {
-			if err := b.quitSession(); err != nil {
-				return pending(quitNotSaved)
-			}
 			if _, err := b.core.Call(ctx, "prepare_shutdown", nil); err != nil {
 				return pending(agent.UserErrorText(err.Error()))
 			}
@@ -231,18 +226,20 @@ func (b *Bridge) quitApp(ctx context.Context, raw json.RawMessage) (any, error) 
 
 const quitNotSaved = "退出没有存上，再打开时可能会自己上号。请检查磁盘空间后重试"
 
-// quitSession names each end that its user asks for, so that only this one can be
-// taken back.
-func (b *Bridge) quitSession() error {
-	name := rand.Text()
+// quitSession has the session note that its user quits. However often that is tried
+// again, it is one end with one name, until they stay after all.
+func (b *Bridge) quitSession(ctx context.Context) error {
 	b.mu.Lock()
-	b.quitting = name
+	if b.quitting == "" {
+		b.quitting = rand.Text()
+	}
+	name := b.quitting
 	b.mu.Unlock()
-	return b.host.quitSession(name)
+	return b.host.quitSession(name, numbered(ctx, nil))
 }
 
-// keepSession takes back the last one. Its user has closed the question that was
-// left because something could not be finished.
+// keepSession takes that back. Its user has closed the question that was left
+// because something could not be finished.
 func (b *Bridge) keepSession() {
 	b.mu.Lock()
 	name := b.quitting
@@ -253,23 +250,42 @@ func (b *Bridge) keepSession() {
 	}
 }
 
-// stands marks what follows from a click. Whoever stops hosting or quits after
-// that does not want it any more, however long it has had to wait.
-func (b *Bridge) stands(ctx context.Context) context.Context {
-	n := b.stops.Load()
-	return context.WithValue(ctx, standsKey{}, func() bool { return b.stops.Load() == n })
+// Everything that somebody clicks on gets its number right then. It goes along to
+// the Core, however long that takes, and there the order of the clicks counts, not
+// that in which they arrive. The numbers of each program begin anew.
+var (
+	clickRun = rand.Text()
+	clicks   atomic.Uint64
+)
+
+type clickKey struct{}
+
+func clicked(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clickKey{}, clicks.Add(1))
 }
 
-type standsKey struct{}
-
-var errStoppedSince = errors.New("已停止托管，请重新选择账号")
-
-// stillWanted is asked right before something begins to host.
-func stillWanted(ctx context.Context, method string, raw json.RawMessage) error {
-	if stands, ok := ctx.Value(standsKey{}).(func() bool); ok && startsHosting(method, raw) && !stands() {
-		return errStoppedSince
+// numbered adds the number to what the Core is asked for.
+func numbered(ctx context.Context, raw json.RawMessage) json.RawMessage {
+	n, ok := ctx.Value(clickKey{}).(uint64)
+	params := map[string]any{}
+	if !ok || len(raw) > 0 && json.Unmarshal(raw, &params) != nil {
+		return raw
 	}
-	return nil
+	if params == nil {
+		params = map[string]any{}
+	}
+	params["run"], params["n"] = clickRun, n
+	out, _ := json.Marshal(params)
+	return out
+}
+
+// endsHosting are the other clicks whose order counts.
+func endsHosting(method string) bool {
+	switch method {
+	case "stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity":
+		return true
+	}
+	return false
 }
 
 var errUnsupported = errors.New("当前系统不支持独立后台")
@@ -285,6 +301,12 @@ func cloudChoice(method string, raw json.RawMessage) bool {
 		return false
 	}
 	return method == "set_exclusive_current" || (method == "switch_account" || method == "switch_account_if_match") && p.Source == "cloud"
+}
+
+// hostingFor asks for hosting ahead of a choice. Both belong to one click.
+func hostingFor(ctx context.Context, intent string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]string{"intent": intent})
+	return numbered(ctx, raw)
 }
 
 // startsHosting covers every way to begin hosting. A program that has to be

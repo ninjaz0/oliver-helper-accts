@@ -336,7 +336,7 @@ func (c *Core) changeExclusive(ctx context.Context, method string, raw json.RawM
 		return nil, err
 	}
 	// The shell sets the hosting intent before it calls this method.
-	if err := c.asksAgain(); err != nil {
+	if err := c.asksAgain(raw); err != nil {
 		return nil, err
 	}
 	c.lifeMu.Lock()

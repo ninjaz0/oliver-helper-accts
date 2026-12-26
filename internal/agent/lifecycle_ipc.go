@@ -137,7 +137,7 @@ func (c *Core) clearChoice(release bool) error {
 	c.lifeMu.Lock()
 	c.life.Epoch++
 	c.life.TargetGrant = nil
-	c.life.ExclusiveHold = true
+	c.life.ExclusiveHold, c.life.Quit = true, "" // That says more.
 	err := c.saveLife()
 	c.lifeMu.Unlock()
 	if err != nil {
@@ -199,10 +199,11 @@ func (c *Core) lifecycleCall(ctx context.Context, method string, raw json.RawMes
 		if p.Intent == "stopped" {
 			return c.stopHosting(ctx, p.OpID, "stop", false)
 		}
-		if c.callAt < c.stopsAt.Load() {
+		c.lifeMu.Lock()
+		if clickOf(raw).before(c.lastEnd) {
+			c.lifeMu.Unlock()
 			return nil, errStoppedSince
 		}
-		c.lifeMu.Lock()
 		if c.life.PendingReturn != nil || len(c.life.Conflicts) > 0 || c.life.Op != nil {
 			c.lifeMu.Unlock()
 			return nil, errors.New("请先完成归还或处理本机冲突")

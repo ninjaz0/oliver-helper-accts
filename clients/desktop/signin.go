@@ -80,7 +80,6 @@ type signinController struct {
 	copy    func(text string, ttl time.Duration) error
 	changed func(signinState)
 	log     func(string)
-	stands  func(context.Context) context.Context // see Bridge.stands, nil in tests
 	// ended is called after each sign-in, to show how it went.
 	ended func()
 
@@ -122,10 +121,7 @@ func (c *signinController) start(id string) error {
 		c.show()
 		return nil
 	}
-	ctx, cancel := context.WithCancelCause(context.Background())
-	if c.stands != nil {
-		ctx = c.stands(ctx)
-	}
+	ctx, cancel := context.WithCancelCause(clicked(context.Background())) // using the card in the end belongs to it
 	done := make(chan struct{})
 	c.cancel, c.done = cancel, done
 	c.mu.Unlock()

@@ -96,6 +96,7 @@ type Lifecycle struct {
 	// once the computer was started again: SessionBoot is when that was, in Unix
 	// seconds. Lost: the shell of a session process disappeared without quitting.
 	SessionBoot int64 `json:"sessionBoot,omitempty"`
+	SessionUp   int64 `json:"sessionUp,omitempty"` // how long it was on when this was saved
 	SessionLost bool  `json:"sessionLost,omitempty"`
 	// Quit names the end that the user of a session has asked for. Until they ask
 	// for an account again, no program hosts, however this one ends, see
@@ -219,28 +220,43 @@ func (c *Core) saveLife() error {
 	if c.invalidLife {
 		return errors.New(badState)
 	}
-	c.life.SessionBoot = 0
-	if c.life.Intent == "session" && c.life.Quit == "" {
-		c.life.SessionBoot = c.bootTime()
-	}
-	disk := c.life
-	if disk.Quit != "" && !disk.ExclusiveHold {
-		disk.ExclusiveHold, disk.HoldsOlder = true, true
-	}
-	b, err := json.MarshalIndent(disk, "", "  ")
-	if err == nil {
-		if c.beforeWrite != nil {
-			err = c.beforeWrite(filepath.Join(c.stateDir, "lifecycle.json"))
-		}
-		if err == nil {
-			err = atomicWriteFile(filepath.Join(c.stateDir, "lifecycle.json"), b, 0600)
-		}
-	}
+	err := c.writeLife()
 	if err != nil {
+		c.unsaved = true
 		c.invalidate()
 	}
 	return err
 }
+
+// writeLife is saveLife for what can be tried again. Called with lifeMu held.
+func (c *Core) writeLife() error {
+	c.life.SessionBoot, c.life.SessionUp = 0, 0
+	if c.life.Intent == "session" && c.life.Quit == "" {
+		c.life.SessionBoot, c.life.SessionUp = c.bootTime(), int64(c.uptime()/time.Second)
+	}
+	disk := c.life
+	if disk.Quit != "" {
+		disk.TargetGrant = nil // Those would go on with it once an update is over.
+		disk.HoldsOlder = !disk.ExclusiveHold
+		disk.ExclusiveHold = true
+	}
+	if _, ok := disk.Conflicts[c.stateDir]; ok { // see invalidate
+		disk.Conflicts = maps.Clone(disk.Conflicts)
+		delete(disk.Conflicts, c.stateDir)
+	}
+	b, err := json.MarshalIndent(disk, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(c.stateDir, "lifecycle.json")
+	if c.beforeWrite != nil {
+		if err = c.beforeWrite(path); err != nil {
+			return err
+		}
+	}
+	return atomicWriteFile(path, b, 0600)
+}
+
 func (c *Core) invalidate() {
 	c.invalidLife = true
 	c.conflict(c.stateDir, badState)
@@ -277,14 +293,11 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 	defer c.lifeMu.Unlock()
 	c.confirm, c.asking = nil, nil
 	c.resumed = false
-	c.invalidLife = false
+	c.invalidLife, c.unsaved = false, false
 	c.upgradeRequired = false
 	l, err := loadLifecycle(c.stateDir)
 	c.life = l
 	same := c.sameSession()
-	if (c.HostMode == "embedded" || c.HostMode == "session") && l.Quit == "" && l.Intent == "session" && l.SessionBoot != 0 && !same {
-		c.life.Quit = "restart" // Turning the computer off ends a session as well.
-	}
 	c.sessionLost, c.life.SessionLost = same && l.SessionLost, false
 	c.mu.Lock()
 	cfgErr := c.readConfig(true)
@@ -366,14 +379,21 @@ func (c *Core) initializeLocal(ticket *updateTicket) error {
 		c.queueReturn(d.state, "user_return")
 	}
 	// Whoever has quit gets their own login back, whatever else could go on.
-	if c.life.Quit != "" {
+	ended := func() error {
 		c.life.SessionLost, c.life.RecoveryCheck = false, false
 		return c.cleanup(d, false)
+	}
+	if c.life.Quit != "" {
+		return ended()
 	}
 	// The ticket of an update knows how much of an unfinished check is left.
 	handled, err := c.resumeUpdate(ticket, d)
 	if err != nil || handled && c.asking == nil {
 		return err
+	}
+	if !handled && (c.HostMode == "embedded" || c.HostMode == "session") && l.restarted(c.bootTime(), c.uptime()) {
+		c.life.Quit = "restart" // Turning the computer off ends a session as well.
+		return ended()
 	}
 	if !handled && (c.life.RecoveryCheck || !c.askFirstAtStart(d) && !(same && c.askFirstInSession(d))) {
 		return c.cleanup(d, false)

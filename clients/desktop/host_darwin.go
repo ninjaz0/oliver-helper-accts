@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -354,10 +355,12 @@ func (h *macHost) leaveSession() {
 
 // quitSession has the process of this session note that its user quits. Without
 // one, nothing is hosted for this session.
-func (h *macHost) quitSession(name string) error { return h.tellSession(agent.QuitSession, name) }
-func (h *macHost) keepSession(name string)       { _ = h.tellSession(agent.KeepSession, name) }
+func (h *macHost) quitSession(name string, at json.RawMessage) error {
+	return h.tellSession(agent.QuitSession, name, at)
+}
+func (h *macHost) keepSession(name string) { _ = h.tellSession(agent.KeepSession, name, nil) }
 
-func (h *macHost) tellSession(method, name string) error {
+func (h *macHost) tellSession(method, name string, at json.RawMessage) error {
 	p := h.session.Load()
 	if p == nil {
 		return nil
@@ -369,7 +372,10 @@ func (h *macHost) tellSession(method, name string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	raw, _ := json.Marshal(map[string]string{"name": name})
+	params := map[string]any{}
+	_ = json.Unmarshal(at, &params)
+	params["name"] = name
+	raw, _ := json.Marshal(params)
 	_, err := p.request(ctx, method, raw)
 	return err
 }
@@ -588,9 +594,6 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	if h.closed {
 		return nil, agent.ErrCoreNotReady
 	}
-	if err := stillWanted(ctx, m, raw); err != nil {
-		return nil, err
-	}
 	s := h.Snapshot()
 	if m == "get_snapshot" {
 		if h.client != nil {
@@ -646,7 +649,7 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 			if raw, err = withHostingIntent(raw, intent); err != nil {
 				return nil, err
 			}
-		} else if _, err := h.callClient(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"`+intent+`"}`)); err != nil {
+		} else if _, err := h.callClient(ctx, "set_hosting_intent", hostingFor(ctx, intent)); err != nil {
 			return nil, err
 		}
 	}
@@ -813,7 +816,7 @@ func (h *macHost) stopWithVersion(ctx context.Context, method string, raw json.R
 	}
 	p.OpID = h.stopID
 	params, _ := json.Marshal(p)
-	result, err := h.callClient(ctx, method, params)
+	result, err := h.callClient(ctx, method, numbered(ctx, params))
 	if err != nil {
 		if strings.Contains(err.Error(), "操作冲突") {
 			h.stopID = ""

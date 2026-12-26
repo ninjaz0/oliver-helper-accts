@@ -117,6 +117,11 @@ func TestLifecycleSessionParent(t *testing.T) {
 		t.Fatal("the shell cannot say that its user quits", quit())
 	}
 	srv.opMu.Unlock()
+	// A click from before arrives late, one after it does not.
+	if !request(QuitSession, `{"name":"z","run":"r","n":4}`).OK || request("set_hosting_intent", `{"intent":"session","run":"r","n":3}`).OK || quit() != "z" ||
+		!request("set_hosting_intent", `{"intent":"session","run":"r","n":5}`).OK || quit() != "" {
+		t.Fatal("the order of the clicks does not count", quit())
+	}
 	if !request(LeaveSession, "").OK || !leaving() {
 		t.Fatal("the shell cannot say that it ends in order")
 	}

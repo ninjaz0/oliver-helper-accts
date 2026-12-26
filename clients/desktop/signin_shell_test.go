@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -56,7 +57,10 @@ type quitCore struct {
 	said []string
 }
 
-func (c *quitCore) quitSession(name string) error { c.said = append(c.said, name); return nil }
+func (c *quitCore) quitSession(name string, _ json.RawMessage) error {
+	c.said = append(c.said, name)
+	return nil
+}
 
 // The end of this program says nothing about its user. An update ends it, also one
 // that is undone because the new program does not work, and so does a failure.

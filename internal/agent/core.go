@@ -142,13 +142,10 @@ type Core struct {
 	keepHosted atomic.Bool
 	resumed    bool // guarded by lifeMu
 	// The last session ended because its shell crashed, see Lifecycle.SessionLost.
-	sessionLost bool // guarded by lifeMu
-	leaving     bool // guarded by lifeMu, the shell quits in order
-	// The order in which calls have arrived that change something. They wait for
-	// each other, and need not get their turn in that order.
-	clicks  atomic.Uint64
-	callAt  uint64        // guarded by opMu, the one that is being carried out
-	stopsAt atomic.Uint64 // the last one that ends hosting
+	sessionLost bool  // guarded by lifeMu
+	leaving     bool  // guarded by lifeMu, the shell quits in order
+	lastEnd     click // guarded by lifeMu, when somebody has last stopped hosting or quit
+	unsaved     bool  // guarded by lifeMu, the state is good, but the disk has not taken it
 	// moved is the Epoch in which the server had another account, see followMoved.
 	moved uint64 // guarded by lifeMu
 	// updateLocked ends hosting until this program has been updated.

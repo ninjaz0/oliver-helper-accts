@@ -56,8 +56,10 @@ func (h embeddedHost) lockForUpdate(ctx context.Context, on bool) error {
 	return lockCore(ctx, h.Core, on)
 }
 
-func (h embeddedHost) quitSession(name string) error { return h.QuitSession(name) }
-func (h embeddedHost) keepSession(name string)       { _ = h.KeepSession(name) }
+func (h embeddedHost) quitSession(name string, at json.RawMessage) error {
+	return h.QuitSession(name, at)
+}
+func (h embeddedHost) keepSession(name string) { _ = h.KeepSession(name) }
 
 func (h embeddedHost) works() error { return readable(h.Snapshot()) }
 
@@ -73,30 +75,24 @@ func (h embeddedHost) Call(ctx context.Context, m string, p json.RawMessage) (an
 			return nil, errUpgradeHelper
 		}
 	}
-	if err := stillWanted(ctx, m, p); err != nil {
-		return nil, err
-	}
 	if cloudChoice(m, p) && h.Snapshot().Lifecycle.Intent == "stopped" {
 		if m == "switch_account_if_match" {
 			var err error
 			if p, err = withHostingIntent(p, "session"); err != nil {
 				return nil, err
 			}
-		} else if _, err := h.Core.Call(ctx, "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+		} else if _, err := h.Core.Call(ctx, "set_hosting_intent", hostingFor(ctx, "session")); err != nil {
 			return nil, err
 		}
 	}
 	if m == "logout" || m == "reset_identity" {
-		result, err := h.Core.Call(ctx, "stop_hosting", nil)
+		result, err := h.Core.Call(ctx, "stop_hosting", numbered(ctx, nil))
 		if err != nil {
 			return nil, err
 		}
 		if r := result.(agent.StopResult); !r.LocalCleaned || r.PendingReturn != nil {
 			return nil, errors.New("请先完成归还或处理本机冲突")
 		}
-	}
-	if err := stillWanted(ctx, m, p); err != nil {
-		return nil, err
 	}
 	res, err := h.Core.Call(ctx, m, p)
 	if err != nil {

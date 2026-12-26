@@ -329,11 +329,12 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 		} else if parent && (req.Method == QuitSession || req.Method == KeepSession) {
 			var p struct{ Name string }
 			_ = json.Unmarshal(req.Params, &p)
-			act := c.QuitSession // like above
-			if req.Method == KeepSession {
-				act = c.KeepSession
+			var err error // like above
+			if req.Method == QuitSession {
+				err = c.QuitSession(p.Name, req.Params)
+			} else {
+				err = c.KeepSession(p.Name)
 			}
-			err := act(p.Name)
 			resp := ipcResponse{ID: req.ID, OK: err == nil}
 			if err != nil {
 				resp.Error = UserErrorText(err.Error())

@@ -17,44 +17,55 @@ type orderHost struct {
 	core *fakeCore
 }
 
-func (h orderHost) quitSession(name string) error {
+func (h orderHost) quitSession(name string, at json.RawMessage) error {
 	if n := len(h.core.methods()); n > 0 {
 		h.session = append(h.session, "late")
 	}
-	return h.fakeHost.quitSession(name)
+	return h.fakeHost.quitSession(name, at)
 }
 
 // Quitting is noted before anything else happens, and only where a session ends.
 func TestQuitIsNotedFirst(t *testing.T) {
 	for _, tc := range []struct {
 		kind, choice string
-		says         int
-	}{{"session", "quit", 1}, {"embedded", "quit", 1}, {"service", "ui_only", 0}, {"service", "stop_and_quit", 0}, {"session", "return_first", 1}} {
+		says         bool
+	}{{"session", "quit", true}, {"embedded", "quit", true}, {"service", "ui_only", false}, {"service", "stop_and_quit", false}, {"session", "return_first", true}} {
 		b, core, host := newTestBridge(t)
 		b.core = hostingPeer{core}
 		b.host = orderHost{host, core}
 		host.bg.Kind = tc.kind
-		core.errs["prepare_shutdown"] = errors.New("cleanup pending")
+		core.errs["prepare_shutdown"], core.errs["return_if_match"] = errors.New("cleanup pending"), errors.New("no answer")
 		core.results["stop_hosting_if_match"] = agent.StopResult{}
-		_, err := bcall(t, b, "quit_app", `{"choice":"`+tc.choice+`","expectedVersion":"v"}`)
-		if err != nil {
-			t.Fatal(tc, err)
+		quit := func() {
+			t.Helper()
+			if _, err := bcall(t, b, "quit_app", `{"choice":"`+tc.choice+`","expectedVersion":"v"}`); err != nil {
+				t.Fatal(tc, err)
+			}
 		}
-		said := slices.DeleteFunc(slices.Clone(host.session), func(s string) bool { return tc.choice == "return_first" && s == "late" }) // after the account was returned
-		if len(said) != tc.says || tc.says > 0 && !strings.HasPrefix(said[0], "quit ") {
+		quit()
+		if !tc.says {
+			if len(host.session) != 0 {
+				t.Fatal(tc, host.session)
+			}
+			continue
+		}
+		if len(host.session) != 1 || !strings.HasPrefix(host.session[0], "quit ") {
 			t.Fatal(tc, host.session)
 		}
-		// They stay after all. That takes back what was said, once.
+		// However often it is tried again, it is one end, and staying takes it back.
+		first := host.session[0]
+		quit()
 		for range 2 {
 			if _, err := bcall(t, b, "stay", ""); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if tc.says > 0 && host.session[len(host.session)-1] != strings.Replace(said[0], "quit", "keep", 1) {
+		if want := []string{first, "late", first, strings.Replace(first, "quit", "keep", 1)}; !slices.Equal(host.session, want) {
 			t.Fatal(tc, host.session)
 		}
-		if kept := strings.Count(strings.Join(host.session, " "), "keep "); kept != tc.says {
-			t.Fatal(tc, host.session)
+		quit()
+		if last := host.session[len(host.session)-1]; last == first {
+			t.Fatal("the next end has the name of one that was taken back")
 		}
 	}
 }
@@ -68,43 +79,55 @@ func TestQuitThatIsNotSaved(t *testing.T) {
 		t.Fatal(got, err, core.methods())
 	}
 	// Nobody is kept in the program for that.
+	if got, _ = bcall(t, b, "quit_app", `{"choice":"quit","expectedVersion":"v"}`); host.quits != 0 || len(host.session) != 2 {
+		t.Fatal("trying again does not save it", got, host.session)
+	}
 	if _, err = bcall(t, b, "quit_app", `{"choice":"quit","acceptPending":true,"expectedVersion":"v"}`); err != nil || host.quits != 1 {
 		t.Fatal(err, host.quits)
 	}
 }
 
-// A click that still waits, here for ChatGPT to be installed, is void once its
-// user has stopped hosting or quit. The next one is not.
-func TestStoppingVoidsAWaitingClick(t *testing.T) {
-	for method, params := range map[string]string{"stop_hosting": "", "quit_app": `{"choice":"quit"}`} {
-		b, core, _ := newTestBridge(t)
-		wait := make(chan struct{})
-		b.install = &waitingInstall{wait: wait, begun: make(chan struct{}, 9)}
-		clicked := make(chan error, 1)
-		go func() {
-			_, err := b.Call(context.Background(), "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`))
-			clicked <- err
-		}()
-		<-b.install.(*waitingInstall).begun
-		// The end of a sign-in from before belongs to a click as well.
-		signin := b.stands(context.Background())
-		if _, err := bcall(t, b, method, params); err != nil {
-			t.Fatal(err)
+// A click that still waits, here for ChatGPT to be installed, keeps the number that
+// it had when somebody made it. So does the end of a sign-in.
+func TestClicksKeepTheirNumbers(t *testing.T) {
+	number := func(raw json.RawMessage) float64 {
+		t.Helper()
+		var p map[string]any
+		if json.Unmarshal(raw, &p) != nil || p["run"] != clickRun {
+			t.Fatalf("no number: %s", raw)
 		}
-		close(wait)
-		if err := <-clicked; err == nil || !strings.Contains(err.Error(), "已停止") || slices.Contains(core.methods(), "set_exclusive_current") {
-			t.Fatal(method, err, core.methods())
-		}
-		c := settledCore{core, b}
-		if _, err := c.Call(signin, "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`)); !errors.Is(err, errStoppedSince) {
-			t.Fatal(method, err)
-		}
-		if _, err := c.Call(signin, "exclusive_login_status", nil); errors.Is(err, errStoppedSince) {
-			t.Fatal("the sign-in itself goes on")
-		}
-		if _, err := bcall(t, b, "set_exclusive_current", `{"id":"exc_1"}`); err != nil {
-			t.Fatal(method, err)
-		}
+		return p["n"].(float64)
+	}
+	b, core, host := newTestBridge(t)
+	wait := make(chan struct{})
+	b.install = &waitingInstall{wait: wait, begun: make(chan struct{}, 9)}
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.Call(context.Background(), "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`))
+		done <- err
+	}()
+	<-b.install.(*waitingInstall).begun
+	signin := clicked(context.Background())
+	if _, err := bcall(t, b, "stop_hosting", ""); err != nil {
+		t.Fatal(err)
+	}
+	stop := number(core.last().at)
+	if _, err := bcall(t, b, "set_background_hosting", `{"enabled":false}`); err != nil || number(host.at) <= stop {
+		t.Fatal("turning the background off", err)
+	}
+	close(wait)
+	if err := <-done; err != nil || number(core.last().at) >= stop {
+		t.Fatal("the click has become a new one", err)
+	}
+	c := settledCore{core, b}
+	if _, err := c.Call(signin, "set_exclusive_current", json.RawMessage(`{"id":"exc_1"}`)); err != nil || number(core.last().at) >= stop {
+		t.Fatal("the end of the sign-in has", err)
+	}
+	if !strings.Contains(string(core.last().at), `"id":"exc_1"`) || number(hostingFor(signin, "session")) >= stop {
+		t.Fatal(string(core.last().at))
+	}
+	if _, err := bcall(t, b, "set_exclusive_current", `{"id":"exc_1"}`); err != nil || number(core.last().at) <= stop {
+		t.Fatal("the next one has not", err)
 	}
 }
 

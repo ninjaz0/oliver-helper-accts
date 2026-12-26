@@ -1320,14 +1320,14 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	}
 
 	// All state-changing methods are serialized across peers.
-	at := c.clicks.Add(1)
 	switch method {
 	case "stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity":
-		c.stopsAt.Store(at)
+		c.lifeMu.Lock()
+		c.endedAt(clickOf(raw))
+		c.lifeMu.Unlock()
 	}
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	c.callAt = at
 	switch method {
 	case "login", "connect", "switch_account", "set_hosting_intent",
 		"set_exclusive_current", "set_exclusive_auto_switch", "restore_personal",
@@ -1590,7 +1590,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 				return nil, err
 			}
 		}
-		if err := c.asksAgain(); err != nil {
+		if err := c.asksAgain(raw); err != nil {
 			return nil, err
 		}
 		return c.selectCloud(p.GrantID)
@@ -2146,7 +2146,7 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 		}
 	}
 	if p.Source == "cloud" {
-		if err := c.asksAgain(); err != nil {
+		if err := c.asksAgain(raw); err != nil {
 			return nil, err
 		}
 		return c.selectCloud(p.ID)

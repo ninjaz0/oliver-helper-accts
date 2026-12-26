@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1064,15 +1065,16 @@ func (s *Shell) quit() {
 }
 
 // quitSession and keepSession are what the bridge needs of the core for that.
-func (s *Shell) quitSession(name string) error { return s.core.quitSession(name) }
-func (s *Shell) keepSession(name string)       { s.core.keepSession(name) }
+func (s *Shell) quitSession(name string, at json.RawMessage) error {
+	return s.core.quitSession(name, at)
+}
+func (s *Shell) keepSession(name string) { s.core.keepSession(name) }
 
 // userLeaves: the computer is being turned off, or its user logs out of it. That
 // ends a session like quitting does. The end of this program alone says nothing
 // about its user: an update ends it, and so does a failure.
 func (s *Shell) userLeaves() {
-	s.bridge.stops.Add(1)
-	_ = s.core.quitSession("system")
+	_ = s.core.quitSession("system", numbered(clicked(context.Background()), nil))
 }
 
 func (s *Shell) setBackground(ctx context.Context, on bool) (backgroundState, error) {

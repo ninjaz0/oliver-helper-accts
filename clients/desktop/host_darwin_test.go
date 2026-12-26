@@ -646,3 +646,55 @@ func TestOldPeerDeclinesIPConsentWithoutDisconnecting(t *testing.T) {
 		t.Fatalf("missing optional method treated as a broken connection: %v", err)
 	}
 }
+
+// The whole way through this program and the socket. Quitting waits for nothing
+// that the shell or the process of the session has under way, and a click from
+// before it is void although it arrives later.
+func TestQuitOvertakesTheShell(t *testing.T) {
+	dir := stateDir(t)
+	srv, _, _ := localServer(t, dir, "session")
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	h.childPID = os.Getpid()
+	if err := h.attach(t.Context(), h.childPID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.claimSession(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	quit := func() string {
+		raw, err := os.ReadFile(filepath.Join(dir, "lifecycle.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var l struct{ Quit string }
+		if err := json.Unmarshal(raw, &l); err != nil {
+			t.Fatal(err)
+		}
+		return l.Quit
+	}
+	if _, err := h.Call(clicked(t.Context()), "set_hosting_intent", json.RawMessage(`{"intent":"session"}`)); err != nil {
+		t.Fatal(err)
+	}
+	before := clicked(t.Context())
+	h.op.Lock()
+	err := h.quitSession("a", numbered(clicked(t.Context()), nil))
+	h.op.Unlock()
+	if err != nil || quit() != "a" {
+		t.Fatal(err, quit())
+	}
+	for _, m := range []string{"set_hosting_intent", "set_exclusive_current"} {
+		raw := numbered(before, json.RawMessage(`{"intent":"session","id":"exc_1"}`))
+		if _, err := h.Call(before, m, raw); err == nil || quit() != "a" {
+			t.Fatal("still counts", m, err, quit())
+		}
+	}
+	h.keepSession("b")
+	if quit() != "a" {
+		t.Fatal("takes back another one")
+	}
+	h.keepSession("a")
+	if quit() != "" || srv.Snapshot().Lifecycle.Intent != "session" {
+		t.Fatal(quit())
+	}
+}

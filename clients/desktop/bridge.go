@@ -46,7 +46,7 @@ type shellHost interface {
 	openLoginItems() error
 	trustedWindow(context.Context) bool
 	quit()
-	quitSession(name string) error
+	quitSession(name string, at json.RawMessage) error
 	keepSession(name string)
 }
 
@@ -161,8 +161,7 @@ type Bridge struct {
 	codex   installJob // the Codex command line
 
 	revision     atomic.Uint64
-	stops        atomic.Uint64 // how often somebody has stopped hosting or quit
-	quitting     string        // the name of the last end that somebody has asked for
+	quitting     string // the name of the end that somebody has asked for, see quitSession
 	sessionTheme string
 	mu           sync.Mutex
 	lastExport   string
@@ -174,7 +173,7 @@ type Bridge struct {
 func newBridge(core coreCaller, host shellHost, updates *updateController, rt runtimeInfo) *Bridge {
 	b := &Bridge{core: core, host: host, updates: updates, runtime: rt, clip: newSecretClipboard()}
 	b.signin = &signinController{core: settledCore{core, b}, open: openSigninWindow, browse: host.openURL,
-		copy: func(text string, ttl time.Duration) error { return b.clip.copy(text, ttl) }, stands: b.stands}
+		copy: func(text string, ttl time.Duration) error { return b.clip.copy(text, ttl) }}
 	return b
 }
 
@@ -194,6 +193,7 @@ func (b *Bridge) DeleteQueuedReport(ctx context.Context, clientReportID string) 
 // Call is invoked from JavaScript as Call.ByName("main.Bridge.Call", method, params).
 func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage) (result any, err error) {
 	defer b.recoverCall(&result, &err)
+	ctx = clicked(ctx)
 	if !isBridgeMethod(method) {
 		return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 	}
@@ -242,12 +242,6 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		}
 		return res, nil
 	}
-	switch method {
-	case "stop_hosting", "stop_hosting_if_match", "voluntary_return", "return_if_match", "logout", "logout_if_match", "reset_identity":
-		b.stops.Add(1)
-	default:
-		ctx = b.stands(ctx)
-	}
 	seq := b.revision.Add(1)
 	if shellMethods[method] {
 		result, err = b.callShell(ctx, method, params)
@@ -281,10 +275,15 @@ func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMes
 	case "login", "login_at_server", "register", "register_at_server":
 		b.signin.stop()
 	}
-	if err := stillWanted(ctx, method, params); err != nil {
-		return nil, err
+	if startsHosting(method, params) || endsHosting(method) {
+		params = numbered(ctx, params)
 	}
 	res, err := b.core.Call(ctx, method, params)
+	if err == nil && startsHosting(method, params) { // They have stayed, and the next end is another one.
+		b.mu.Lock()
+		b.quitting = ""
+		b.mu.Unlock()
+	}
 	if err == nil && (method == "logout" || method == "logout_if_match" || method == "reset_identity") {
 		b.signin.stop()
 	}
