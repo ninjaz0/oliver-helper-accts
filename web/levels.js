@@ -56,6 +56,14 @@ export const priceParts = p => p.listPrice > p.price ? [[p.listName, p.listPrice
 
 // ---------- for the console ----------
 
+/** What happens to whom when levels are opened to others: 0 nobody, 1 insiders,
+ * 2 everybody. cheaper counts who pays less than while levels are closed. */
+export function reachText(from, to, cheaper) {
+  const count = scope => [0, cheaper.insiders, cheaper.all][scope];
+  const changes = Math.abs(count(to) - count(from)), stay = Math.min(count(to), count(from));
+  return `${changes} 人${to > from ? '的价格会更低' : '恢复原来的价格'}${from && to ? `，${stay} 人仍按会员价` : ''}${to ? '' : '，已有订单不变'}。`;
+}
+
 export const levelOf = (levels, u) => levels.reduce((rank, l) => u.spent >= l.spent ? Math.max(rank, l.rank) : rank, u.atLeast);
 
 /** Who would have a lower level with these thresholds. */

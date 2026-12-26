@@ -474,7 +474,7 @@ test('the offers share one tab, and a level price is sent with what it was based
   change.mock.resetCalls();
   scope.value = '1';
   scope.onchange();
-  assert.match(text.innerHTML, /2 人的价格会更低，其他用户不变。/);
+  assert.match(text.innerHTML, /<p>2 人的价格会更低。<\/p>/);
   dialogs.close();
   const typed = { '#lp-1': '66', '#lp-2': '', '#lp-3': '60.5', '#lp-floor': '55' };
   const error = form.querySelector('[data-error]');
@@ -493,5 +493,27 @@ test('the offers share one tab, and a level price is sent with what it was based
   await drain();
   assert.deepEqual(change.mock.calls.map(c => c.arguments), [['PUT', '/levels/products/prd_1', { version: 3, prices: [6600, 0, 6050], floor: 5500, levels: 7 }]]);
   assert.deepEqual(said.at(-1), ['会员价已保存', 'success']);
-  assert.ok(!dialog.open && text && live);
+  assert.ok(!dialog.open && text && live && !body.inert);
+  // What was just saved has a new version. Nothing can be changed before that was read.
+  const answers = [];
+  list.mock.mockImplementation(() => new Promise((resolve, reject) => answers.push({ resolve, reject })));
+  click({ levelPrices: 'prd_1' });
+  await confirm();
+  assert.equal(body.inert, true);
+  click({ shopReload: '' }); // reading once more does not open it either
+  assert.equal(body.inert, true);
+  answers[0].resolve(levels); // overtaken
+  await drain();
+  assert.equal(body.inert, true);
+  answers[1].resolve({ ...levels, version: 8 });
+  await drain();
+  assert.equal(body.inert, false);
+  click({ levelPrices: 'prd_1' });
+  await confirm();
+  assert.equal(change.mock.calls.at(-1).arguments[2].levels, 8);
+  answers[2].reject(new APIError('网络已断开', 0));
+  await drain();
+  assert.equal(body.inert, false);
+  assert.match(body.innerHTML, /网络已断开[^]*重试/, 'the old list cannot be used');
+  assert.doesNotMatch(body.innerHTML, /data-level-prices/);
 });

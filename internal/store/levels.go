@@ -198,7 +198,7 @@ func levelView(q reader, tenant string, v pricing, products []Product) (*LevelVi
 		return nil, nil
 	}
 	for _, p := range products {
-		if at := prices[p.ID]; at[topRank] < at[0] {
+		if at := prices[p.ID]; at[topRank] < at[0] && !v.bare(p) {
 			out.Products = append(out.Products, LevelProduct{p.ID, at[1:]})
 		}
 	}
@@ -225,9 +225,12 @@ func levelView(q reader, tenant string, v pricing, products []Product) (*LevelVi
 	}
 	best := -1
 	for i, p := range products {
-		if at := prices[p.ID]; at[v.rank] < at[v.told] && (best < 0 || order(p) < order(products[best])) {
+		if at := prices[p.ID]; at[v.rank] < at[v.told] && !v.bare(p) && (best < 0 || order(p) < order(products[best])) {
 			best = i
 		}
+	}
+	if best < 0 {
+		return out, nil
 	}
 	at := prices[products[best].ID]
 	out.Up = &LevelUp{products[best].ID, at[v.rank], at[v.told]}

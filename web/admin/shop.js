@@ -3,7 +3,7 @@
 import { api, createLatestRequest } from '../api.js';
 import { enter, morph } from '../motion.js';
 import { copyFrom, endOfLocalDayISO, esc, fmtDate, fmtDateTime, labelled, setBusy } from '../format.js';
-import { discounted, losing, moon, priceParts } from '../levels.js';
+import { discounted, losing, moon, priceParts, reachText } from '../levels.js';
 import { menu, menuItem } from '../menu.js';
 import { effects, entriesTable, forCard, newIdem, orderStatus, parseYuan, productTerms, purchaseNote, topupNames, yuan } from '../shop.js';
 
@@ -84,6 +84,7 @@ const button = (attrs, text, cls = '') => `<button type="button" class="btn btn-
 export function createShopAdmin({ workspace, snapshot, openModal, closeModal, dialogs, toast, changed = () => {} }) {
   const requests = createLatestRequest();
   let view = 'overview', data, orderFilter = '', userSearch = '', attention = false, unseen = 0;
+  let unread = false; // something was saved, and the page still shows what was there before
   const $ = (sel, root = workspace()) => root?.querySelector(sel);
   const d = sel => document.querySelector(sel);
   const nameOf = id => snapshot()?.tenants?.find(t => t.id === id)?.name || id || '—';
@@ -112,8 +113,8 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     if (!body.dataset.view) body.innerHTML = '<div class="empty is-late" role="status">载入中…</div>';
     const from = places.indexOf(body.dataset.view), to = places.indexOf(view);
     const other = from !== to;
-    body.inert = other && from >= 0;
-    body.classList.toggle('is-stale', body.inert);
+    body.inert = unread || other && from >= 0;
+    body.classList.toggle('is-stale', other && from >= 0);
     // The rows and their pagination cursor belong to the last applied filter.
     const select = $('#order-filter', body), check = $('#topup-attention', body);
     const applied = select && [...select.options].find(o => o.defaultSelected)?.value;
@@ -126,6 +127,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     };
     pauseRows(!!filtering);
     const show = (html) => {
+      unread = false;
       body.inert = false;
       body.classList.remove('is-stale');
       body.dataset.view = view;
@@ -142,7 +144,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       return true;
     } catch (err) {
       if (!requests.isCurrent(task) || !body.isConnected || err.status === 401) return;
-      if (!other) {
+      if (!other && !unread) {
         if (select) select.value = orderFilter = applied;
         if (check) check.checked = attention = check.defaultChecked;
         pauseRows(false);
@@ -314,7 +316,9 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       if (result === undefined) return;
       const text = typeof message === 'function' ? message(result) : message;
       if (text) toast(text, 'success');
-      load();
+      unread = !!$('#shop-body');
+      const focused = document.activeElement;
+      load().then(() => { if (focused?.isConnected && document.activeElement === document.body) focused.focus(); });
       changed();
       done?.(body);
       return result;
@@ -354,10 +358,9 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
 
   // --- Levels ---
 
-  function openLevels({ cheaper, version }, open) {
-    const n = open === 2 ? cheaper.all : cheaper.insiders;
-    edit(open === 2 ? '开放给所有人' : open === 1 ? '只开放给内测用户' : '关闭会员等级', `<p>${open ? `${n} 人的价格会更低${open === 1 ? '，其他用户不变' : ''}。` : '所有用户恢复原来的价格，已有订单不变。'}</p>`, {
-      confirm: open ? '开放' : '关闭', message: '已保存', send: () => api.shopChange('PUT', '/levels/open', { open, version }),
+  function openLevels({ open: from, cheaper, version }, open) {
+    edit(open === 2 ? '开放给所有人' : open === 1 ? '只开放给内测用户' : '关闭会员等级', `<p>${reachText(from, open, cheaper)}</p>`, {
+      confirm: open > from ? '开放' : open ? '改为内测' : '关闭', message: '已保存', send: () => api.shopChange('PUT', '/levels/open', { open, version }),
     });
   }
 
@@ -622,7 +625,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     show,
     close() { requests.abort(); },
     reload() { if ($('#shop-admin')) load(); },
-    reset() { requests.abort(); view = 'overview'; data = undefined; orderFilter = userSearch = ''; attention = false; unseen = 0; publish(); },
+    reset() { requests.abort(); view = 'overview'; data = undefined; unread = false; orderFilter = userSearch = ''; attention = false; unseen = 0; publish(); },
     /** Another page sends somebody here, for one kind of work. */
     open(name) {
       orderFilter = name === 'queued' ? 'queued' : '';

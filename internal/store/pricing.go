@@ -134,6 +134,13 @@ func (v pricing) quote(p Product, o offer) (Quote, error) {
 	return q, nil
 }
 
+// bare reports whether the price of a level has to stand alone: this user's group
+// pays more than the normal price, so what it is compared with would give that away.
+func (v pricing) bare(p Product) bool {
+	price, set := v.groupPrices[p.ID]
+	return set && price > p.Price
+}
+
 // group is what an order says about it, for older servers too.
 func (q Quote) group() (id, name string) {
 	if q.Kind == KindGroup {

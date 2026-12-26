@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { discounted, levelLine, levelOf, levelTable, levelUp, losing, moon, newsOf, priceParts, productLabel, yuanShort } from '../levels.js';
+import { discounted, levelLine, levelOf, levelTable, levelUp, losing, moon, newsOf, priceParts, productLabel, reachText, yuanShort } from '../levels.js';
 import { productCard } from '../shop.js';
 
 const levels = [{ rank: 1, name: '新月', spent: 10000 }, { rank: 2, name: '弦月', spent: 30000 }, { rank: 3, name: '满月', spent: 80000 }];
@@ -47,6 +47,11 @@ test('a card shows the normal price only beside a lower one of the level', () =>
   assert.deepEqual(priceParts(grouped), [['原价', 9500], ['弦月优惠', -500]]);
   assert.match(productCard(grouped, {}, []), /<span class="sr-only">原价 <\/span>¥95</);
   assert.doesNotMatch(productCard(grouped, {}, []), /普通价/);
+  // A group that pays more than the normal price has nothing to compare with.
+  const alone = { ...plus, listPrice: undefined, listName: undefined };
+  assert.deepEqual(priceParts(alone), []);
+  assert.match(productCard(alone, {}, []), /弦月价/);
+  assert.doesNotMatch(productCard(alone, {}, []), /<s |undefined/);
 });
 
 test('the console fills in whole yuan and never more than the normal price or less than the floor', () => {
@@ -77,4 +82,11 @@ test('news of a level goes when the level does', () => {
   assert.equal(newsOf(first, { products: [] }), null, 'closed again');
   assert.equal(newsOf(first, undefined), null, 'signed out');
   assert.equal(newsOf(null, at(1)), null);
+});
+
+test('the question before opening counts both sides of the change', () => {
+  const cheaper = { insiders: 2, all: 5 };
+  assert.deepEqual([[0, 1], [0, 2], [1, 2], [2, 1], [1, 0], [2, 0]].map(([from, to]) => reachText(from, to, cheaper)), [
+    '2 人的价格会更低。', '5 人的价格会更低。', '3 人的价格会更低，2 人仍按会员价。',
+    '3 人恢复原来的价格，2 人仍按会员价。', '2 人恢复原来的价格，已有订单不变。', '5 人恢复原来的价格，已有订单不变。']);
 });

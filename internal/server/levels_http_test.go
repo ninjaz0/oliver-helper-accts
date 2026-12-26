@@ -160,6 +160,19 @@ func TestNormalPriceIsNotGivenToGroupMembers(t *testing.T) {
 	group := f.boss.do("POST", admin+"groups", map[string]any{"name": "老用户", "prices": map[string]int{f.product: 4750}}, 200)["id"].(string)
 	f.boss.do("POST", admin+"groups/"+group+"/members", map[string]any{"ids": []string{f.id}}, 200)
 	look(4750, "原价")
+	// A group that pays more gets nothing to compare with at all.
+	save := func(price int) {
+		version := f.boss.do("GET", admin+"groups", nil, 200)["groups"].([]any)[0].(map[string]any)["version"]
+		f.boss.do("POST", admin+"groups", map[string]any{"id": group, "version": version, "name": "老用户", "prices": map[string]int{f.product: price}}, 200)
+	}
+	save(5500)
+	for from, shop := range map[string]map[string]any{"website": f.user.do("GET", "/api/shop", nil, 200), "client": f.pc.do("GET", "/agent/v1/shop", nil, 200, "")} {
+		p := shop["products"].([]any)[0].(map[string]any)
+		if text, _ := json.Marshal(shop); p["price"] != 4500.0 || p["listPrice"] != nil || p["listName"] != nil || strings.Contains(string(text), "5000") {
+			t.Fatal(from, string(text))
+		}
+	}
+	save(4750)
 	f.fund(t, 4500)
 	o := f.pc.do("POST", "/agent/v1/shop/orders", f.order(4500), 200, "")["order"].(map[string]any)
 	for from, v := range map[string]any{"answer": o, "website": f.user.do("GET", "/api/shop/orders", nil, 200), "client": f.pc.do("GET", "/agent/v1/shop", nil, 200, "")} {

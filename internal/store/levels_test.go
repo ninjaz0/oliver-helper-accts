@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math/rand/v2"
 	"path/filepath"
@@ -759,5 +760,38 @@ func TestWhoPaysLessOnceLevelsAreOpen(t *testing.T) {
 		if n != want || told().All != 3 { // the same whatever is open now
 			t.Fatal(open, n, want, told())
 		}
+	}
+}
+
+// If the group pays more than the normal price, a member of it gets the price of
+// the level alone: whatever it is compared with would give the normal price away.
+func TestLevelPriceStandsAloneForADearGroup(t *testing.T) {
+	f := newShop(t)
+	u := f.user("dear", "")
+	p, other := f.plus(5000), f.product(Product{Effect: EffectManual, Price: 3000})
+	f.group("更贵", map[string]int64{p.ID: 5500}, u)
+	f.openLevels(FeatureOn)
+	for _, c := range []struct {
+		prices []int64
+		rank   int
+		want   int64
+	}{{[]int64{4500, 0, 0}, 1, 4500}, {[]int64{0, 4500, 4000}, 2, 4500}, {[]int64{0, 4500, 4000}, 3, 4000}} {
+		f.levelPrices(p, 0, c.prices...)
+		f.give(u, c.rank)
+		shop, err := f.st.Shop(u)
+		exclusiveOK(t, err)
+		got := shop.Products[slices.IndexFunc(shop.Products, func(x Product) bool { return x.ID == p.ID })]
+		if got.Price != c.want || got.ListPrice != 0 || got.ListName != "" || got.PriceName == "" || got.Special {
+			t.Fatalf("%+v", got)
+		}
+		if text, _ := json.Marshal(shop); strings.Contains(string(text), "5000") || strings.Contains(string(text), "5500") || len(shop.Level.Products) != 0 || shop.Level.Up != nil {
+			t.Fatalf("%s", text)
+		}
+	}
+	// Another product, whose normal price they pay anyway, is told as always.
+	f.levelPrices(other, 0, 2800, 0, 0)
+	v := f.level(u)
+	if len(v.Products) != 1 || v.Products[0].ID != other.ID || v.Up == nil || *v.Up != (LevelUp{other.ID, 2800, 3000}) {
+		t.Fatalf("%+v", v)
 	}
 }
