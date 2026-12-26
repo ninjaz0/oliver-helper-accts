@@ -497,3 +497,33 @@ func TestAutoReissueSettingOverHTTP(t *testing.T) {
 	f.user.do("PUT", "/api/admin/shop/settings", set, 403)
 	f.boss.do("POST", "/api/admin/shop/orders/none/reissue", map[string]any{"note": ""}, 400)
 }
+
+// The background worker read an unpaid record. Before its query returns,
+// a notice credits it and schedules the following day's reconciliation.
+func TestStaleCheckPreservesNextDayReconciliation(t *testing.T) {
+	for _, unclear := range []bool{false, true} {
+		t.Run(fmt.Sprint("unclear=", unclear), func(t *testing.T) {
+			f := newShopServer(t)
+			no := f.topup(t, 100)
+			before, err := f.store.Topup(no, f.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.pay.paid[no] = zpay.Payment{No: no, TradeNo: "Z1", Amount: 100, Paid: true}
+			f.notice(no, "Z1", "1.00", "ok", 200)
+			delete(f.pay.paid, no)
+			f.pay.down = unclear
+			if err := f.checkTopup(t.Context(), before); err != nil {
+				t.Fatal(err)
+			}
+			f.cash(t, 100)
+			for _, count := range []int{0, 1} {
+				f.now = f.now.Add(12 * time.Hour)
+				due, err := f.store.DueTopups(10)
+				if err != nil || len(due) != count || count == 1 && due[0].No != no {
+					t.Fatalf("due after %d hours: %v, want %d (%v)", 12*(count+1), due, count, err)
+				}
+			}
+		})
+	}
+}

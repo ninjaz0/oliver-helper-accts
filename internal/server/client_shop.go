@@ -12,7 +12,6 @@ import (
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
-	"github.com/ninjaz0/oliver-helper-accts/internal/zpay"
 )
 
 // The shop of the desktop client. A computer stays signed in for months, so its
@@ -309,14 +308,14 @@ func (s *Server) withCode(ctx context.Context, b store.Buyer, c store.Checkout, 
 	text, err := s.pay.Code(asking, t.No, topupTitle, t.Amount, ip)
 	if err != nil {
 		log.Printf("充值单 %s 没有拿到二维码，改用浏览器付款: %s", t.No, oauth.SanitizeError(err))
-		// This also asks once more about the payment before: it may have been paid
-		// meanwhile, and nobody should be sent to a page then.
 		c.NoCode = true
-		return s.checkout(ctx, b, c)
+	} else {
+		s.codes.keep(t.No, text, s.store.Now())
+		c.Made = t.No
 	}
-	s.codes.keep(t.No, text, s.store.Now())
-	c.Made = t.No
-	return s.store.Checkout(b, zpay.Provider, c)
+	// A payment may have arrived while the provider was making the code.
+	// Ask again before offering either a code or a page.
+	return s.checkout(ctx, b, c)
 }
 
 func (s *Server) answerCheckout(w http.ResponseWriter, v store.CheckoutResult, err error) {
