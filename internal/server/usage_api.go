@@ -743,11 +743,18 @@ func (s *Server) usageAvailable() bool {
 	return s.usageStore != nil || !s.usageOn && !s.usageFailed
 }
 
-// Device state omits tenant IDs, so its authenticated owner is supplied
-// separately. Do not read the ledger or wait for its writer on either path.
-func (s *Server) addQuotaForecasts(cards []store.ExclusiveCard, owner string) {
-	if s.usageStore == nil {
+// Device state already excludes suspended owners and omits tenant IDs.
+// On the web use the same snapshot as the cards, including for administrators.
+func (s *Server) addQuotaForecasts(cards []store.ExclusiveCard, owner string, tenants []store.TenantSnapshot) {
+	if s.usageStore == nil || len(cards) == 0 {
 		return
+	}
+	var active map[string]bool
+	if owner == "" {
+		active = make(map[string]bool, len(tenants))
+		for _, t := range tenants {
+			active[t.ID] = t.Status == "active"
+		}
 	}
 	now := s.store.Now().Unix()
 	for i := range cards {
@@ -758,10 +765,12 @@ func (s *Server) addQuotaForecasts(cards []store.ExclusiveCard, owner string) {
 		tenant := a.TenantID
 		if owner != "" {
 			tenant = owner
+		} else if !active[tenant] {
+			continue
 		}
 		p := s.usageStore.QuotaForecast(a.ID, tenant)
 		if p.At > now || p.At+usagestore.ForecastTTL <= now || p.EmptyAt <= now ||
-			p.From <= a.ServiceStartedAt() || a.QuotaUpdatedAt != store.FormatTime(p.At) {
+			p.From < a.ServiceStartedAt() || a.QuotaUpdatedAt != store.FormatTime(p.At) {
 			continue
 		}
 		ends, _ := time.Parse(time.RFC3339, a.EndsAt)

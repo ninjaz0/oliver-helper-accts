@@ -750,7 +750,7 @@ func (s *Store) SaveExclusiveQuota(a ExclusiveCard, plan string, q QuotaSnapshot
 		return false, nil
 	}
 	s.forgetFailures(a.ID)
-	s.tellQuota(a.ID, before.TenantID, readAt, windows)
+	s.tellQuota(&before, readAt, windows)
 	return true, nil
 }
 

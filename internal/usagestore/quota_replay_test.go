@@ -5,6 +5,8 @@ import (
 	"os"
 	"slices"
 	"testing"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/testutil"
 )
 
 // One reading every ten minutes. Only the generator sees the whole period.
@@ -19,13 +21,39 @@ func (s *quotaSeed) pick(n int) int { return int(float64(n) * s.draw()) }
 
 var quotaPatterns = []string{"steady", "short sessions", "burst", "break", "variable", "front loaded", "back loaded"}
 
-func (s *quotaSeed) curve(h []float64, pattern int, exhausted bool) (start int, demand float64) {
+// boot contains the first ten-minute slot with readings on each day.
+// A sleep schedule affects sampling alone or both sampling and consumption.
+type quotaSchedule struct {
+	seed      quotaSeed
+	boot      [8]int
+	stopUsage bool
+}
+
+func (s *quotaSchedule) week(day int) {
+	// Shut down at 22:00. Start at 06:00–12:00, skipping each weekend
+	// day with probability 1/2. Draw separately from the demand curve.
+	for i := range s.boot {
+		s.boot[i] = 36 + s.seed.pick(37)
+		if (day+i)%7 >= 5 && s.seed.pick(2) == 0 {
+			s.boot[i] = 144
+		}
+	}
+}
+
+func (s *quotaSchedule) off(slot int) bool {
+	return slot%144 < s.boot[slot/144] || slot%144 >= 132
+}
+
+func (s *quotaSeed) curve(h []float64, pattern int, exhausted bool, schedule *quotaSchedule) (start int, demand float64) {
 	u := s.draw()
 	demand = 50 + 49*u
 	if exhausted {
 		demand = 101 + 79*u
 	}
 	day, start := s.pick(7), s.pick(144)
+	if schedule != nil {
+		schedule.week(day)
+	}
 	var daily [8]float64
 	for i := range daily {
 		daily[i] = .3 + 1.4*s.draw()
@@ -80,6 +108,9 @@ func (s *quotaSeed) curve(h []float64, pattern int, exhausted bool) (start int, 
 					rate = mult
 				}
 			}
+		}
+		if schedule != nil && schedule.stopUsage && schedule.off(j+start) {
+			rate = 0
 		}
 		h[j+1] = h[j] + rate*(.8+.4*s.draw())
 	}
@@ -182,7 +213,7 @@ func TestQuotaReplay(t *testing.T) {
 			var group replayStats
 			for _, out := range []bool{false, true} {
 				for z := 0; z < n; z++ {
-					start, target := seed.curve(h, k, out)
+					start, target := seed.curve(h, k, out, nil)
 					zero := slices.Index(h, 0)
 					if zero == size { // first zero at reset is unobservable
 						z--
@@ -210,7 +241,7 @@ func TestQuotaReplay(t *testing.T) {
 						}
 						elapsed := int64(j * 600)
 						if at == 0 {
-							eta = weeklyLeft(elapsed, remaining, h[j], h[0], h[j-144])
+							eta = weeklyLeft(elapsed, remaining, h[j], h[0], h[j-144], false)
 							if eta > 0 {
 								at = j
 							}
@@ -264,4 +295,80 @@ func TestQuotaReplay(t *testing.T) {
 			t.Error("too many false warnings")
 		}
 	}
+}
+
+func TestQuotaReplayWeeklyFixture(t *testing.T) {
+	var run quotaRun
+	for _, v := range testutil.WeeklyReplay {
+		at := v.Minute * 60
+		run = append(run, quotaRow{from: at, to: at, remaining: v.Left})
+		if empty := run.emptyAt(QuotaWindow{Seconds: week, Remaining: v.Left, ResetAt: week}); empty != v.EmptyMinute*60 {
+			t.Fatalf("minute %d: got %d seconds, want %d", v.Minute, empty, v.EmptyMinute*60)
+		}
+	}
+}
+
+// Keep the seven weekly patterns. The hidden readings never enter the
+// prediction. Score the actual time of exhaustion even if it went unseen.
+func TestQuotaReplayOvernight(t *testing.T) {
+	n := 100
+	full := os.Getenv("ACCTS_FORECAST_REPLAY") == "1"
+	if full {
+		n = 2000
+	}
+	for _, tc := range []struct {
+		name string
+		stop bool
+	}{{"no use while off", true}, {"missing readings only", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seed quotaSeed = 20261227
+			schedule := quotaSchedule{seed: 20261228, stopUsage: tc.stop}
+			h := make([]float64, 1009)
+			run := make(quotaRun, 0, len(h))
+			var total replayStats
+			for k, name := range quotaPatterns {
+				var group replayStats
+				for _, out := range []bool{false, true} {
+					for z := 0; z < n; z++ {
+						start, target := seed.curve(h, k, out, &schedule)
+						zero := slices.Index(h, 0)
+						if zero == 1008 {
+							z--
+							continue
+						}
+						at, eta := schedule.firstWarning(run, h, start)
+						group.add(start, zero, at, eta, target)
+						total.add(start, zero, at, eta, target)
+					}
+				}
+				group.log(t, name, true)
+			}
+			total.log(t, tc.name, true)
+			if total.shown*10 < 7*total.cycles || total.median(total.shown) < 1440 {
+				t.Error("overnight warnings too rare or too late")
+			}
+			if full && (total.falseAlarms*100 > 5*total.cycles || total.nearFalse*100 > 12*total.near) {
+				t.Error("too many overnight false warnings")
+			}
+		})
+	}
+}
+
+func (s *quotaSchedule) firstWarning(buf quotaRun, h []float64, start int) (int, float64) {
+	run := buf[:0]
+
+	for j := 0; j < 1008 && h[j] > 0; j++ {
+		if s.off(start + j) {
+			continue
+		}
+		sec := int64(j * 600)
+		row := quotaRow{from: sec, to: sec, remaining: h[j], seconds: week, reset: week}
+		if len(run) == 0 || !run[len(run)-1].extend(row) {
+			run = append(run, row)
+		}
+		if empty := run.emptyAt(QuotaWindow{Seconds: week, Remaining: h[j], ResetAt: week}); empty > 0 {
+			return j, float64(empty - sec)
+		}
+	}
+	return 0, 0
 }

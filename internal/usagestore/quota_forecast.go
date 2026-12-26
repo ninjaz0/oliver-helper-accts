@@ -116,7 +116,7 @@ func (c *forecastCache) forget(tenant string) {
 
 type quotaRun []quotaRow
 
-// Read the contiguous tail, not the downsampled cross-owner admin chart.
+// Read the current assignment directly, before the admin chart downsamples it.
 // The primary key supports walking backwards up to the first break.
 func (s *Store) forecastRun(r QuotaReading, w QuotaWindow) quotaRun {
 	rows, err := s.db.Query(`SELECT from_at,to_at,remaining,reset_at,tenant_id FROM quota_history
@@ -141,7 +141,10 @@ func (s *Store) forecastRun(r QuotaReading, w QuotaWindow) quotaRun {
 		if len(run) == 0 && (x.to != r.At || x.remaining != w.Remaining || x.reset != w.ResetAt) {
 			return nil
 		}
-		if x.tenant != r.TenantID || next-x.to > quotaGap || x.remaining < left ||
+		// Weekly readings are absolute. Time asleep still counts towards both
+		// averages. Short forecasts require recent evidence of steady use.
+		if x.tenant != r.TenantID || x.from < r.StartedAt || x.remaining < left ||
+			(w.Seconds == 18000 && next-x.to > quotaGap) ||
 			x.to < w.ResetAt-w.Seconds || x.reset < w.ResetAt-quotaResetSlack || x.reset > w.ResetAt+quotaResetSlack {
 			break
 		}
@@ -179,7 +182,7 @@ func (run quotaRun) emptyAt(w QuotaWindow) int64 {
 		if elapsed < 86400 {
 			return 0
 		}
-		left := weeklyLeft(elapsed, w.ResetAt-last.to, w.Remaining, first.remaining, run.at(last.to-86400))
+		left := weeklyLeft(elapsed, w.ResetAt-last.to, w.Remaining, first.remaining, run.at(last.to-86400), run.hadIdleGap())
 		if left <= 0 {
 			return 0
 		}
@@ -200,7 +203,20 @@ func (run quotaRun) emptyAt(w QuotaWindow) int64 {
 	return last.to + int64(math.Ceil(left))
 }
 
-func weeklyLeft(elapsed, untilReset int64, left, initial, yesterday float64) float64 {
+// A long gap with at most one point spent (whole-percent readings)
+// suggests the person stopped working. A gap with substantial use can
+// instead be another computer using the account.
+func (run quotaRun) hadIdleGap() bool {
+	for i := len(run) - 1; i > 0; i-- {
+		before, after := run[i-1], run[i]
+		if after.from-before.to > quotaGap && before.remaining-after.remaining <= 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func weeklyLeft(elapsed, untilReset int64, left, initial, yesterday float64, idle bool) float64 {
 	if elapsed < 86400 || initial-left < 15 || left <= 0 {
 		return 0
 	}
@@ -209,9 +225,13 @@ func weeklyLeft(elapsed, untilReset int64, left, initial, yesterday float64) flo
 		return 0
 	}
 	eta := left / speed
-	// For a distant warning, allow a slowdown worth half a week's quota.
-	// Keep a near warning for smaller overruns. Neither margin shifts the date.
-	if eta*10 <= float64(untilReset) || eta <= 72*3600 && speed*float64(untilReset) >= left+50 {
+	// Allow more room for another break after a long idle gap. These
+	// margins only gate the warning, never change the projected time.
+	divisor, horizon, margin := 10.0, 72.0*3600, 50.0
+	if idle {
+		divisor, horizon, margin = 16, 40*3600, 56
+	}
+	if eta*divisor <= float64(untilReset) || eta <= horizon && speed*float64(untilReset) >= left+margin {
 		return eta
 	}
 	return 0

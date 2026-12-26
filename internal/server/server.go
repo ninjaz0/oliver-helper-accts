@@ -580,7 +580,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	}
 	// Platform snapshots stay unscoped; tenantId only names the admin's own account.
 	snap.TenantID, snap.TenantName = a.identity()
-	s.addQuotaForecasts(snap.ExclusiveAccounts, "")
+	s.addQuotaForecasts(snap.ExclusiveAccounts, "", snap.Tenants)
 	snap.AccountLoginFlows = a.role == "platform"
 	var paused map[string]ipPauseView
 	var quality map[string]ipQuality
