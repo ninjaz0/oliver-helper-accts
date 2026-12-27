@@ -1,0 +1,899 @@
+package store
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
+)
+
+func (f *shopFixture) goals() InviteAdmin {
+	f.t.Helper()
+	v, err := f.st.InviteGoals()
+	exclusiveOK(f.t, err)
+	return v
+}
+
+// goal saves what is there after a change, and agrees to what that pays.
+func (f *shopFixture) goal(change func(*InviteGoalInput)) InviteDue {
+	f.t.Helper()
+	v := f.goals()
+	in := InviteGoalInput{v.Open, v.Min, v.Steps}
+	change(&in)
+	due, err := f.st.TryInviteGoal(in, v.Version)
+	exclusiveOK(f.t, err)
+	exclusiveOK(f.t, f.st.SaveInviteGoal(in, v.Version, due, "platform"))
+	return due
+}
+
+func (f *shopFixture) openGoal(open int64) InviteDue {
+	f.t.Helper()
+	return f.goal(func(in *InviteGoalInput) { in.Open = open })
+}
+
+// friend is somebody whom a user has invited.
+func (f *shopFixture) friend(inviter, name string) string {
+	f.t.Helper()
+	id := f.quickUser(name)
+	exclusiveOK(f.t, f.exec(`UPDATE tenants SET invited_by=? WHERE id=?`, inviter, id))
+	return id
+}
+
+// served buys something that is delivered at once.
+func (f *shopFixture) served(user string, p Product) Order {
+	f.t.Helper()
+	f.fund(user, p.Price, 0)
+	o := f.buy(user, p, "")
+	exclusiveOK(f.t, f.st.CompleteOrder(o.ID, "", "platform"))
+	return o
+}
+
+func (f *shopFixture) pass() {
+	f.t.Helper()
+	exclusiveOK(f.t, f.st.ShopPass())
+}
+
+// invited checks what an inviter has got: so many friends, and the steps by their need.
+func (f *shopFixture) invited(user string, counted int64, got ...int64) *InviteGoal {
+	f.t.Helper()
+	v, err := f.st.Invite(user)
+	exclusiveOK(f.t, err)
+	if v.Goal == nil {
+		f.t.Fatal("not open")
+	}
+	var needs []int64
+	for _, m := range v.Goal.Steps {
+		if m.Got {
+			needs = append(needs, m.Need)
+		}
+	}
+	if v.Goal.Counted != counted || !slices.Equal(needs, got) {
+		f.t.Fatalf("%d friends and steps %v, want %d and %v: %+v", v.Goal.Counted, needs, counted, got, v.Goal)
+	}
+	f.goalBooks()
+	return v.Goal
+}
+
+// goalBooks holds whatever has happened: one entry for each reward, and no more.
+func (f *shopFixture) goalBooks() {
+	f.t.Helper()
+	for what, q := range map[string]string{
+		"a reward without its entry":  `SELECT r.tenant_id FROM invite_rewards r WHERE NOT EXISTS(SELECT 1 FROM wallet_entries e WHERE e.kind='rebate' AND e.tenant_id=r.tenant_id AND e.ref='invite:'||r.tenant_id||':'||r.step AND e.bonus<=r.amount AND e.at=r.at)`,
+		"an entry without its reward": `SELECT e.ref FROM wallet_entries e WHERE e.ref LIKE 'invite:%' AND NOT EXISTS(SELECT 1 FROM invite_rewards r WHERE e.ref='invite:'||r.tenant_id||':'||r.step)`,
+		"paid twice":                  `SELECT ref FROM wallet_entries WHERE kind='rebate' GROUP BY ref HAVING count(*)>1`,
+		"a friend of somebody else":   `SELECT c.friend_id FROM invite_counts c JOIN tenants t ON t.id=c.friend_id JOIN shop_orders o ON o.id=c.order_id WHERE t.invited_by<>c.tenant_id OR o.tenant_id<>c.friend_id`,
+		"more rewards than friends":   `SELECT r.tenant_id FROM invite_rewards r WHERE r.need>(SELECT count(*) FROM invite_counts c WHERE c.tenant_id=r.tenant_id)`,
+	} {
+		ids, err := f.st.queryIDs(q)
+		exclusiveOK(f.t, err)
+		if len(ids) > 0 {
+			f.t.Fatal(what, ids)
+		}
+	}
+	bad, err := f.st.WalletMismatches()
+	exclusiveOK(f.t, err)
+	if len(bad) > 0 {
+		f.t.Fatal("ledger mismatch", bad)
+	}
+}
+
+func TestWhichFriendsCount(t *testing.T) {
+	type world struct {
+		*shopFixture
+		boss, u         string
+		manual, plus, r Product
+	}
+	// Each case ends at the moment at which state is looked at. Later is the state
+	// ten days after that, with the work of the shop done.
+	for _, c := range []struct {
+		name         string
+		run          func(w *world)
+		state, later string
+	}{
+		{"只注册", func(*world) {}, FriendNone, FriendNone},
+		{"排队", func(w *world) { w.fund(w.u, 10000, 0); w.buy(w.u, w.plus, "") }, FriendQueued, FriendQueued},
+		{"排队时取消", func(w *world) {
+			w.fund(w.u, 10000, 0)
+			o := w.buy(w.u, w.plus, "")
+			exclusiveOK(w.t, w.st.CancelOrder(o.ID, w.u, "tenant:"+w.u, ""))
+		}, FriendNone, FriendNone},
+		{"刚交付", func(w *world) { w.served(w.u, w.manual) }, FriendSoon, FriendCounted},
+		{"差一秒", func(w *world) { w.served(w.u, w.manual); w.now = w.now.Add(7*day - time.Second) }, FriendSoon, FriendCounted},
+		{"期内退款", func(w *world) {
+			w.readyCard("one", "plus")
+			w.fund(w.u, 10000, 0)
+			o := w.buy(w.u, w.plus, "")
+			w.now = w.now.Add(6 * day)
+			_, err := w.st.RefundOrder(o.ID, "", "platform")
+			exclusiveOK(w.t, err)
+		}, FriendRefunded, FriendRefunded},
+		{"到期以后才退款，但还没计入", func(w *world) {
+			w.readyCard("one", "plus")
+			w.fund(w.u, 10000, 0)
+			o := w.buy(w.u, w.plus, "")
+			w.now = w.now.Add(8 * day)
+			_, err := w.st.RefundOrder(o.ID, "", "platform")
+			exclusiveOK(w.t, err)
+		}, FriendRefunded, FriendRefunded},
+		{"计入以后才退款", func(w *world) {
+			w.readyCard("one", "plus")
+			w.fund(w.u, 10000, 0)
+			o := w.buy(w.u, w.plus, "")
+			w.now = w.now.Add(8 * day)
+			w.pass()
+			_, err := w.st.RefundOrder(o.ID, "", "platform")
+			exclusiveOK(w.t, err)
+		}, FriendCounted, FriendCounted},
+		{"少一分", func(w *world) {
+			w.served(w.u, w.product(Product{Name: "a", Effect: EffectManual, Price: 4999}))
+		}, FriendSmall, FriendSmall},
+		{"刚好够", func(w *world) {
+			w.served(w.u, w.product(Product{Name: "a", Effect: EffectManual, Price: 5000}))
+		}, FriendSoon, FriendCounted},
+		{"两单加起来才够", func(w *world) {
+			p := w.product(Product{Name: "a", Effect: EffectManual, Price: 3000})
+			w.served(w.u, p)
+			w.served(w.u, p)
+		}, FriendSmall, FriendSmall},
+		{"返利余额付掉一部分", func(w *world) {
+			w.fund(w.u, 10000, 1001)
+			exclusiveOK(w.t, w.st.CompleteOrder(w.buy(w.u, w.product(Product{Name: "a", Effect: EffectManual, Price: 6000}), "").ID, "", "platform"))
+		}, FriendSmall, FriendSmall},
+		{"全用返利余额", func(w *world) {
+			w.fund(w.u, 0, 6000)
+			exclusiveOK(w.t, w.st.CompleteOrder(w.buy(w.u, w.manual, "").ID, "", "platform"))
+		}, FriendOther, FriendOther},
+		{"没有返利的商品", func(w *world) {
+			id, err := w.st.SaveProduct(Product{Name: "无返利", Effect: EffectManual, Price: 9000, Listed: true}, false, "platform")
+			exclusiveOK(w.t, err)
+			w.fund(w.u, 9000, 0)
+			o, err := w.st.PlaceOrder(w.u, OrderRequest{ProductID: id, Price: 9000, Idem: "x"})
+			exclusiveOK(w.t, err)
+			exclusiveOK(w.t, w.st.CompleteOrder(o.ID, "", "platform"))
+		}, FriendOther, FriendOther},
+		{"首单太少，第二单够", func(w *world) {
+			w.served(w.u, w.product(Product{Name: "a", Effect: EffectManual, Price: 1000}))
+			w.now = w.now.Add(20 * day)
+			w.served(w.u, w.manual)
+		}, FriendSoon, FriendCounted},
+		{"首单退款，第二单够", func(w *world) {
+			w.readyCard("one", "plus")
+			w.fund(w.u, 10000, 0)
+			_, err := w.st.RefundOrder(w.buy(w.u, w.plus, "").ID, "", "platform")
+			exclusiveOK(w.t, err)
+			w.served(w.u, w.manual)
+		}, FriendSoon, FriendCounted},
+		{"手动开通的账号，自己付钱续费", func(w *world) {
+			w.readyCard("one", "plus")
+			w.fund(w.u, 0, 10000)
+			o := w.buy(w.u, w.plus, "")
+			w.fund(w.u, 9000, 0)
+			w.readyCard("two", "plus")
+			w.buy(w.u, w.r, o.ID)
+			w.now = w.now.Add(28 * day)
+			w.renewTokens()
+			w.pass()
+			exclusiveOK(w.t, w.st.DispatchShop())
+		}, FriendSoon, FriendCounted},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newShop(t)
+			w := &world{shopFixture: f, boss: f.quickUser("boss")}
+			w.u = f.friend(w.boss, "alice")
+			w.manual, w.plus, w.r = f.product(Product{Name: "一件", Effect: EffectManual, Price: 6000}), f.plus(10000), f.renewal(9000)
+			f.openGoal(FeatureOn)
+			c.run(w)
+			look := func(want string) {
+				t.Helper()
+				counted := int64(0)
+				var got []int64
+				if want == FriendCounted {
+					counted, got = 1, []int64{1}
+				}
+				v := f.invited(w.boss, counted, got...)
+				if v.Friends[0].State != want || (v.Friends[0].At != "") != (want == FriendSoon) || len(v.Soon) != len(v.Friends[0].At)/20 {
+					t.Fatalf("%+v, want %s", v, want)
+				}
+			}
+			look(c.state)
+			f.now = f.now.Add(10 * day)
+			f.pass()
+			f.pass()
+			look(c.later)
+		})
+	}
+}
+
+// Whoever adds gift codes sets the column gift in friendsOf and fills this in: an
+// order that was redeemed counts neither for who paid nor for who got it, also with a
+// minimum of 0, before and after its rebate is paid. What each of them pays for
+// themselves later, a renewal of the present too, counts as ever.
+func TestGiftOrdersDoNotCount(t *testing.T) { t.Skip("there are no gift codes yet") }
+
+func TestInviteRewardsArePaidOnce(t *testing.T) {
+	f := newShop(t)
+	boss, other := f.quickUser("boss"), f.quickUser("other")
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	f.openGoal(FeatureOn)
+	come := func(n int, by string) (last string) {
+		for range n {
+			f.n++
+			last = f.friend(by, fmt.Sprint("friend", f.n))
+			f.served(last, p)
+		}
+		return last
+	}
+	many := func() { // as if some servers did the same work
+		t.Helper()
+		var wg sync.WaitGroup
+		for range 20 {
+			wg.Go(func() {
+				if err := f.st.ShopPass(); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	first := come(1, boss)
+	many()
+	f.invited(boss, 0)
+	f.now = f.now.Add(7 * day)
+	many()
+	v := f.invited(boss, 1, 1)
+	if v.Rewards != 500 || v.Fresh == nil || *v.Fresh != (InviteStep{1, 500}) {
+		t.Fatalf("%+v", v)
+	}
+	f.wallet(boss, 0, 1000+500)
+	e, err := f.st.WalletEntries(boss, 0, 1)
+	exclusiveOK(t, err)
+	if e[0].Kind != "rebate" || e[0].Note != "邀请满 1 位好友" || e[0].Bonus != 500 || e[0].Actor != "system" {
+		t.Fatalf("%+v", e[0])
+	}
+	// The same friend goes on buying.
+	f.served(first, p)
+	f.now = f.now.Add(7 * day)
+	many()
+	f.invited(boss, 1, 1)
+	f.wallet(boss, 0, 2500)
+
+	// Two steps at once, and nobody else gets anything.
+	come(4, boss)
+	come(1, other)
+	f.now = f.now.Add(7 * day)
+	many()
+	v = f.invited(boss, 5, 1, 3, 5)
+	if *v.Fresh != (InviteStep{5, 3500}) {
+		t.Fatalf("%+v", v.Fresh)
+	}
+	f.wallet(boss, 0, 2500+4000+3000)
+	f.wallet(other, 0, 1500)
+	f.invited(other, 1, 1)
+
+	// Another need or amount for a step that was paid changes nothing for those who have it.
+	if due := f.goal(func(in *InviteGoalInput) { in.Steps[1] = InviteStep{2, 9000}; in.Steps[2] = InviteStep{4, 9900} }); due != (InviteDue{}) {
+		t.Fatal(due)
+	}
+	many()
+	f.invited(boss, 5, 1, 3, 5)
+	f.wallet(boss, 0, 9500)
+	// Nor does taking a step away and back.
+	f.goal(func(in *InviteGoalInput) { in.Steps[0] = InviteStep{} })
+	f.invited(boss, 5, 1, 3, 5)
+	if due := f.goal(func(in *InviteGoalInput) { in.Steps[0] = InviteStep{1, 700} }); due != (InviteDue{}) {
+		t.Fatal(due)
+	}
+	// The last step comes nearer: that pays at once, as was said.
+	if due := f.goal(func(in *InviteGoalInput) { in.Steps[3] = InviteStep{5, 5000} }); due != (InviteDue{1, 5000}) {
+		t.Fatal(due)
+	}
+	f.wallet(boss, 0, 14500)
+	many()
+	f.invited(boss, 5, 1, 3, 5, 5)
+	f.wallet(boss, 0, 14500)
+}
+
+func TestInviteRewardSettlesWhatIsOwed(t *testing.T) {
+	f := newShop(t)
+	boss := f.quickUser("boss")
+	f.readyCard("one", "plus")
+	u := f.friend(boss, "alice")
+	p := f.plus(10000)
+	f.fund(u, 10000, 0)
+	o := f.buy(u, p, "")
+	f.now = f.now.Add(7 * day)
+	f.pass() // still closed
+	f.wallet(boss, 0, 1000)
+	f.buy(boss, f.product(Product{Name: "一件", Effect: EffectManual, Price: 1000}), "")
+	_, err := f.st.RefundOrder(o.ID, "", "platform")
+	exclusiveOK(t, err)
+	owed := must(f.st.Wallet(boss)).Owed // three weeks of four
+	if owed != 750 {
+		t.Fatal(owed)
+	}
+	big := f.product(Product{Name: "两件", Effect: EffectManual, Price: 5000})
+	f.served(u, big)
+	f.openGoal(FeatureOn)
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	// 5.00 of rebate and 5.00 of reward, less 7.50.
+	f.wallet(boss, 0, 250)
+	if w := must(f.st.Wallet(boss)); w.Owed != 0 {
+		t.Fatal(w)
+	}
+	e, err := f.st.WalletEntries(boss, 0, 2)
+	exclusiveOK(t, err)
+	if e[0].Note != "邀请满 1 位好友，已抵扣待扣回的 2.50 元" || e[1].Note != "好友下单返利，已抵扣待扣回的 5.00 元" {
+		t.Fatalf("%+v", e)
+	}
+	f.invited(boss, 1, 1)
+}
+
+func TestInviteRewardsWaitForASuspendedUser(t *testing.T) {
+	f := newShop(t)
+	boss, admin := f.quickUser("boss"), f.quickUser("admin")
+	exclusiveOK(t, f.exec(`UPDATE tenants SET is_admin=1 WHERE id=?`, admin))
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	f.served(f.friend(boss, "alice"), p)
+	f.served(f.friend(admin, "bob"), p)
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	f.setStatus(boss, "suspended")
+	if due := f.openGoal(FeatureOn); due != (InviteDue{}) {
+		t.Fatal(due)
+	}
+	f.pass()
+	f.wallet(boss, 0, 1000)
+	f.setStatus(boss, "active")
+	f.pass()
+	f.wallet(boss, 0, 1500)
+	f.invited(boss, 1, 1)
+	f.wallet(admin, 0, 1000)
+	if v := must(f.st.Invite(admin)); v.Goal != nil {
+		t.Fatal("an administrator is invited to invite")
+	}
+}
+
+// Closed is as if there were nothing of it, for everybody to whom it is closed.
+func TestClosedInviteGoalChangesNothing(t *testing.T) {
+	f := newShop(t)
+	u, insider := f.quickUser("alice"), f.quickUser("bob")
+	exclusiveOK(t, f.exec(`UPDATE tenants SET insider=1 WHERE id=?`, insider))
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	for i, by := range []string{u, u, insider, insider} {
+		f.served(f.friend(by, fmt.Sprint("friend", i)), p)
+		f.served(by, p) // for a code of their own
+	}
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	page := func(u string) string {
+		t.Helper()
+		a, err := json.Marshal(must(f.st.Invite(u)))
+		exclusiveOK(t, err)
+		b, err := json.Marshal(must(f.st.Shop(u)))
+		exclusiveOK(t, err)
+		return string(a) + string(b)
+	}
+	before, theirs := page(u), page(insider)
+	if strings.Contains(before, "goal") || !strings.Contains(before, `"Invite":null`) {
+		t.Fatal(before)
+	}
+	rows := f.rows()
+	for range 3 {
+		f.pass()
+		exclusiveOK(t, f.st.SeenInvite(u, InviteNear, 3))
+		exclusiveOK(t, f.st.SeenInvite(u, InviteGot, 3))
+	}
+	if !slices.Equal(rows, f.rows()) {
+		t.Fatal("something was written")
+	}
+	// Everything can be prepared while it is closed.
+	if due := f.goal(func(in *InviteGoalInput) { in.Min, in.Steps[0] = 100, InviteStep{1, 800} }); due != (InviteDue{}) {
+		t.Fatal(due)
+	}
+	f.pass()
+	if page(u) != before || page(insider) != theirs {
+		t.Fatal("not the same while it is closed")
+	}
+	if due := f.openGoal(FeatureInsiders); due != (InviteDue{1, 800}) {
+		t.Fatal(due)
+	}
+	f.pass()
+	if page(u) != before || page(insider) == theirs {
+		t.Fatal("open to the wrong ones")
+	}
+	f.wallet(u, 0, 2000)
+	f.wallet(insider, 0, 2800)
+	f.openGoal(FeatureOff)
+	f.served(f.friend(insider, "late"), p)
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	f.wallet(insider, 0, 3800) // the rebate alone
+	if v := must(f.st.Invite(insider)); v.Goal != nil || v.Earned != 3000 {
+		t.Fatalf("%+v", v)
+	}
+	// Open again, what has come meanwhile counts, and nothing is paid again.
+	if due := f.openGoal(FeatureOn); due != (InviteDue{2, 800 + 1000}) {
+		t.Fatal(due)
+	}
+	f.invited(insider, 3, 1, 3)
+	f.invited(u, 2, 1)
+}
+
+func TestInviteGoalSettings(t *testing.T) {
+	f := newShop(t)
+	boss := f.quickUser("boss")
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	f.served(f.friend(boss, "alice"), p)
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	v := f.goals()
+	if v.Open != FeatureOff || v.Min != 5000 || v.Steps != [4]InviteStep{{1, 500}, {3, 1000}, {5, 2000}, {10, 5000}} {
+		t.Fatalf("%+v", v)
+	}
+	// Who will count is counted before it is open.
+	if v.Sum != (InviteStats{Joined: 1, Counted: 1, Rebates: 1000, Spent: 10000}) || len(v.Users) != 1 || *v.Users[0].Next != (InviteStep{3, 1000}) {
+		t.Fatalf("%+v", v)
+	}
+	good := InviteGoalInput{FeatureOn, v.Min, v.Steps}
+	rows := f.rows()
+	due, err := f.st.TryInviteGoal(good, v.Version)
+	exclusiveOK(t, err)
+	if due != (InviteDue{1, 500}) || !slices.Equal(rows, f.rows()) {
+		t.Fatal("trying is not free", due)
+	}
+	for _, wrong := range []InviteDue{{}, {1, 499}, {2, 500}, {0, 500}} {
+		wantCode(t, f.st.SaveInviteGoal(good, v.Version, wrong, "platform"), "goal_due")
+	}
+	for name, change := range map[string]func(*InviteGoalInput){
+		"open":     func(in *InviteGoalInput) { in.Open = 3 },
+		"closed":   func(in *InviteGoalInput) { in.Open = -1 },
+		"min":      func(in *InviteGoalInput) { in.Min = -1 },
+		"max":      func(in *InviteGoalInput) { in.Min = 10_000_001 },
+		"no need":  func(in *InviteGoalInput) { in.Steps[1].Need = 0 },
+		"no money": func(in *InviteGoalInput) { in.Steps[1].Amount = 0 },
+		"debt":     func(in *InviteGoalInput) { in.Steps[1].Amount = -5 },
+		"typo":     func(in *InviteGoalInput) { in.Steps[3].Amount = 100_001 },
+		"same":     func(in *InviteGoalInput) { in.Steps[1].Need = 1 },
+		"down":     func(in *InviteGoalInput) { in.Steps[1] = InviteStep{}; in.Steps[2].Need = 1 },
+		"nothing":  func(in *InviteGoalInput) { in.Steps = [4]InviteStep{} },
+	} {
+		in := good
+		change(&in)
+		if err := f.st.SaveInviteGoal(in, v.Version, InviteDue{}, "platform"); err == nil || !strings.HasPrefix(err.Error(), ErrInvalid.Error()) {
+			t.Fatal(name, err)
+		}
+		if _, err := f.st.TryInviteGoal(in, v.Version); err == nil {
+			t.Fatal(name)
+		}
+	}
+	if !slices.Equal(rows, f.rows()) {
+		t.Fatal("a refusal left something")
+	}
+	exclusiveOK(t, f.st.SaveInviteGoal(good, v.Version, due, "platform"))
+	f.wallet(boss, 0, 1500) // paid with the save, not some seconds later
+	wantCode(t, f.st.SaveInviteGoal(good, v.Version, due, "platform"), "goal_changed")
+	_, err = f.st.TryInviteGoal(good, v.Version)
+	wantCode(t, err, "goal_changed")
+	if v = f.goals(); v.Version != 1 || v.Open != FeatureOn || v.Sum.Rewards != 500 || v.Sum.Paid != 1 {
+		t.Fatalf("%+v", v)
+	}
+	logs, err := f.st.queryIDs(`SELECT detail FROM audit_logs WHERE action='invite.goal'`)
+	exclusiveOK(t, err)
+	if !slices.Equal(logs, []string{"所有人 · 满 1 位 5.00 元 · 满 3 位 10.00 元 · 满 5 位 20.00 元 · 满 10 位 50.00 元 · 实付满 50.00 元 · 发给 1 人，共 5.00 元"}) {
+		t.Fatal(logs)
+	}
+	// Two pages decide at once: one of them does.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	saved := 0
+	for i := range 20 {
+		wg.Go(func() {
+			in := good
+			in.Min = int64(i)
+			if f.st.SaveInviteGoal(in, 1, InviteDue{}, "platform") == nil {
+				mu.Lock()
+				saved++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if saved != 1 || f.goals().Version != 2 {
+		t.Fatal(saved)
+	}
+	// The settings of the shop have no word about it and leave it alone.
+	set := must(f.st.ShopSettings())
+	exclusiveOK(t, f.st.SaveShopSettings(set, "platform"))
+	if v = f.goals(); v.Open != FeatureOn || v.Version != 2 {
+		t.Fatalf("%+v", v)
+	}
+}
+
+func TestInviteNews(t *testing.T) {
+	f := newShop(t)
+	boss := f.quickUser("boss")
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	code, err := f.st.CreateInvite(InviteInput{TenantID: boss}, "platform")
+	exclusiveOK(t, err)
+	come := func(n int) {
+		for range n {
+			f.n++
+			f.served(f.friend(boss, fmt.Sprint("friend", f.n)), p)
+		}
+	}
+	says := func(want *InviteNews) {
+		t.Helper()
+		got := must(f.st.Shop(boss)).Invite
+		if (got == nil) != (want == nil) || got != nil && *got != *want {
+			t.Fatalf("%+v, want %+v", got, want)
+		}
+	}
+	later := func() { f.now = f.now.Add(7 * day); f.pass() }
+	f.openGoal(FeatureOn)
+	says(nil) // one is missing to the first step, but that is so for everybody
+	come(1)
+	says(nil)
+	later()
+	says(&InviteNews{InviteStep{1, 500}, InviteGot, 1})
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 0))
+	says(&InviteNews{InviteStep{1, 500}, InviteGot, 1})
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 1))
+	says(nil) // two are missing
+	come(1)
+	says(&InviteNews{InviteStep{3, 1000}, InviteNear, 2}) // who waits is as good as there
+	exclusiveOK(t, f.st.UpdateInvite(code, InviteInput{}, false, "platform"))
+	says(nil)
+	if v := f.invited(boss, 1, 1); v.Code != "" || v.Served {
+		t.Fatalf("%+v", v)
+	}
+	exclusiveOK(t, f.st.UpdateInvite(code, InviteInput{}, true, "platform"))
+	if v := f.invited(boss, 1, 1); v.Code != code {
+		t.Fatalf("%+v", v)
+	}
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteNear, 3))
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteNear, 3))
+	says(nil)
+	later()
+	says(nil)
+	come(3)
+	later()
+	says(&InviteNews{InviteStep{5, 3000}, InviteGot, 3}) // both at once
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 3))
+	says(&InviteNews{InviteStep{5, 2000}, InviteGot, 3}) // the page did not know of the second
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 5))
+	come(4)
+	says(&InviteNews{InviteStep{10, 5000}, InviteNear, 4})
+	come(1)
+	says(nil)
+	later()
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 10))
+	says(nil)
+	if v := f.invited(boss, 10, 1, 3, 5, 10); v.Fresh != nil || v.Rewards != 8500 {
+		t.Fatalf("%+v", v)
+	}
+	if err := f.st.SeenInvite(boss, "else", 1); err == nil {
+		t.Fatal("an unknown kind")
+	}
+	// The client has no field for it.
+	if v, err := f.st.ClientShop(boss); err != nil || v.Invite != nil {
+		t.Fatal(v.Invite, err)
+	}
+}
+
+// Somebody without a code who has an account already does not need to buy one.
+func TestInviteWithoutACode(t *testing.T) {
+	f := newShop(t)
+	f.openGoal(FeatureOn)
+	u := f.user("alice", "")
+	if v := f.invited(u, 0); v.Code != "" || v.Served || len(v.Steps) != 4 {
+		t.Fatalf("%+v", v)
+	}
+	exclusiveOK(t, f.exec(`UPDATE tenants SET user_kind=? WHERE id=?`, UserKindExclusive, u))
+	exclusiveOK(t, f.st.AssignExclusive(f.readyCard("one", "plus").ID, u, "platform"))
+	if v := f.invited(u, 0); !v.Served {
+		t.Fatalf("%+v", v)
+	}
+	f.fund(u, 10000, 0)
+	f.buy(u, f.plus(10000), "") // waits, and brings a code with it
+	if v := f.invited(u, 0); v.Served {
+		t.Fatalf("%+v", v)
+	}
+	f.readyCard("two", "plus")
+	exclusiveOK(t, f.st.DispatchShop())
+	v := f.invited(u, 0)
+	if v.Code == "" || v.Served {
+		t.Fatalf("%+v", v)
+	}
+	f.user("bob", v.Code)
+	one := int64(1)
+	for change, in := range map[string]InviteInput{"used up": {MaxUses: one}, "over": {ExpiresAt: f.unix(time.Second)}} {
+		exclusiveOK(t, f.st.UpdateInvite(v.Code, in, true, "platform"))
+		at := f.now
+		f.now = f.now.Add(2 * time.Second)
+		if got := f.invited(u, 0); got.Code != "" {
+			t.Fatal(change)
+		}
+		f.now = at
+	}
+}
+
+func TestInviteTablesAreAdded(t *testing.T) {
+	v, err := vault.New(make([]byte, 32))
+	exclusiveOK(t, err)
+	path := filepath.Join(t.TempDir(), "accts.db")
+	open := func(now time.Time) *shopFixture {
+		s, err := Open(path, v)
+		exclusiveOK(t, err)
+		f := &shopFixture{poolFixture: &poolFixture{t: t, st: s, now: now}}
+		s.SetClock(func() time.Time { return f.now })
+		return f
+	}
+	f := open(time.Now())
+	want := schemaColumns(t, f.st.db)
+	boss := f.quickUser("boss")
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	f.served(f.friend(boss, "alice"), p)
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	tables := []string{"invite_steps", "invite_counts", "invite_rewards", "invite_quiet"}
+	before := f.rows(tables...)
+	for _, name := range tables {
+		exclusiveOK(t, f.exec(`DROP TABLE `+name))
+	}
+	exclusiveOK(t, f.st.Close())
+	f = open(f.now)
+	if len(schemaColumns(t, f.st.db)) != len(want) || !slices.Equal(before, f.rows(tables...)) {
+		t.Fatal("not the same database with four more tables")
+	}
+	f.goal(func(in *InviteGoalInput) { in.Open, in.Steps[0].Amount = FeatureOn, 600 })
+	f.wallet(boss, 0, 1600)
+	exclusiveOK(t, f.st.Close())
+	f = open(f.now) // nothing goes back to the start
+	if a := f.goals(); a.Open != FeatureOn || a.Version != 1 || a.Steps[0].Amount != 600 {
+		t.Fatalf("%+v", a)
+	}
+	// An older server goes on: it pays rebates and knows nothing of friends.
+	for i := range 2 {
+		f.served(f.friend(boss, fmt.Sprint("friend", i)), p)
+	}
+	f.now = f.now.Add(7 * day)
+	for range 2 {
+		more, err := f.st.payRebate()
+		exclusiveOK(t, err)
+		if !more {
+			t.Fatal("no rebate")
+		}
+	}
+	f.wallet(boss, 0, 3600)
+	exclusiveOK(t, f.st.Close())
+	f = open(f.now)
+	f.pass()
+	f.pass()
+	f.invited(boss, 3, 1, 3)
+	f.wallet(boss, 0, 4600)
+	// It also deletes a user who has never had a balance.
+	lone := f.friend(boss, "lone")
+	exclusiveOK(t, f.exec(`INSERT INTO invite_quiet(tenant_id,step) VALUES(?,1)`, lone))
+	exclusiveOK(t, f.exec(`INSERT INTO invite_counts(friend_id,tenant_id,order_id,at) VALUES(?,?,'x',1)`, lone, boss))
+	exclusiveOK(t, f.exec(`DELETE FROM tenants WHERE id=?`, lone))
+	exclusiveOK(t, f.st.Close())
+}
+
+// Every statement and commit fails once, in turn. Then the server goes on, like
+// after a restart or as if nothing had been, and everything is paid once.
+func TestInviteRewardsSurviveEveryFault(t *testing.T) {
+	key, err := vault.New(make([]byte, 32))
+	exclusiveOK(t, err)
+	dir := t.TempDir()
+	base := filepath.Join(dir, "base.db")
+	st, err := Open(base, key)
+	exclusiveOK(t, err)
+	f := &shopFixture{poolFixture: &poolFixture{t: t, st: st, now: time.Now()}}
+	st.SetClock(func() time.Time { return f.now })
+	boss, other := f.quickUser("boss"), f.quickUser("other")
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	for i := range 4 {
+		f.served(f.friend([]string{boss, boss, boss, other}[i], fmt.Sprint("friend", i)), p)
+	}
+	f.now = f.now.Add(7 * day)
+	exclusiveOK(t, st.Close())
+	image, err := os.ReadFile(base)
+	exclusiveOK(t, err)
+	for name, run := range map[string]func(w *crashWorld){
+		"the work of the shop": func(w *crashWorld) {
+			w.faults.at, w.faults.n = 0, 0
+			w.openGoal(FeatureOn) // before any rebate is paid
+		},
+		"opening": func(w *crashWorld) {
+			at := w.faults.at
+			w.faults.at = 0
+			w.pass()
+			w.faults.n, w.faults.at = 0, at
+			in := InviteGoalInput{FeatureOn, 5000, [4]InviteStep{{1, 500}, {3, 1000}, {5, 2000}, {10, 5000}}}
+			for {
+				err := w.st.SaveInviteGoal(in, 0, InviteDue{2, 2000}, "platform")
+				if w.after(err) {
+					continue
+				}
+				if DenialCode(err) != "goal_changed" { // it had worked, only the answer was lost
+					exclusiveOK(t, err)
+				}
+				break
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tried, stride := 0, 1
+			if raceEnabled {
+				stride = 7
+			}
+			for i, crash := range []bool{true, false} {
+				for at := 1 + i*stride/2; ; at += stride {
+					plan := &faults{at: at, crash: crash}
+					w := &crashWorld{shopFixture: &shopFixture{poolFixture: &poolFixture{t: t, now: f.now}}, path: filepath.Join(dir, "try.db"), key: key, faults: plan}
+					for _, end := range []string{"", "-wal", "-shm"} {
+						_ = os.Remove(w.path + end)
+					}
+					exclusiveOK(t, os.WriteFile(w.path, image, 0o600))
+					w.boot()
+					run(w)
+					if name == "the work of the shop" {
+						plan.n, plan.at = 0, at
+						for w.after(w.st.ShopPass()) {
+						}
+					}
+					hit := plan.hit
+					plan.at = 0
+					w.pass()
+					w.pass()
+					w.invited(boss, 3, 1, 3)
+					w.invited(other, 1, 1)
+					w.wallet(boss, 0, 3000+1500)
+					w.wallet(other, 0, 1000+500)
+					_ = w.st.db.Close()
+					if !hit {
+						break
+					}
+					tried++
+				}
+			}
+			if tried*stride < 40 {
+				t.Fatal("only", tried)
+			}
+			t.Logf("%d faults", tried)
+		})
+	}
+}
+
+// Anything may happen in any order. Friends never go back, rewards are paid once and
+// what each of them pays is what was asked for at that moment.
+func TestInviteRewardsAtRandom(t *testing.T) {
+	seeds := 10
+	if raceEnabled {
+		seeds = 2
+	}
+	for seed := range seeds {
+		r := rand.New(rand.NewPCG(uint64(seed), 24))
+		f := newShop(t)
+		users := []string{f.quickUser("a"), f.quickUser("b"), f.quickUser("c")}
+		exclusiveOK(t, f.exec(`UPDATE tenants SET insider=1 WHERE id=?`, users[1]))
+		products := []Product{f.plus(10000), f.product(Product{Name: "小", Effect: EffectManual, Price: 2000}), f.product(Product{Name: "大", Effect: EffectManual, Price: 7000})}
+		var friends []string
+		counted, paid := map[string]bool{}, map[string]string{}
+		for step := range 120 {
+			switch r.IntN(9) {
+			case 0, 1:
+				friends = append(friends, f.friend(users[r.IntN(3)], fmt.Sprint("f", step)))
+			case 2, 3, 4:
+				if len(friends) == 0 {
+					break
+				}
+				u, p := friends[r.IntN(len(friends))], products[r.IntN(3)]
+				f.fund(u, p.Price, 0)
+				if o := f.buy(u, p, ""); p.Effect == EffectManual {
+					exclusiveOK(t, f.st.CompleteOrder(o.ID, "", "platform"))
+				}
+			case 5:
+				ids, err := f.st.queryIDs(`SELECT id FROM shop_orders WHERE status IN ('queued','active') AND effect='exclusive' ORDER BY seq`)
+				exclusiveOK(t, err)
+				if len(ids) == 0 {
+					break
+				}
+				o := f.order(ids[r.IntN(len(ids))])
+				if o.Status == OrderQueued {
+					err = f.st.CancelOrder(o.ID, "", "platform", "")
+				} else {
+					_, err = f.st.RefundOrder(o.ID, "", "platform")
+				}
+				exclusiveOK(t, err)
+			case 6:
+				f.readyCard(fmt.Sprint("card", step), "plus")
+				exclusiveOK(t, f.st.DispatchShop())
+			case 7:
+				f.setStatus(users[r.IntN(3)], []string{"active", "active", "suspended"}[r.IntN(3)])
+			case 8:
+				v := f.goals()
+				in := InviteGoalInput{int64(r.IntN(3)), int64(r.IntN(3)) * 4000, [4]InviteStep{}}
+				need := int64(0)
+				for i := range in.Steps {
+					need += 1 + r.Int64N(2)
+					if in.Steps[i] = (InviteStep{need, 100 + r.Int64N(900)}); r.IntN(5) == 0 && i > 0 {
+						in.Steps[i] = InviteStep{}
+					}
+				}
+				rows := f.rows()
+				due, err := f.st.TryInviteGoal(in, v.Version)
+				exclusiveOK(t, err)
+				if !slices.Equal(rows, f.rows()) {
+					t.Fatal("trying left something")
+				}
+				var before, after int64
+				sum := `SELECT COALESCE(sum(amount),0) FROM invite_rewards`
+				exclusiveOK(t, f.st.db.QueryRow(sum).Scan(&before))
+				exclusiveOK(t, f.st.SaveInviteGoal(in, v.Version, due, "platform"))
+				exclusiveOK(t, f.st.db.QueryRow(sum).Scan(&after))
+				if after-before != due.Amount {
+					t.Fatal(before, after, due)
+				}
+			}
+			f.now = f.now.Add([]time.Duration{time.Minute, 5 * time.Hour, 3 * day}[r.IntN(3)])
+			f.pass()
+			f.goalBooks()
+			ids, err := f.st.queryIDs(`SELECT friend_id FROM invite_counts`)
+			exclusiveOK(t, err)
+			for id := range counted {
+				if !slices.Contains(ids, id) {
+					t.Fatal("a friend is gone")
+				}
+			}
+			for _, id := range ids {
+				counted[id] = true
+			}
+			rewards, err := f.st.queryIDs(`SELECT tenant_id||':'||step||'='||need||'/'||amount||'/'||at FROM invite_rewards`)
+			exclusiveOK(t, err)
+			now := map[string]string{}
+			for _, v := range rewards {
+				k, x, _ := strings.Cut(v, "=")
+				now[k] = x
+			}
+			for k, x := range paid {
+				if now[k] != x {
+					t.Fatal("a reward has changed", k, x, now[k])
+				}
+			}
+			paid = now
+		}
+		if seed == 0 && (len(counted) == 0 || len(paid) == 0) {
+			t.Fatal("this proves nothing")
+		}
+	}
+}

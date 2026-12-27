@@ -210,6 +210,10 @@ export const api = {
 
   // Shop. All amounts are whole cents.
   shop: (opts) => request('GET', '/api/shop', undefined, opts),
+  levelSeen: (rank) => request('POST', '/api/shop/level/seen', { rank }),
+  couponsSeen: (ids) => request('POST', '/api/shop/coupons/seen', { ids }),
+  redeemLook: (code) => request('POST', '/api/shop/redeem/look', { code }),
+  redeem: (code, idem) => request('POST', '/api/shop/redeem', { code, idem }),
   orders: (params, opts) => request('GET', `/api/shop/orders${query(params)}`, undefined, opts),
   placeOrder: (body) => request('POST', '/api/shop/orders', body),
   cancelOrder: (id) => request('POST', `/api/shop/orders/${encodeURIComponent(id)}/cancel`, {}),
@@ -219,6 +223,7 @@ export const api = {
   topup: (no, opts) => request('GET', `/api/wallet/topups/${encodeURIComponent(no)}`, undefined, opts),
   checkTopup: (no) => request('POST', `/api/wallet/topups/${encodeURIComponent(no)}/check`, {}),
   invite: (opts) => request('GET', '/api/invite', undefined, opts),
+  inviteSeen: (kind, need) => request('POST', '/api/invite/seen', { kind, need }),
   // Shop administration, path relative to /api/admin/shop.
   shopAdmin: (path = '', opts) => request('GET', '/api/admin/shop' + path, undefined, opts),
   shopChange: (method, path, body = {}) => request(method, '/api/admin/shop' + path, body),

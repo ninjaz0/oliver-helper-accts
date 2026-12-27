@@ -29,6 +29,8 @@ type TopupPurchase struct {
 	Effect    string `json:"effect,omitempty"`
 	Plan      string `json:"plan,omitempty"`
 	Days      int64  `json:"days,omitempty"`
+	// Coupon is the one it is paid with.
+	Coupon string `json:"coupon,omitempty"`
 
 	terms purchaseTerms // only set to create a payment
 }
@@ -39,6 +41,7 @@ type purchaseTerms struct {
 	name, effect, plan string
 	days, rebateBP     int64
 	groupID, groupName string
+	quote              *Quote // nil if an older server has opened the payment
 }
 
 // errPurchaseFault says that a payment is fine, but not what it was meant to buy.
@@ -48,7 +51,7 @@ func (p *TopupPurchase) same(q *TopupPurchase) bool {
 	if p == nil || q == nil {
 		return p == q
 	}
-	return p.ProductID == q.ProductID && p.ParentID == q.ParentID && p.Price == q.Price
+	return p.ProductID == q.ProductID && p.ParentID == q.ParentID && p.Price == q.Price && p.Coupon == q.Coupon
 }
 
 // tryPurchaseTx places the order as if the money were there and undoes it, so
@@ -84,6 +87,9 @@ func (s *Store) tryPurchaseTx(tx *sql.Tx, tenant string, amount int64, in OrderR
 	}
 	v = purchaseTerms{name: o.Name, effect: o.Effect, plan: o.Plan, days: o.Days, rebateBP: o.rebateBP, groupName: o.GroupName}
 	if err = tx.QueryRow(`SELECT group_id FROM shop_orders WHERE id=?`, o.ID).Scan(&v.groupID); err != nil {
+		return v, err
+	}
+	if v.quote, err = quoteOf(tx, o.ID); err != nil {
 		return v, err
 	}
 	_, err = tx.Exec(`ROLLBACK TO trial; RELEASE trial`)
@@ -145,10 +151,13 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 	if t.Status != TopupPaid || p == nil || p.Status != PurchaseWaiting {
 		return false, nil
 	}
-	in := OrderRequest{ProductID: p.ProductID, ParentID: p.ParentID, Price: p.Price, Idem: "topup:" + t.No}
+	in := OrderRequest{ProductID: p.ProductID, ParentID: p.ParentID, Price: p.Price, Idem: "topup:" + t.No, Coupon: p.Coupon, agreed: t.created}
 	v := purchaseTerms{name: p.Name}
 	if err = tx.QueryRow(`SELECT effect,plan,days,rebate_bp,group_id,group_name FROM topup_purchases WHERE topup_no=?`, t.No).
 		Scan(&v.effect, &v.plan, &v.days, &v.rebateBP, &v.groupID, &v.groupName); err != nil {
+		return false, err
+	}
+	if v.quote, err = quoteOf(tx, t.No); err != nil {
 		return false, err
 	}
 	if done, err := purchaseDoneTx(tx, t); err != nil {

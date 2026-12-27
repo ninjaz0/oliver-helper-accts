@@ -285,6 +285,111 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
 }
 .toast { overflow-wrap: anywhere; }
 
+/* ---------- membership levels ---------- */
+.site__level { display: flex; align-items: center; gap: 7px; height: 40px; padding: 0 10px; border: 0; border-radius: 12px; background: none; color: var(--ink); font: inherit; font-size: var(--text-base); font-weight: 600; white-space: nowrap; cursor: pointer; transition: background-color var(--dur-1) var(--ease-standard); }
+.site__level:hover { background: var(--surface-2); }
+.shop-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 24px; margin: 22px 0; }
+.shop-top .renew-line { flex: 0 1 auto; padding: 0; }
+.page--shop > .shop-top + .products { margin-top: 0; }
+.level-line { display: flex; align-items: center; gap: 9px; min-height: 44px; padding: 0; border: 0; border-radius: 12px; background: none; color: var(--ink-secondary); font: inherit; font-size: var(--text-lg); text-align: left; cursor: pointer; }
+.level-line strong { font-weight: 600; color: var(--ink); }
+.level-line .icon { width: 16px; height: 16px; color: var(--ink-muted); }
+.product__price s { font-size: clamp(1.25rem, 1.7vw, 1.75rem); color: var(--ink-muted); text-decoration-thickness: 1.5px; }
+.shop-sum .is-off { color: var(--accent-ink); }
+.levels { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: var(--text-lg); }
+.levels thead td { width: 28%; }
+.levels th, .levels td { padding: 13px 4px; border: 0; border-bottom: 1px solid var(--border); text-align: center; font-weight: 500; overflow-wrap: anywhere; }
+.levels tr:last-child :is(th, td) { border-bottom: 0; }
+.levels tbody th { padding-left: 0; text-align: left; font-weight: 400; font-size: var(--text-base); color: var(--ink-secondary); }
+.levels .levels__name { padding: 16px 4px 12px; font-size: var(--text-base); font-weight: 600; color: var(--ink); vertical-align: bottom; }
+.levels__name span { display: block; margin-top: 8px; }
+.levels__name .moon { margin-inline: auto; }
+.levels .is-mine { background: var(--accent-container); color: var(--accent-ink); font-weight: 600; }
+.levels thead .is-mine { border-radius: 18px 18px 0 0; }
+.levels tbody tr:last-child .is-mine { border-radius: 0 0 18px 18px; }
+.level-up__band { padding-top: 12px; background: var(--surface-1); }
+.level-up { display: flex; align-items: center; gap: 18px; padding: 18px 18px 18px 24px; border-radius: var(--radius-lg); background: var(--accent-container); --btn: var(--surface-1); }
+.level-up__text { display: grid; gap: 1px; flex: 1; min-width: 0; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.level-up__text strong { font-size: 1.375rem; font-weight: 600; letter-spacing: -.01em; color: var(--ink); }
+@media (max-width: 720px) {
+  .site__level { min-width: 32px; padding: 0 4px; }
+  .site__level span { display: none; }
+  .shop-top { margin: 14px 0 16px; gap: 4px 24px; }
+  .level-line, .levels { font-size: 1rem; }
+  .level-up__band { padding-top: 16px; }
+  .level-up { gap: 12px; padding: 14px 8px 14px 16px; }
+  .level-up .btn { display: none; }
+  .level-up .moon { width: 42px; height: 42px; }
+  .level-up__text strong { font-size: 1.125rem; }
+}
+
+/* ---------- coupons ---------- */
+.shop-top__side { display: flex; align-items: center; gap: 4px 28px; margin-left: auto; }
+.shop-top__side > .link-btn, .tickets > .link-btn { min-height: 44px; }
+.shop-top + .tickets { margin-top: 0; }
+.tickets { display: flex; align-items: stretch; gap: 12px; margin-bottom: 20px; }
+.tickets + .products { margin-top: 0; }
+.tickets > .ticket { flex: 0 1 calc((100% - 24px) / 3); }
+.tickets:has(> .link-btn) > .ticket { flex-basis: calc((100% - 100px) / 3); }
+.tickets > .link-btn { margin-left: auto; }
+.ticket { display: flex; align-items: center; min-width: 0; padding: 14px 20px 14px 0; border-radius: var(--radius-md); background: var(--surface-1); box-shadow: var(--ring-card); }
+.ticket__sum { flex: none; min-width: 92px; padding: 0 16px; text-align: center; font-size: 1.625rem; font-weight: 600; letter-spacing: -.03em; color: var(--accent-ink); }
+.ticket__body { flex: 1; min-width: 0; padding-left: 18px; border-left: 1.5px dashed var(--border-strong); overflow-wrap: anywhere; }
+.ticket__name { font-weight: 600; }
+.ticket__word { margin: 2px 0; }
+.ticket .row-note { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.ticket .is-warn { font-weight: 500; }
+.ticket-list { display: grid; gap: 10px; }
+.ticket-list:empty { display: none; }
+.ticket-list__head { margin: 24px 0 10px; font-size: var(--text-base); font-weight: 500; color: var(--ink-secondary); }
+dialog .ticket { background: var(--accent-container); box-shadow: none; }
+.ticket.is-off { background: none; box-shadow: inset 0 0 0 1px var(--border); }
+.ticket.is-off :is(.ticket__sum, .ticket__name) { color: var(--ink-muted); }
+#redeem-what:empty { display: none; }
+@media (max-width: 720px) {
+  .shop-top__side { flex: 1 1 100%; justify-content: space-between; margin-left: 0; }
+  /* Alone it fits beside the button for the renewal. */
+  .shop-top__side:not(:has(.level-line)) { flex: none; align-self: flex-end; margin-left: auto; }
+  .shop-top:not(:has(.level-line)) > .renew-line { flex: 1 1 0; min-width: 0; }
+  .tickets { gap: 8px; }
+  .tickets > .ticket, .tickets:has(> .link-btn) > .ticket { flex: 1 1 auto; }
+  .tickets > .ticket ~ .ticket { display: none; }
+  .coupon-news .btn { display: inline-flex; }
+}
+
+/* ---------- rewards for inviting ---------- */
+.lead--goal { padding-bottom: clamp(28px, 3.4vw, 60px); }
+.lead--goal h1 + .lead__note { font-size: var(--text-lg); }
+.lead--goal .lead__do { margin-top: clamp(28px, 3vw, 44px); }
+.lead--goal > :last-child { margin-bottom: 0; }
+.goal { position: relative; margin-top: clamp(28px, 3.4vw, 52px); }
+.goal__track { position: absolute; inset: 11px 0 auto; height: 12px; border-radius: 6px; overflow: hidden; background: var(--meter-track); }
+.goal__track i { position: absolute; inset: 0; border-radius: 6px; transition: translate var(--dur-3) var(--ease-standard); }
+.goal__done { background: var(--accent); }
+.goal__soon { background: color-mix(in srgb, var(--accent) 32%, transparent); }
+.goal ol { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; }
+.goal__step { position: relative; display: grid; justify-items: end; color: var(--ink-secondary); font-size: var(--text-sm); }
+.goal__step strong { font-size: clamp(1.125rem, .95rem + .6vw, 1.5rem); line-height: 1.35; font-weight: 600; letter-spacing: -.015em; white-space: nowrap; color: var(--ink); }
+.goal__dot { display: grid; place-items: center; flex: none; width: 34px; height: 34px; margin-bottom: 10px; border-radius: 50%; background: var(--surface-1); box-shadow: inset 0 0 0 4px var(--meter-track); }
+.goal__dot .icon { width: 18px; height: 18px; stroke-width: 2.6; }
+.goal__step.is-got .goal__dot, .goal__dot.is-got { background: var(--accent); box-shadow: 0 0 0 4px var(--surface-1); color: #fff; }
+.goal__step.is-fresh .goal__dot { box-shadow: 0 0 0 4px var(--surface-1), 0 0 0 10px color-mix(in srgb, var(--accent) 24%, transparent); }
+.goal__step.is-fresh strong { color: var(--accent-ink); }
+.goal__code .mono { letter-spacing: .04em; }
+.level-up > .goal__dot { margin: 0; box-shadow: none; }
+.table-rows .is-fine { color: var(--success-ink); }
+@media (forced-colors: active) {
+  .goal__track { border: 1px solid CanvasText; }
+  .goal__done { forced-color-adjust: none; background: Highlight; }
+  .goal__dot { border: 2px solid CanvasText; }
+}
+@media (max-width: 480px) {
+  .goal__dot { width: 30px; height: 30px; }
+  .goal__track { inset-block-start: 10px; height: 10px; }
+  .lead--goal .lead__do .btn { flex: 1 1 100%; justify-content: center; }
+  .invite-news .level-up__text strong { font-size: 1.0625rem; text-wrap: balance; }
+}
+
 /* What a tab showed last fades if the answer takes a moment. The parts fade,
    the page itself is still coming in. */
 #portal-shop.is-stale { opacity: 1; }
