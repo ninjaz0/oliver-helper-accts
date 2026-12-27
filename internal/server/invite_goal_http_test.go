@@ -56,7 +56,7 @@ func TestInviteGoalOverHTTP(t *testing.T) {
 	// Not a word of it while it is closed.
 	f.boss.do("PUT", path, change(0, 0, body{"people": 0, "amount": 0}), 200)
 	f.user.do("POST", "/api/invite/seen", body{"kind": "got", "steps": []int{1}}, 200)
-	if a, b := keys(f.user.do("GET", "/api/shop", nil, 200)), keys(f.user.do("GET", "/api/invite", nil, 200)); !slices.Equal(a, shopKeys) || slices.Contains(b, "goal") || len(b) != len(inviteKeys)+2 { // its code and status
+	if a, b := keys(f.user.do("GET", "/api/shop", nil, 200)), keys(f.user.do("GET", "/api/invite", nil, 200)); !slices.Equal(a, shopKeys) || slices.Contains(b, "goal") || len(b) != len(inviteKeys)+3 { // its code, shareCode and status
 		t.Fatal(a, b)
 	}
 	due := f.boss.do("POST", path+"/try", change(2, 1, nil), 200)
