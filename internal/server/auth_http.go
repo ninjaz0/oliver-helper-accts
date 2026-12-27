@@ -213,9 +213,28 @@ const (
 )
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	var in store.RegisterInput
-	if !decodeStrictJSON(w, r, &in, "请填写邀请码、登录账号和密码") {
+	var body struct {
+		store.RegisterInput
+		Gift string `json:"gift"`
+	}
+	if !decodeStrictJSON(w, r, &body, "请填写邀请码、登录账号和密码") {
 		return
+	}
+	in := body.RegisterInput
+	if in.Gift = body.Gift; in.Gift != "" && in.Invite != "" {
+		writeErr(w, http.StatusBadRequest, "邀请码和礼品码只能填一个")
+		return
+	}
+	if in.Gift != "" {
+		// Before there are any codes a wrong one is no guess at anything.
+		known, err := s.store.GiftsKnown()
+		if err == nil && !known {
+			err = store.ErrGiftUnknown
+		}
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 	}
 	var id string
 	var version int64
@@ -261,7 +280,7 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request, username, agent 
 		writeStoreErr(w, err)
 		return false
 	}
-	if code, n, err := s.store.RecentSignups(id, s.store.Now().Add(-time.Hour).Unix()); err == nil && n > signupBurst {
+	if code, n, err := s.store.RecentSignups(id, s.store.Now().Add(-time.Hour).Unix()); err == nil && code != "" && n > signupBurst {
 		_ = s.store.Alert("signup_burst", code, "该邀请码 1 小时内注册了 "+strconv.Itoa(n)+" 人")
 	}
 	_ = s.store.RecordAuth(username, "register", true, src, agent)

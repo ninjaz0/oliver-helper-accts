@@ -320,6 +320,7 @@
 | `member_levels`、`level_prices`、`member_users`、`product_floors` | [会员等级](levels.md)、会员价、手动定级、最低成交价 |
 | `price_quotes` | 订单和付款单成交时的报价 |
 | `coupon_kinds`、`coupons`、`coupon_uses` | [优惠券](coupons.md)的活动、发出的每一张、用在哪笔订单 |
+| `gift_batches`、`gift_codes` | [礼品码](gift-codes.md)：后台生成的各批、每一个码和它的钱 |
 | `shop_orders` | 用户、商品快照、两种余额的付款额、状态、付款时间、开始与结束时间、关联的卡、幂等编号 |
 | `shop_order_events` | 订单状态变化、操作人、原因 |
 | `wallets` | 每个用户的充值余额、返利余额、待抵扣金额 |

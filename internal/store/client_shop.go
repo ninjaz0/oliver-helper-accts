@@ -73,6 +73,9 @@ type Shop struct {
 	Coupons []CouponView
 	// Invite is nil while there is nothing to say about rewards for inviting.
 	Invite *InviteNews
+	// Gifts: this user may buy gift codes. GiftCodes: they have bought some.
+	// Redeem: there is something to redeem.
+	Gifts, GiftCodes, Redeem bool
 }
 
 // ClientShop adds what the page of a client shows besides.
@@ -91,7 +94,18 @@ func (s *Store) Shop(tenant string) (v Shop, err error) {
 	if v, err = s.shopTx(tx, tenant); err != nil {
 		return v, err
 	}
-	v.Invite, err = inviteNews(tx, tenant, s.Now().Unix()) // clients do not know about it
+	// Clients do not know about what follows.
+	if v.Invite, err = inviteNews(tx, tenant, s.Now().Unix()); err != nil {
+		return v, err
+	}
+	if v.Gifts, err = featureOpen(tx, giftsKey, tenant); err != nil {
+		return v, err
+	}
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM gift_codes WHERE buyer_id=?)`, tenant).Scan(&v.GiftCodes); err != nil {
+		return v, err
+	}
+	v.Redeem, err = giftsToRedeem(tx, tenant)
+	v.Redeem = v.Redeem || v.Coupons != nil
 	return v, err
 }
 
@@ -121,7 +135,7 @@ func (s *Store) ClientShop(tenant string) (v ClientShop, err error) {
 	for i := range v.Products {
 		p, last := &v.Products[i], int64(0)
 		p.Coupons, p.OwnName = nil, "" // clients do not know about them yet
-		if err = tx.QueryRow(`SELECT count(*),COALESCE(MAX(paid_at),0) FROM shop_orders WHERE tenant_id=? AND product_id=? AND paid_at>? AND status NOT IN ('cancelled','refunded')`,
+		if err = tx.QueryRow(`SELECT count(*),COALESCE(MAX(o.paid_at),0) FROM shop_orders o WHERE o.tenant_id=? AND o.product_id=? AND o.paid_at>? AND o.status NOT IN ('cancelled','refunded') AND NOT `+fromGiftSQL("o"),
 			tenant, p.ID, s.Now().Unix()-30*86400).Scan(&p.Bought, &last); err != nil {
 			return v, err
 		}

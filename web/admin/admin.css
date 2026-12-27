@@ -196,6 +196,7 @@
 
 /* ---------- lists ---------- */
 .list-table { min-width: 720px; }
+#gift-codes .list-table { min-width: 0; }
 .list-table .cell-main { font-size: .9375rem; }
 .list-table td { vertical-align: middle; }
 .raw { font-size: inherit; }

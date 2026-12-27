@@ -74,10 +74,11 @@ const (
 	FriendOther    = "other"    // bought something that never counts
 	FriendQueued   = "queued"   // has paid and waits for the delivery
 	FriendRefunded = "refunded" // got the money back
+	FriendGift     = "gift"     // has only bought gift codes
 	FriendNone     = "none"     // has not bought anything
 )
 
-var friendStates = []string{FriendCounted, FriendSoon, FriendSmall, FriendOther, FriendQueued, FriendRefunded, FriendNone}
+var friendStates = []string{FriendCounted, FriendSoon, FriendSmall, FriendOther, FriendQueued, FriendRefunded, FriendGift, FriendNone}
 
 type friend struct {
 	id, name, inviter    string
@@ -92,14 +93,15 @@ type friend struct {
 // that brought its inviter a rebate, that was not cancelled or refunded, and for
 // which at least min was paid in. Later the friend counts for good.
 //
-// Orders from gift codes never count, neither for who paid nor for who got it, even
-// if min is 0. That table does not exist yet. Whoever adds it replaces the 0 AS gift
-// below by EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id) and the skipped
-// TestGiftOrdersDoNotCount says what has to hold.
+// Gift codes never count, neither for who paid nor for who got it, even if min is 0.
+// Their orders are listed with the buyer, who has paid for them and whose inviter
+// gets the rebate, and not at all with whoever got the code.
 func friendsOf(q reader, inviter string, min int64) (out []friend, err error) {
 	err = eachRow(q, `SELECT t.id,t.name,t.invited_by,c.friend_id IS NOT NULL,COALESCE(o.id,''),COALESCE(o.status,''),COALESCE(o.cash-o.refunded_cash,0),
- COALESCE(r.status,''),COALESCE(r.amount,0),COALESCE(r.due_at,0),0 AS gift
- FROM tenants t LEFT JOIN invite_counts c ON c.friend_id=t.id LEFT JOIN shop_orders o ON o.tenant_id=t.id LEFT JOIN rebates r ON r.order_id=o.id AND r.tenant_id=t.invited_by
+ COALESCE(r.status,''),COALESCE(r.amount,0),COALESCE(r.due_at,0),COALESCE(o.gift,0)
+ FROM tenants t LEFT JOIN invite_counts c ON c.friend_id=t.id LEFT JOIN (SELECT p.tenant_id,p.id,p.status,p.cash,p.refunded_cash,p.seq,0 AS gift FROM shop_orders p WHERE NOT `+fromGiftSQL("p")+`
+ UNION ALL SELECT g.buyer_id,COALESCE(p.id,''),COALESCE(p.status,'gift'),g.cash,g.refunded_cash,COALESCE(p.seq,0),1 FROM gift_codes g LEFT JOIN shop_orders p ON p.id=g.order_id WHERE g.buyer_id IS NOT NULL AND g.status<>'returned') o ON o.tenant_id=t.id
+ LEFT JOIN rebates r ON r.order_id=o.id AND r.tenant_id=t.invited_by
  WHERE t.invited_by<>'' AND (?1='' OR t.invited_by=?1) ORDER BY t.created_at DESC,t.id,o.seq`, func(rows *sql.Rows) error {
 		var id, name, by, order, status, rebate string
 		var counted, gift bool
@@ -125,6 +127,20 @@ func friendsOf(q reader, inviter string, min int64) (out []friend, err error) {
 		case "paid":
 			f.paid += amount
 		}
+		if gift {
+			switch status {
+			case OrderCancelled, OrderRefunded:
+			case OrderQueued, "gift": // paid, and not delivered or not even redeemed
+				is(FriendGift)
+				return nil
+			default:
+				is(FriendGift)
+			}
+			if status != OrderCancelled {
+				f.spent += cash
+			}
+			return nil
+		}
 		switch status {
 		case "", OrderCancelled:
 			return nil
@@ -136,7 +152,7 @@ func friendsOf(q reader, inviter string, min int64) (out []friend, err error) {
 		switch {
 		case status == OrderRefunded:
 			is(FriendRefunded)
-		case gift || rebate != "pending" && rebate != "paid":
+		case rebate != "pending" && rebate != "paid":
 			is(FriendOther)
 		case cash < min:
 			is(FriendSmall)

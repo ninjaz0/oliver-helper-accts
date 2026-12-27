@@ -134,6 +134,15 @@
 .product__text { margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-secondary); }
 .product__foot { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; margin-top: auto; padding-top: 20px; }
 .product__foot .btn { min-width: 150px; }
+.product__do { display: flex; gap: 12px; }
+.product__do [data-gift] { min-width: 104px; }
+.gift-code { padding-block: 10px; font-size: 1.625rem; font-weight: 600; letter-spacing: .02em; text-align: center; }
+.gift-text { overflow-wrap: anywhere; }
+.gift-what { display: flex; justify-content: space-between; gap: 16px; padding: 14px 16px; border-radius: var(--radius-sm); background: var(--accent-container); overflow-wrap: anywhere; }
+.gift-what strong { font-weight: 600; }
+.gift-what span { flex: none; }
+/* Two buttons need a line of their own unless the cards are very wide. */
+@media (max-width: 1599px) { .product__do { flex: 1 1 100%; } .product__do .btn { flex: 1; } }
 .product__give { color: var(--ink-secondary); }
 .product__special { font-weight: 600; color: var(--accent-ink); }
 .product__price { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; font-size: var(--text-lg); color: var(--ink-secondary); }
@@ -256,7 +265,8 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
   .hero__computers .segmented__item { flex: 1 1 0; min-width: 0; height: auto; min-height: 44px; padding: 6px 8px; justify-content: center; white-space: normal; font-size: var(--text-sm); line-height: 1.3; }
   .products { grid-template-columns: minmax(0, 1fr); }
   .product { min-height: 340px; }
-  .product__foot .btn { flex: 1 1 100%; }
+  .product__foot > .btn { flex: 1 1 100%; }
+  .gift-code { font-size: 1.25rem; }
   .renew-line > .btn { margin-left: 0; }
   .renew-line > .link-btn { margin-left: 0; }
   .bills { grid-template-columns: minmax(0, 1fr); padding-top: 32px; }

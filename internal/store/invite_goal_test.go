@@ -232,11 +232,54 @@ func TestWhichFriendsCount(t *testing.T) {
 	}
 }
 
-// Whoever adds gift codes sets the column gift in friendsOf and fills this in: an
-// order that was redeemed counts neither for who paid nor for who got it, also with a
-// minimum of 0, before and after its rebate is paid. What each of them pays for
-// themselves later, a renewal of the present too, counts as ever.
-func TestGiftOrdersDoNotCount(t *testing.T) { t.Skip("there are no gift codes yet") }
+// Gift codes bring their buyer's inviter a rebate and nothing else, whatever counts.
+func TestGiftOrdersDoNotCount(t *testing.T) {
+	for _, min := range []int64{5000, 0} {
+		f := newShop(t)
+		boss := f.quickUser("boss")
+		buyer, taker := f.friend(boss, "buyer"), f.friend(boss, "taker")
+		p := f.plus(10000)
+		f.openGifts(FeatureOn)
+		f.goal(func(in *InviteGoalInput) { in.Open, in.Min = FeatureOn, min })
+		state := func(user, want string) {
+			t.Helper()
+			list, err := friendsOf(f.st.db, boss, min)
+			exclusiveOK(t, err)
+			got := list[slices.IndexFunc(list, func(v friend) bool { return v.id == user })]
+			if got.state != want || got.due != 0 && (want == FriendGift || want == FriendNone) {
+				t.Fatalf("%s: %+v", want, got)
+			}
+		}
+		f.fund(buyer, 30000, 0)
+		g := f.buyGift(buyer, p)
+		state(buyer, FriendGift)
+		f.redeem(taker, g.Code)
+		state(buyer, FriendGift)
+		state(taker, FriendNone)
+		f.readyCard("one", "plus")
+		f.dispatch()
+		state(buyer, FriendGift)
+		state(taker, FriendNone)
+		f.now = f.now.Add(8 * 24 * time.Hour)
+		f.pass()
+		f.wallet(boss, 0, 1000) // the rebate, and no reward
+		f.invited(boss, 0)
+		state(buyer, FriendGift)
+		f.giftBooks()
+		// What either of them pays for later counts.
+		help := f.product(Product{Name: "协助", Effect: EffectManual, Price: 10000})
+		f.served(buyer, help)
+		f.served(taker, help)
+		state(buyer, FriendSoon)
+		f.now = f.now.Add(8 * 24 * time.Hour)
+		f.pass()
+		state(buyer, FriendCounted)
+		state(taker, FriendCounted)
+		if v, err := f.st.Invite(boss); err != nil || v.Goal.Counted != 2 {
+			t.Fatal(v, err)
+		}
+	}
+}
 
 func TestInviteRewardsArePaidOnce(t *testing.T) {
 	f := newShop(t)
