@@ -8,13 +8,13 @@ import (
 
 func (s *Server) handleInviteSeen(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var in struct {
-		Kind *string `json:"kind"`
-		Need *int64  `json:"need"`
+		Kind  *string `json:"kind"`
+		Steps []int   `json:"steps"`
 	}
-	if !decodeStrictJSON(w, r, &in, "请刷新页面") || !complete(w, in.Kind != nil && in.Need != nil) {
+	if !decodeStrictJSON(w, r, &in, "请刷新页面") || !complete(w, in.Kind != nil && len(in.Steps) > 0) {
 		return
 	}
-	reply(w, map[string]bool{"ok": true}, s.store.SeenInvite(a.tenantID, *in.Kind, *in.Need))
+	reply(w, map[string]bool{"ok": true}, s.store.SeenInvite(a.tenantID, *in.Kind, in.Steps))
 }
 
 func (s *Server) handleInviteGoals(w http.ResponseWriter, _ *http.Request, _ authCtx) {

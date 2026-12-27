@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -232,7 +233,7 @@ func TestWhichFriendsCount(t *testing.T) {
 	}
 }
 
-// Whoever adds gift codes sets the column gift in friendsOf and fills this in: an
+// Whoever adds gift codes sets giftOrderSQL and fills this in: an
 // order that was redeemed counts neither for who paid nor for who got it, also with a
 // minimum of 0, before and after its rebate is paid. What each of them pays for
 // themselves later, a renewal of the present too, counts as ever.
@@ -269,7 +270,7 @@ func TestInviteRewardsArePaidOnce(t *testing.T) {
 	f.now = f.now.Add(7 * day)
 	many()
 	v := f.invited(boss, 1, 1)
-	if v.Rewards != 500 || v.Fresh == nil || *v.Fresh != (InviteStep{1, 500}) {
+	if v.Rewards != 500 || v.Fresh == nil || !reflect.DeepEqual(*v.Fresh, InviteFresh{InviteStep{1, 500}, []int{1}}) {
 		t.Fatalf("%+v", v)
 	}
 	f.wallet(boss, 0, 1000+500)
@@ -291,7 +292,7 @@ func TestInviteRewardsArePaidOnce(t *testing.T) {
 	f.now = f.now.Add(7 * day)
 	many()
 	v = f.invited(boss, 5, 1, 3, 5)
-	if *v.Fresh != (InviteStep{5, 3500}) {
+	if !reflect.DeepEqual(*v.Fresh, InviteFresh{InviteStep{5, 3500}, []int{1, 2, 3}}) {
 		t.Fatalf("%+v", v.Fresh)
 	}
 	f.wallet(boss, 0, 2500+4000+3000)
@@ -409,8 +410,8 @@ func TestClosedInviteGoalChangesNothing(t *testing.T) {
 	rows := f.rows()
 	for range 3 {
 		f.pass()
-		exclusiveOK(t, f.st.SeenInvite(u, InviteNear, 3))
-		exclusiveOK(t, f.st.SeenInvite(u, InviteGot, 3))
+		exclusiveOK(t, f.st.SeenInvite(u, InviteNear, []int{2}))
+		exclusiveOK(t, f.st.SeenInvite(u, InviteGot, []int{1, 2}))
 	}
 	if !slices.Equal(rows, f.rows()) {
 		t.Fatal("something was written")
@@ -553,7 +554,7 @@ func TestInviteNews(t *testing.T) {
 	says := func(want *InviteNews) {
 		t.Helper()
 		got := must(f.st.Shop(boss)).Invite
-		if (got == nil) != (want == nil) || got != nil && *got != *want {
+		if (got == nil) != (want == nil) || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%+v, want %+v", got, want)
 		}
 	}
@@ -563,13 +564,13 @@ func TestInviteNews(t *testing.T) {
 	come(1)
 	says(nil)
 	later()
-	says(&InviteNews{InviteStep{1, 500}, InviteGot, 1})
-	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 0))
-	says(&InviteNews{InviteStep{1, 500}, InviteGot, 1})
-	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 1))
+	says(&InviteNews{InviteFresh{InviteStep{1, 500}, []int{1}}, InviteGot})
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, []int{2, 3, 4}))
+	says(&InviteNews{InviteFresh{InviteStep{1, 500}, []int{1}}, InviteGot})
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, []int{1}))
 	says(nil) // two are missing
 	come(1)
-	says(&InviteNews{InviteStep{3, 1000}, InviteNear, 2}) // who waits is as good as there
+	says(&InviteNews{InviteFresh{InviteStep{3, 1000}, []int{2}}, InviteNear}) // who waits is as good as there
 	exclusiveOK(t, f.st.UpdateInvite(code, InviteInput{}, false, "platform"))
 	says(nil)
 	if v := f.invited(boss, 1, 1); v.Code != "" || v.Served {
@@ -579,33 +580,183 @@ func TestInviteNews(t *testing.T) {
 	if v := f.invited(boss, 1, 1); v.Code != code {
 		t.Fatalf("%+v", v)
 	}
-	exclusiveOK(t, f.st.SeenInvite(boss, InviteNear, 3))
-	exclusiveOK(t, f.st.SeenInvite(boss, InviteNear, 3))
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteNear, []int{2}))
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteNear, []int{2}))
 	says(nil)
 	later()
 	says(nil)
 	come(3)
 	later()
-	says(&InviteNews{InviteStep{5, 3000}, InviteGot, 3}) // both at once
-	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 3))
-	says(&InviteNews{InviteStep{5, 2000}, InviteGot, 3}) // the page did not know of the second
-	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 5))
+	says(&InviteNews{InviteFresh{InviteStep{5, 3000}, []int{2, 3}}, InviteGot}) // both at once
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, []int{2}))
+	says(&InviteNews{InviteFresh{InviteStep{5, 2000}, []int{3}}, InviteGot}) // the page did not know of the second
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, []int{3}))
 	come(4)
-	says(&InviteNews{InviteStep{10, 5000}, InviteNear, 4})
+	says(&InviteNews{InviteFresh{InviteStep{10, 5000}, []int{4}}, InviteNear})
 	come(1)
 	says(nil)
 	later()
-	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, 10))
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, []int{4}))
 	says(nil)
 	if v := f.invited(boss, 10, 1, 3, 5, 10); v.Fresh != nil || v.Rewards != 8500 {
 		t.Fatalf("%+v", v)
 	}
-	if err := f.st.SeenInvite(boss, "else", 1); err == nil {
-		t.Fatal("an unknown kind")
+	for kind, steps := range map[string][]int{"else": {1}, InviteGot: {}, InviteNear: {1, 2, 3, 4, 5}} {
+		if err := f.st.SeenInvite(boss, kind, steps); err == nil {
+			t.Fatal(kind, steps)
+		}
 	}
 	// The client has no field for it.
 	if v, err := f.st.ClientShop(boss); err != nil || v.Invite != nil {
 		t.Fatal(v.Invite, err)
+	}
+}
+
+// A step that was reached after the page was made is still news, also if it needs fewer
+// friends than those that the page spoke of.
+func TestOnlyWhatWasShownIsSeen(t *testing.T) {
+	f := newShop(t)
+	boss := f.quickUser("boss")
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	f.goal(func(in *InviteGoalInput) {
+		in.Open, in.Steps = FeatureOn, [4]InviteStep{{}, {}, {3, 1000}, {}}
+	})
+	for i := range 3 {
+		f.served(f.friend(boss, fmt.Sprint("friend", i)), p)
+	}
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	page := f.invited(boss, 3, 3).Fresh
+	if due := f.goal(func(in *InviteGoalInput) { in.Steps[0] = InviteStep{1, 500} }); due != (InviteDue{1, 500}) {
+		t.Fatal(due)
+	}
+	exclusiveOK(t, f.st.SeenInvite(boss, InviteGot, page.Steps))
+	if got := f.invited(boss, 3, 1, 3).Fresh; !reflect.DeepEqual(got, &InviteFresh{InviteStep{1, 500}, []int{1}}) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// What was paid stays what was paid, whatever becomes of those who got it.
+func TestInviteSumsOutliveTheInviter(t *testing.T) {
+	f := newShop(t)
+	boss, other := f.quickUser("boss"), f.quickUser("other")
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	f.openGoal(FeatureOn)
+	f.served(f.friend(boss, "alice"), p)
+	f.served(f.friend(other, "bob"), p)
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	before := f.goals().Sum
+	if before != (InviteStats{Joined: 2, Counted: 2, Rewards: 1000, Rebates: 2000, Spent: 20000, Paid: 2}) {
+		t.Fatalf("%+v", before)
+	}
+	exclusiveOK(t, f.exec(`UPDATE tenants SET is_admin=1 WHERE id=?`, boss))
+	f.served(f.friend(boss, "carol"), p)
+	f.now = f.now.Add(7 * day)
+	f.pass()
+	v := f.goals()
+	if v.Sum != (InviteStats{Joined: 3, Counted: 2, Rewards: 1000, Rebates: 3000, Spent: 30000, Paid: 2}) || len(v.Users) != 2 {
+		t.Fatalf("%+v", v)
+	}
+	for _, u := range v.Users {
+		if u.Rewards != 500 || u.Counted != 1 || (u.Next == nil) != (u.ID == boss) {
+			t.Fatalf("%+v", u)
+		}
+	}
+	// Also if nobody is left whom they have invited.
+	exclusiveOK(t, f.exec(`UPDATE tenants SET invited_by='' WHERE invited_by=?`, boss))
+	if v = f.goals(); v.Sum.Rewards != 1000 || v.Sum.Rebates != 3000 || v.Sum.Paid != 2 || len(v.Users) != 1 {
+		t.Fatalf("%+v", v)
+	}
+}
+
+// The regular work looks only at what has changed. It must not miss anything for that:
+// after each kind of change it does what a server does that has just started.
+func TestPayInvitesMissesNothing(t *testing.T) {
+	f := newShop(t)
+	boss, other := f.quickUser("boss"), f.quickUser("other")
+	p := f.product(Product{Name: "一件", Effect: EffectManual, Price: 10000})
+	come := func(by string) {
+		f.n++
+		f.served(f.friend(by, fmt.Sprint("friend", f.n)), p)
+	}
+	counts := func(user string, want int64) {
+		t.Helper()
+		f.pass()
+		rows := f.rows()
+		f.st.goalSeen = goalSeen{} // has just started
+		f.pass()
+		if !slices.Equal(rows, f.rows()) {
+			t.Fatal("something was missed")
+		}
+		var got int64
+		exclusiveOK(t, f.st.db.QueryRow(`SELECT count(*) FROM invite_counts WHERE tenant_id=?`, user).Scan(&got))
+		if got != want {
+			t.Fatalf("%d friends, want %d", got, want)
+		}
+		f.goalBooks()
+	}
+	week := func() { f.now = f.now.Add(7 * day) }
+	come(boss)
+	week()
+	f.openGoal(FeatureOn)
+	counts(boss, 1)
+	come(boss)
+	counts(boss, 1)
+	week()
+	counts(boss, 2)
+	// Paid while its inviter could not get rewards, for each reason.
+	for i, change := range [][2]func(){
+		{func() { f.setStatus(boss, "suspended") }, func() { f.setStatus(boss, "active") }},
+		{func() { exclusiveOK(t, f.exec(`UPDATE tenants SET is_admin=1 WHERE id=?`, boss)) }, func() { exclusiveOK(t, f.exec(`UPDATE tenants SET is_admin=0 WHERE id=?`, boss)) }},
+		{func() { f.openGoal(FeatureInsiders) }, func() { exclusiveOK(t, f.exec(`UPDATE tenants SET insider=1 WHERE id=?`, boss)) }},
+		{func() { f.openGoal(FeatureOff) }, func() { f.openGoal(FeatureOn) }},
+	} {
+		come(boss)
+		change[0]()
+		week()
+		counts(boss, int64(2+i))
+		change[1]()
+		counts(boss, int64(3+i))
+	}
+	// The least payment goes down, and somebody invites for the first time.
+	small := f.product(Product{Name: "小", Effect: EffectManual, Price: 2000})
+	f.served(f.friend(boss, "small"), small)
+	week()
+	counts(boss, 6)
+	f.goal(func(in *InviteGoalInput) { in.Min = 2000 })
+	counts(boss, 7)
+	come(other)
+	week()
+	counts(other, 1)
+	// A pass that fails is done again.
+	come(other)
+	week()
+	exclusiveOK(t, f.exec(`CREATE TRIGGER broken BEFORE INSERT ON invite_counts BEGIN SELECT RAISE(ABORT,'broken'); END`))
+	if f.st.ShopPass() == nil {
+		t.Fatal("nothing failed")
+	}
+	exclusiveOK(t, f.exec(`DROP TRIGGER broken`))
+	counts(other, 2)
+}
+
+// With 10000 users the page of the administrator must not go through all of them for
+// each one. That took 7 s, and nobody else could use the database meanwhile. Now it is
+// a small part of a second, so there is room for a slow computer.
+func TestInviteGoalsWithManyUsers(t *testing.T) {
+	if raceEnabled {
+		t.Skip("a matter of time")
+	}
+	f := newShop(t)
+	boss := f.quickUser("boss")
+	exclusiveOK(t, f.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+ INSERT INTO tenants(id,name,username,password_hash,invited_by,created_at) SELECT 'ten_'||i,'n'||i,'n'||i,'x',?,i FROM n`, boss))
+	start := time.Now()
+	if v := f.goals(); v.Sum.Joined != 10000 {
+		t.Fatalf("%+v", v.Sum)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatal(took)
 	}
 }
 

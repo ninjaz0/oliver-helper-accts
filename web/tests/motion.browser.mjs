@@ -2082,7 +2082,7 @@ const goalAnswer = fresh => ({ code: 'ABC', status: 'active', maxUses: 0, used: 
 const newsText = () => page.locator('#level-up').innerText();
 
 test('news about an invitation wait for those about a coupon, and closing them is final', async () => {
-  const requests = await openPortal(customer(), '', [], { '/api/shop': newsShop({ coupons: [oneCoupon], invite: { kind: 'near', step: 2, need: 3, amount: 1000 } }) });
+  const requests = await openPortal(customer(), '', [], { '/api/shop': newsShop({ coupons: [oneCoupon], invite: { kind: 'near', steps: [2], need: 3, amount: 1000 } }) });
   await page.locator('#level-up section').waitFor();
   assert.match(await newsText(), /收到一张 ¥5 优惠券/);
   assert.equal(await page.locator('#level-up section').count(), 1);
@@ -2091,19 +2091,19 @@ test('news about an invitation wait for those about a coupon, and closing them i
   await page.locator('[data-invite-close]').click();
   assert.equal(await page.locator('#level-up').isHidden(), true);
   assert.deepEqual(requests.filter(([url]) => url.endsWith('/seen')).map(([url, body]) => [new URL(url).pathname, JSON.parse(body)]),
-    [['/api/shop/coupons/seen', { ids: ['c'] }], ['/api/invite/seen', { kind: 'near', need: 3 }]]);
+    [['/api/shop/coupons/seen', { ids: ['c'] }], ['/api/invite/seen', { kind: 'near', steps: [2] }]]);
 });
 
 test('a reward that has come is said until its page was opened, and that page says it first', async () => {
-  const requests = await openPortal(customer(), '', [], { '/api/shop': newsShop({ invite: { kind: 'got', step: 1, need: 1, amount: 500 } }), '/api/invite': goalAnswer({ need: 1, amount: 500 }) });
+  const requests = await openPortal(customer(), '', [], { '/api/shop': newsShop({ invite: { kind: 'got', steps: [1], need: 1, amount: 500 } }), '/api/invite': goalAnswer({ need: 1, amount: 500, steps: [1] }) });
   await page.locator('#level-up section').waitFor();
-  assert.match(await newsText(), /邀请满 1 位，5 元已到账/);
+  assert.match(await newsText(), /邀请满 1 位，获得 5 元奖励/);
   assert.equal(requests.some(([url]) => url.endsWith('/seen')), false, 'seeing the line is not enough');
   await page.locator('[data-invite-go]').click();
   await page.locator('.lead--goal').waitFor();
-  assert.equal(await page.locator('.lead--goal h1').innerText(), '邀请满 1 位，5 元已到账');
+  assert.equal(await page.locator('.lead--goal h1').innerText(), '邀请满 1 位，获得 5 元奖励');
   assert.match(await page.locator('.lead--goal').innerText(), /再邀请 2 位，多返 10 元/);
-  assert.deepEqual(requests.filter(([url]) => url.endsWith('/seen')).map(([, body]) => JSON.parse(body)), [{ kind: 'got', need: 1 }]);
+  assert.deepEqual(requests.filter(([url]) => url.endsWith('/seen')).map(([, body]) => JSON.parse(body)), [{ kind: 'got', steps: [1] }]);
   await page.locator('#portal-nav [data-view="service"]').click();
   assert.equal(await page.locator('#level-up').isHidden(), true);
   // What was remembered of the page is already without it.
@@ -2130,7 +2130,7 @@ test('what rewards would pay is known before they can be saved, and only for wha
     const asked = [], saved = [], tried = [], out = {};
     api.shopAdmin = async path => path === '/goal' ? read() : path === '/groups' ? { groups: [] } : { invites: [] };
     api.shopChange = async (method, path, body) => {
-      if (path === '/goal/try') { asked.push(body); return new Promise(resolve => tried.push(resolve)); }
+      if (path === '/goal/try') { asked.push(body); return new Promise((resolve, reject) => tried.push(Object.assign(resolve, { reject }))); }
       saved.push(body);
       if (refuse) { refuse = false; throw Object.assign(new Error('现在保存会发给 3 人，共 20.00 元，请确认后再保存'), { status: 409, code: 'goal_due' }); }
       version++;
@@ -2149,6 +2149,9 @@ test('what rewards would pay is known before they can be saved, and only for wha
     act().click(); await flush(); out.early = saved.length;
     controller.close(); saved.length = 0; tried.length = 0; asked.length = 0;
     root.querySelector('[data-goal-edit]').click(); set('#goal-open', '2'); await typed();
+    const unknown = document.querySelector('#goal-unknown'), told = () => [...state(), unknown.hidden, unknown.textContent.trim()];
+    tried.shift().reject(Object.assign(new Error('连不上'), { status: 0 })); await flush(); act().click(); await flush(); out.failed = [told(), saved.length];
+    unknown.querySelector('button').click(); out.retrying = told().slice(0, 3); await typed();
     tried.shift()({ people: 2, amount: 1000 }); await flush(); out.known = [...state(), document.querySelector('#goal-due').textContent.trim()];
     act().click(); await flush(); out.refused = [saved[0].due, document.querySelector('dialog').open, act().disabled];
     await typed(); tried.shift()({ people: 3, amount: 2000 }); await flush(); out.again = state();
@@ -2165,6 +2168,8 @@ test('what rewards would pay is known before they can be saved, and only for wha
   assert.deepEqual(result.typing, ['保存', true]);
   assert.deepEqual(result.late, ['保存', true], 'an answer about other numbers counts for nothing');
   assert.equal(result.early, 0);
+  assert.deepEqual(result.failed, [['保存', true, false, '连不上 重试'], 0], 'nobody knows what it pays, so it cannot be saved');
+  assert.deepEqual(result.retrying, ['保存', true, true]);
   assert.deepEqual(result.known, ['保存并发放 ¥10.00', false, '保存后马上发给 2 人，共 ¥10.00']);
   assert.deepEqual(result.refused, [{ people: 2, amount: 1000 }, true, true]);
   assert.deepEqual(result.again, ['保存并发放 ¥20.00', false]);

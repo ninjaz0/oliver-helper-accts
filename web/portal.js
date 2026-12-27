@@ -96,9 +96,9 @@ function startPortal() {
       for (const c of coupons) delete c.tell;
       drawReached();
     } else if (invited && e.target.closest('[data-invite-go], [data-invite-close]')) {
-      const { kind, need } = invited, go = !!e.target.closest('[data-invite-go]');
+      const { kind, steps } = invited, go = !!e.target.closest('[data-invite-go]');
       // The page says itself that a step was reached, and then tells the server.
-      if (!go || kind === 'near') { api.inviteSeen(kind, need).catch(() => {}); invited = null; }
+      if (!go || kind === 'near') { api.inviteSeen(kind, steps).catch(() => {}); invited = null; }
       if (go) setPage('invite'); else drawReached();
     }
   };
