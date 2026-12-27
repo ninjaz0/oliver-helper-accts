@@ -99,6 +99,22 @@ func TestCancellingVoidsTheRest(t *testing.T) {
 	}
 }
 
+// lastWord waits for what the pages say in the end about a sign-in that was
+// cancelled in its window. Before that, they may say for a moment that it was
+// cancelled: the sign-in ends first, and then the reason takes that place.
+func (f *signinFixture) lastWord(want string) string {
+	f.t.Helper()
+	for until := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		s := f.current()
+		if s.Phase == "failed" && s.Error != errSigninStopped.Error() {
+			return s.Error
+		}
+		if time.Now().After(until) {
+			f.t.Fatalf("want %q in the end, got %+v", want, s)
+		}
+	}
+}
+
 // Whoever cancels hears of it if the card may come all the same, wherever they have
 // pressed the button.
 func TestCancellingSaysWhatWentWrong(t *testing.T) {
@@ -127,7 +143,7 @@ func TestCancellingSaysWhatWentWrong(t *testing.T) {
 			if window {
 				f.window.happen <- signinCancel
 				if tc.says != "" {
-					said = f.wait("failed").Error
+					said = f.lastWord(tc.says)
 				} else {
 					for until := time.Now().Add(20 * time.Second); f.running() || f.current().Phase != ""; time.Sleep(5 * time.Millisecond) {
 						if time.Now().After(until) {
