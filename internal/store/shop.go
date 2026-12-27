@@ -52,6 +52,8 @@ type Product struct {
 	// what Price is called beside them.
 	Coupons []CouponFit `json:"coupons,omitempty"`
 	OwnName string      `json:"ownName,omitempty"`
+	// Gift: this user can buy a code for it now. Only there while they may buy codes.
+	Gift bool `json:"gift,omitempty"`
 	// Bought counts the orders of this user in the last 30 days, for a client.
 	Bought   int64  `json:"bought,omitempty"`
 	BoughtAt string `json:"boughtAt,omitempty"` // the last of them
@@ -621,7 +623,7 @@ var errSoldOut = conflict("sold_out", "暂时无货，请稍后再来")
 
 // cardFreeTx reports whether there are more cards than orders that wait for them.
 // tenant is empty for somebody who is not known yet.
-func cardFreeTx(tx *sql.Tx, plan, tenant string, now int64) (free bool, err error) {
+func cardFreeTx(tx queryRower, plan, tenant string, now int64) (free bool, err error) {
 	signsIn, err := buyerSignsIn(tx, tenant)
 	if err != nil {
 		return false, err
@@ -741,7 +743,7 @@ func (s *Store) deliverOrderTx(tx *sql.Tx, o Order, card string, now int64) erro
 //
 // For an order from a gift code that is whoever has bought the code.
 func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
-	payer, cash := o.TenantID, o.Cash
+	payer, cash, kept := o.TenantID, o.Cash, o.Cash
 	if g, err := giftOfOrder(tx, o.ID); err != nil {
 		return err
 	} else if g != nil {
@@ -752,7 +754,8 @@ func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil // already
 		}
-		payer, cash = g.buyer, g.cash
+		// It may have been paid back before this was caught up on.
+		payer, cash, kept = g.buyer, g.cash, g.cash-g.refundedCash
 	}
 	if cash == 0 {
 		return nil
@@ -760,7 +763,7 @@ func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
 	if err := ensureInviteTx(tx, payer, now); err != nil {
 		return err
 	}
-	amount := cash * o.rebateBP / 10000
+	amount := kept * o.rebateBP / 10000
 	if amount == 0 {
 		return nil
 	}

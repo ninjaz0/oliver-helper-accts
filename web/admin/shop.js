@@ -656,7 +656,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     });
   }
   function exportGifts(b) {
-    edit('导出礼品码', `<p>「${esc(b.note || b.name)}」共 ${b.open} 个，只能导出一次，请保存好文件。</p>`, {
+    edit('导出礼品码', `<p>「${esc(b.note || b.name)}」共 ${b.readable} 个，只能导出一次，请保存好文件。</p>`, {
       confirm: '导出', repeatable: true, message: '文件已保存到下载目录',
       async send() {
         const { note, codes } = await api.shopChange('POST', `/gifts/batches/${encodeURIComponent(b.id)}/export`);

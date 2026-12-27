@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"database/sql"
 	"fmt"
 	"log"
 	"maps"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -167,7 +169,7 @@ func TestGiftBatchesOverHTTP(t *testing.T) {
 	f.boss.do("POST", giftPath+"/batches", body{"productId": id, "count": 3, "note": "论坛", "idem": "a", "version": f.giftVersion()}, 200)
 	all := f.boss.do("GET", giftPath, nil, 200)
 	batch := all["batches"].([]any)[0].(map[string]any)
-	if batch["count"] != 3.0 || batch["readable"] != true || batch["note"] != "论坛" {
+	if batch["count"] != 3.0 || batch["readable"] != 3.0 || batch["note"] != "论坛" {
 		t.Fatal(batch)
 	}
 	where := giftPath + "/batches/" + batch["id"].(string)
@@ -259,16 +261,67 @@ func TestGiftSignupsAreLimited(t *testing.T) {
 	id := f.plus(6800)
 	f.fund(100000)
 	f.openGifts(2)
-	var last map[string]any
-	for i := range dailySignups + 1 {
-		last = f.user.do("POST", "/api/shop/gifts", f.gift(id, 6800), 200)
-		status := 200
-		if i == dailySignups {
-			status = 429
-		}
-		f.at(t, "198.51.100.40").do("POST", "/api/auth/register", map[string]any{"username": fmt.Sprint("guest", i), "password": "a long password", "gift": last["code"]}, status)
+	code := func() any { return f.user.do("POST", "/api/shop/gifts", f.gift(id, 6800), 200)["code"] }
+	register := func(name, password string, code any, status int) map[string]any {
+		t.Helper()
+		return f.at(t, "198.51.100.40").do("POST", "/api/auth/register", map[string]any{"username": name, "password": password, "gift": code}, status)
 	}
-	f.at(t, "198.51.100.41").do("POST", "/api/gift/look", map[string]any{"code": last["code"]}, 200)
+	db, err := sql.Open("sqlite", f.dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	used := func(key string) (n int) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT COALESCE((SELECT n FROM auth_limits WHERE key LIKE ?),0)`, key+":%").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// The answers get lost: asking again is no other signup, also after the last one.
+	var last any
+	for i := range dailySignups {
+		last = code()
+		first := register(fmt.Sprint("guest", i), "a long password", last, 200)
+		for range 3 {
+			if again := register(fmt.Sprint("guest", i), "a long password", last, 200); again["tenantId"] != first["tenantId"] || first["tenantId"] == nil {
+				t.Fatal(again, first)
+			}
+		}
+		if used("signup") != i+1 || used("invite") != 0 {
+			t.Fatal(i, used("signup"), used("invite"))
+		}
+	}
+	register("guest9", "a long password", last, 429)
+	fresh := code()
+	register("guest9", "a long password", fresh, 429)
+	f.at(t, "198.51.100.41").do("POST", "/api/gift/look", map[string]any{"code": fresh}, 200)
+	if used("signup") != dailySignups || used("invite") != 0 {
+		t.Fatal(used("signup"), used("invite"))
+	}
+	// Guessing at the password of that user is limited as before.
+	for range inviteGuesses {
+		if out := register("guest2", "a wrong password", last, 409); out["code"] != "gift_redeemed" {
+			t.Fatal(out)
+		}
+	}
+	register("guest2", "a long password", last, 429)
+
+	// Asked again while the first try is still running: one user, one signup.
+	for i := range 5 {
+		if _, err = db.Exec(`DELETE FROM auth_limits`); err != nil {
+			t.Fatal(err)
+		}
+		name, c, ids := fmt.Sprint("twice", i), code(), [2]any{}
+		var wg sync.WaitGroup
+		for j := range ids {
+			wg.Go(func() { ids[j] = register(name, "a long password", c, 200)["tenantId"] })
+		}
+		wg.Wait()
+		if ids[0] == nil || ids[0] != ids[1] || used("signup") != 1 || used("invite") != 0 {
+			t.Fatal(ids, used("signup"), used("invite"))
+		}
+	}
 }
 
 func TestGiftPageSaysNothingAboutTheGift(t *testing.T) {

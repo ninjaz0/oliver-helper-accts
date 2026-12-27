@@ -842,7 +842,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 | 接口 | 说明 |
 | --- | --- |
-| `POST /api/auth/register` | `username`、`password`、`invite`，成功后直接登录。用礼品码注册时传 `gift`，不传 `invite`，同时兑换。`gift_invalid` 算一次输错 |
+| `POST /api/auth/register` | `username`、`password`、`invite`，成功后直接登录。用礼品码注册时传 `gift`，不传 `invite`，同时兑换。回复丢了，10 分钟内用同样的内容再提交就直接登录，不占当天的注册名额。`gift_invalid` 算一次输错 |
 | `GET /api/gift`、`POST /api/gift/look`、`POST /api/gift/cover` | 不用登录。`open`：有没有礼品码可兑换。看一个码（`code`）：`name`、`plan`、`days`、没货时 `waits`。拆开前只看 `cover`（现在总是空）和 `status`（`open`、`waits`、`taken`、`gone`）。输错次数和注册合计 |
 | `POST /api/auth/login` | 新增可选字段 `code`（管理员两步码）、`challenge` 和 `answer`。返回 `restricted`：空、`password` 或 `totp` |
 | `POST /api/auth/password` | `old`、`new`、`logoutDevices` |
@@ -868,9 +868,9 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `PUT /api/admin/shop/levels`、`/levels/open`、`/levels/products/{id}`、`/levels/users/{id}` | 改等级（三级 `levels`、`version`，`keep` 让现有用户保留等级）、开放范围（`open`、`version`）、一件商品的会员价（商品的 `version`、恰好三级的 `prices`、`floor`，`levels` 是读到的会员 `version`）、手动定级（`atLeast`，0 为按累计消费，`version`）。字段都必填，缺失、`null`、多给或个数不对返回 400，清空要明确传 0。期间有人改过返回 409 `levels_changed` 或 `product_changed` |
 | `GET /api/admin/shop/coupons`、`/coupons/kinds/{id}` | 优惠券：`open`、`version`、合计 `sum`（`issued`、`usable`、`used`、`expired`、减了 `off`、实付减退款 `paid`）、活动 `kinds`、单独发的 `given`（最近 200 张）、`products`、能登录的 `users`（`open` 表示对他开放）、没有最低成交价的在售商品 `unfloored`。后者列出一个活动最近 200 张的领取人 |
 | `PUT /api/admin/shop/coupons/open`、`POST /coupons/kinds`、`PUT /coupons/kinds/{id}`、`POST /coupons/kinds/{id}/stop`、`POST /coupons/give`、`POST /coupons/take` | 开放范围（`open`）、新建活动（`way` 为 `code｜signup｜lapsed｜days`，`name`、`amount`、`min`、`days`，口令另需 `code`、`total`、`perUser`，到期没续另需 `after`、`again`，满天数另需 `every`）、编辑（不含 `way` 和 `code`）、停用（`take` 同时收回没用的）、发给用户（`users`、`message`、`amount`、`min`、`days`、`idem`）、收回一张（`id`）。都带读到的 `version`，期间有人改过返回 409 `coupons_changed`。适用商品必须写明 `all: true`，或 `all: false` 加 `products`。缺字段、`null` 返回 400，清空要明确传 0。同一 `idem` 重复发券不会多发，内容不同返回 409 `request_reused` |
-| `GET /api/admin/shop/gifts`、`/gifts/batches/{id}`、`/gifts/sold` | 礼品码：`open`、`version`、后台生成的各批 `batches`（`readable` 表示还能导出）；一批里每个码的尾号和状态；客户买的，`before` 用上一页最后的 `seq`。都没有完整的码 |
+| `GET /api/admin/shop/gifts`、`/gifts/batches/{id}`、`/gifts/sold` | 礼品码：`open`、`version`、后台生成的各批 `batches`（`readable` 是现在导出会有几个；`exported` 在还有能兑换、没导出过的码时为空）；一批里每个码的尾号和状态；客户买的，`before` 用上一页最后的 `seq`。都没有完整的码 |
 | `PUT /api/admin/shop/gifts/open`、`POST …/gifts/batches`、`PUT …/gifts/batches/{id}/disabled`、`PUT …/gifts/codes/{id}/disabled` | 开放范围（`open`）、生成（`productId`、`count` 1 至 200、`note`、`idem`）、停用或启用一批或一个（`disabled`）。都带 `version`，期间有人改过返回 409 `gifts_changed`，缺字段返回 400 |
-| `POST /api/admin/shop/gifts/batches/{id}/export`、`POST …/gifts/sold/{id}/return` | 导出一批（`note`、`codes`），第一次之后 10 分钟内可重复，再晚返回 409 `gift_exported`。替客户退回没兑换的码 |
+| `POST /api/admin/shop/gifts/batches/{id}/export`、`POST …/gifts/sold/{id}/return` | 导出一批里现在能兑换的（`note`、`codes`），每个码导出后 10 分钟内可重复。没有可导出的返回 409：都导出过是 `gift_exported`，都停用了是 `gift_disabled`，什么都不改。停用着没导出的，启用后仍能导出。替客户退回没兑换的码 |
 | `GET /api/admin/shop/goal` | 邀请奖励：`open`、`version`、四档 `steps`、最低实付 `min`、合计 `sum` 和邀请过人的用户 `users`（注册 `joined`、已计入 `counted`、待计入 `waiting`、奖励 `rewards`、返利 `rebates`、好友实付 `spent`、下一档 `next`）。没开放时 `counted` 是开放后会算的人数 |
 | `PUT /api/admin/shop/goal`、`POST …/goal/try` | 保存，和预演保存会马上发多少（返回 `people`、`amount`，不改数据）。都要写全 `open`、`min`、四个 `steps`、`version`，保存另需 `due`（预演的结果）。缺字段、`null`、档数不对返回 400，不用的一档两个数都明确传 0。期间有人改过返回 409 `goal_changed`，要发的数变了返回 409 `goal_due`，都不发也不改 |
 | `POST /api/admin/shop/coupons/limits` | 这样的券有多少人会因为最低成交价减不满：`amount`、`min`、`all`、`products`，可选 `users`。返回 `users` 人数和减得最少的 `user`、`product`、`off`。不改数据 |

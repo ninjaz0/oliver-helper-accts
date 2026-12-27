@@ -1227,6 +1227,29 @@ test('an invitation is consumed once and registration skips the filled field on 
   assert.doesNotMatch(JSON.stringify(requests), /DEMO-123/);
 });
 
+test('what a gift code stands for goes away together with the code', async () => {
+  const state = customer();
+  await openPortal(null, '#redeem=K7QM-3XRD-9FWT-HB2V', [], { '/api/gift': { open: true }, '/api/gift/look': { name: 'Plus 独享账号', plan: 'plus', days: 28 } });
+  const look = page.locator('#reg-gift');
+  await look.waitFor();
+  assert.match(await look.textContent(), /Plus 独享账号28 天/);
+  // Somebody has an account already, signs in and out again.
+  await page.route('https://motion.test/api/state', route => route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } }));
+  await page.locator('[data-auth-mode=login]').click();
+  await page.locator('#portal-user').fill('alice');
+  await page.locator('#portal-key').fill('correct horse');
+  await page.locator('#portal-login-submit').click();
+  await page.locator('#portal-app').waitFor();
+  await page.evaluate(() => document.querySelector('#portal-modal')?.close());
+  await page.locator('#btn-account').click();
+  await page.locator('#btn-portal-logout').click();
+  await page.locator('#portal-login').waitFor();
+  await page.locator('[data-auth-mode=register]').click();
+  assert.equal(await page.locator('#reg-invite').inputValue(), '');
+  assert.equal(await look.isVisible(), false);
+  assert.equal(await look.textContent(), '');
+});
+
 function exclusiveCustomer() {
   return { ...customer(), devices: [{ id: 'd', tenantId: 't', name: '电脑', status: 'active', exclusiveCurrentId: 'a' }],
     exclusiveAccounts: ['a', 'b', 'c'].map(id => ({ id, tenantId: 't', email: id + '@example.test', status: 'assigned',
@@ -2063,7 +2086,7 @@ test('a code of a kind that this page does not know is not shown as a coupon', a
 
 // A server that forgets to answer once. What it was asked is kept.
 const forgetful = `const idems = []; let lost = true; const once = (answer) => async (...a) => { idems.push(a); if (lost) { lost = false; throw Object.assign(new Error('断线'), { status: 0 }); } return answer; };
-  const accounts = { id: 'x', name: 'Plus 独享账号', effect: 'exclusive', plan: 'plus', days: 28, price: 6300, listPrice: 6800, listName: '普通价', priceName: '弦月', stock: 1, allowQueue: true, version: 4, coupons: [{ id: 'big', off: 800, price: 5500 }] };
+  const accounts = { id: 'x', name: 'Plus 独享账号', effect: 'exclusive', plan: 'plus', days: 28, price: 6300, listPrice: 6800, listName: '普通价', priceName: '弦月', stock: 1, allowQueue: true, version: 4, gift: true, coupons: [{ id: 'big', off: 800, price: 5500 }] };
   const code = { id: 'g', code: 'K7QM-3XRD-9FWT-HB2V', tail: 'HB2V', name: 'Plus 独享账号', plan: 'plus', days: 28, price: 6300, status: 'open', at: new Date().toISOString() };
   world.gifts = true; world.products = [accounts]; show('wallet'); await flush(); show('shop'); await flush(); await flush();`;
 

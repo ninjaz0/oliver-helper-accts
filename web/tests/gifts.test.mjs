@@ -5,7 +5,7 @@ import { api } from '../api.js';
 import { createShop, orderCard, productCard } from '../shop.js';
 
 const code = 'K7QM-3XRD-9FWT-HB2V', origin = 'https://accts.example.com';
-const plus = { id: 'p', name: 'Plus 独享账号', effect: 'exclusive', plan: 'plus', days: 28, price: 6300, listPrice: 6800, listName: '普通价', priceName: '弦月', stock: 1, allowQueue: true, version: 4 };
+const plus = { id: 'p', name: 'Plus 独享账号', effect: 'exclusive', plan: 'plus', days: 28, price: 6300, listPrice: 6800, listName: '普通价', priceName: '弦月', stock: 1, allowQueue: true, version: 4, gift: true };
 
 test('a gift code is known by its form, however it is typed', () => {
   for (const text of [code, 'k7qm3xrd9fwthb2v', ' K7QM 3XRD\n9FWT-HB2V ']) assert.equal(giftCode(text), code);
@@ -34,7 +34,14 @@ test('a card offers a gift only while they are open, and only of accounts', () =
   assert.match(productCard(plus, { gifts: true }, []), /data-gift="p"[^>]*>送人<[^]*data-buy="p"/);
   assert.doesNotMatch(productCard(plus, {}, []), /送人|product__do/);
   assert.doesNotMatch(productCard({ ...plus, effect: 'manual' }, { gifts: true }, []), /送人/);
-  assert.match(productCard({ ...plus, stock: 0, allowQueue: false }, { gifts: true }, []), /data-gift="p" disabled/);
+  // What somebody can buy for themselves may not be there for others, and the other way round.
+  const mine = productCard({ ...plus, allowQueue: false, gift: undefined }, { gifts: true }, []);
+  assert.match(mine, /data-gift="p" disabled/);
+  assert.match(mine, /data-buy="p" >/);
+  const others = productCard({ ...plus, stock: 0, allowQueue: false }, { gifts: true }, []);
+  assert.match(others, /data-gift="p" >/);
+  assert.match(others, /data-buy="p" disabled/);
+  assert.match(productCard(plus, { gifts: true, paused: true }, []), /data-gift="p" disabled/);
 });
 
 test('whoever redeemed a code cannot cancel the order that somebody else has paid for', () => {

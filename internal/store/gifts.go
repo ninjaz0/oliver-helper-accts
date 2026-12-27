@@ -99,7 +99,7 @@ type giftCode struct {
 }
 
 const giftColumns = `g.seq,g.id,g.tail,g.enc_code,COALESCE(g.batch_id,''),COALESCE(b.note,''),COALESCE(g.buyer_id,''),COALESCE(t.name,''),
-COALESCE(b.disabled,0),COALESCE(t.status<>'active',0),COALESCE(b.exported_at,0),g.product_id,g.name,g.plan,g.days,g.rebate_bp,g.cash,g.bonus,g.refunded_cash,g.refunded_bonus,
+COALESCE(b.disabled,0),COALESCE(t.status<>'active',0),g.exported_at,g.product_id,g.name,g.plan,g.days,g.rebate_bp,g.cash,g.bonus,g.refunded_cash,g.refunded_bonus,
 g.status,COALESCE(g.order_id,''),g.idem,g.created_at,g.closed_at,g.delivered_at,g.settled_at,COALESCE(o.tenant_id,''),COALESCE(u.name,''),COALESCE(o.status,'')
  FROM gift_codes g LEFT JOIN gift_batches b ON b.id=g.batch_id LEFT JOIN tenants t ON t.id=g.buyer_id LEFT JOIN shop_orders o ON o.id=g.order_id LEFT JOIN tenants u ON u.id=o.tenant_id `
 
@@ -293,6 +293,15 @@ func (s *Store) Gifts(tenant string) ([]Gift, error) {
 	return out, err
 }
 
+// giftThere reports whether a product can be bought for somebody else now. Who that
+// is, nobody knows yet, so it may differ from what the buyer could get.
+func giftThere(q queryRower, p Product, now int64) (bool, error) {
+	if p.Effect != EffectExclusive || p.AllowQueue {
+		return p.Effect == EffectExclusive, nil
+	}
+	return cardFreeTx(q, p.Plan, "", now)
+}
+
 type GiftRequest struct {
 	ProductID string
 	Price     int64
@@ -397,14 +406,10 @@ func (s *Store) BuyGift(b Buyer, in GiftRequest) (Gift, error) {
 	if err = limitTx(tx, b.Tenant, p); err != nil {
 		return Gift{}, err
 	}
-	if !p.AllowQueue {
-		free, err := cardFreeTx(tx, p.Plan, "", now)
-		if err != nil {
-			return Gift{}, err
-		}
-		if !free {
-			return Gift{}, errSoldOut
-		}
+	if there, err := giftThere(tx, p, now); err != nil {
+		return Gift{}, err
+	} else if !there {
+		return Gift{}, errSoldOut
 	}
 	w, err := walletTx(tx, b.Tenant)
 	if err != nil {
@@ -537,15 +542,18 @@ func giftInviterTx(tx *sql.Tx, buyer string, now int64) (code, inviter string, e
 	return code, inviter, err
 }
 
-// resumeGiftSignup answers a registration whose answer was lost: the code is taken,
-// by the very user who is asking.
-func (s *Store) resumeGiftSignup(in RegisterInput) (id string, keyVersion int64, err error) {
+// ResumeGiftSignup answers a registration whose answer was lost: the code is taken,
+// by the very user who is asking. Without such a user the ID is empty.
+func (s *Store) ResumeGiftSignup(in RegisterInput) (id string, keyVersion int64, err error) {
+	if normalizeUsername(in.Username) == "" || CheckNewPassword(in.Username, in.Password) != nil {
+		return "", 0, nil // Register says what is wrong with them
+	}
 	var hash string
 	err = s.db.QueryRow(`SELECT t.id,t.key_version,t.password_hash FROM gift_codes g JOIN shop_orders o ON o.id=g.order_id JOIN tenants t ON t.id=o.tenant_id
  WHERE g.code_hash=? AND t.username=? AND t.status='active' AND t.is_admin=0 AND t.temp_password_until=0 AND g.closed_at>? AND g.closed_at-t.created_at BETWEEN 0 AND 60`,
 		HashSHA256(plainGift(in.Gift)), normalizeUsername(in.Username), s.Now().Unix()-giftRetry).Scan(&id, &keyVersion, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", 0, errGiftRedeemed
+		return "", 0, nil
 	}
 	if err != nil {
 		return "", 0, err
@@ -720,10 +728,11 @@ type GiftBatch struct {
 	Open     int64  `json:"open"` // that can still be redeemed, if the batch is not disabled
 	Disabled bool   `json:"disabled,omitempty"`
 	At       string `json:"at"`
-	// Exported is empty as long as nobody has read the codes out.
+	// Exported is empty as long as there are codes that nobody has read out.
 	Exported string `json:"exported,omitempty"`
-	// Readable: they can be read out, or once more for some minutes.
-	Readable bool `json:"readable,omitempty"`
+	// Readable is how many an export would have now, for some minutes also those that
+	// were read out already.
+	Readable int64 `json:"readable,omitempty"`
 }
 
 // SoldGift is a code for the administrator, who never sees all of it.
@@ -756,6 +765,10 @@ type GiftAdmin struct {
 	Batches []GiftBatch `json:"batches"`
 }
 
+// readableSQL is true for a code (g) of a batch (b) that an export has in it. What it
+// has not is never forgotten, see forgetExported. Parameter: now.
+var readableSQL = fmt.Sprintf(`(b.disabled=0 AND g.status='open' AND g.enc_code IS NOT NULL AND (g.exported_at=0 OR g.exported_at+%d>?))`, giftExport)
+
 func (s *Store) GiftAdmin() (v GiftAdmin, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -768,19 +781,17 @@ func (s *Store) GiftAdmin() (v GiftAdmin, err error) {
 	}
 	v = GiftAdmin{Open: set.open, Version: set.version, Batches: []GiftBatch{}}
 	now := s.Now().Unix()
-	err = eachRow(tx, `SELECT b.id,b.note,b.disabled,b.exported_at,b.created_at,max(g.name),count(*),sum(g.status='redeemed'),sum(g.status='open'),max(g.enc_code IS NOT NULL)
+	err = eachRow(tx, `SELECT b.id,b.note,b.disabled,CASE WHEN sum(g.status='open' AND g.exported_at=0)>0 THEN 0 ELSE max(g.exported_at) END,b.created_at,max(g.name),count(*),sum(g.status='redeemed'),sum(g.status='open'),sum(`+readableSQL+`)
  FROM gift_batches b JOIN gift_codes g ON g.batch_id=b.id GROUP BY b.id ORDER BY b.created_at DESC,b.rowid DESC`, func(rows *sql.Rows) error {
 		var b GiftBatch
 		var exported, at int64
-		var kept bool
-		if err := rows.Scan(&b.ID, &b.Note, &b.Disabled, &exported, &at, &b.Name, &b.Count, &b.Redeemed, &b.Open, &kept); err != nil {
+		if err := rows.Scan(&b.ID, &b.Note, &b.Disabled, &exported, &at, &b.Name, &b.Count, &b.Redeemed, &b.Open, &b.Readable); err != nil {
 			return err
 		}
 		b.At, b.Exported = FormatTime(at), FormatTime(exported)
-		b.Readable = kept && !b.Disabled && (exported == 0 || exported+giftExport > now)
 		v.Batches = append(v.Batches, b)
 		return nil
-	})
+	}, now)
 	return v, err
 }
 
@@ -863,53 +874,57 @@ func (s *Store) MakeGifts(in GiftBatchInput, version int64, actor string) error 
 	})
 }
 
-// ExportGifts reads the codes of a batch out, once. For some minutes it can be asked
-// again, in case the file got lost on its way. Then nobody can read them any more.
+// ExportGifts reads the codes of a batch out, each of them once. For some minutes it
+// can be asked again, in case the file got lost on its way. Then nobody can read them
+// any more. Codes that are disabled are not in it and can be read out later.
 func (s *Store) ExportGifts(id, actor string) (note string, codes []string, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", nil, err
 	}
 	defer tx.Rollback()
-	list, err := giftsWhere(tx, `WHERE g.batch_id=? ORDER BY g.seq`, id)
+	var off, exported bool
+	err = tx.QueryRow(`SELECT b.note,b.disabled,EXISTS(SELECT 1 FROM gift_codes g WHERE g.batch_id=b.id AND g.exported_at>0) FROM gift_batches b WHERE b.id=?`, id).Scan(&note, &off, &exported)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, errNoGift
+	}
 	if err != nil {
 		return "", nil, err
 	}
-	if len(list) == 0 {
-		return "", nil, errNoGift
-	}
-	now, first := s.Now().Unix(), list[0]
-	if first.exported != 0 && first.exported+giftExport <= now {
-		return "", nil, conflict("gift_exported", "这批礼品码已经导出过，不能再次导出")
-	}
-	if first.batchOff {
+	now := s.Now().Unix()
+	list, err := giftsWhere(tx, `WHERE g.batch_id=? AND `+readableSQL+` ORDER BY g.seq`, id, now)
+	switch {
+	case err != nil:
+		return "", nil, err
+	case off:
 		return "", nil, conflict("gift_disabled", "这批礼品码已经停用")
+	case len(list) == 0 && exported:
+		return "", nil, conflict("gift_exported", "这批礼品码已经导出过，不能再次导出")
+	case len(list) == 0:
+		return "", nil, conflict("gift_disabled", "这批礼品码都已停用，没有可以导出的")
 	}
 	for _, g := range list {
-		if g.status != GiftOpen {
-			continue
-		}
 		code, err := s.vault.OpenSecret(giftSecret, g.id, g.sealed)
 		if err != nil {
 			return "", nil, err
 		}
+		if g.exported == 0 {
+			if err = requireOne(tx.Exec(`UPDATE gift_codes SET exported_at=? WHERE id=? AND exported_at=0`, now, g.id)); err != nil {
+				return "", nil, err
+			}
+		}
 		codes = append(codes, shownGift(code))
 	}
-	if first.exported == 0 {
-		if err = requireOne(tx.Exec(`UPDATE gift_batches SET exported_at=? WHERE id=? AND exported_at=0`, now, id)); err != nil {
-			return "", nil, err
-		}
-	}
-	if err = s.recordAuditTx(tx, "", actor, "gifts.export", "gift", id, fmt.Sprintf("%s · %d 个", first.note, len(codes)), now); err != nil {
+	if err = s.recordAuditTx(tx, "", actor, "gifts.export", "gift", id, fmt.Sprintf("%s · %d 个", note, len(codes)), now); err != nil {
 		return "", nil, err
 	}
-	return first.note, codes, tx.Commit()
+	return note, codes, tx.Commit()
 }
 
 // forgetExported removes codes that were read out. Their hashes stay.
 func (s *Store) forgetExported() error {
 	var some bool
-	where := `enc_code IS NOT NULL AND batch_id IN (SELECT id FROM gift_batches WHERE exported_at>0 AND exported_at<=?)`
+	where := `enc_code IS NOT NULL AND exported_at>0 AND exported_at<=?`
 	until := s.Now().Unix() - giftExport
 	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM gift_codes WHERE `+where+`)`, until).Scan(&some); err != nil || !some {
 		return err

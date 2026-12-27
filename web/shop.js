@@ -88,7 +88,7 @@ export function productCard(p, shop, orders, compared = false) {
     ${text.more ? `<p class="product__text">${esc(text.more)}</p>` : ''}
     <div class="product__foot"><div>${kind ? `<div class="product__special">${kind}</div>` : ''}<div class="product__give">${esc(big ? facts(p)[1][1] : stock.replace(' · ', '，'))}${p.maxPerUser ? `，每人限购 ${p.maxPerUser} 件` : ''}</div>
       <div class="product__price"><strong class="num">${price(cost)}</strong>${was ? `<s class="num"><span class="sr-only">${esc(wasName)} </span>${price(was)}</s>` : ''}${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
-      ${shop.gifts && big ? `<div class="product__do"><button type="button" class="btn btn--lg" data-gift="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>送人</button>` : ''}<button type="button" class="btn btn--lg btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button>${shop.gifts && big ? '</div>' : ''}</div></article>`;
+      ${shop.gifts && big ? `<div class="product__do"><button type="button" class="btn btn--lg" data-gift="${esc(p.id)}" ${p.gift && !shop.paused ? '' : 'disabled'}>送人</button>` : ''}<button type="button" class="btn btn--lg btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button>${shop.gifts && big ? '</div>' : ''}</div></article>`;
 }
 
 /** Two products or more side by side, only with what is really known. */
@@ -652,7 +652,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   function give(p) {
     if (shop.paused || !shop.gifts) return;
     if (!p) { toast('商品已下架', 'error'); return; }
-    if (!availability(p)[1]) return;
+    if (!p.gift) return;
     const cost = p.price, have = shop.wallet.cash + shop.wallet.bonus, short = cost - have;
     const line = (name, n) => `<div><dt>${esc(name)}</dt><dd class="num${n < 0 ? ' is-off' : ''}">${yuan(n)}</dd></div>`;
     open('送人', `<form class="form-stack" id="gift-form" data-pays>

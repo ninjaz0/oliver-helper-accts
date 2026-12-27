@@ -7,8 +7,6 @@ CREATE TABLE IF NOT EXISTS gift_batches (
     product_id TEXT NOT NULL REFERENCES shop_products(id),
     note TEXT NOT NULL DEFAULT '',
     disabled INTEGER NOT NULL DEFAULT 0,
-    -- When the codes were read out. They can be read once, see giftExport.
-    exported_at INTEGER NOT NULL DEFAULT 0,
     idem TEXT NOT NULL UNIQUE,
     actor TEXT NOT NULL,
     created_at INTEGER NOT NULL
@@ -22,6 +20,8 @@ CREATE TABLE IF NOT EXISTS gift_codes (
     tail TEXT NOT NULL,
     -- For its buyer or the one export. Gone once nobody needs it any more.
     enc_code BLOB,
+    -- When a code of a batch was read out. That can be done once, see giftExport.
+    exported_at INTEGER NOT NULL DEFAULT 0,
     -- Either made by the administrator or bought by a user.
     batch_id TEXT REFERENCES gift_batches(id),
     buyer_id TEXT REFERENCES tenants(id),

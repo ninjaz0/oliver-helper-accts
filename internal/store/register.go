@@ -50,9 +50,6 @@ func (RegisterInput) GoString() string { return "[REDACTED RegisterInput]" }
 // Register creates a user from an invitation. The inviter is fixed for good.
 func (s *Store) Register(in RegisterInput) (id string, keyVersion int64, err error) {
 	err = s.register(in, func(_ *sql.Tx, tenant string) error { id = tenant; return nil })
-	if in.Gift != "" && errors.Is(err, errGiftRedeemed) {
-		return s.resumeGiftSignup(in)
-	}
 	return id, 1, err
 }
 
@@ -140,6 +137,9 @@ func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) 
 	}
 	return s.commitOrder(tx, id, delivered)
 }
+
+// IsGiftTaken reports whether somebody has redeemed the code already.
+func IsGiftTaken(err error) bool { return errors.Is(err, errGiftRedeemed) }
 
 // IsInviteError reports whether a registration failed on its invitation, the
 // only failure that counts as guessing.

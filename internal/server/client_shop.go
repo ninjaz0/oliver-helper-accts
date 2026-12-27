@@ -421,7 +421,7 @@ func (s *Server) handleClientRegister(w http.ResponseWriter, r *http.Request) {
 			writeStoreErr(w, err)
 			return
 		}
-	} else if !s.signup(w, r, in.Username, in.Name, func() (string, error) {
+	} else if !s.signup(w, r, in.Username, in.Name, nil, func() (string, error) {
 		v, err = s.store.RegisterComputer(in.RegisterInput, in.Idem, store.NewComputer{Name: in.Name, OS: in.OS, Arch: in.Arch, Hostname: in.Hostname, App: in.AppInfo})
 		return v.Device.TenantID, err
 	}) {

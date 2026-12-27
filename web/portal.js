@@ -234,7 +234,12 @@ function aboutCode() {
   const either = !!(state.giftsOpen || state.gift);
   $('label[for="reg-invite"]').textContent = either ? '邀请码或礼品码' : '邀请码';
   $('#register-form [type="submit"]').textContent = asGift() ? '注册并兑换' : '注册并登录';
-  if (!state.giftSeen) { $('#reg-gift').hidden = true; $('#reg-gift').replaceChildren(); }
+  if (!state.giftSeen) forgetLook();
+}
+function forgetLook() {
+  state.giftSeen = '';
+  $('#reg-gift').hidden = true;
+  $('#reg-gift').replaceChildren();
 }
 async function askGifts() {
   if (state.giftsAsked) return;
@@ -276,7 +281,7 @@ function setAuthMode(mode) {
 }
 async function register(e) {
   e.preventDefault();
-  const epoch = state.epoch, form = e.currentTarget, error = $('#register-error'), btn = $('[type="submit"]', form);
+  const epoch = state.epoch, error = $('#register-error'), btn = $('[type="submit"]', e.currentTarget);
   if (btn.disabled) return;
   const gift = asGift(), invite = $('#reg-invite').value.trim(), username = $('#reg-user').value.trim(), password = $('#reg-pass').value;
   const wrong = passwordProblem(password, $('#reg-again').value).replace('新密码', '密码');
@@ -289,9 +294,9 @@ async function register(e) {
   try {
     await api.register(gift ? { gift, username, password } : { invite, username, password });
     if (epoch !== state.epoch) return;
-    form.reset();
     delete state.invite;
     if (gift) delete state.gift;
+    clearRegister();
     state.authenticated = true;
     state.firstPage = gift ? 'orders' : 'shop';
     boot();
@@ -340,9 +345,14 @@ function clearInvalid(input) {
   input.removeAttribute('aria-describedby');
 }
 
+function clearRegister() {
+  $('#register-form').reset();
+  forgetLook();
+}
+
 function resetLogin() {
   $('#portal-login-form').reset();
-  $('#register-form').reset();
+  clearRegister();
   $('#portal-code-field').hidden = true;
   $('#register-error').hidden = true;
   for (const input of [$('#portal-user'), $('#portal-key')]) {

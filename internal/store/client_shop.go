@@ -101,6 +101,13 @@ func (s *Store) Shop(tenant string) (v Shop, err error) {
 	if v.Gifts, err = featureOpen(tx, giftsKey, tenant); err != nil {
 		return v, err
 	}
+	for i := range v.Products {
+		if p := &v.Products[i]; v.Gifts {
+			if p.Gift, err = giftThere(tx, *p, s.Now().Unix()); err != nil {
+				return v, err
+			}
+		}
+	}
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM gift_codes WHERE buyer_id=?)`, tenant).Scan(&v.GiftCodes); err != nil {
 		return v, err
 	}

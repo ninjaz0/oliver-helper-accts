@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -306,6 +307,10 @@ func TestSignUpWithGift(t *testing.T) {
 		id, _, err := f.st.Register(RegisterInput{Username: name, Password: password, Gift: code})
 		return id, err
 	}
+	resume := func(name, password, code string) (string, error) {
+		id, _, err := f.st.ResumeGiftSignup(RegisterInput{Username: name, Password: password, Gift: code})
+		return id, err
+	}
 	// Whoever cannot invite can still give something. Nothing is left of what fails.
 	g := f.buyGift(alice, p)
 	before := f.rows()
@@ -334,23 +339,29 @@ func TestSignUpWithGift(t *testing.T) {
 		t.Fatalf("%+v", o)
 	}
 	// The answer was lost: the same words sign in, others are a guess.
-	again, err := signUp("carol", "correct horse", g.Code)
+	again, err := resume("carol", "correct horse", g.Code)
 	if err != nil || again != id {
 		t.Fatal(again, err)
 	}
-	_, err = signUp("carol", "correct house", g.Code)
+	_, err = resume("carol", "correct house", g.Code)
 	wantCode(t, err, "gift_redeemed")
-	if !IsInviteError(err) {
+	if !IsInviteError(err) || IsGiftTaken(err) {
 		t.Fatal("a guess at the password is for free")
 	}
-	_, err = signUp("dave", "correct horse", g.Code)
-	wantCode(t, err, "gift_redeemed")
-	if IsInviteError(err) {
-		t.Fatal("the code was right")
+	for _, v := range [][2]string{{"dave", "correct horse"}, {"", "correct horse"}, {"carol", "short"}} {
+		if again, err = resume(v[0], v[1], g.Code); again != "" || err != nil {
+			t.Fatal(v, again, err)
+		}
+	}
+	for _, name := range []string{"carol", "dave"} {
+		if _, err = signUp(name, "correct horse", g.Code); !IsGiftTaken(err) || IsInviteError(err) {
+			t.Fatal("the code was right", err)
+		}
 	}
 	f.now = f.now.Add(11 * time.Minute)
-	_, err = signUp("carol", "correct horse", g.Code)
-	wantCode(t, err, "gift_redeemed")
+	if again, err = resume("carol", "correct horse", g.Code); again != "" || err != nil {
+		t.Fatal(again, err)
+	}
 
 	// Alice may invite now: whoever comes with her code counts as invited by her.
 	exclusiveOK(t, f.exec(`INSERT INTO invite_codes(code,tenant_id,max_uses,created_at) VALUES('ABCDEFGHJK',?,1,0)`, alice))
@@ -453,6 +464,54 @@ func TestWhoMayBuyAndRedeemGifts(t *testing.T) {
 	f.setStatus(bob, "active")
 	f.redeem(bob, first.Code)
 	f.giftBooks()
+}
+
+// The card of a product says what buying a code will say, whoever looks at it.
+func TestGiftIsOfferedAsItCanBeBought(t *testing.T) {
+	f := newShop(t)
+	alice, bob := f.quickUser("alice"), f.quickUser("bob")
+	p := f.product(Product{Name: "Plus", Effect: EffectExclusive, Plan: "plus", Price: 10000, Listed: true})
+	manual := f.product(Product{Name: "协助", Effect: EffectManual, Price: 100, AllowQueue: true, Listed: true})
+	again := f.renewal(9000)
+	f.fund(alice, 100000, 0)
+	f.fund(bob, 100000, 0)
+	f.openGifts(FeatureOn)
+	// offered: whether this user can buy it for others, and for themselves.
+	offered := func(user string, others, self bool) {
+		t.Helper()
+		v, err := f.st.Shop(user)
+		exclusiveOK(t, err)
+		for _, q := range v.Products {
+			if (q.ID == manual.ID || q.ID == again.ID) && q.Gift || q.ID == p.ID && (q.Gift != others || (q.Stock > 0) != self) {
+				t.Fatalf("%+v", q)
+			}
+		}
+		_, err = f.st.BuyGift(Buyer{Tenant: user}, f.giftRequest(p, 10000))
+		if others {
+			exclusiveOK(t, err)
+		} else {
+			wantCode(t, err, "sold_out")
+		}
+	}
+	offered(alice, false, false)
+	// Only insiders can sign in to this one, and a friend may be none.
+	f.days(f.unseen("one", "plus"), DefaultServiceDays)
+	f.signsIn("test", alice)
+	offered(alice, false, true)
+	offered(bob, false, false)
+	f.readyCard("two", "plus")
+	offered(alice, true, true)
+	offered(bob, true, true)
+	f.openGifts(FeatureOff)
+	if v, err := f.st.Shop(alice); err != nil || slices.ContainsFunc(v.Products, func(q Product) bool { return q.Gift }) {
+		t.Fatalf("%+v %v", v.Products, err)
+	}
+	f.openGifts(FeatureOn)
+	f.breakCard(f.readyCard("three", "plus").ID)
+	exclusiveOK(t, f.exec(`UPDATE exclusive_accounts SET fault='x' WHERE tenant_id IS NULL`))
+	offered(bob, false, false)
+	exclusiveOK(t, f.exec(`UPDATE shop_products SET allow_queue=1 WHERE id=?`, p.ID))
+	offered(bob, true, false)
 }
 
 func TestGiftKeepsWhatWasAgreed(t *testing.T) {
@@ -566,7 +625,15 @@ func TestGiftBatch(t *testing.T) {
 	bob := f.quickUser("bob")
 	p := f.plus(10000)
 	in := GiftBatchInput{ProductID: p.ID, Count: 3, Note: " 论坛 ", Idem: "one"}
+	// What the scripts for a release ask before they go back, see docs/shop/gift-codes.md.
+	ever := func() (yes bool) {
+		exclusiveOK(t, f.st.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='gift_codes' AND seq>0)`).Scan(&yes))
+		return yes
+	}
 	wantCode(t, f.st.MakeGifts(in, 0, "platform"), "gifts_closed")
+	if ever() {
+		t.Fatal("there is no code yet")
+	}
 	f.openGifts(FeatureInsiders)
 	version := f.giftAdmin().Version
 	for _, bad := range []GiftBatchInput{{p.ID, 0, "", "x"}, {p.ID, 201, "", "x"}, {p.ID, 1, strings.Repeat("长", 101), "x"}, {p.ID, 1, "", ""}} {
@@ -578,10 +645,13 @@ func TestGiftBatch(t *testing.T) {
 	exclusiveOK(t, f.st.MakeGifts(in, version, "platform")) // the answer was lost
 	in.Count = 4
 	wantCode(t, f.st.MakeGifts(in, version, "platform"), "order_reused")
+	if !ever() {
+		t.Fatal("there are codes")
+	}
 	in.Idem = "two"
 	wantCode(t, f.st.MakeGifts(in, version, "platform"), "gifts_changed")
 	b := f.giftAdmin().Batches
-	if len(b) != 1 || b[0].Count != 3 || b[0].Note != "论坛" || !b[0].Readable || b[0].Exported != "" {
+	if len(b) != 1 || b[0].Count != 3 || b[0].Note != "论坛" || b[0].Readable != 3 || b[0].Exported != "" {
 		t.Fatalf("%+v", b)
 	}
 	_, codes, err := f.st.ExportGifts(b[0].ID, "platform")
@@ -598,7 +668,7 @@ func TestGiftBatch(t *testing.T) {
 	f.pass()
 	var kept int
 	exclusiveOK(t, f.st.db.QueryRow(`SELECT count(*) FROM gift_codes WHERE enc_code IS NOT NULL`).Scan(&kept))
-	if kept != 0 || f.giftAdmin().Batches[0].Readable {
+	if kept != 0 || f.giftAdmin().Batches[0].Readable != 0 {
 		t.Fatal(kept)
 	}
 
@@ -635,6 +705,102 @@ func TestGiftBatch(t *testing.T) {
 	exclusiveOK(t, err)
 	f.wallet(bob, 0, 0)
 	f.giftBooks()
+}
+
+// An export has what can be redeemed, and only what it had is forgotten.
+func TestGiftBatchWithDisabledCodes(t *testing.T) {
+	f := newShop(t)
+	p := f.plus(10000)
+	f.openGifts(FeatureOn)
+	exclusiveOK(t, f.st.MakeGifts(GiftBatchInput{ProductID: p.ID, Count: 2, Idem: "one"}, f.giftAdmin().Version, "platform"))
+	id := f.giftAdmin().Batches[0].ID
+	list, err := f.st.GiftsOfBatch(id)
+	exclusiveOK(t, err)
+	one := func(i int, off bool) {
+		t.Helper()
+		exclusiveOK(t, f.st.DisableGift(list[i].ID, off, f.giftAdmin().Version, "platform"))
+	}
+	all := func(off bool) {
+		t.Helper()
+		exclusiveOK(t, f.st.DisableGifts(id, off, f.giftAdmin().Version, "platform"))
+	}
+	is := func(readable int64, exported bool) {
+		t.Helper()
+		if v := f.giftAdmin().Batches[0]; v.Readable != readable || (v.Exported != "") != exported {
+			t.Fatalf("%+v", v)
+		}
+	}
+	// refused leaves nothing behind, and nothing is forgotten for it.
+	refused := func(code string) {
+		t.Helper()
+		before := f.rows()
+		_, _, err := f.st.ExportGifts(id, "platform")
+		wantCode(t, err, code)
+		if after := f.rows(); strings.Join(after, "\n") != strings.Join(before, "\n") {
+			t.Fatal("something has changed")
+		}
+	}
+	export := func(tails ...string) {
+		t.Helper()
+		_, codes, err := f.st.ExportGifts(id, "platform")
+		exclusiveOK(t, err)
+		var got []string
+		for _, c := range codes {
+			got = append(got, c[len(c)-4:])
+		}
+		if strings.Join(got, " ") != strings.Join(tails, " ") {
+			t.Fatal(got, tails)
+		}
+	}
+	wait := func() { f.now = f.now.Add(11 * time.Minute); f.pass() }
+
+	one(0, true)
+	one(1, true)
+	is(0, false)
+	refused("gift_disabled")
+	wait()
+	one(0, false)
+	is(1, false)
+	all(true)
+	is(0, false)
+	refused("gift_disabled")
+	all(false)
+	export(list[0].Tail)
+	is(1, true)
+	wait()
+	is(0, true)
+	refused("gift_exported")
+	// The other one was in no file yet. It comes back alone, or with those of the last minutes.
+	one(1, false)
+	is(1, false)
+	export(list[1].Tail)
+	is(1, true)
+	one(1, true)
+	refused("gift_exported")
+	one(1, false)
+	export(list[1].Tail)
+	wait()
+	refused("gift_exported")
+	var kept int
+	exclusiveOK(t, f.st.db.QueryRow(`SELECT count(*) FROM gift_codes WHERE enc_code IS NOT NULL`).Scan(&kept))
+	if kept != 0 {
+		t.Fatal(kept)
+	}
+	// Two within the same minutes: the second file has both.
+	exclusiveOK(t, f.st.MakeGifts(GiftBatchInput{ProductID: p.ID, Count: 2, Idem: "two"}, f.giftAdmin().Version, "platform"))
+	id = f.giftAdmin().Batches[0].ID
+	list, err = f.st.GiftsOfBatch(id)
+	exclusiveOK(t, err)
+	one(1, true)
+	export(list[0].Tail)
+	f.now = f.now.Add(9 * time.Minute)
+	one(1, false)
+	is(2, false)
+	export(list[0].Tail, list[1].Tail)
+	f.now = f.now.Add(2 * time.Minute)
+	f.pass()
+	is(1, true)
+	export(list[1].Tail)
 }
 
 // Whoever has a gift keeps everything that comes with an order.
@@ -734,6 +900,55 @@ func TestGiftsAfterAnOlderServer(t *testing.T) {
 }
 
 // Nobody can read a code but its buyer, wherever they look.
+// An older server has delivered, and this one pays back before it has caught up.
+func TestGiftPaidBackBeforeItWasBooked(t *testing.T) {
+	for _, c := range []struct {
+		days       int
+		cash, paid int64
+	}{{7, 17500, 2500}, {0, 20000, 0}} {
+		t.Run(fmt.Sprint(c.days, " days"), func(t *testing.T) {
+			run := func(late bool) string {
+				f := newShop(t)
+				f.openGifts(FeatureOn)
+				boss := f.quickUser("boss")
+				alice, bob := f.friend(boss, "alice"), f.quickUser("bob")
+				p := f.plus(10000)
+				f.fund(alice, 20000, 0)
+				f.readyCard("one", "plus")
+				o := f.redeem(bob, f.buyGift(alice, p).Code)
+				if late { // as the older one leaves it
+					exclusiveOK(t, f.exec(`UPDATE gift_codes SET delivered_at=0`))
+					exclusiveOK(t, f.exec(`DELETE FROM rebates`))
+					exclusiveOK(t, f.exec(`DELETE FROM invite_codes WHERE tenant_id=?`, alice))
+				}
+				f.now = f.now.Add(time.Duration(c.days) * 24 * time.Hour)
+				_, err := f.st.RefundOrder(o.ID, "", "platform")
+				exclusiveOK(t, err)
+				for range 3 {
+					f.pass()
+					f.wallet(alice, c.cash, 0)
+					f.giftBooks()
+				}
+				f.now = f.now.Add(30 * 24 * time.Hour)
+				for range 2 {
+					f.pass()
+					f.wallet(boss, 0, c.paid/10)
+				}
+				f.wallet(bob, 0, 0)
+				if got, err := spentTx(f.st.db, alice); err != nil || got != c.paid {
+					t.Fatal(got, err)
+				}
+				var due, codes int64
+				exclusiveOK(t, f.st.db.QueryRow(`SELECT COALESCE((SELECT sum(amount) FROM rebates WHERE status<>'void'),0),(SELECT count(*) FROM invite_codes WHERE tenant_id=?)`, alice).Scan(&due, &codes))
+				return fmt.Sprint(due, " ", codes)
+			}
+			if late, once := run(true), run(false); late != once || late != fmt.Sprint(c.paid/10, " 1") {
+				t.Fatal(late, once)
+			}
+		})
+	}
+}
+
 func TestGiftCodesAreNowhereToBeRead(t *testing.T) {
 	f := newShop(t)
 	f.openGifts(FeatureOn)
