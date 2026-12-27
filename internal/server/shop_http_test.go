@@ -393,7 +393,7 @@ func TestShopOverHTTP(t *testing.T) {
 	f.boss.do("POST", "/api/admin/shop/orders/"+id+"/refund", nil, 200)
 	f.user.login("alice", "right-password", 200)
 	f.cash(t, 16000)
-	if v := f.user.do("GET", "/api/invite", nil, 200); len(v["code"].(string)) != 10 {
+	if v := f.user.do("GET", "/api/invite", nil, 200); len(v["code"].(string)) != 10 || v["shareCode"] != v["code"] {
 		t.Fatal(v)
 	}
 }

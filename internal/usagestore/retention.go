@@ -113,6 +113,9 @@ func (s *Store) ArchiveOldHourly(batchLimit int) (int64, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	for k := range days {
+		s.badgeCache.Delete(k.tenantID)
+	}
 	return int64(len(rowids)), nil
 }
 
@@ -196,6 +199,7 @@ func (s *Store) RequestTenantErasure(tenantID string) (ErasureRequest, error) {
 	if err := tx.Commit(); err != nil {
 		return ErasureRequest{}, err
 	}
+	s.forecasts.forget(tenantID)
 	s.wakeErasures()
 	return ErasureRequest{ErasedBeforeMs: cutoff}, nil
 }
@@ -382,5 +386,9 @@ func (s *Store) finishTenantErasure(tenantID string, beforeMs int64) (bool, erro
 		tombstoneDone, s.Now().Unix(), tenantID, beforeMs); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.badgeCache.Delete(tenantID)
+	return true, nil
 }

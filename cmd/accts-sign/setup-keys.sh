@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 DIR="${HOME:?}/OliverACCTS-keys"
-PINNED="$HOME/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.darwin-arm64/bin"
+PINNED="$HOME/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.12.darwin-arm64/bin"
 if [[ -x "$PINNED/go" ]]; then export PATH="$PINNED:$PATH"; fi
 command -v go >/dev/null || { echo "找不到 Go，请让发布线程先准备好" >&2; exit 1; }
 if [[ ! -t 0 ]]; then echo "请在「终端」里由本人运行" >&2; exit 1; fi

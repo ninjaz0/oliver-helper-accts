@@ -49,7 +49,8 @@ func (m Mail) Code() string {
 	return ""
 }
 
-func (m Mail) sent() time.Time {
+// Sent is zero without a time.
+func (m Mail) Sent() time.Time {
 	t, _ := time.Parse(time.RFC3339Nano, m.SentAt)
 	return t
 }
@@ -61,7 +62,7 @@ func (m Mail) Since(before Mail, start time.Time) bool {
 	if m.Code() == "" || m.Code() == before.Code() && m.SentAt == before.SentAt {
 		return false
 	}
-	at := m.sent()
+	at := m.Sent()
 	return at.IsZero() || at.After(start.Add(-time.Minute))
 }
 

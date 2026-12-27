@@ -285,8 +285,126 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
 }
 .toast { overflow-wrap: anywhere; }
 
+/* ---------- membership levels ---------- */
+.site__level { display: flex; align-items: center; gap: 7px; height: 40px; padding: 0 10px; border: 0; border-radius: 12px; background: none; color: var(--ink); font: inherit; font-size: var(--text-base); font-weight: 600; white-space: nowrap; cursor: pointer; transition: background-color var(--dur-1) var(--ease-standard); }
+.site__level:hover { background: var(--surface-2); }
+.shop-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 24px; margin: 22px 0; }
+.shop-top .renew-line { flex: 0 1 auto; padding: 0; }
+.page--shop > .shop-top + .products { margin-top: 0; }
+.level-line { display: flex; align-items: center; gap: 9px; min-height: 44px; padding: 0; border: 0; border-radius: 12px; background: none; color: var(--ink-secondary); font: inherit; font-size: var(--text-lg); text-align: left; cursor: pointer; }
+.level-line strong { font-weight: 600; color: var(--ink); }
+.level-line .icon { width: 16px; height: 16px; color: var(--ink-muted); }
+.product__price s { font-size: clamp(1.25rem, 1.7vw, 1.75rem); color: var(--ink-muted); text-decoration-thickness: 1.5px; }
+.shop-sum .is-off { color: var(--accent-ink); }
+.levels { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: var(--text-lg); }
+.levels thead td { width: 28%; }
+.levels th, .levels td { padding: 13px 4px; border: 0; border-bottom: 1px solid var(--border); text-align: center; font-weight: 500; overflow-wrap: anywhere; }
+.levels tr:last-child :is(th, td) { border-bottom: 0; }
+.levels tbody th { padding-left: 0; text-align: left; font-weight: 400; font-size: var(--text-base); color: var(--ink-secondary); }
+.levels .levels__name { padding: 16px 4px 12px; font-size: var(--text-base); font-weight: 600; color: var(--ink); vertical-align: bottom; }
+.levels__name span { display: block; margin-top: 8px; }
+.levels__name .moon { margin-inline: auto; }
+.levels .is-mine { background: var(--accent-container); color: var(--accent-ink); font-weight: 600; }
+.levels thead .is-mine { border-radius: 18px 18px 0 0; }
+.levels tbody tr:last-child .is-mine { border-radius: 0 0 18px 18px; }
+.level-up__band { padding-top: 12px; background: var(--surface-1); }
+.level-up { display: flex; align-items: center; gap: 18px; padding: 18px 18px 18px 24px; border-radius: var(--radius-lg); background: var(--accent-container); --btn: var(--surface-1); }
+.level-up__text { display: grid; gap: 1px; flex: 1; min-width: 0; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.level-up__text strong { font-size: 1.375rem; font-weight: 600; letter-spacing: -.01em; color: var(--ink); }
+@media (max-width: 720px) {
+  .site__level { min-width: 32px; padding: 0 4px; }
+  .site__level span { display: none; }
+  .shop-top { margin: 14px 0 16px; gap: 4px 24px; }
+  .level-line, .levels { font-size: 1rem; }
+  .level-up__band { padding-top: 16px; }
+  .level-up { gap: 12px; padding: 14px 8px 14px 16px; }
+  .level-up .btn { display: none; }
+  .level-up .moon { width: 42px; height: 42px; }
+  .level-up__text strong { font-size: 1.125rem; }
+}
+
 /* What a tab showed last fades if the answer takes a moment. The parts fade,
    the page itself is still coming in. */
 #portal-shop.is-stale { opacity: 1; }
 #portal-shop > * { transition: opacity var(--dur-2) var(--ease-standard); }
 #portal-shop.is-stale > * { opacity: 0.55; }
+
+#portal-banners:not(:empty) { display: grid; gap: 8px; padding-top: 10px; background: var(--surface-1); }
+.announcement-entry { display: flex; align-items: center; gap: 10px; width: 100%; padding: 16px 0; border: 0; border-top: 1px solid var(--hairline); background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.announcement-entry span { flex: 1; overflow-wrap: anywhere; }
+.announcement-entry i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin: 0 9px 2px 0; }
+.announcement-entry time { font-size: var(--text-xs); color: var(--ink-muted); }
+.announcement-entry:hover { color: var(--brand); }
+
+/* Usage card */
+.usage-heading { display: flex; align-items: center; gap: 20px; }
+dialog.modal:has(.usage-card) { width: min(440px, calc(100vw - 24px)); }
+.usage-card { display: grid; gap: 18px; }
+.usage-card__settings { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.usage-card__preview { width: min(100%, max(196px, calc(75dvh - 204px))); aspect-ratio: 3/4; justify-self: center; display: grid; place-items: center; }
+.usage-card__preview img { display: block; width: 100%; border-radius: 12px; }
+.usage-card__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; width: 100%; }
+.usage-card__actions .btn { flex: 1; }
+.usage-card__actions .link-btn { margin-right: auto; min-height: 44px; }
+@media (max-width: 560px) {
+  .usage-heading { width: 100%; justify-content: space-between; }
+  .modal:has(.usage-card) :is(.modal__head, .modal__body, .modal__foot) { padding-inline: 18px; }
+  .modal:has(.usage-card) .modal__foot { padding-bottom: 18px; }
+  .usage-card { gap: 12px; }
+  .usage-card .segmented__item { padding-inline: 12px; }
+  .usage-card__actions .btn { padding-inline: 8px; }
+  .usage-card__actions .icon { display: none; }
+}
+
+/* Achievement shelf, independent of the report's date range. */
+.usage-heading { flex-wrap: wrap; gap: 12px; }
+#portal-badges { gap: 30px; padding-bottom: 40px; }
+#portal-badges .page__back { margin-bottom: -20px; }
+#portal-badges .checkbox-row { font-size: var(--text-sm); color: var(--ink-secondary); }
+#badge-count { align-self: baseline; margin-top: .8em; font-variant-numeric: tabular-nums; }
+.medals { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 26px 0; }
+.medal { display: grid; align-content: start; justify-items: center; padding: 0; border: 0; background: none; font: inherit; color: inherit; border-radius: var(--radius-md); }
+button.medal { cursor: pointer; }
+.medal img, .medal-placeholder { width: clamp(112px, 11vw, 164px); aspect-ratio: 1; }
+.medal-placeholder { justify-self: center; background: var(--surface-3); border-radius: 50%; margin-bottom: 58px; }
+.medal img, .medal-picker img { display: block; filter: drop-shadow(0 4px 3px #502d1626) drop-shadow(0 1px 1px #2c1f1622); }
+.medal strong { font-size: var(--text-lg); font-weight: 600; margin: 8px 0 2px; }
+.medal small { font-size: var(--text-sm); color: var(--ink-muted); }
+.medal--locked img { filter: grayscale(1) contrast(.75); opacity: .4; }
+.medal--locked, .medal--locked small { color: var(--ink-secondary); }
+.medal--locked .icon { width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px; }
+.medal-toast { display: flex; align-items: center; pointer-events: auto; padding: 10px 12px 10px 18px; gap: 12px; }
+.medal-toast .link-btn, .medal-toast .icon-btn { color: white; }
+.medal-toast .link-btn .icon:first-child { background: #ffcf76; border-radius: 50%; color: #503b17; padding: 4px; width: 24px; height: 24px; }
+dialog.modal:has(.medal-preview) { width: min(408px, 100vw - 24px); }
+.medal-preview { display: grid; place-items: center; aspect-ratio: 3/4; max-width: max(192px, 75dvh - 180px); margin: auto; }
+.medal-preview img { width: 100%; border-radius: var(--radius-sm); }
+.medal-picker__title { display: flex; align-items: center; justify-content: space-between; padding: 14px 0 12px; border-top: 1px solid var(--border); font-weight: 600; }
+.medal-picker__title span { font-size: var(--text-sm); color: var(--ink-secondary); font-weight: 400; }
+.medal-picker { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.medal-picker label { cursor: pointer; display: grid; justify-items: center; position: relative; gap: 5px; padding: 6px 0; font-size: var(--text-sm); border-radius: 14px; font-weight: 500; }
+.medal-picker img { width: 66px; aspect-ratio: 1; }
+.medal-picker label:has(:checked) { background: var(--brand-soft); color: var(--brand); }
+.medal-picker label:has(:disabled) { cursor: default; }
+.medal-picker input[type="checkbox"]:not([role]) { position: absolute; right: 4px; top: 5px; z-index: 1; border-radius: 50%; }
+.medal-picker input:disabled { visibility: hidden; }
+.medal-picker label:has(:focus-visible) { outline: 2px solid var(--web-focus-color); }
+@media (min-width: 760px) {
+  dialog.modal:has(.usage-card__badges:not([hidden])) { width: min(810px, 100vw - 40px); }
+  .usage-card:has(.usage-card__badges:not([hidden])) { grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr; column-gap: 32px; }
+  .usage-card:has(.usage-card__badges:not([hidden])) .usage-card__preview { grid-area: 1 / 1 / 3 / 2; align-self: center; }
+}
+@media (max-width: 759px) {
+  #portal-badges { gap: 24px; padding-top: 22px; }
+  #portal-badges .page__back { margin-bottom: -14px; }
+  #portal-badges .page__head { gap: 12px; }
+  #portal-badges .usage-heading { width: auto; }
+  .usage-heading { gap: 8px; }
+  .usage-heading .btn { padding-inline: 10px; gap: 5px; }
+  .medals { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 24px 0; }
+  .usage-card:has(.usage-card__badges:not([hidden])) .usage-card__preview { grid-row: 1; width: min(100%, max(185px, 75dvh - 393px)); }
+  .medal-picker { grid-template-columns: repeat(4, minmax(0,1fr)); gap: 5px; }
+  .medal-picker label { font-size: var(--text-xs); gap: 3px; padding: 5px 0; }
+  .medal-picker img { width: 48px; }
+  .medal-picker__title { padding: 10px 0 6px; }
+}

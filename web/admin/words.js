@@ -11,7 +11,7 @@ export const names = snap => new Map([
   ...(snap?.tenants || []).map(t => [t.id, t.name]), ...(snap?.devices || []).map(d => [d.id, d.name]), ...(snap?.pools || []).map(p => [p.id, p.name]),
   ...(snap?.accounts || []).map(a => [a.id, a.email || a.label]), ...(snap?.exclusiveAccounts || []).map(a => [a.id, a.email]),
 ]);
-const kinds = { tenant: '用户', device: '电脑', account: '账号', pool: '号池', grant: '授权', exclusive: '独享账号', card: '独享账号', order: '订单', product: '商品', wallet: '余额', invite: '邀请码', topup: '充值单', price_group: '价格组', swap_request: '换号申请', shop: '商店', budget: '个人额度', client_update: '客户端更新', session: '登录', ip_rules: 'IP 规则' };
+const kinds = { announcement: '公告', tenant: '用户', device: '电脑', account: '账号', pool: '号池', grant: '授权', exclusive: '独享账号', card: '独享账号', order: '订单', product: '商品', wallet: '余额', invite: '邀请码', topup: '充值单', price_group: '价格组', swap_request: '换号申请', shop: '商店', budget: '个人额度', client_update: '客户端更新', session: '登录', ip_rules: 'IP 规则' };
 
 /** The words for a stored detail. */
 export function plainDetail(text, snap) {

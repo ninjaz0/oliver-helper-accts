@@ -2,7 +2,9 @@ import {
   api, consumeSessionChangeNotice, createLatestRequest, createServerClock,
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
 } from './api.js';
+import { createAnnouncements } from './announcements.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
+import { levelTable, levelUp, moon, newsOf } from './levels.js';
 import { createShop, inviteFrom, yuan } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
@@ -25,7 +27,14 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const state = { epoch: 0, snap: null, selectedTenantId: '', context: null, scope: null };
 const seenBudgetWarnings = createWarningHistory();
 let clock = createServerClock();
-let modal, toast, tenantSelect, poller, shop, view = 'service';
+let modal, toast, tenantSelect, poller, shop, banners, view = 'service';
+let bannersSince = -Infinity;
+
+function invalidateBanners() {
+  // A request sent before disconnecting or hiding the page can still finish.
+  bannersSince = performance.now();
+  banners.clearBanners();
+}
 
 export function usageScope(epoch, source, tenant) {
   if (!tenant?.id || !source || (source.role !== 'platform' && source.tenantId !== tenant.id)) return null;
@@ -76,13 +85,23 @@ export function submitGrant(controller, draft) {
 function startPortal() {
   startMotion();
   startMenus();
+
+  window.addEventListener?.('offline', invalidateBanners);
+  window.addEventListener?.('pagehide', invalidateBanners);
   toast = createToaster($('#toast-region'));
   tenantSelect = $('#portal-tenant-select');
   modal = createModalController({
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
+  banners = createAnnouncements({ root: $('#portal-banners'), menu: $('#menu-announcements'), fallbackFocus: $('#btn-account'), openModal, modal, toast,
+    refresh: () => poller?.refresh(true), epoch: () => state.epoch });
   shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance });
+  $('#site-level').onclick = showLevels;
+  $('#level-up').onclick = (e) => {
+    if (e.target.closest('[data-levels]')) showLevels();
+    else if (e.target.closest('[data-level-close]')) { reached = null; drawReached(); }
+  };
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
   takeInvite();
   window.addEventListener?.('hashchange', () => { if (takeInvite() && !$('#portal-login').hidden) useInvite(); });
@@ -134,6 +153,9 @@ function startPortal() {
   window.addEventListener?.('online', () => poller?.wake());
   document.addEventListener('visibilitychange', () => {
     maskPassword();
+    // Keep the current layout on a tab switch. Check the server clock
+    // immediately in case background timers were suspended.
+    if (!document.hidden) banners.recheck();
     if (!document.hidden) { shop.back(); if (state.snap) loadMarket(); }
     if (!document.hidden && state.snap) {
       render();
@@ -161,11 +183,13 @@ function setPage(page, purchase) {
     // The row scrolls sideways on a phone.
     if (on) nav.scrollTo?.({ left: btn.offsetLeft - 80, behavior: side && !still() ? 'smooth' : 'auto' });
   }
-  const shown = { service: '#portal-service', usage: '#portal-usage' }[name] || '#portal-shop';
-  for (const id of ['#portal-service', '#portal-usage', '#portal-shop']) $(id).hidden = id !== shown;
+  const shown = { service: '#portal-service', usage: '#portal-usage', badges: '#portal-badges' }[name] || '#portal-shop';
+  for (const id of ['#portal-service', '#portal-usage', '#portal-badges', '#portal-shop']) $(id).hidden = id !== shown;
   $('#site-money').classList.toggle('is-here', name === 'wallet');
   if (shown !== '#portal-shop') shop.hide(); else shop.show(page, purchase);
+  drawReached();
   if (!other) return;
+  visitBadges(name);
   window.scrollTo?.(0, 0);
   // The page comes from the side its tab is on.
   enter($(shown), { x: side * 16 });
@@ -283,6 +307,7 @@ function resetLogin() {
 
 function returnToLogin() {
   state.epoch++;
+  banners.clear();
   clearLogout();
   state.authenticated = false;
   state.invalidTarget = false;
@@ -316,7 +341,7 @@ async function boot() {
     clock, canPoll: () => !document.hidden && !modal.pending,
     // A score comes within seconds.
     interval: () => Object.values(state.snap?.ipQuality || {}).some(q => q.soon) ? 2500 : 8000,
-    onSnapshot(snap) {
+    onSnapshot(snap, { sentMs }) {
       if (epoch !== state.epoch) return false;
       if (state.snap && (snap.role !== state.snap.role || snap.tenantId !== state.snap.tenantId ||
           snap.loginInstance !== state.snap.loginInstance)) {
@@ -327,6 +352,7 @@ async function boot() {
       const first = !state.snap;
       if (first) state.selectedTenantId = snap.tenantId || '';
       state.snap = snap;
+      if (sentMs >= bannersSince && !document.hidden && navigator.onLine !== false) banners.show(snap, clock);
       if (state.samePause && !state.samePause()) modal.close();
       showView('app');
       render(true);
@@ -336,7 +362,10 @@ async function boot() {
       state.reportDue = false;
     },
     onStatusChange(status) {
+      // A background tab may simply have skipped a poll. Each banner has its own deadline.
+      if (status.offline || status.slow || status.consecutiveFailures) banners.clearBanners();
       const health = snapshotFreshness(status);
+      $('#portal-content').classList.toggle('is-stale-snapshot', health.stale);
       $('#sync-warning').hidden = !health.banner;
       $('#sync-warning').textContent = health.banner;
     },
@@ -444,6 +473,7 @@ function resetScope() {
   const s = state.scope;
   panels.delete($('#portal-content'));
   panels.delete($('#portal-history'));
+  stopBadges();
   s?.controller.abort();
   s?.report.abort();
   s?.history.abort();
@@ -469,6 +499,7 @@ async function manualRefresh() {
   const btn = $('#btn-portal-refresh');
   setBusy(btn, true);
   loadUsage(s);
+  if (view === 'badges' || view === 'usage') visitBadges(view, true);
   if (state.context.mode === 'pool_managed') loadHistory(s, s.offset);
   let problem = '';
   if (state.context.tenant.userKind !== 'exclusive') {
@@ -609,13 +640,43 @@ async function loadMarket() {
   const market = await shop.market(task);
   if (!marketReads.isCurrent(task) || !market) return;
   state.market = market;
-  if (balanceVersion === previousBalance) showBalance(market.shop.wallet);
+  if (balanceVersion === previousBalance) showBalance(market.shop.wallet, market.shop);
   if (state.scope) drawContent(state.scope);
 }
-function showBalance(wallet) {
+// shop has the level, if there is one.
+function showBalance(wallet, shop) {
   balanceVersion++;
+  showLevel(shop);
   $('#site-money').hidden = !wallet;
   $('#site-balance').textContent = wallet ? yuan(wallet.cash + wallet.bonus) : '';
+}
+// The level beside the balance, and the news about it. That stays where it is
+// until it is closed or its page is left, and the server is told that it was seen.
+let levelled = null, reached = null;
+const showLevels = () => { if (levelled) openModal('会员等级', levelTable(levelled)); };
+function showLevel(shop) {
+  levelled = shop?.level ? shop : null;
+  const level = levelled?.level, button = $('#site-level');
+  button.hidden = !level?.rank;
+  if (level?.rank) {
+    button.innerHTML = `${moon(level.rank)}<span></span>`;
+    button.lastElementChild.textContent = level.name;
+    button.setAttribute('aria-label', `会员等级：${level.name}`);
+  }
+  reached = newsOf(reached, levelled);
+  drawReached();
+}
+function drawReached() {
+  const slot = $('#level-up');
+  if (reached?.seen && view !== 'service') reached = null;
+  const html = reached ? levelUp(reached.shop) : '';
+  slot.hidden = !html;
+  if (!html) { slot.innerHTML = ''; return; }
+  if (reached.seen || view !== 'service') return;
+  slot.innerHTML = html;
+  reached.seen = true;
+  // If this gets lost, it is said once more next time.
+  api.levelSeen(reached.shop.level.rank).catch(() => {});
 }
 function render(snapshot = false) {
   const source = state.snap;
@@ -632,6 +693,7 @@ function render(snapshot = false) {
       '<button type="button" class="btn" data-modal-cancel>关闭</button>', $('#btn-portal-refresh'));
   }
   state.context = tenant ? tenantContext(source, tenant) : null;
+  $('#pu-card').hidden = source.role !== 'tenant' || !scope;
   $('#btn-back-admin').hidden = !isPlatform;
   $('#portal-context').hidden = !isPlatform;
   $('#portal-brand-tenant').hidden = !tenant;
@@ -664,6 +726,7 @@ function render(snapshot = false) {
       history: createLatestRequest(), offset: 0, days: 7, by: 'device',
       reportAt: 0, switches: new Map() };
     loadUsage(state.scope);
+    if (view === 'usage' || view === 'badges') visitBadges(view);
   }
   const s = state.scope;
   if (snapshot || changed) {
@@ -709,7 +772,7 @@ function scheduleDeadline(s) {
     ...ctx.pools.map(p => p.expiresAt), ...ctx.grants.map(g => g.endsAt),
     ...ctx.accounts.flatMap(a => [a.rateLimitResetAt, a.quota?.primaryResetAt, a.quota?.secondaryResetAt]),
     ...(state.snap.exclusiveAccounts || []).filter(a => a.tenantId === s.tenantId)
-      .flatMap(a => [a.endsAt, a.quotaValidUntil]),
+      .flatMap(a => [a.endsAt, a.quotaValidUntil, a.quotaForecast?.validUntil]),
     ...(s.budget?.budgets || []).flatMap(b => [b.resetAt, b.nextCheckAt, b.checkedAt && b.checkedAt + 60]),
     s.eligibleUntil,
   ];
@@ -1327,10 +1390,112 @@ async function openDownloadModal(trigger) {
   });
 }
 
+// No badge request or artwork on the homepage. Each visit owns its requests,
+// retry timer and one-shot notice, including while the lazy module loads.
+let badgeVisit;
+function stopBadges(keepEntry = false) {
+  if (!badgeVisit) return;
+  badgeVisit.abort();
+  badgeVisit = null;
+  $('#badge-notice').replaceChildren();
+  $('#badge-shelf').replaceChildren();
+  $('#badge-count').textContent = '';
+  $('#badge-notify').onchange = null;
+  $('#badge-notify').parentElement.hidden = true;
+  if (!keepEntry) $('#pu-badges').hidden = true;
+}
+
+function visitBadges(name, refreshing = false) {
+  stopBadges(refreshing && name === 'usage' && state.snap?.role === 'tenant');
+  if (state.snap?.role !== 'tenant' || !['usage', 'badges'].includes(name)) return;
+  badgeVisit = new AbortController();
+  const { signal } = badgeVisit;
+  const shelf = $('#badge-shelf'), entry = $('#pu-badges');
+  const browsing = name === 'badges';
+  let timer;
+  signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  async function refreshAlbum(attempt = 0) {
+    if (browsing && !attempt) {
+      shelf.setAttribute('aria-busy', 'true');
+      shelf.innerHTML = '<div class="medals" aria-label="正在加载">' + '<div class="medal-placeholder"></div>'.repeat(12) + '</div>';
+    }
+    try {
+      const data = await api.badges({ signal });
+      if (signal.aborted) return;
+      if (!data?.enabled) {
+        entry.hidden = true;
+        if (browsing) setPage('usage');
+        return;
+      }
+      if (browsing) {
+        if (!data.ready) {
+          if (attempt >= 6) throw new Error('not ready');
+          timer = setTimeout(() => refreshAlbum(attempt + 1), 2000);
+          return;
+        }
+        const { showAlbum } = await import('./badges.js');
+        if (signal.aborted) return;
+        showAlbum($('#portal-badges'), data, { modal, openModal, signal, toast });
+        shelf.removeAttribute('aria-busy');
+      } else {
+        entry.hidden = false;
+        if (data.pending && !document.hidden && !$('#portal-modal').open) await badgeNotice(signal);
+        if (!signal.aborted) timer = setTimeout(refreshAlbum, data.ready ? 60000 : 5000);
+      }
+    } catch {
+      if (signal.aborted) return;
+      if (!browsing) {
+        timer = setTimeout(refreshAlbum, 30000);
+        return;
+      }
+      shelf.removeAttribute('aria-busy');
+      shelf.innerHTML = '<div class="empty" role="alert">没能加载徽章<button type="button" class="btn">重试</button></div>';
+      shelf.querySelector('button').onclick = () => refreshAlbum();
+    }
+  }
+  refreshAlbum();
+}
+
+async function badgeNotice(signal) {
+  const { collection } = await import('./badges.js');
+  if (signal.aborted || document.hidden || $('#portal-modal').open) return;
+  const { ids } = await api.claimBadges({ signal });
+  if (signal.aborted || !ids?.length) return;
+  const pins = collection.filter(p => ids.includes(p.id));
+  if (!pins.length) return;
+  const region = $('#badge-notice');
+  const label = pins.length === 1 ? `「${pins[0].name}」` : ` ${pins.length} 枚徽章`;
+  region.innerHTML = `<div class="toast medal-toast">
+    <button type="button" class="link-btn" data-view="badges"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>新点亮${label}
+      <svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>
+    <button type="button" class="icon-btn" aria-label="关闭"><svg class="icon"><use href="#i-close"></use></svg></button></div>`;
+  const close = () => region.replaceChildren();
+  region.querySelector('.icon-btn').onclick = close;
+  const timer = setTimeout(close, 5500);
+  signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+}
+
+async function openUsageCard(trigger, scope) {
+  if (state.snap?.role !== 'tenant' || modal.pending) return;
+  const task = openModal('Codex 战报', '<div class="empty">正在生成…</div>', '', trigger);
+  try {
+    const { showUsageCard } = await import('./usage-card.js');
+    if (state.scope === scope && modal.isCurrent(task)) {
+      showUsageCard({ modal, openModal, trigger, now: () => clock.now() });
+    }
+  } catch {
+    modal.update(task, () => {
+      $('#pm-body').textContent = '战报加载失败，请关闭后重试';
+    });
+  }
+}
+
 function usageClick(e) {
   const s = state.scope;
   const btn = e.target.closest('button');
   if (!btn || !s) return;
+  if (btn.id === 'pu-badges') return setPage('badges');
+  if (btn.id === 'pu-card') return openUsageCard(btn, s);
   const { puRange, puBy, retry } = btn.dataset;
   if (!puRange && !puBy && retry !== 'report') return;
   const days = Number(puRange) || s.days, by = puBy || s.by;

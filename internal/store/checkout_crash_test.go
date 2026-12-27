@@ -284,13 +284,16 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 	w.wallet(w.buyer.Tenant, cash, bonus)
 	w.checkRenewalOrders()
 	for what, q := range map[string]string{
-		"a purchase that still waits":     `SELECT p.topup_no FROM topup_purchases p JOIN topups u ON u.no=p.topup_no WHERE p.status='waiting' AND u.status='paid'`,
-		"two open payments for one thing": `SELECT p.product_id FROM topup_purchases p JOIN topups u ON u.no=p.topup_no WHERE p.status='waiting' GROUP BY u.tenant_id,p.parent_id,CASE WHEN p.parent_id='' THEN p.product_id END HAVING count(*)>1`,
-		"a payment credited twice":        `SELECT ref FROM wallet_entries WHERE kind='topup' GROUP BY ref HAVING count(*)>1`,
-		"a trial that left something":     `SELECT idem FROM shop_orders WHERE idem LIKE 'try:%' UNION SELECT ref FROM wallet_entries WHERE ref LIKE 'try:%'`,
-		"an order nobody asked for":       `SELECT o.id FROM shop_orders o WHERE o.idem NOT LIKE 'topup:%' AND o.idem<>'before' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=o.id)`,
-		"a payment nobody asked for":      `SELECT u.no FROM topups u WHERE (u.status<>'expired' OR u.idem NOT LIKE 'code:%') AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.topup_no=u.no)`,
-		"a request with two results":      `SELECT idem FROM client_requests WHERE order_id<>'' AND topup_no<>''`,
+		"a purchase that still waits":               `SELECT p.topup_no FROM topup_purchases p JOIN topups u ON u.no=p.topup_no WHERE p.status='waiting' AND u.status='paid'`,
+		"two open payments for one thing":           `SELECT p.product_id FROM topup_purchases p JOIN topups u ON u.no=p.topup_no WHERE p.status='waiting' GROUP BY u.tenant_id,p.parent_id,CASE WHEN p.parent_id='' THEN p.product_id END HAVING count(*)>1`,
+		"a payment credited twice":                  `SELECT ref FROM wallet_entries WHERE kind='topup' GROUP BY ref HAVING count(*)>1`,
+		"a trial that left something":               `SELECT idem FROM shop_orders WHERE idem LIKE 'try:%' UNION SELECT ref FROM wallet_entries WHERE ref LIKE 'try:%'`,
+		"an order nobody asked for":                 `SELECT o.id FROM shop_orders o WHERE o.idem NOT LIKE 'topup:%' AND o.idem<>'before' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=o.id)`,
+		"a payment nobody asked for":                `SELECT u.no FROM topups u WHERE (u.status<>'expired' OR u.idem NOT LIKE 'code:%') AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.topup_no=u.no)`,
+		"a request with two results":                `SELECT idem FROM client_requests WHERE order_id<>'' AND topup_no<>''`,
+		"an order at another price than was agreed": `SELECT o.id FROM shop_orders o LEFT JOIN price_quotes q ON q.ref=o.id WHERE q.ref IS NULL OR q.pay<>o.cash+o.bonus`,
+		"a payment at another price":                `SELECT p.topup_no FROM topup_purchases p LEFT JOIN price_quotes q ON q.ref=p.topup_no WHERE q.ref IS NULL OR q.pay<>p.price`,
+		"a quote for nothing":                       `SELECT ref FROM price_quotes WHERE ref NOT IN (SELECT id FROM shop_orders UNION SELECT topup_no FROM topup_purchases)`,
 	} {
 		ids, err := w.st.queryIDs(q)
 		exclusiveOK(w.t, err)
@@ -355,7 +358,37 @@ func crashCases() []crashCase {
 			}
 		}
 	}
+	// The buyer has a level, and the products cost 3.00 less at it.
+	levelled := func(before func(*shopFixture, string) []Product) func(*shopFixture, string) []Product {
+		return func(f *shopFixture, u string) []Product {
+			list := before(f, u)
+			f.levelPrices(list[0], 0, list[0].Price-300, list[0].Price-500, 0)
+			f.openLevels(FeatureOn)
+			f.give(u, 1)
+			list[0].Price -= 300
+			return list
+		}
+	}
 	return []crashCase{
+		{"balance at a level price", levelled(stocked(12000, 500)), func(w *crashWorld, p []Product) {
+			_, err := w.submit(Checkout{}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			w.finish(1, 2800, 0)
+		}},
+		{"level reached while paying", levelled(stocked(2000, 500)), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 7200}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			w.promote(2)
+			w.pay(v.Topup)
+			w.finish(1, 0, 0)
+		}},
+		{"renewal at a level price, then lost", levelled(owned(0)), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 8700}.with(p[0], w.parent()))
+			exclusiveOK(w.t, err)
+			w.promote(0)
+			w.pay(v.Topup)
+			w.finish(2, 0, 0)
+		}},
 		{"balance", stocked(12000, 500), func(w *crashWorld, p []Product) {
 			v, err := w.submit(Checkout{}.with(p[0], ""))
 			exclusiveOK(w.t, err)
@@ -526,6 +559,21 @@ func (w *crashWorld) discontinue(p Product) {
 			exclusiveOK(w.t, err)
 		}
 		return
+	}
+}
+
+// promote gives the buyer a level. If the answer gets lost, it may have worked.
+func (w *crashWorld) promote(rank int) {
+	w.t.Helper()
+	for {
+		_, version, err := levelsOf(w.st.db)
+		if err == nil {
+			err = w.st.SetUserLevel(w.buyer.Tenant, rank, version, "platform")
+		}
+		if !w.after(err) {
+			exclusiveOK(w.t, err)
+			return
+		}
 	}
 }
 

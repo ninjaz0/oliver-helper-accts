@@ -2,14 +2,15 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
-	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
 	"github.com/ninjaz0/oliver-helper-accts/internal/oauth"
 	"github.com/ninjaz0/oliver-helper-accts/internal/signin"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -42,6 +43,13 @@ type signinFlow struct {
 	device   string // its name
 	start    time.Time
 	seen     inbox.Mail
+	used     []usedCode
+	closed   bool // the website has nothing for this account
+	// compared is closed once seen is known, or blind: it never will be. It is nil
+	// if nobody looks for it anymore.
+	compared chan struct{}
+	blind    bool
+	replied  time.Time // when the computer heard that the sign-in goes on
 	owner    store.MailSource
 	mail     mailWait
 }
@@ -69,26 +77,129 @@ func (s *signinFlows) set(device string, f signinFlow) {
 	s.changedLocked()
 }
 
-func (s *signinFlows) saw(device, id string, m inbox.Mail) {
+// usedCode is a code that the computer has got.
+type usedCode struct {
+	code string
+	at   time.Time
+	sent int // how often the computer had a new mail sent before
+}
+
+// saw notes what the latest mail was when a sign-in began. If the answer took so
+// long that the mail is from after the computer went on, it is the one that the
+// sign-in waits for, and says nothing about the time before.
+func (s *signinFlows) saw(device, id string, m inbox.Mail, err error) {
+	s.change(func(d string, f *signinFlow) bool {
+		if d != device || f.id != id {
+			return false
+		}
+		late := !f.replied.IsZero() && m.Sent().After(f.replied)
+		if f.blind, f.closed = err != nil || late, errors.Is(err, inbox.ErrClosed); !f.blind {
+			f.seen = m
+		}
+		return true
+	})
+}
+
+// reply notes that the computer goes on now, and returns the sign-in as it is.
+func (s *signinFlows) reply(device string, f signinFlow, now time.Time) signinFlow {
+	s.change(func(d string, at *signinFlow) bool {
+		if d != device || at.id != f.id {
+			return false
+		}
+		at.replied = now
+		f = *at
+		return true
+	})
+	return f
+}
+
+// compare waits until it is known what the latest mail was when the sign-in f
+// began, and returns that sign-in as it is then.
+func (s *signinFlows) compare(ctx context.Context, device string, f signinFlow) (signinFlow, bool) {
+	if f.compared != nil {
+		select {
+		case <-f.compared:
+		case <-ctx.Done():
+			return f, false
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if f, ok := s.open[device]; ok && f.id == id {
-		f.seen = m
-		s.open[device] = f
+	if at, ok := s.open[device]; ok && at.id == f.id {
+		return at, true
 	}
+	return f, true
 }
 
-// readsMail reports whether the server gets the codes of a channel by itself.
+// isNew tells whether a mail has the code that this sign-in waits for.
+func (f *signinFlow) isNew(m inbox.Mail) bool {
+	if !m.Since(f.seen, f.start) {
+		return false
+	}
+	if f.owner.Kind != inbox.Proof {
+		return true
+	}
+	if f.blind && m.Sent().Before(f.start) {
+		return false
+	}
+	for _, u := range slices.Backward(f.used) {
+		if u.code == m.Code() {
+			// OpenAI has refused it. Only if it was asked for another mail since then,
+			// and sent the same code once more, that may be good.
+			return f.mail.sent > u.sent && m.Sent().After(u.at)
+		}
+	}
+	return true
+}
+
+// readsMail reports whether the server gets the codes of a method by itself.
 func readsMail(kind string) bool {
-	c, _ := inbox.ChannelOf(kind)
-	return c.Read != nil
+	return inbox.MethodOf(kind).Read != nil
 }
 
-func (s *Server) readInbox(ctx context.Context, kind, address, email string) (inbox.Mail, error) {
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+// mailAnswerIn is how long a computer waits for what a mailbox says. It is a
+// variable for tests.
+var mailAnswerIn = 8 * time.Second
+
+// untilGone is for requests to others: nobody waits for those when the server
+// ends.
+func (s *Server) untilGone(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	stop := context.AfterFunc(s.gone, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
+func (s *Server) readInbox(ctx context.Context, from store.MailSource) (inbox.Mail, error) {
+	return inbox.MethodOf(from.Kind).Read(ctx, s.inbox, from.Box())
+}
+
+// beginSignin looks for the latest mail before a sign-in goes on. Without it, only
+// its time tells an old code from a new one.
+func (s *Server) beginSignin(ctx context.Context, device string, f signinFlow, from store.MailSource) signinFlow {
+	ctx, cancel := s.untilGone(ctx, mailAnswerIn)
 	defer cancel()
-	c, _ := inbox.ChannelOf(kind)
-	return c.Read(ctx, s.inbox, address, email)
+	fresh := inbox.MethodOf(from.Kind).Fresh
+	if fresh == nil {
+		if readsMail(from.Kind) {
+			f.seen, _ = s.readInbox(ctx, from)
+		}
+		s.signins.set(device, f)
+		return f
+	}
+	// An answer that comes too late for the computer is still about the time
+	// before, and must not pass for a new mail.
+	id, compared := f.id, make(chan struct{})
+	f.compared = compared
+	s.signins.set(device, f)
+	go func() {
+		ctx, cancel := s.untilGone(context.Background(), time.Minute)
+		defer cancel()
+		m, err := fresh(ctx, s.inbox, from.Box())
+		s.signins.saw(device, id, m, err)
+		close(compared)
+	}()
+	f, _ = s.signins.compare(ctx, device, f)
+	return s.signins.reply(device, f, s.store.Now())
 }
 
 func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
@@ -117,13 +228,9 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := signinFlow{id: start.Flow, card: body.ID, device: d.Name, start: s.store.Now()}
-	if readsMail(start.Source) {
-		// Without the latest mail, only its time tells an old code from a new one.
-		f.seen, _ = s.readInbox(r.Context(), start.Source, start.SourceURL, start.Email)
-	}
-	s.signins.set(d.ID, f)
+	f = s.beginSignin(r.Context(), d.ID, f, start.Mail)
 	// Codes that no mailbox gives come from the administrator.
-	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": readsMail(start.Source)}
+	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": readsMail(start.Mail.Kind) && !f.closed}
 	if start.Rules != "" {
 		reply["rules"] = start.Rules
 	}
@@ -170,6 +277,7 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		in.PasswordRefused = body.PasswordRefused
 		err := s.store.SaveDeviceLogin(d.TenantID, d.ID, body.ID, body.Flow, in)
 		if err == nil {
+			s.coord.WakeLoginChecks()
 			s.signins.end(func(device string, f signinFlow) bool { return device == d.ID && f.id == body.Flow })
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
@@ -231,6 +339,7 @@ func (s *Server) handleLoginTokens(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	s.coord.WakeLoginChecks()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -310,7 +419,8 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		var body struct {
 			Mode  *string `json:"mode"`
 			Rules *string `json:"rules"`
-			Site  *string `json:"mailSite"`
+			// A page from before the list of websites may still send this.
+			Site json.RawMessage `json:"mailSite"`
 		}
 		if !decodeStrict(w, r, &body, "请检查登录设置", 128<<10) {
 			return
@@ -328,19 +438,6 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 				return
 			}
 		}
-		if body.Site != nil {
-			site := strings.TrimSpace(*body.Site)
-			if site != "" {
-				if _, err := mailsite.ParseSite([]byte(site)); err != nil {
-					writeErr(w, http.StatusBadRequest, err.Error())
-					return
-				}
-			}
-			if err := s.store.SetMailSite(site, a.actor()); err != nil {
-				writeStoreErr(w, err)
-				return
-			}
-		}
 		if body.Mode != nil {
 			if err := s.store.SetClientLogin(*body.Mode, a.actor()); err != nil {
 				writeStoreErr(w, err)
@@ -349,10 +446,6 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 		}
 	}
 	set, err := s.store.ClientLoginSettings()
-	var site string
-	if err == nil {
-		site, err = s.store.MailSite()
-	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -360,8 +453,7 @@ func (s *Server) handleClientLogin(w http.ResponseWriter, r *http.Request, a aut
 	writeJSON(w, http.StatusOK, struct {
 		store.ClientLoginSettings
 		BuiltinRules string `json:"builtinRules"`
-		MailSite     string `json:"mailSite"`
-	}{set, string(signin.BuiltinRules()), site})
+	}{set, string(signin.BuiltinRules())})
 }
 
 func (s *Server) handleExclusiveEdit(w http.ResponseWriter, r *http.Request, a authCtx) {

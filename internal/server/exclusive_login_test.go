@@ -21,7 +21,8 @@ import (
 type loginFixture struct {
 	*gatewayFixture
 	t      *testing.T
-	usage  atomic.Pointer[string] // what OpenAI answers about the quota
+	usage  atomic.Pointer[string]                    // what OpenAI answers about the quota
+	answer atomic.Pointer[func(http.ResponseWriter)] // instead of that
 	reads  atomic.Int32
 	mail   atomic.Pointer[string] // the mailbox
 	inbox  string                 // its link
@@ -35,6 +36,10 @@ func newLoginFixture(t *testing.T) *loginFixture {
 		switch r.URL.Path {
 		case "/backend-api/wham/usage":
 			f.reads.Add(1)
+			if answer := f.answer.Load(); answer != nil {
+				(*answer)(w)
+				return
+			}
 			io.WriteString(w, *f.usage.Load())
 		case "/oauth/token":
 			if r.FormValue("refresh_token") != "device-rt-2" {

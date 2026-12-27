@@ -67,6 +67,8 @@ type Shop struct {
 	Settings  ShopSettings
 	Wallet    Wallet
 	LastOrder string // see SeenShop
+	// Level is nil while levels are not open to this user.
+	Level *LevelView
 }
 
 // ClientShop adds what the page of a client shows besides.
@@ -86,7 +88,7 @@ func (s *Store) Shop(tenant string) (v Shop, err error) {
 }
 
 func (s *Store) shopTx(tx *sql.Tx, tenant string) (v Shop, err error) {
-	if v.Products, err = s.productsFor(tx, tenant); err != nil {
+	if v.Products, v.Level, err = s.productsFor(tx, tenant); err != nil {
 		return v, err
 	}
 	if v.Settings, err = shopSettings(tx); err != nil {

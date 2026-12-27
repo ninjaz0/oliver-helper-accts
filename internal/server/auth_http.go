@@ -207,6 +207,7 @@ func (s *Server) registerAuthRoutes(mux *http.ServeMux) {
 }
 
 const (
+	signupTries   = 30
 	inviteGuesses = 10
 	dailySignups  = 3
 	signupBurst   = 20
@@ -229,10 +230,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 // signup limits registrations, the same for the website and the client: how often
-// one place may guess at invitations, and how many users it may create.
+// one place may try at all and guess at invitations, and how many users it may
+// create.
 func (s *Server) signup(w http.ResponseWriter, r *http.Request, username, agent string, register func() (tenant string, err error)) bool {
 	src := s.loginSource(r)
 	guess, daily := "invite:"+src, "signup:"+src
+	if wait, err := s.store.Hit("signup-try:"+src, signupTries, time.Hour); err != nil {
+		writeStoreErr(w, err)
+		return false
+	} else if wait > 0 {
+		tooMany(w, wait)
+		return false
+	}
 	for _, l := range []struct {
 		key    string
 		max    int64
@@ -425,7 +434,10 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request, a authCtx)
 			writeCode(w, http.StatusForbidden, "key_invalid", "管理密钥无效")
 			return
 		}
-	} else if err = s.store.CheckTOTP(a.selfTenantID, in.Code); err != nil {
+	} else if wait, err = s.store.CheckTOTP(a.selfTenantID, in.Code); wait > 0 {
+		tooMany(w, wait)
+		return
+	} else if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
