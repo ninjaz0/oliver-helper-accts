@@ -81,6 +81,8 @@ func shownGift(code string) string {
 func IsGiftCode(raw string) bool { return plainGift(raw) != "" }
 
 type giftCode struct {
+	card                        GiftCard
+	review, report              string
 	seq                         int64
 	id, tail                    string
 	sealed                      []byte
@@ -100,13 +102,14 @@ type giftCode struct {
 
 const giftColumns = `g.seq,g.id,g.tail,g.enc_code,COALESCE(g.batch_id,''),COALESCE(b.note,''),COALESCE(g.buyer_id,''),COALESCE(t.name,''),
 COALESCE(b.disabled,0),COALESCE(t.status<>'active',0),g.exported_at,g.product_id,g.name,g.plan,g.days,g.rebate_bp,g.cash,g.bonus,g.refunded_cash,g.refunded_bonus,
-g.status,COALESCE(g.order_id,''),g.idem,g.created_at,g.closed_at,g.delivered_at,g.settled_at,COALESCE(o.tenant_id,''),COALESCE(u.name,''),COALESCE(o.status,'')
- FROM gift_codes g LEFT JOIN gift_batches b ON b.id=g.batch_id LEFT JOIN tenants t ON t.id=g.buyer_id LEFT JOIN shop_orders o ON o.id=g.order_id LEFT JOIN tenants u ON u.id=o.tenant_id `
+g.status,COALESCE(g.order_id,''),g.idem,g.created_at,g.closed_at,g.delivered_at,g.settled_at,COALESCE(o.tenant_id,''),COALESCE(u.name,''),COALESCE(o.status,''),
+ g.card_cover,g.card_to,g.card_from,g.card_text,COALESCE(r.state,''),COALESCE(r.id,'')
+ FROM gift_codes g LEFT JOIN gift_card_reports r ON r.gift_id=g.id LEFT JOIN gift_batches b ON b.id=g.batch_id LEFT JOIN tenants t ON t.id=g.buyer_id LEFT JOIN shop_orders o ON o.id=g.order_id LEFT JOIN tenants u ON u.id=o.tenant_id `
 
 func scanGift(row interface{ Scan(...any) error }) (g giftCode, err error) {
 	err = row.Scan(&g.seq, &g.id, &g.tail, &g.sealed, &g.batch, &g.note, &g.buyer, &g.from,
 		&g.batchOff, &g.buyerOff, &g.exported, &g.product, &g.name, &g.plan, &g.days, &g.rebateBP, &g.cash, &g.bonus, &g.refundedCash, &g.refundedBonus,
-		&g.status, &g.order, &g.idem, &g.created, &g.closed, &g.delivered, &g.settled, &g.owner, &g.user, &g.orderStatus)
+		&g.status, &g.order, &g.idem, &g.created, &g.closed, &g.delivered, &g.settled, &g.owner, &g.user, &g.orderStatus, &g.card.Cover, &g.card.To, &g.card.From, &g.card.Text, &g.review, &g.report)
 	return g, err
 }
 
@@ -176,9 +179,10 @@ func (s *Store) GiftsToRedeem() (bool, error) { return giftsToRedeem(s.db, "") }
 
 // GiftOffer is what a code stands for, for whoever has it.
 type GiftOffer struct {
-	Name string `json:"name"`
-	Plan string `json:"plan"`
-	Days int64  `json:"days"`
+	Card *GiftCard `json:"card,omitempty"`
+	Name string    `json:"name"`
+	Plan string    `json:"plan"`
+	Days int64     `json:"days"`
 	// Waits: there is no account in stock, so the order would have to wait.
 	Waits bool `json:"waits,omitempty"`
 }
@@ -202,7 +206,11 @@ func (s *Store) LookGift(tenant, raw string) (v GiftOffer, err error) {
 		return v, err
 	}
 	free, err := cardFreeTx(tx, g.plan, tenant, s.Now().Unix())
-	return GiftOffer{Name: g.name, Plan: g.plan, Days: g.days, Waits: !free}, err
+	v = GiftOffer{Name: g.name, Plan: g.plan, Days: g.days, Waits: !free}
+	if tenant == "" && g.card.Cover != "" {
+		v.Card = &g.card
+	}
+	return v, err
 }
 
 // GiftCover is all that is known before a gift is unwrapped.
@@ -236,6 +244,7 @@ func (s *Store) CoverOfGift(raw string) (v GiftCover, err error) {
 		return GiftCover{Status: CoverGone}, nil
 	}
 	free, err := cardFreeTx(tx, g.plan, "", s.Now().Unix())
+	v.Cover = g.card.Cover
 	v.Status = CoverOpen
 	if !free {
 		v.Status = CoverWaits
@@ -247,12 +256,14 @@ func (s *Store) CoverOfGift(raw string) (v GiftCover, err error) {
 
 // Gift is a code for whoever has bought it.
 type Gift struct {
-	ID   string `json:"id"`
-	Code string `json:"code,omitempty"` // as long as nobody has redeemed it
-	Tail string `json:"tail"`
-	Name string `json:"name"`
-	Plan string `json:"plan"`
-	Days int64  `json:"days"`
+	Card       *GiftCard `json:"card,omitempty"`
+	CardLocked bool      `json:"cardLocked,omitempty"`
+	ID         string    `json:"id"`
+	Code       string    `json:"code,omitempty"` // as long as nobody has redeemed it
+	Tail       string    `json:"tail"`
+	Name       string    `json:"name"`
+	Plan       string    `json:"plan"`
+	Days       int64     `json:"days"`
 	// Price is what was paid, Refunded what came back.
 	Price    int64  `json:"price"`
 	Refunded int64  `json:"refunded,omitempty"`
@@ -275,6 +286,10 @@ func (s *Store) gift(g giftCode) Gift {
 	v := Gift{ID: g.id, Tail: g.tail, Name: g.name, Plan: g.plan, Days: g.days, Price: g.cash + g.bonus, Refunded: g.refundedCash + g.refundedBonus,
 		Status: g.shownStatus(), At: FormatTime(g.created), ClosedAt: FormatTime(g.closed)}
 	if g.status == GiftOpen {
+		if g.card.Cover != "" && !g.buyerOff {
+			v.Card = &g.card
+			v.CardLocked = g.review == "pending" || g.review == "hidden"
+		}
 		// If it cannot be read, its buyer can still have the money back.
 		if code, err := s.vault.OpenSecret(giftSecret, g.id, g.sealed); err == nil && len(code) == giftLength {
 			v.Code = shownGift(code)
@@ -303,6 +318,7 @@ func giftThere(q queryRower, p Product, now int64) (bool, error) {
 }
 
 type GiftRequest struct {
+	Card      *GiftCard
 	ProductID string
 	Price     int64
 	Idem      string
@@ -324,8 +340,8 @@ func (s *Store) newGiftTx(tx *sql.Tx, g giftCode) error {
 		}
 		return s
 	}
-	_, err = tx.Exec(`INSERT INTO gift_codes(id,code_hash,tail,enc_code,batch_id,buyer_id,product_id,name,plan,days,rebate_bp,cash,bonus,idem,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		g.id, HashSHA256(code), code[giftLength-4:], sealed, null(g.batch), null(g.buyer), g.product, g.name, g.plan, g.days, g.rebateBP, g.cash, g.bonus, g.idem, g.created)
+	_, err = tx.Exec(`INSERT INTO gift_codes(id,code_hash,tail,enc_code,batch_id,buyer_id,product_id,name,plan,days,rebate_bp,cash,bonus,idem,created_at,card_cover,card_to,card_from,card_text) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		g.id, HashSHA256(code), code[giftLength-4:], sealed, null(g.batch), null(g.buyer), g.product, g.name, g.plan, g.days, g.rebateBP, g.cash, g.bonus, g.idem, g.created, g.card.Cover, g.card.To, g.card.From, g.card.Text)
 	return err
 }
 
@@ -416,6 +432,11 @@ func (s *Store) BuyGift(b Buyer, in GiftRequest) (Gift, error) {
 		return Gift{}, err
 	}
 	g := giftCode{id: NewID("gft"), buyer: b.Tenant, product: p.ID, name: p.Name, plan: p.Plan, days: p.Days, rebateBP: p.RebateBP, bonus: min(w.Bonus, quote.Pay), idem: in.Idem, created: now}
+	if in.Card != nil {
+		if g.card, err = in.Card.normalized(); err != nil {
+			return Gift{}, err
+		}
+	}
 	if g.cash = quote.Pay - g.bonus; w.Cash < g.cash {
 		return Gift{}, conflict("insufficient_balance", fmt.Sprintf("余额不足，还差 %s 元", Yuan(g.cash-w.Cash)))
 	}
@@ -737,6 +758,7 @@ type GiftBatch struct {
 
 // SoldGift is a code for the administrator, who never sees all of it.
 type SoldGift struct {
+	Report   string `json:"report,omitempty"`
 	Seq      int64  `json:"seq"`
 	ID       string `json:"id"`
 	Tail     string `json:"tail"`
@@ -753,13 +775,18 @@ type SoldGift struct {
 func soldGifts(list []giftCode) []SoldGift {
 	out := []SoldGift{}
 	for _, g := range list {
-		out = append(out, SoldGift{Seq: g.seq, ID: g.id, Tail: g.tail, Name: g.name, Buyer: g.from, User: g.user, Price: g.cash + g.bonus, Refunded: g.refundedCash + g.refundedBonus,
+		var report string
+		if g.review == "pending" && g.card.Cover != "" {
+			report = g.report
+		}
+		out = append(out, SoldGift{Report: report, Seq: g.seq, ID: g.id, Tail: g.tail, Name: g.name, Buyer: g.from, User: g.user, Price: g.cash + g.bonus, Refunded: g.refundedCash + g.refundedBonus,
 			Status: g.shownStatus(), At: FormatTime(g.created), ClosedAt: FormatTime(g.closed)})
 	}
 	return out
 }
 
 type GiftAdmin struct {
+	Reports []SoldGift  `json:"reports,omitempty"`
 	Open    int64       `json:"open"`
 	Version int64       `json:"version"`
 	Batches []GiftBatch `json:"batches"`
@@ -780,6 +807,12 @@ func (s *Store) GiftAdmin() (v GiftAdmin, err error) {
 		return v, err
 	}
 	v = GiftAdmin{Open: set.open, Version: set.version, Batches: []GiftBatch{}}
+	// Include older complaints even when the gift is no longer on the first page.
+	pending, err := giftsWhere(tx, `WHERE r.state='pending' AND g.card_cover<>'' AND g.status IN ('open','redeemed') ORDER BY r.rowid LIMIT 50`)
+	if err != nil {
+		return v, err
+	}
+	v.Reports = soldGifts(pending)
 	now := s.Now().Unix()
 	err = eachRow(tx, `SELECT b.id,b.note,b.disabled,CASE WHEN sum(g.status='open' AND g.exported_at=0)>0 THEN 0 ELSE max(g.exported_at) END,b.created_at,max(g.name),count(*),sum(g.status='redeemed'),sum(g.status='open'),sum(`+readableSQL+`)
  FROM gift_batches b JOIN gift_codes g ON g.batch_id=b.id GROUP BY b.id ORDER BY b.created_at DESC,b.rowid DESC`, func(rows *sql.Rows) error {

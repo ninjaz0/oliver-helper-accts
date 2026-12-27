@@ -2101,7 +2101,7 @@ test('a gift is paid for once although the answer got lost, and never with a cou
   assert.equal(out.idems.length, 2);
   assert.deepEqual(out.idems[0], out.idems[1]);
   const { idem, ...body } = out.idems[0][0];
-  assert.deepEqual(body, { productId: 'x', price: 6300, seen: { version: 4 } });
+  assert.deepEqual(body, { productId: 'x', price: 6300, seen: { version: 4 }, card: { cover: 'moon' } });
   assert.match(out.shown, /K7QM-3XRD-9FWT-HB2V.*\/gift\/#gift=K7QM-3XRD-9FWT-HB2V/);
 });
 

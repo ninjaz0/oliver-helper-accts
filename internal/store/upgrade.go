@@ -43,6 +43,7 @@ var tablesAdded070 = map[string]bool{
 	"invite_quiet":       true,
 	"gift_batches":       true,
 	"gift_codes":         true,
+	"gift_card_reports":  true,
 }
 
 var columnsAdded070 = strings.Fields(`

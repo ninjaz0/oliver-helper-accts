@@ -98,3 +98,19 @@ test('bills stay readable when the codes cannot be read', async () => {
   await s.show('wallet');
   assert.match(s.root.innerHTML, /¥105\.00[^]*data-bills="gifts"/);
 });
+
+test('gift cards share the generic title only, never sender text or a product', () => {
+  assert.equal(giftText({ code, card: { text: '生日快乐', to: '小满', from: '阿澄' }, plan: 'plus', days: 28 }, origin),
+    `你收到一份礼物\n${origin}/gift/#gift=${code}`);
+});
+
+test('gift cards accept graphemes, quote markup and only select local art', async () => {
+  const { art, cardInside, cardIssue } = await import('../gift-card.js');
+  assert.equal(cardIssue({ text: 'Happy New Year My Dear' }), '');
+  assert.equal(art('//example.invalid'), '/card-moon.jpg');
+  assert.equal(cardIssue({ text: '👩‍💻'.repeat(60), to: '张'.repeat(12) }), '');
+  for (const text of ['🎉'.repeat(61), 'https://example.invalid', 'abc.example', 'a\u202e', code]) assert.ok(cardIssue({ text }));
+  const html = cardInside({ text: '<img src="x">', from: '<b>', to: '<script>' }, plus);
+  assert.match(html, /&lt;img/);
+  assert.doesNotMatch(html, /<script>|<b>|src="x"/);
+});

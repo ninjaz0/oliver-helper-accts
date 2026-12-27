@@ -1,4 +1,5 @@
 @import url("styles.css");
+@import url("gift-card.css");
 
 /* ---------- the page ---------- */
 .wrap { width: var(--page-width); margin-inline: auto; min-width: 0; }

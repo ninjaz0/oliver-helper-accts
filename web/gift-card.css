@@ -1,0 +1,76 @@
+/* The controls follow the portal theme. The printed paper keeps its colours. */
+.card-choice, .card-sent { display: flex; align-items: center; gap: 16px; padding: 12px 16px; color: var(--ink); border: none; border-radius: var(--radius-sm); background: var(--canvas); font: inherit; }
+.card-choice { cursor: pointer; width: 100%; }
+.card-choice:hover { background: var(--surface-2); }
+.card-choice span { margin-left: auto; color: var(--brand); font-size: var(--text-base); font-weight: 500; }
+.card-choice img, .card-sent img { width: 44px; aspect-ratio: 3 / 4; border-radius: 3px; transform: rotate(-4deg); box-shadow: var(--shadow-2); }
+.card-sent img { width: 82px; }
+.card-sent p { color: var(--ink-secondary); font-size: var(--text-base); }
+#write-card { display: flex; gap: 36px; align-items: center; }
+#write-card > .form-stack { min-width: 0; flex: 1; }
+#write-card .field__label { display: flex; justify-content: space-between; align-items: baseline; }
+#write-card small { font-size: var(--text-xs); color: var(--ink-muted); font-weight: 400; }
+.card-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
+.card-fields label:last-child { grid-column: 1 / -1; }
+.card-fields textarea { min-height: 94px; resize: vertical; }
+.covers { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 10px; padding: 5px 4px 0; }
+.covers button { cursor: pointer; border: none; padding: 0; background: none; color: var(--ink-secondary); font: inherit; font-size: var(--text-sm); }
+.covers img { display: block; width: 100%; aspect-ratio: 3 / 4; border-radius: 4px; margin-bottom: 10px; box-shadow: var(--ring-card); }
+.covers [aria-pressed=true] { color: var(--brand); font-weight: 600; }
+.covers [aria-pressed=true] img { outline: 2px solid currentColor; outline-offset: 3px; }
+#preview-card { margin-right: auto; }
+.letter-preview { width: 286px; margin: 8px 12px 8px 6px; transform: rotate(2deg); }
+@media (min-width: 900px) {
+  dialog.modal:has(#write-card) { width: min(936px, calc(100vw - 40px)); }
+  #preview-card { display: none; }
+}
+@media (max-width: 899px) {
+  #write-card:not(.previewing) .letter-preview, #write-card.previewing .form-stack { display: none; }
+  #write-card .letter-preview { margin: 8px auto; max-width: 100%; transform: none; }
+}
+@media (max-width: 540px) {
+  #write-card .covers { grid-template-columns: repeat(3, minmax(0,1fr)); column-gap: 22px; width: min(100%, 300px); margin: auto; }
+  .covers img { margin-bottom: 6px; }
+  .card-fields { gap: 10px; }
+  #write-card > .form-stack { gap: 12px; }
+  .modal:has(#write-card) :is(.modal__head,.modal__body,.modal__foot) { padding-inline: 18px; }
+  .modal:has(#write-card) .btn { padding-inline: 14px; }
+}
+.parcel { display: grid; justify-items: center; align-content: safe center; padding: 26px 20px; }
+.parcel main { width: min(306px, 100%); min-width: 0; text-align: center; min-height: min(690px, 90dvh); }
+.parcel-brand { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0 auto clamp(30px, 7dvh, 64px); font-weight: 600; }
+.parcel-brand img { width: 28px; }
+.parcel-end { margin: 32% auto 0; }
+.parcel h1 { font-size: 24px; margin: 24px 0 8px; }
+.parcel-end p { color: var(--ink-secondary); margin-bottom: 24px; }
+.parcel-end .link-btn { margin-top: 10px; }
+.parcel-tools { display: flex; align-items: center; justify-content: center; gap: 24px; margin: 10px auto 0; }
+.parcel-tools .link-btn { color: var(--ink-secondary); }
+.parcel-modal { text-align: left; }
+.parcel-modal canvas { display: block; margin: auto; width: min(100%, 350px, 42dvh); border-radius: 6px; box-shadow: var(--shadow-2); }
+.parcel-modal .parcel-tools { flex-wrap: wrap; gap: 8px 16px; }
+.wrapped, .unwrap { position: relative; display: block; width: 100%; margin: 0 auto clamp(36px, 7dvh, 58px); border-radius: 6px; perspective: 2250px; }
+.wrapped { aspect-ratio: 3 / 4; border: none; background: #f7edd7; padding: 0; cursor: pointer; transform: rotate(-3deg); }
+.wrapped, .letter { box-shadow: 0 28px 44px -23px #48282255, 0 7px 13px -4px #48282224, 0 2px #e9ddc2, 2px 4px #fff9ec, 2px 5px #67433140; }
+.wrapped img, .fold { display: block; width: 100%; border-radius: inherit; }
+.fold { position: absolute; inset: 0; height: 100%; transform-origin: left center; backface-visibility: hidden; opacity: 0; pointer-events: none; }
+.glints { position: absolute; inset: -22px -18px; overflow: hidden; pointer-events: none; }
+.glints i { position: absolute; top: 48%; left: 48%; font: 22px/1 serif; color: #e89629; opacity: 0; }
+.glints i:nth-child(even) { color: #f78c6c; font-size: 26px; }
+.letter { min-height: 408px; padding: 26px 26px 0; display: flex; flex-direction: column; background: linear-gradient(110deg,#fffcf0,#fcf3df); border-radius: 6px; overflow-wrap: anywhere; color: #452e2a; text-align: left; font: 600 20px/1.65 "Songti SC", STSong, serif; }
+.letter header { position: relative; display: flex; align-items: center; justify-content: space-between; min-height: 84px; }
+.letter header strong { max-width: 54%; font-weight: 600; }
+.letter-stamp { background: #fffef7; padding: 6px; width: 78px; height: 77px; transform: rotate(8deg); box-shadow: 0 2px 5px #482b2015; }
+.letter-stamp img { width: 100%; height: 100%; object-fit: cover; object-position: center bottom; }
+.letter header svg { position: absolute; right: 42px; top: 36px; width: 97px; transform: rotate(-11deg); color: #85564199; }
+.letter p { margin: 36px 0 18px; font: inherit; color: inherit; white-space: pre-wrap; line-height: 1.9; background: repeating-linear-gradient(transparent 0 calc(1.9em - 1px), #cdb69977 calc(1.9em - 1px) 1.9em); }
+.letter > div { text-align: right; font-size: 18px; margin-bottom: 24px; color: #6e453b; }
+.letter footer { margin: auto -26px 0; display: flex; align-items: center; justify-content: center; gap: 9px; min-height: 78px; background: #f7edd7; border-top: 1px dashed #c4ac85; color: #4f3731; font: 600 20px/1.4 var(--font-sans); border-radius: 0 0 6px 6px; }
+.letter footer svg { width: 23px; color: #a54b3c; }
+.letter-preview .letter { min-height: 382px; font-size: 18px; }
+@media (max-width: 360px) {
+  .letter header strong { max-width: 46%; }
+  .letter header svg { width: 78px; right: 32px; }
+  .letter { font-size: 18px; padding-inline: 20px; }
+  .letter footer { margin-inline: -20px; }
+}

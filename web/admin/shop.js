@@ -223,13 +223,16 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       `<div class="level-cards">${levels.map(l => `<div class="level-card" data-key="${l.rank}">${moon(l.rank, 'moon--lg')}<div class="level-card__name"><div class="cell-main">${esc(l.name)}</div><div class="cell-sub">累计消费 ${yuan(l.spent)}</div></div><strong class="num">${users.filter(u => u.rank === l.rank).length} 人</strong></div>`).join('')}</div>` +
       table(['商品', '普通价', ...levels.map(l => esc(l.name)), '最低成交价', ''], products.map(p => `<tr data-key="${esc(p.id)}"><td class="cell-main">${esc(p.name)}</td><td class="num">${yuan(p.price)}</td>${[...p.prices, p.floor].map(n => `<td class="num">${n ? yuan(n) : '—'}</td>`).join('')}
         ${actions(button(`data-level-prices="${esc(p.id)}"`, '改价'))}</tr>`), '还没有商品'),
-    gifts({ open, batches, sold }) {
+    gifts({ open, batches, sold, reports = [] }) {
+      if (!reports.length && giftList === 'reports') giftList = 'sold';
       const lists = [['batches', '批量生成'], ['sold', '客户买的']], own = giftList === 'batches';
+      if (reports.length) lists.push(['reports', '贺卡投诉']);
       return dealBar(`<label class="level-scope"><span>开放给</span><select class="select" id="gift-scope">${scopes.map((name, i) => `<option value="${i}" ${i === open ? 'selected' : ''}>${name}</option>`).join('')}</select></label>`) +
         `<div class="tools" data-key="lists"><div class="segmented" role="group" aria-label="谁的礼品码">${lists.map(([id, name]) => `<button type="button" class="segmented__item${id === giftList ? ' is-active' : ''}" aria-pressed="${id === giftList}" data-key="${id}" data-gift-list="${id}">${name}</button>`).join('')}</div>${own && open ? button('data-gift-new', '生成礼品码', 'btn--primary') : ''}</div>` +
         (own ? table(['备注', '商品', '已兑换', '状态', ''], batches.map(b => `<tr data-key="${esc(b.id)}"><td><div class="cell-main">${esc(b.note || '没有备注')}</div><div class="cell-sub">${esc(fmtDateTime(b.at))}</div></td><td>${esc(b.name)}</td><td class="num">${b.redeemed} / ${b.count}</td>
           <td>${b.disabled ? '<span class="muted">已停用</span>' : b.exported ? '已导出' : '<span class="is-warn">没导出</span>'}</td>${actions(b.readable && !b.exported ? button(`data-gift-export="${esc(b.id)}"`, '导出') : button(`data-gift-batch="${esc(b.id)}"`, '查看'),
             menu('gifts-' + b.id, `${b.note || '这批礼品码'} 的更多操作`, (b.readable ? b.exported ? menuItem(`data-gift-export="${esc(b.id)}"`, '再次导出') : menuItem(`data-gift-batch="${esc(b.id)}"`, '查看') : '') + menuItem(`data-gift-off="${esc(b.id)}"`, b.disabled ? '启用' : '停用', { danger: !b.disabled })))}</tr>`), '还没有礼品码')
+        : giftList === 'reports' ? table(['客户', '商品', '状态', '实付', ''], reports.map(giftRow))
         : table(['客户', '商品', '状态', '实付', ''], sold.map(giftRow), '还没有客户买过') + more(sold.length > 0 && sold.length % 50 === 0 && sold.at(-1).seq));
     },
     coupons({ open, sum, kinds, given }) {
@@ -273,7 +276,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       <td>${u.next ? `满 ${u.next.need} 位，还差 ${u.next.need - u.counted} 位` : '—'}</td><td class="num">${yuan(u.rewards)}</td><td class="num">${yuan(u.rebates)}</td><td class="num">${yuan(u.spent)}</td></tr>`), '还没有人邀请到好友') + (users.length >= 200 ? '<p class="cell-sub">只列出前 200 人</p>' : '');
   };
   const giftRow = g => `<tr data-key="${esc(g.id)}"><td><div class="cell-main">${esc(g.buyer)}</div><div class="cell-sub">${esc(fmtDateTime(g.at))}</div></td><td>${esc(g.name)}<div class="cell-sub">尾号 <span class="mono">${esc(g.tail)}</span></div></td>
-    <td>${esc(giftStates[g.status] || '待核对')}${g.user ? `<div class="cell-sub">${esc(g.user)}</div>` : ''}</td><td class="num">${yuan(g.price)}${g.refunded ? `<div class="cell-sub">已退回余额 ${yuan(g.refunded)}</div>` : ''}</td>${actions(g.status === 'open' ? button(`data-gift-return="${esc(g.id)}"`, '退回余额') : '')}</tr>`;
+    <td>${esc(giftStates[g.status] || '待核对')}${g.user ? `<div class="cell-sub">${esc(g.user)}</div>` : ''}</td><td class="num">${yuan(g.price)}${g.refunded ? `<div class="cell-sub">已退回余额 ${yuan(g.refunded)}</div>` : ''}</td>${actions(giftList === 'reports' ? button(`data-card-review="${esc(g.id)}"`, '查看贺卡') : g.status === 'open' ? button(`data-gift-return="${esc(g.id)}"`, '退回余额') : '')}</tr>`;
   const couponState = c => ({ open: '没用', used: '用掉了' })[c.state] || `<span class="muted">${c.state === 'taken' ? '收回了' : '过期了'}</span>`;
   const bar = html => `<div class="tools tools--end">${html}</div>`;
   const dealBar = html => `<div class="tools"><div class="segmented" role="group" aria-label="优惠" data-key="deals">${deals.map(([id, name]) => `<button type="button" class="segmented__item${id === view ? ' is-active' : ''}" aria-pressed="${id === view}" data-key="${id}" data-shop-view="${id}">${name}</button>`).join('')}</div><div class="level-tools" data-key="do">${html}</div></div>`;
@@ -687,6 +690,30 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         send: () => api.shopChange('PUT', `/gifts/codes/${encodeURIComponent(g.id)}/disabled`, { disabled: off, version }) });
     };
   }
+  async function reviewCard(g) {
+    if (!g?.report) return;
+    const send = action => api.shopChange('POST', `/gifts/sold/${encodeURIComponent(g.id)}/card`, { report: g.report, action });
+    const title = '贺卡投诉 · 尾号 ' + g.tail;
+    const task = openModal(title, '<p class="is-late" role="status">载入中…</p>');
+    if (!task) return;
+    let c;
+    try { c = await send('view'); } catch (err) {
+      if (dialogs.isCurrent(task)) openModal(title, `<p role="alert">${esc(err.message)}</p>`);
+      return;
+    }
+    if (!dialogs.isCurrent(task)) return;
+    const content = [['送给', c.to], ['祝福', c.text], ['落款', c.from]].filter(x => x[1])
+      .map(([name, text]) => `<div><dt>${name}</dt><dd data-sensitive>${esc(text).replaceAll('\n', '<br>')}</dd></div>`).join('');
+    openModal(title, `<dl class="shop-sum">${content}</dl>`, '<button type="button" class="btn" id="card-keep">保留</button><button type="button" class="btn btn--danger" id="card-hide">隐藏</button>');
+    d('#card-hide').onclick = () => edit(title, '<p>清除贺卡文字并换回默认封面，礼品码仍能兑换。</p>', {
+      confirm: '确认隐藏', danger: true, send: () => send('hide'), message: '已隐藏',
+    });
+    d('#card-keep').onclick = async () => {
+      const result = await dialogs.runPending(() => send('keep'), { verify: async () => ({ adopted: await load(), committed: true }) });
+      if (result?.ok) load();
+    };
+  }
+
   function returnGift(g) {
     edit('退回余额 · ' + g.buyer, `<p>退回后尾号 ${esc(g.tail)} 的码不能再兑换，${yuan(g.price)} 退回${esc(g.buyer)}的余额。</p>`, {
       confirm: '退回', danger: true, message: '金额已退回余额', send: () => api.shopChange('POST', `/gifts/sold/${encodeURIComponent(g.id)}/return`),
@@ -925,6 +952,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     else if (set.giftExport) exportGifts(find('batches', 'id', set.giftExport));
     else if (set.giftBatch) lookAtGifts(find('batches', 'id', set.giftBatch), data);
     else if (set.giftOff) stopGifts(find('batches', 'id', set.giftOff), data);
+    else if (set.cardReview) reviewCard(find('reports', 'id', set.cardReview));
     else if (set.giftReturn) returnGift(find('sold', 'id', set.giftReturn));
     else if ('levelsEdit' in set) editLevels(data);
     else if (set.levelPrices) editLevelPrices(find('products', 'id', set.levelPrices), data);

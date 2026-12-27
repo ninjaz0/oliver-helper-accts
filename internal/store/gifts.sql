@@ -61,3 +61,10 @@ CREATE INDEX IF NOT EXISTS idx_gift_batch ON gift_codes(batch_id) WHERE batch_id
 CREATE INDEX IF NOT EXISTS idx_gift_product ON gift_codes(product_id);
 -- Every visit to the shop asks whether there is any.
 CREATE INDEX IF NOT EXISTS idx_gift_open ON gift_codes(status) WHERE status='open';
+
+-- A complaint identifies one frozen revision. No copy of the message.
+CREATE TABLE IF NOT EXISTS gift_card_reports (
+    gift_id TEXT PRIMARY KEY REFERENCES gift_codes(id),
+    id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN ('pending','kept','hidden'))
+);

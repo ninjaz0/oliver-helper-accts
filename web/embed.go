@@ -4,7 +4,7 @@ import "embed"
 
 // Assets embeds the compiled-in customer portal (served at /) and admin console (served at /admin/) static files.
 //
-//go:embed *.html *.css *.js *.svg *.png admin
+//go:embed *.html *.css *.js *.svg *.png *.jpg admin
 var Assets embed.FS
 
 // TokensCSS shares the web color, type and spacing variables with desktop clients.
