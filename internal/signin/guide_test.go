@@ -102,6 +102,7 @@ func TestGuideInARealBrowser(t *testing.T) {
 		"error-once,en":                   {false, []string{StepCode, StepNext, StepConsent}, "mail"},
 		"dead":                            {false, []string{"正在重新打开登录页", StepEmail, StepConsent}, "mail"},
 		"keys":                            {false, []string{StepPassword, StepCode, StepConsent}, "mail"},
+		"password-first,asks":             {false, []string{StepEmail, StepPassword, StepCode, StepConsent}, "mail"},
 		"slow":                            {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
 		"mailbox,refuse-password":         {true, []string{StepPassword, StepUseMail, StepMail, StepCode, StepConsent}, ""},
 		"mailbox,no-password":             {true, []string{StepEmail, StepMail, StepCode, StepConsent}, "password"},
