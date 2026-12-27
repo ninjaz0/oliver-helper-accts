@@ -48,7 +48,7 @@ afterEach(async () => { await page.close(); assert.deepEqual(faults, []); });
 const q = s => page.locator(s);
 const click = s => q(s).click();
 const mobile = () => page.setViewportSize({ width: 390, height: 844 });
-const enter = async () => { await page.goto(origin); await click('[data-view="shop"]'); await q('[data-buy]').waitFor(); };
+const enter = async () => { await page.goto(origin); await click('[data-view="shop"]'); await q('[data-buy=p]').waitFor(); };
 const follow = () => page.goto(origin + '/gift/#gift=' + code);
 async function shot(name, compare = false) {
   if (!save && !compare) return;
@@ -103,6 +103,10 @@ test('gift card unwrap, skip and export do not redeem, registration handoff is e
   assert.equal(result.suggestedFilename(), '贺卡.png');
   if (save) await result.saveAs(resolve(save, '09share.png'));
   assert.deepEqual(calls.map(x => x[0]), ['/api/gift/cover', '/api/gift/look']);
+  assert.equal(await q('.parcel-modal').isVisible(), true);
+  assert.ok(await q('.parcel-image').evaluate(img => img.src.startsWith('data:image/png;base64,') && img.naturalWidth === 1080));
+  await click('.parcel-modal .btn:not(.btn--primary)');
+  await page.waitForTimeout(650);
   await click('main > button'); await q('#reg-gift').waitFor();
   assert.equal(await q('#reg-invite').inputValue(), code);
   assert.equal(page.url(), origin + '/');
@@ -118,6 +122,7 @@ test('gift card reduced motion, literal text, report and signed-in handoff', asy
   assert.equal(await q('main > button').innerText(), '收下');
   await shot('literal');
   await click('#report-card'); await click('dialog .btn--primary'); await page.getByText('已投诉').waitFor();
+  await page.waitForTimeout(650);
   await click('main > button'); await q('#redeem-code').waitFor();
   assert.equal(await q('#redeem-code').inputValue(), code);
   assert.equal(calls.some(([p]) => p === '/api/shop/redeem'), false);
@@ -200,7 +205,7 @@ test('gift card long message fits narrow screens, default animation finishes aut
   await shot('14narrow');
   await click('#save-card'); await q('.parcel-modal .btn--primary:enabled').waitFor();
   await q('dialog [name=to]').check(); await q('dialog [name=from]').check();
-  assert.ok(await q('canvas').evaluate(c => c.height > 1440));
+  assert.ok(await q('.parcel-image').evaluate(async img => { await img.decode(); return img.naturalHeight > 1440; }));
 });
 
 test('gift card failed read still offers redemption', async () => {
@@ -239,7 +244,7 @@ test('gift card default greeting and local exports for all six covers', async ()
     assert.equal(await q('#report-card').count(), 0);
     if (cover === 'moon') await shot('12darkopen');
     await click('#save-card'); await q('.parcel-modal .btn--primary:enabled').waitFor();
-    assert.deepEqual(await q('canvas').evaluate(c => [c.width, c.height]), [1080, 1440]);
+    assert.deepEqual(await q('.parcel-image').evaluate(async img => { await img.decode(); return [img.naturalWidth, img.naturalHeight]; }), [1080, 1440]);
     if (save) {
       const download = page.waitForEvent('download');
       await click('.parcel-modal .btn--primary');
@@ -277,4 +282,116 @@ test('gift card following a second link in the same tab clears the first letter'
   assert.equal(await q('.letter').count(), 0);
   assert.equal(page.url(), origin + '/gift/');
   assert.deepEqual(calls.at(-1), ['/api/gift/cover', { code: next }]);
+});
+
+test('gift payment keeps one request number through a lost receipt, 429 and card changes', async () => {
+  const attempts = [], paid = new Map();
+  await page.route(origin + '/api/shop/gifts', route => {
+    const body = route.request().postDataJSON();
+    if (!body) return route.fallback();
+    attempts.push(body);
+    if (attempts.length === 2) return route.fulfill({ status: 429, json: { error: '请稍后再试' } });
+    if (!paid.has(body.idem)) paid.set(body.idem, { ...gift, card: body.card });
+    if (attempts.length === 1) return route.abort();
+    return route.fulfill({ json: paid.get(body.idem) });
+  });
+  await enter(); await click('[data-gift]'); await page.waitForTimeout(650);
+  await click('[form=gift-form]'); await page.getByText('刷新核对', { exact: true }).click();
+  await click('.card-choice'); await click('#cancel-card');
+  await click('.card-choice'); await click('[data-cover=birthday]');
+  await q('#write-card textarea').fill('生日快乐'); await click('[form=write-card]');
+  await page.waitForTimeout(650); await click('[form=gift-form]'); await q('#gift-share').waitFor();
+  assert.equal(attempts.length, 3);
+  assert.equal(paid.size, 1);
+  assert.equal(new Set(attempts.map(a => a.idem)).size, 1);
+  assert.equal(attempts[2].card.cover, 'birthday');
+  assert.equal(await q('.card-sent img').getAttribute('alt'), '送给你');
+  await page.keyboard.press('Escape'); await click('[data-gift]'); await click('.card-choice');
+  assert.equal(await q('#write-card textarea').inputValue(), '');
+});
+
+test('gift card ignores a trailing click on receive and keeps keyboard focus', async () => {
+  await mobile();
+  for (const reducedMotion of ['reduce', 'no-preference']) {
+    await page.emulateMedia({ reducedMotion }); await follow();
+    await q('main > .btn').press('Enter');
+    if (reducedMotion !== 'reduce') await page.getByText('跳过', { exact: true }).click();
+    const accept = page.getByText('收下', { exact: true });
+    await accept.waitFor();
+    assert.ok(await accept.evaluate(b => b === document.activeElement));
+    await accept.click();
+    await page.waitForTimeout(650);
+    assert.equal(page.url(), origin + '/gift/');
+    await accept.press('Enter'); await q('#redeem-code').waitFor();
+  }
+});
+
+test('gift draft stays with the product on dismissal and after price, balance or stock changes', async () => {
+  const failures = ['price_changed', 'insufficient_balance', 'sold_out'];
+  shop.products.push({ ...product, id: 'p2', gift: true });
+  await page.route(origin + '/api/shop/gifts', route => {
+    if (!route.request().postDataJSON()) return route.fallback();
+    return route.fulfill({ status: 409, json: { code: failures.shift(), error: '请重试' } });
+  });
+  await enter(); await click('[data-gift=p]'); await click('.card-choice');
+  assert.ok(await q('.covers img').evaluateAll(imgs => imgs.length === 6 && imgs.every(i => i.src.endsWith('-small.jpg'))));
+  await click('[data-cover=climb]'); await q('#write-card textarea').fill('一起到山顶');
+  await page.mouse.click(4, 4); await q('#write-card').waitFor({ state: 'detached' });
+  await click('[data-gift=p2]'); await click('.card-choice');
+  assert.equal(await q('#write-card textarea').inputValue(), '');
+  await page.keyboard.press('Escape');
+  for (let i = 0; i < 4; i++) {
+    await click('[data-gift=p]'); await click('.card-choice');
+    assert.equal(await q('#write-card textarea').inputValue(), '一起到山顶');
+    assert.equal(await q('[data-cover=climb]').getAttribute('aria-pressed'), 'true');
+    if (i === 3) break;
+    await click('[form=write-card]'); await page.waitForTimeout(650);
+    await click('[form=gift-form]'); await q('#gift-form').waitFor({ state: 'detached' });
+  }
+  assert.deepEqual(failures, []);
+  assert.equal(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]).includes('一起到山顶')), false);
+});
+
+test('gift card invalid marks do not overflow the editor or an older letter', async () => {
+  await mobile(); await enter(); await click('[data-gift]'); await click('.card-choice');
+  const text = 'x' + 'ำ'.repeat(30);
+  await q('#write-card textarea').fill(text);
+  assert.ok(await q('[form=write-card]').isDisabled());
+  assert.equal(await q('.letter-preview .letter').count(), 0);
+  gift.card = { cover: 'moon', text };
+  await follow(); await click('.wrapped'); await q('.letter').waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+});
+
+test('gift draft is cleared when the portal detects another signed-in account', async () => {
+  await enter(); await click('[data-gift]'); await click('.card-choice');
+  await q('#write-card textarea').fill('只给第一位'); await click('[form=write-card]');
+  await page.keyboard.press('Escape');
+  await page.route(origin + '/api/state', route => route.fulfill({ json: {
+    role: 'tenant', tenantId: 'other', tenants: [{ id: 'other', name: '小明', userKind: 'exclusive' }],
+    devices: [], grants: [], accounts: [], serverTime: new Date().toISOString(),
+  } }));
+  await click('#btn-portal-refresh'); await page.getByText('小明', { exact: true }).first().waitFor({ state: 'attached' });
+  await click('[data-view=shop]'); await click('[data-gift]'); await click('.card-choice');
+  assert.equal(await q('#write-card textarea').inputValue(), '');
+});
+
+test('gift image remains available for long press if the browser ignores downloads', async () => {
+  await mobile(); await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.addInitScript(() => { HTMLAnchorElement.prototype.click = () => {}; });
+  await follow(); await click('.wrapped'); await click('#save-card');
+  const png = q('.parcel-image');
+  await q('.parcel-modal .btn--primary:enabled').waitFor();
+  const original = await png.getAttribute('src');
+  assert.ok(original.startsWith('data:image/png;base64,'));
+  await q('.parcel-modal [name=to]').check();
+  assert.ok(await png.getAttribute('src') !== original);
+  await q('.parcel-modal [name=to]').uncheck();
+  await click('.parcel-modal .btn--primary');
+  assert.ok(await png.isVisible());
+  assert.ok(await png.getAttribute('src') === original);
+  await q('.save-hint').waitFor();
+  await shot('16longpress');
+  await click('.parcel-modal .btn:not(.btn--primary)');
+  await q('.parcel-modal').waitFor({ state: 'detached' });
 });

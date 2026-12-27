@@ -3,7 +3,7 @@
 import { api } from './api.js';
 import { giftFrom } from './gifts.js';
 import { art, cardInside, coverOf, greeting, segments } from './gift-card.js';
-import { still, timing } from './motion.js';
+import { pressGuard, still, timing } from './motion.js';
 
 const code = giftFrom(location.hash)?.code;
 history.replaceState(null, '', '/gift/');
@@ -57,20 +57,25 @@ function openLetter(product) {
     <div class="parcel-tools"><button class="link-btn" id="save-card">保存贺卡</button>
     ${c.to || c.from || c.text ? '<button class="link-btn" id="report-card">投诉</button>' : ''}</div>`;
   const button = main.querySelector('.btn'), book = main.querySelector('.unwrap');
-  button.onclick = receive;
+  const presses = pressGuard(button);
+  button.focus({ preventScroll: true });
   main.querySelector('#save-card').onclick = () => saveCard(c);
   const report = main.querySelector('#report-card');
   if (report) report.onclick = () => reportCard(c, report);
-  if (still()) return;
-  const fold = book.querySelector('.fold'), glints = book.querySelector('.glints');
-  const run = timing(3, 'standard'), duration = run.duration;
   const animations = [];
+  let finished = false;
   function finish() {
+    if (finished) return;
+    finished = true;
     for (const a of animations) a.cancel();
     book.onclick = null;
     button.textContent = '收下';
-    button.onclick = receive;
+    presses.opened();
+    button.onclick = e => { if (presses.deliberate(e)) receive(); };
   }
+  if (still()) return finish();
+  const fold = book.querySelector('.fold'), glints = book.querySelector('.glints');
+  const run = timing(3, 'standard'), duration = run.duration;
   try {
     button.textContent = '跳过';
     button.onclick = book.onclick = finish;
@@ -158,33 +163,39 @@ function paint(canvas, image, cover, lines) {
 
 function saveCard(card) {
   const options = [['to', '称呼', card.to], ['text', '想说的话', card.text || greeting], ['from', '落款', card.from]].filter(x => x[2]);
-  const el = dialog('保存贺卡', `<canvas data-sensitive></canvas><div class="parcel-tools">${options.map(([key, label]) =>
+  const el = dialog('保存贺卡', `<img data-sensitive class="parcel-image" alt="贺卡图片"><p class="save-hint" hidden role="status">也可以长按图片保存</p><div class="parcel-tools">${options.map(([key, label]) =>
     `<label class="checkbox-row"><input type="checkbox" name="${key}" ${key === 'text' ? 'checked' : ''}>${label}</label>`).join('')}</div>`, '保存图片');
-  const canvas = el.querySelector('canvas'), save = el.querySelector('.btn--primary'), image = new Image();
+  const canvas = document.createElement('canvas'), image = new Image();
+  const preview = el.querySelector('.parcel-image'), save = el.querySelector('.btn--primary');
+  const alert = el.querySelector('[role=alert]'), hint = el.querySelector('.save-hint');
+  el.querySelector('.btn').textContent = '关闭';
   save.disabled = true;
   const draw = () => {
     const lines = options.filter(([key]) => el.querySelector('[name=' + key + ']').checked).map(([key, , text]) => [text, key === 'text' ? 60 : 48]);
-    paint(canvas, image, card.cover, lines);
+    // Do not leave the previous image available if hiding a name fails.
+    preview.removeAttribute('src');
+    save.disabled = true;
+    alert.textContent = '';
+    try {
+      paint(canvas, image, card.cover, lines);
+      const png = canvas.toDataURL('image/png');
+      if (!png.startsWith('data:image/png;base64,')) throw new Error();
+      preview.src = png;
+      save.disabled = false;
+    } catch {
+      alert.textContent = '图片生成失败，请重试。';
+    }
   };
-  image.onload = () => { draw(); el.onchange = draw; save.disabled = false; };
-  image.onerror = () => { el.querySelector('[role=alert]').textContent = '封面加载失败，请稍后重试。'; };
+  image.onload = () => { draw(); el.onchange = draw; };
+  image.onerror = () => { alert.textContent = '封面加载失败，请稍后重试。'; };
   image.src = art(card.cover);
   save.onclick = () => {
-    save.disabled = true;
-    canvas.toBlob(blob => {
-      if (!el.open) return;
-      if (!blob) {
-        el.querySelector('[role=alert]').textContent = '图片生成失败，请重试。';
-        save.disabled = false;
-        return;
-      }
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = '贺卡.png';
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-      el.close();
-    });
+    // In-app browsers may ignore download. Keep the actual image available.
+    hint.hidden = false;
+    const a = document.createElement('a');
+    a.href = preview.src;
+    a.download = '贺卡.png';
+    a.click();
   };
 }
 

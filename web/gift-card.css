@@ -36,7 +36,7 @@
   .modal:has(#write-card) :is(.modal__head,.modal__body,.modal__foot) { padding-inline: 18px; }
   .modal:has(#write-card) .btn { padding-inline: 14px; }
 }
-.parcel { display: grid; justify-items: center; align-content: safe center; padding: 26px 20px; }
+.parcel { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; align-content: safe center; padding: 26px 20px; }
 .parcel main { width: min(306px, 100%); min-width: 0; text-align: center; min-height: min(690px, 90dvh); }
 .parcel-brand { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0 auto clamp(30px, 7dvh, 64px); font-weight: 600; }
 .parcel-brand img { width: 28px; }
@@ -47,7 +47,8 @@
 .parcel-tools { display: flex; align-items: center; justify-content: center; gap: 24px; margin: 10px auto 0; }
 .parcel-tools .link-btn { color: var(--ink-secondary); }
 .parcel-modal { text-align: left; }
-.parcel-modal canvas { display: block; margin: auto; width: min(100%, 350px, 42dvh); border-radius: 6px; box-shadow: var(--shadow-2); }
+.parcel-modal .save-hint { margin: 10px 0 0; text-align: center; color: var(--ink-secondary); font-size: var(--text-sm); }
+.parcel-modal .parcel-image { -webkit-touch-callout: default; display: block; margin: auto; width: min(100%, 350px, 42dvh); border-radius: 6px; box-shadow: var(--shadow-2); }
 .parcel-modal .parcel-tools { flex-wrap: wrap; gap: 8px 16px; }
 .wrapped, .unwrap { position: relative; display: block; width: 100%; margin: 0 auto clamp(36px, 7dvh, 58px); border-radius: 6px; perspective: 2250px; }
 .wrapped { aspect-ratio: 3 / 4; border: none; background: #f7edd7; padding: 0; cursor: pointer; transform: rotate(-3deg); }
@@ -57,7 +58,7 @@
 .glints { position: absolute; inset: -22px -18px; overflow: hidden; pointer-events: none; }
 .glints i { position: absolute; top: 48%; left: 48%; font: 22px/1 serif; color: #e89629; opacity: 0; }
 .glints i:nth-child(even) { color: #f78c6c; font-size: 26px; }
-.letter { min-height: 408px; padding: 26px 26px 0; display: flex; flex-direction: column; background: linear-gradient(110deg,#fffcf0,#fcf3df); border-radius: 6px; overflow-wrap: anywhere; color: #452e2a; text-align: left; font: 600 20px/1.65 "Songti SC", STSong, serif; }
+.letter { min-height: 408px; overflow: clip; padding: 26px 26px 0; display: flex; flex-direction: column; background: linear-gradient(110deg,#fffcf0,#fcf3df); border-radius: 6px; overflow-wrap: anywhere; color: #452e2a; text-align: left; font: 600 20px/1.65 "Songti SC", STSong, serif; }
 .letter header { position: relative; display: flex; align-items: center; justify-content: space-between; min-height: 84px; }
 .letter header strong { max-width: 54%; font-weight: 600; }
 .letter-stamp { background: #fffef7; padding: 6px; width: 78px; height: 77px; transform: rotate(8deg); box-shadow: 0 2px 5px #482b2015; }

@@ -109,8 +109,17 @@ test('gift cards accept graphemes, quote markup and only select local art', asyn
   assert.equal(cardIssue({ text: 'Happy New Year My Dear' }), '');
   assert.equal(art('//example.invalid'), '/card-moon.jpg');
   assert.equal(cardIssue({ text: '👩‍💻'.repeat(60), to: '张'.repeat(12) }), '');
-  for (const text of ['🎉'.repeat(61), 'https://example.invalid', 'abc.example', 'a\u202e', code]) assert.ok(cardIssue({ text }));
+  for (const text of ['🎉'.repeat(61), 'https://example.invalid', 'abc.org', 'a\u202e', code]) assert.ok(cardIssue({ text }));
   const html = cardInside({ text: '<img src="x">', from: '<b>', to: '<script>' }, plus);
   assert.match(html, /&lt;img/);
   assert.doesNotMatch(html, /<script>|<b>|src="x"/);
+});
+
+test('gift card allows greetings and flags, rejects stacked marks, blank signatures and codes', async () => {
+  const { cardIssue } = await import('../gift-card.js');
+  for (const text of ['hahahahahahahaha', '6666666666666666', 'Dear Mr.Wang', 'Thanks.See you', 'Best days ever made',
+    '🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}', '👨‍👩‍👧‍👧', '你好！']) assert.equal(cardIssue({ text }), '', text);
+  for (const text of ['AAAA-BBBB-CCCC-DDDD', '6666-6666-6666-6666', 'K7QM3XRD9FWTHB2V', '看看example.org吧', '例子。中国',
+    'a\u{e0067}', 'x' + '\u0e34'.repeat(30), 'x' + '\u0e33'.repeat(30), 'a' + '\u0300'.repeat(5)]) assert.ok(cardIssue({ text }), text);
+  for (const from of ['\u200d', '\u2800', '\u3164', '\ufe0f', '\u0300']) assert.ok(cardIssue({ from }), from);
 });

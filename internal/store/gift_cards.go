@@ -18,8 +18,52 @@ type GiftCard struct {
 	Text  string `json:"text,omitempty"`
 }
 
-var cardLink = regexp.MustCompile(`(?i)(://|www[.。．]|(?:mailto|https?|tel|javascript|data):|[a-z0-9-]+[.。．][a-z]{2,}|[\p{L}0-9-]+[.．](?:com|cn|中国|公司|网络)|(?:[0-9]{1,3}\.){3}[0-9]{1,3})`)
-var cardCode = regexp.MustCompile(`(?i)(?:[a-hjkmnp-z2-9]{4}[\s-]*){3}[a-hjkmnp-z2-9]{4}`)
+// Keep in sync with web/gift-card.js. Plain text is never linkified.
+var cardLink = regexp.MustCompile(`(?i)(://|www[.。．]|(?:mailto|https?|tel|javascript|data):|[\p{L}0-9-]+[.。．](?:(?:com|cn|net|org|edu|gov|io|me|co|app|dev|xyz|top|info|cc|vip|tv|ai|uk|hk|tw|jp)(?:[^a-z0-9-]|$)|中国|公司|网络)|(?:[0-9]{1,3}\.){3}[0-9]{1,3})`)
+var cardCode = regexp.MustCompile(`(?i)(?:[a-hjkmnp-z2-9]{4}-){3}[a-hjkmnp-z2-9]{4}`)
+var compactCode = regexp.MustCompile(`(?i)\b[a-hjkmnp-z2-9]{16}\b`)
+
+func containsCardCode(s string) bool {
+	if cardCode.MatchString(s) {
+		return true
+	}
+	for _, code := range compactCode.FindAllString(s, -1) {
+		if strings.ContainsFunc(code, unicode.IsDigit) && strings.ContainsFunc(code, unicode.IsLetter) {
+			return true
+		}
+	}
+	return false
+}
+
+// Subdivision flags use invisible tag letters after a black flag.
+var cardFlag = regexp.MustCompile(`🏴[\x{e0061}-\x{e007a}]{2,6}\x{e007f}`)
+
+func validCardText(s string, multiline bool) bool {
+	visible := s == ""
+	if strings.Count(s, "\n") > 2 {
+		return false
+	}
+	clusters := uniseg.NewGraphemes(cardFlag.ReplaceAllString(s, "🏴"))
+	for clusters.Next() {
+		marks := 0
+		for _, r := range clusters.Str() {
+			switch {
+			case r == '\n' && multiline, r == '\u200d':
+			case unicode.IsControl(r), unicode.Is(unicode.Cf, r), r == '\u2028', r == '\u2029':
+				return false
+			case unicode.IsMark(r), r == '\u0e33', r == '\u0eb3':
+				// Thai and Lao AM also extend a grapheme but are classified as letters.
+				marks++
+				if marks > 4 {
+					return false
+				}
+			case !unicode.IsSpace(r) && !strings.ContainsRune("\u115f\u1160\u2800\u3164\uffa0", r):
+				visible = true
+			}
+		}
+	}
+	return visible
+}
 
 func (c GiftCard) valid() error {
 	switch c.Cover {
@@ -35,15 +79,10 @@ func (c GiftCard) valid() error {
 		if len(s) > limit*32 || uniseg.GraphemeClusterCount(s) > limit {
 			return coded(ErrInvalid, "card_length", "称呼和落款各限 12 字，祝福限 60 字")
 		}
-		if strings.ContainsFunc(s, func(r rune) bool {
-			if r == '\n' && i == 2 {
-				return false
-			}
-			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) && r != '\u200d' || r == '\u2028' || r == '\u2029'
-		}) || strings.Count(s, "\n") > 2 {
-			return coded(ErrInvalid, "card_format", "请移除特殊控制字符，祝福最多换行两次")
+		if !validCardText(s, i == 2) {
+			return coded(ErrInvalid, "card_format", "请检查空白和叠加符号，祝福最多换行两次")
 		}
-		if cardLink.MatchString(s) || cardCode.MatchString(s) {
+		if cardLink.MatchString(s) || containsCardCode(s) {
 			return coded(ErrInvalid, "card_link", "贺卡里不能放链接或礼品码")
 		}
 	}

@@ -840,7 +840,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 **错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`renewal_exists`（已经续费）、`card_changed`（补发时账号已换过）、`shop_paused`、`payment_unclear`（上一笔付款暂时无法核对，稍后重试）、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
 
-**礼品贺卡**　`card` 的可选字段为 `cover`（默认 `moon`，另有 `birthday`、`newyear`、`thanks`、`climb`、`simple`）、`to` 和 `from`（各 12 字）、`text`（60 字，最多换行两次）。按字素计数，每项另限字数上限的 32 倍字节。纯文本，不接受链接、礼品码和异常控制字符。校验错误 `card_cover`、`card_length`、`card_format`、`card_link` 均在扣款前返回。不传 `card` 保持无卡。
+**礼品贺卡**　`card` 的可选字段为 `cover`（默认 `moon`，另有 `birthday`、`newyear`、`thanks`、`climb`、`simple`）、`to` 和 `from`（各 12 字）、`text`（60 字，最多换行两次）。按字素计数，每项另限字数上限的 32 倍字节。每个字最多 4 个叠加符号。非空字段须有可见字符，仅接受纯文本，拒绝常见网址、四组四位横线分隔的礼品码、字母数字混合的连续 16 位礼品码和异常控制字符。校验错误 `card_cover`、`card_length`、`card_format`、`card_link` 均在扣款前返回。不传 `card` 保持无卡。
 
 | 接口 | 说明 |
 | --- | --- |

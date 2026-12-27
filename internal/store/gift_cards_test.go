@@ -5,6 +5,24 @@ import (
 	"testing"
 )
 
+func TestGiftCardGreetingExamples(t *testing.T) {
+	for _, text := range []string{"hahahahahahahaha", "6666666666666666", "Dear Mr.Wang", "Thanks.See you", "Best days ever made", "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f", "👨‍👩‍👧‍👧", "你好！"} {
+		if _, err := (GiftCard{Text: text}).normalized(); err != nil {
+			t.Errorf("rejected %q: %v", text, err)
+		}
+	}
+	for _, text := range []string{"AAAA-BBBB-CCCC-DDDD", "6666-6666-6666-6666", "K7QM3XRD9FWTHB2V", "看看example.org吧", "例子。中国", "a\U000e0067", "x" + strings.Repeat("\u0e34", 30), "x" + strings.Repeat("\u0e33", 30), "a" + strings.Repeat("\u0300", 5)} {
+		if _, err := (GiftCard{Text: text}).normalized(); err == nil {
+			t.Errorf("allowed %q", text)
+		}
+	}
+	for _, text := range []string{"\u200d", "\u2800", "\u3164", "\ufe0f", "\u0300"} {
+		if _, err := (GiftCard{From: text}).normalized(); err == nil {
+			t.Errorf("invisible signature %q", text)
+		}
+	}
+}
+
 func TestGiftCardInputs(t *testing.T) {
 	if _, err := (GiftCard{Text: "Happy New Year My Dear"}).normalized(); err != nil {
 		t.Fatal(err)
