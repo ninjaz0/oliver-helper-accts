@@ -43,6 +43,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/shop", user(s.handleShop))
 	s.registerGiftRoutes(mux, user)
 	s.registerTeamRoutes(mux, user)
+	s.registerFinanceRoutes(mux)
 	mux.HandleFunc("POST /api/shop/level/seen", user(s.handleLevelSeen))
 	mux.HandleFunc("POST /api/shop/quote", user(s.handleQuote))
 	mux.HandleFunc("POST /api/shop/coupons/seen", user(s.handleCouponsSeen))

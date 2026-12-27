@@ -1,3 +1,4 @@
+import { createFinance } from './finance.js';
 import { enter, flip, morph, refresh, startMotion } from '../motion.js';
 import { api, createLatestRequest, consumeSessionChangeNotice, createServerClock, createStatePoller, setUnauthorizedHandler, setVerifyHandler, watchSessionChanges } from '../api.js';
 import { createModalController } from '../modal.js';
@@ -314,6 +315,7 @@ const exclusive = createExclusiveAdmin({
     renderAll();
   },
 });
+const finance = createFinance({ workspace: $('#workspace'), snapshot: () => state.snap, openModal, closeModal, setModalLocked, toast, clock, pageHead });
 const shopAdmin = createShopAdmin({ workspace: () => $('#workspace'), snapshot: () => state.snap, openModal, closeModal, dialogs, toast, changed: () => overview.reload() });
 const visits = createVisits({ workspace: $('#workspace'), toast, redraw: () => overview.draw(),
   navigate(tab) { state.tab = tab; renderAll(); },
@@ -342,7 +344,7 @@ function pageHead(title, back, { mono = false, actions = '' } = {}) {
   if (title) $('#sub-nav').hidden = true;
   if (slot.shown !== actions) { slot.innerHTML = actions; slot.shown = actions; }
 }
-$('#page-back').onclick = () => state.tab === 'churn' ? visits.back() : ip.back();
+$('#page-back').onclick = () => state.tab === 'finance' ? finance.back() : state.tab === 'churn' ? visits.back() : ip.back();
 $('#page-actions').onclick = (e) => { const btn = e.target.closest('[data-ip-lookup]'); if (btn) ip.lookup(btn); };
 const announcementAdmin = createAnnouncementAdmin({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast, clock, tenants: () => state.snap.tenants });
 const incidentAdmin = createIncidentAdmin({ workspace: $('#workspace'), openModal, closeModal, setModalLocked, toast });
@@ -381,6 +383,7 @@ function resetWorkspace() {
   incidentAdmin.close();
   announcementAdmin.close();
   shopAdmin.reset();
+  finance.close();
   visits.enter('');
   overview.reset();
   setModalLocked(false);
@@ -631,6 +634,7 @@ $('#btn-refresh').addEventListener('click', async () => {
   egress.refresh();
   ip.refresh();
   if (state.tab === 'shop') shopAdmin.reload();
+  if (state.tab === 'finance') await finance.reload();
   if (state.tab === 'errors') $('#error-list')?.resetOrder();
   visits.reload();
   overview.reload();
@@ -759,7 +763,9 @@ $('#sub-nav').addEventListener('click', (e) => {
 
 $('#btn-primary-cta').addEventListener('click', () => {
   const isPlatform = state.snap && state.snap.role === 'platform';
-  if (state.tab === 'announcements' && isPlatform) {
+  if (state.tab === 'finance' && isPlatform) {
+    finance.write();
+  } else if (state.tab === 'announcements' && isPlatform) {
     announcementAdmin.write();
   } else if (state.tab === 'tenants' && isPlatform) {
     openTenantModal();
@@ -875,7 +881,8 @@ function renderAll() {
   if (!state.snap) return;
   if (renderedTab === pageOf(state.tab)) return preserveView(drawPage);
   const from = renderedTab;
-  if (from === 'churn') pageHead();
+  if (from === 'churn' || from === 'finance') pageHead();
+  finance.close();
   renderedTab = pageOf(state.tab);
   historyRequests.abort();
   detailRequests.abort();
@@ -908,7 +915,7 @@ function drawPage() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['churn', 'exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'announcements', 'shop'].includes(state.tab)) {
+  if (!isPlatform && ['churn', 'exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'announcements', 'shop', 'finance'].includes(state.tab)) {
     state.tab = 'overview';
   }
 
@@ -948,6 +955,7 @@ function drawPage() {
     announcements: ['电脑', '写公告'],
     grants: ['电脑', '发放授权'],
     shop: ['商店', ''],
+    finance: ['财务', '记一笔'],
     usage: ['用量', ''],
     errors: ['记录', ''],
     audit: ['记录', ''],
@@ -1016,6 +1024,9 @@ function drawPage() {
     case 'updates':
       clientUpdates.show();
       break;
+    case 'finance':
+      finance.show();
+      break;
     case 'shop':
       shopAdmin.show();
       break;
@@ -1075,6 +1086,7 @@ function renderAccountManagement(snap) {
             <button type="button" class="segmented__item" data-tab="accounts" data-scope="pool">号池 <span class="num"></span></button>
             <button type="button" class="segmented__item" data-tab="accounts" data-scope="deleted">已删除</button>
           </div>
+          <button type="button" class="link-btn" data-fin="batch">批量补填成本</button>
           <div class="tools__more" id="account-tools">
             <input type="search" class="input input--search" id="acc-search" aria-label="搜索账号" placeholder="搜索" value="${esc(state.accountSearch)}">
             <select class="select" id="acc-state" aria-label="按状态筛选"></select>

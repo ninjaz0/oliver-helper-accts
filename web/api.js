@@ -141,7 +141,7 @@ async function send(method, path, body, { signal, timeoutMs = 30000 } = {}) {
     if (!res.ok) {
       // Drop the entire address view (including dialogs) before rechecking the role.
       if (res.status === 403 && generation === loginGeneration && data?.code !== 'verify_required' &&
-          (path.startsWith('/api/admin/ip/') || path.startsWith('/api/admin/egress/'))) {
+          (path.startsWith('/api/admin/ip/') || path.startsWith('/api/admin/egress/') || path.startsWith('/api/admin/finance'))) {
         unauthorizedHandler?.(403);
       }
       throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
@@ -242,6 +242,8 @@ export const api = {
   checkTopup: (no) => request('POST', `/api/wallet/topups/${encodeURIComponent(no)}/check`, {}),
   invite: (opts) => request('GET', '/api/invite', undefined, opts),
   inviteSeen: (kind, steps) => request('POST', '/api/invite/seen', { kind, steps }),
+  finance: (params, opts) => request('GET', '/api/admin/finance' + query(params), undefined, opts),
+  saveFinance: (items) => request('POST', '/api/admin/finance', { items }),
   // Shop administration, path relative to /api/admin/shop.
   visits: (view, offset, opts) => request('GET', '/api/admin/churn?view=' + view + '&offset=' + offset, undefined, opts),
   visitAction: (id, action, version, opts) => request('POST', '/api/admin/churn/' + encodeURIComponent(id), { action, version }, opts),
