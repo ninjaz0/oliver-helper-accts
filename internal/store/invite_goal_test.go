@@ -296,6 +296,14 @@ func TestGiftOrdersDoNotCount(t *testing.T) {
 		exclusiveOK(t, f.st.CancelOrder(o.ID, "", "platform", ""))
 		state(other, FriendNone)
 		spent(10000)
+		f.readyCard("two", "plus")
+		o = f.redeem(f.quickUser("guest"), f.buyGift(other, p).Code)
+		spent(20000)
+		f.now = f.now.Add(7 * 24 * time.Hour)
+		must(f.st.RefundOrder(o.ID, "", "platform"))
+		spent(12500)
+		pending = 250 // a quarter of the rebate is left
+		state(other, FriendGift)
 		f.giftBooks()
 		// What either of them pays for later counts.
 		help := f.product(Product{Name: "协助", Effect: EffectManual, Price: 10000})

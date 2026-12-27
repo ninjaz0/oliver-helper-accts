@@ -178,7 +178,7 @@ func addGifts(q reader, inviter string, limit int, friends []friend) error {
 		}
 		f := at[id]
 		f.earned(rebate, amount)
-		if status != OrderCancelled && status != OrderRefunded {
+		if status != OrderCancelled {
 			f.is(FriendGift)
 		}
 		return nil
