@@ -247,7 +247,7 @@ function openGift() {
   const code = state.gift;
   if (!code || state.snap?.role === 'platform') return;
   delete state.gift;
-  setPage('shop');
+  if (view !== 'team') setPage('shop'); // the team stays behind the window
   shop.redeem(code);
 }
 // A team stays in the address bar until somebody has signed in: chat programs open

@@ -2349,6 +2349,32 @@ test('a friend sees the team first, registers without a code and lands in it', a
   assert.equal(await page.locator('#auth-team').isVisible(), false);
 });
 
+test('a gift that was accepted before opens in front of the team, not instead of it', async () => {
+  const code = 'K7QM3XRD9FWT', team = { id: '', code, productId: 'x', name: 'Plus 独享账号', plan: 'plus', days: 28, price: 6100, list: 6800, need: 3, status: 'waiting', people: [{ name: '小' }], endsAt: new Date(Date.now() + 8.64e7).toISOString() };
+  page.setDefaultTimeout(4000);
+  let state = null;
+  await page.route('https://motion.test/index.html', route => route.fulfill({ path: new URL('../index.html', import.meta.url).pathname }));
+  await page.route('https://motion.test/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/state') return state ? route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } }) : route.fulfill({ status: 401, json: {} });
+    if (path === '/api/auth/register') state = customer();
+    const gift = { name: 'Plus 独享账号', plan: 'plus', days: 28 };
+    const shop = { products: [], redeem: true, wallet: { cash: 0, bonus: 0 }, topupMin: 100, topupMax: 200000, canTopup: true };
+    return route.fulfill({ json: { '/api/team/look': team, '/api/gift': { open: true }, '/api/gift/look': gift, '/api/shop/redeem/look': { kind: 'gift', gift }, '/api/shop': shop, '/api/shop/orders': { orders: [] }, '/api/shop/teams/look': { ...team, id: 'team_1', own: 6800, deal: { price: 6100, need: 3, base: 6800, baseName: '普通价' } } }[path] || {} });
+  });
+  await page.goto('https://motion.test/index.html#redeem=K7QM-3XRD-9FWT-HB2V');
+  await page.locator('#reg-invite').waitFor();
+  await page.evaluate(c => { location.hash = 'group=' + c; }, code);
+  await page.locator('[data-guest=register]').click();
+  await page.locator('#reg-user').fill('bob');
+  await page.locator('#reg-pass').fill('correct horse');
+  await page.locator('#reg-again').fill('correct horse');
+  await page.locator('#register-form [type=submit]').click();
+  await page.locator('#portal-modal[open]').waitFor();
+  assert.match(await page.locator('#portal-modal').textContent(), /兑换/);
+  assert.equal(await page.locator('[data-team-join]').count(), 1);
+});
+
 // Seconds pass quickly on these pages.
 const quick = 'const real = window.setInterval; window.setInterval = (f, ms) => real(f, ms / 100);';
 
