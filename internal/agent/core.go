@@ -52,6 +52,7 @@ var CoreMethods = []string{
 	"switch_account",
 	"remove_personal_slot",
 	"request_swap", "set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "refresh_exclusive", "ip_continue",
+	"announcements", "announcement_read",
 	"shop_get", "shop_buy", "shop_payment", "shop_seen", "shop_payment_link", "register", "register_at_server", "can_register",
 	"exclusive_login_start", "exclusive_login_status", "exclusive_login_secret", "exclusive_login_fail", "exclusive_login_cancel",
 	"voluntary_return",
@@ -182,6 +183,7 @@ type Core struct {
 	budgetStateFresh       bool
 	swapState              RemoteSwapState
 	exclusive              *store.ExclusiveState
+	bulletins              bulletinCache
 	shopOpen               bool
 	renewOrders            map[string]string
 	shop                   shopState

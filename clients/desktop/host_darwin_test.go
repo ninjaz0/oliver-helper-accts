@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -775,5 +776,38 @@ func TestCancellingWaitsForNothing(t *testing.T) {
 	}
 	if h.client != client || h.Snapshot().Lifecycle.Phase == "incompatible" {
 		t.Fatal("takes it for another version")
+	}
+}
+
+func TestIdleAnnouncementUsesOnlyShortLivedHelper(t *testing.T) {
+	dir := stateDir(t)
+	h := testHost(dir, &fakeService{state: "requiresApproval"})
+	h.helper = filepath.Join(dir, "agent")
+	script := "#!/bin/sh\n[ \"$1\" = inspect-announcements ] || exit 1\ncat >/dev/null\necho '{\"ok\":true}'\n"
+	if err := os.WriteFile(h.helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"enrolled":true,"config":{"deviceId":"dev","serverUrl":"https://example.test"},"bulletins":{"hasAnnouncements":true,"announcementsVersion":"v","banners":[{"id":"one","kind":"announcement","revision":1}]}}`), &h.snap); err != nil {
+		t.Fatal(err)
+	}
+	h.snap.Bulletins.Until = time.Now().Add(time.Minute).UnixMilli()
+	raw := json.RawMessage(`{"deviceId":"dev","version":"v","id":"one","revision":1}`)
+	for _, m := range []string{"announcements", "announcement_read"} {
+		if _, err := h.Call(t.Context(), m, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.client != nil || h.inspectSeq != 0 || len(h.Snapshot().Bulletins.Banners) != 0 {
+		t.Fatal("unexpected session or stale banner")
+	}
+	// Finish the inspect-cloud already underway when the receipt was saved.
+	fixture := fmt.Sprintf(`{"schemaVersion":%d,"enrolled":true,"config":{"deviceId":"dev","serverUrl":"https://example.test"},"cloudListHint":"updated","bulletins":{"hasAnnouncements":true,"announcementsVersion":"v","banners":[{"id":"one","kind":"announcement","revision":1},{"id":"new","kind":"incident"}]}}`, agent.SnapshotSchemaVersion)
+	if err := os.WriteFile(h.helper, []byte("#!/bin/sh\n[ \"$1\" = inspect-cloud ] || exit 1\necho '"+fixture+"'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	h.inspectCloud(t.Context(), 0, h.Snapshot())
+	got := h.Snapshot()
+	if got.CloudListHint != "updated" || got.Bulletins == nil || len(got.Bulletins.Banners) != 1 || got.Bulletins.Banners[0].ID != "new" {
+		t.Fatal("in-flight idle state should retain cloud and incident updates")
 	}
 }

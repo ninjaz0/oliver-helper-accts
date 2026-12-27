@@ -121,7 +121,8 @@ type macHost struct {
 	op             operationGate // host transitions, including ownership of parent and child
 	client, parent *ipcClient
 	session        atomic.Pointer[ipcClient] // parent, for what must not wait for op
-	inspectSeq     uint64                    // protected by op, rejects obsolete read-only snapshots
+	bulletinReads  agent.BulletinReads
+	inspectSeq     uint64 // protected by op, rejects obsolete read-only snapshots
 	nextCloudCheck time.Time
 	sessionUntil   time.Time // see continueSession
 	sessionAgain   time.Time
@@ -266,6 +267,7 @@ func (h *macHost) followEgress(now time.Time) {
 }
 func (h *macHost) inspect(parent context.Context) {
 	h.inspectSeq++
+	h.bulletinReads = nil
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	data, err := exec.CommandContext(ctx, h.helper, "inspect-local", "-state-dir", h.dir).Output()
@@ -315,9 +317,11 @@ func (h *macHost) inspectCloud(parent context.Context, seq uint64, local agent.L
 	}
 	if err != nil || json.Unmarshal(data, &remote) != nil || remote.SchemaVersion != agent.SnapshotSchemaVersion ||
 		remote.Config.DeviceID != local.Config.DeviceID || remote.Config.ServerURL != local.Config.ServerURL || remote.Config.TenantID != local.Config.TenantID {
+		local.Bulletins = nil
 		local.CloudListHint = "云端账号加载失败，稍后自动重试"
 		remote = local
 	} else {
+		remote.Bulletins = h.bulletinReads.Apply(seq, remote.Bulletins)
 		remote.AppInfo = local.AppInfo
 		remote.InventoryStatus, remote.CLIProbeStatus, remote.InventoryAt = local.InventoryStatus, local.CLIProbeStatus, local.InventoryAt
 		remote.DesktopRunning = local.DesktopRunning
@@ -617,6 +621,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if m == "announcements" || m == "announcement_read" {
+		return h.announcements(ctx, m, raw)
 	}
 	if p := (struct{ Person bool }{}); m == "exclusive_login_cancel" && json.Unmarshal(raw, &p) == nil && p.Person {
 		return h.callDirectly(ctx, m, raw)

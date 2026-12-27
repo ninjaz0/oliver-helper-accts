@@ -39,7 +39,7 @@ func run(args []string, in io.Reader, out, diag io.Writer) int {
 	if action == "serve-local" {
 		fs.StringVar(&mode, "mode", "background", "")
 	}
-	known := action == "serve-local" || action == "inspect-local" || action == "inspect-cloud" || action == "observe-egress"
+	known := action == "inspect-announcements" || action == "serve-local" || action == "inspect-local" || action == "inspect-cloud" || action == "observe-egress"
 	if !known || fs.Parse(args) != nil || fs.NArg() != 0 || mode != "" && mode != "background" && mode != "session" {
 		fmt.Fprintln(diag, "请使用桌面软件")
 		return 2
@@ -60,6 +60,14 @@ func run(args []string, in io.Reader, out, diag io.Writer) int {
 		err = serveLocal(ctx, *dir, mode)
 	case "inspect-local":
 		err = encode(out, agent.InspectLocal(*dir, nil))
+	case "inspect-announcements":
+		var query agent.AnnouncementQuery
+		if err = json.NewDecoder(io.LimitReader(in, 8192)).Decode(&query); err == nil {
+			var reply any
+			if reply, err = agent.InspectAnnouncements(ctx, *dir, query); err == nil {
+				err = encode(out, reply)
+			}
+		}
 	case "inspect-cloud":
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()

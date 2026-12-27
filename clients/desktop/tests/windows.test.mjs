@@ -98,6 +98,7 @@ async function page(name, respond = () => undefined) {
     const shop = moduleURL(replaceUI(source('shop.js')).replace("'./exclusive.js'", cards)
       .replace("'./qr.js'", JSON.stringify(new URL('../../../web/qr.js', import.meta.url).href)));
     app = await import(moduleURL(replaceUI(source(name + '.js')).replace("'./install.js'", JSON.stringify(moduleURL(replaceUI(source('install.js')))))
+      .replace("'./bulletins.js'", JSON.stringify(moduleURL(replaceUI(source('bulletins.js')))))
       .replace("'./exclusive.js'", cards).replace("'./shop.js'", JSON.stringify(shop))
       .replace('setInterval(() => {', 'void (() => {') + '\nexport { ' + exports + ' };'));
   }
@@ -989,4 +990,155 @@ test('the environment page installs the Codex command line, and only there', asy
   pop.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
   pop.emit('core:push', { event: 'codex_state', data: { wanted: true, percent: 0 } });
   assert.doesNotMatch(text(pop), /Codex/, 'nobody is asked in the panel');
+});
+
+function withAnnouncement(revision) {
+  const now = Date.now();
+  return snap(revision, { enrolled: true, config: { deviceId: 'dev' }, bulletins: {
+    sentAt: now, until: now + 30000, serverTime: new Date(now).toISOString(),
+    hasAnnouncements: true, announcementsVersion: 'v1',
+    banners: [{ kind: 'announcement', id: 'ann_' + 'a'.repeat(24), revision: 3, level: 'normal', text: '维护',
+      action: 'detail', dismissible: true, expiresAt: new Date(now + 60000).toISOString() }],
+  } });
+}
+
+test('a detail arriving after switching users is never displayed or acknowledged', async () => {
+  let resolve;
+  const { emit, calls, body, shared } = await page('settings', m => {
+    if (m === 'get_snapshot') return withAnnouncement(1);
+    if (m === 'announcements') return new Promise(done => { resolve = done; });
+  });
+  const button = body.querySelector('.announcement');
+  button.emit('click');
+  assert.ok(shared.modalOpen());
+  emit('core:push', { event: 'snapshot', data: snap(2, { enrolled: true, config: { deviceId: 'other' } }) });
+  resolve({ items: [{ id: 'ann_' + 'a'.repeat(24), title: 'old content', revision: 3 }] });
+  await flush();
+  assert.equal(shared.modalOpen(), false);
+  assert.ok(!body.textContent.includes('old content'));
+  assert.equal(calls.some(([m]) => m === 'announcement_read'), false);
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+});
+
+test('the tray navigates to details without marking read, dismiss sends just one receipt', async () => {
+  const { emit, calls, body } = await page('popover', m => m === 'get_snapshot' ? withAnnouncement(1) : undefined);
+  body.querySelector('.announcement').emit('click');
+  assert.equal(calls.find(([m]) => m === 'open_window')[1].section, 'announcement:ann_' + 'a'.repeat(24));
+  assert.equal(calls.some(([m]) => m === 'announcement_read'), false);
+  const dismiss = body.querySelector('.bulletin-dismiss');
+  dismiss.emit('click');
+  dismiss.emit('click');
+  assert.deepEqual(calls.filter(([m]) => m === 'announcement_read'), [
+    ['announcement_read', { deviceId: 'dev', version: 'v1', id: 'ann_' + 'a'.repeat(24), revision: 3 }],
+  ]);
+  window.emit('offline');
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+  emit('ui:hidden', { window: 'popover' });
+});
+
+test('a tray link into a new settings window waits for reveal before reading', async () => {
+  const notice = withAnnouncement(1);
+  const id = notice.bulletins.banners[0].id;
+  const { emit, calls, body, app } = await page('settings', m => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'announcements') return { items: [{ id, revision: 3, title: '维护', body: '今晚', link: 'http://localhost', startsAt: notice.bulletins.serverTime }] };
+  });
+  app.setTab('accounts', 'announcement:' + id);
+  await flush();
+  assert.equal(calls.some(([m]) => m === 'announcements'), false);
+  emit('ui:shown', { window: 'settings' });
+  await flush();
+  assert.equal(body.querySelector('.bulletin-body').textContent, '今晚');
+  assert.equal(body.querySelector('.bulletin-link'), undefined);
+  assert.equal(calls.filter(([m]) => m === 'announcement_read').length, 1);
+  emit('ui:hidden', { window: 'settings' });
+});
+
+test('a temporary lapse hides the bar, but only confirmed withdrawal closes the page', async () => {
+  const notice = withAnnouncement(1);
+  const id = notice.bulletins.banners[0].id;
+  let withdrawn = false;
+  const { emit, calls, body, shared } = await page('settings', m => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'announcements') return withdrawn ? { changed: true } : { items: [{ id, revision: 3, body: '照常阅读' }] };
+  });
+  const push = data => emit('core:push', { event: 'snapshot', data });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  const expired = withAnnouncement(2);
+  expired.bulletins.until = Date.now() - 1;
+  push(expired);
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+  push({ ...withAnnouncement(3), bulletins: undefined });
+  assert.ok(shared.modalOpen());
+  const edited = withAnnouncement(4);
+  edited.bulletins.announcementsVersion = 'v2';
+  push(edited);
+  await flush();
+  assert.equal(body.querySelector('.bulletin-body').textContent, '照常阅读');
+  assert.equal(calls.filter(([m]) => m === 'announcement_read').length, 1);
+  withdrawn = true;
+  push(withAnnouncement(5));
+  await flush();
+  assert.equal(shared.modalOpen(), false);
+  push(snap(6));
+});
+
+test('a tray link and quit replace a reading dialog', async () => {
+  let notice = withAnnouncement(1);
+  const { emit, body, shared, calls } = await page('settings', (m, p) => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'get_quit_options') return new Promise(() => {});
+    if (m === 'announcements') return { items: [{ id: p.id, revision: 3, title: p.id }] };
+  });
+  emit('ui:shown', { window: 'settings' });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  const other = withAnnouncement(2);
+  const id = other.bulletins.banners[0].id = 'ann_' + 'b'.repeat(24);
+  notice = other; // the tray got it before the settings window did
+  emit('ui:navigate', { window: 'settings', tab: 'accounts', section: 'announcement:' + id });
+  await flush();
+  assert.equal(calls.filter(([m]) => m === 'announcements').at(-1)[1].id, id);
+  emit('quit_requested', { window: 'settings' });
+  assert.equal(shared.modalOpen(), false);
+  assert.equal(calls.filter(([m]) => m === 'get_quit_options').length, 1);
+  emit('core:push', { event: 'snapshot', data: snap(3) });
+});
+
+test('a tray keeps its valid layout while hidden and exposes the remaining count', async () => {
+  const notice = withAnnouncement(1);
+  notice.bulletins.moreAnnouncements = 2;
+  const { emit, body } = await page('popover', m => m === 'get_snapshot' ? notice : undefined);
+  const root = body.querySelector('.bulletins');
+  const row = root.querySelector('.announcement');
+  assert.match(root.querySelector('.bulletin-more').getAttribute('aria-label'), /2 条/);
+  emit('ui:hidden', { window: 'popover' });
+  assert.equal(root.hidden, false);
+  emit('ui:shown', { window: 'popover' });
+  await flush();
+  assert.equal(root.querySelector('.announcement'), row);
+  emit('core:push', { event: 'snapshot', data: snap(2) });
+  assert.equal(root.hidden, true);
+});
+
+test('a confirmation still blocks tray navigation and quit', async () => {
+  const { emit, shared, calls } = await page('settings');
+  const modal = shared.openModal({ role: 'dialog', labelledby: 'confirm', onCancel: () => assert.fail('discarded confirmation') });
+  emit('ui:navigate', { window: 'settings', tab: 'accounts', section: 'announcements' });
+  emit('quit_requested', { window: 'settings' });
+  assert.ok(shared.modalOpen());
+  assert.ok(!calls.some(([m]) => m === 'get_quit_options' || m === 'announcements'));
+  modal.close();
+});
+
+test('a withdrawn item reports a change on initial open', async () => {
+  const { body, emit } = await page('settings', m => {
+    if (m === 'get_snapshot') return withAnnouncement(1);
+    if (m === 'announcements') return { changed: true };
+  });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  assert.match(body.querySelector('.bulletin-scroll').textContent, /公告已变化/);
+  emit('core:push', { event: 'snapshot', data: snap(2) });
 });

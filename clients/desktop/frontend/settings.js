@@ -7,6 +7,7 @@ import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog, viewNow,
 } from './ui.js';
 import { createAutoSwitch, createExclusiveCard } from './exclusive.js';
+import { createBulletins } from './bulletins.js';
 import { createInstaller } from './install.js';
 import { createShop, emptyShop } from './shop.js';
 
@@ -34,6 +35,7 @@ const S = {
 let settingsVisible = true;
 const session = createSession(render);
 const notices = new NoticeQueue(render);
+const bulletins = createBulletins(session, text => notices.error(text));
 session.onWarning = text => notices.error(text);
 session.onLogout = exit => notices.info(exitText(exit, true), { action: 'logout', tone: 'info', ttl: 15000 });
 const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
@@ -111,6 +113,7 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
+  bulletins.navigate(tab === 'accounts' ? section : undefined);
   if (tab === 'shop') shop.open(section);
   // The page comes from the side its entry in the rail is on.
   if (changed) enter(pages[tab], { y: 10 * side });
@@ -176,7 +179,7 @@ const cloudChipSlot = h('span');
 const cloudSection = section('云端账号', cloudChipSlot, cloudCard);
 const localSection = section('本机账号', null, localCard);
 const lifePanel = h('div', { class: 'life-panel', hidden: true });
-pages.accounts.append(slots.accounts, lifePanel, cloudSection, localSection);
+pages.accounts.append(bulletins.root, slots.accounts, lifePanel, cloudSection, localSection);
 
 const lifeHandlers = {
   recheck: () => op('life:recheck', () => call('resolve_conflict', { action: 'recheck' })),
@@ -341,7 +344,7 @@ function renderHeader(snap, v) {
     busy: S.busy === a.id, busyLabel: actionBusyLabel(a), fkey: 'act:' + a.id,
     onClick: () => runAction(a),
   }));
-  preserveFocus(actionsEl, () => fill(actionsEl, ...nodes));
+  preserveFocus(actionsEl, () => fill(actionsEl, bulletins.history, ...nodes));
 }
 
 async function runAction(a) {
@@ -1081,6 +1084,7 @@ async function previewDiagnostics() {
 }
 
 function render() {
+  bulletins.render();
   const snap = session.snap;
   if (pressing(render)) {
     exclusiveCard.checkAccess(S.tab === 'accounts' && snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
@@ -1160,6 +1164,7 @@ function onQuitChange(reason) {
 // window only takes a quit_requested that is addressed to it.
 session.onQuitRequested = (p) => {
   if (p.window !== 'settings') return;
+  bulletins.close();
   if (modalOpen()) return showModalHint('请先完成或取消当前操作，再退出。');
   closeSwap(true);
   quit.start();
@@ -1186,6 +1191,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 onWindow('ui:navigate', (p) => {
+  bulletins.close();
   if (modalOpen() || quitLocked()) return showModalHint('请先完成当前操作，再重新打开所需页面。');
   if (p && p.window === 'settings') {
     setTab(p.tab || S.tab, p.section);

@@ -209,7 +209,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		method = required
 	}
 	switch method {
-	case "register", "register_at_server", "shop_buy", "shop_pay_in_browser",
+	case "announcements", "announcement_read", "register", "register_at_server", "shop_buy", "shop_pay_in_browser",
 		"login", "switch_account", "voluntary_return", "update_codex_homes", "login_at_server",
 		"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
@@ -447,6 +447,9 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			b.mu.Unlock()
 		case "", "update", "maintenance":
 		default:
+			if p.Window == windowSettings && p.Tab == "accounts" && announcementSection.MatchString(p.Section) {
+				break
+			}
 			// The order that the shop shall offer to renew.
 			if p.Tab != "shop" || !renewSection.MatchString(p.Section) {
 				return nil, errors.New("未知分区")
@@ -468,10 +471,22 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 
 	case "open_external":
 		var p struct {
-			URL string `json:"url"`
+			Target string `json:"target"`
+			URL    string `json:"url"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
+		}
+		switch p.Target {
+		case "openai_status":
+			p.URL = "https://status.openai.com/"
+		case "announcement":
+			if !strings.HasPrefix(p.URL, "https://") {
+				return nil, errors.New("链接地址无效")
+			}
+		case "":
+		default:
+			return nil, errors.New("链接地址无效")
 		}
 		u, err := validateExternalURL(p.URL)
 		if err != nil {
@@ -629,6 +644,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 	return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 }
 
+var announcementSection = regexp.MustCompile("^(announcements|announcement:ann_[a-f0-9]{24})$")
 var renewSection = regexp.MustCompile(`^renew:ord_[A-Za-z0-9]{1,64}$`)
 
 func validWindow(name string) bool {
