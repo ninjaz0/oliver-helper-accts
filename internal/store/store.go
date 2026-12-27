@@ -220,7 +220,8 @@ type Store struct {
 	exclusiveMu       sync.Mutex
 	failedMu          sync.Mutex
 	failed            map[string]failedChecks // by card
-	couponEvents      atomic.Int64            // the last event of an order that catchUpCoupons has seen
+	finance           financeCache
+	couponEvents      atomic.Int64 // the last event of an order that catchUpCoupons has seen
 
 	// Of SettleTeamPayments, under exclusiveMu: when the order for each payment has failed
 	// first, and which line has failed last, as a number that grows.

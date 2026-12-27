@@ -1,3 +1,4 @@
+import { amountOf, costField, invalidMoney, recordAmount, batchFields, bindBatch, batchValues } from './finance-input.js';
 import { api } from '../api.js';
 import { copyFrom, esc, fmtDateTime, safeOAuthURL } from '../format.js';
 import { importOutcome, importSummary, keepEntries, newBatchId } from './flows.js';
@@ -68,6 +69,7 @@ function poolFields(account) {
   return `${dispatchField(account?.dispatchMode === 'lease')}
     <div class="field"><label class="field__label" for="ob-label">备注</label>
       <input id="ob-label" class="input" ${account ? '' : 'maxlength="64"'} value="${esc(account?.label || '')}" placeholder="留空使用邮箱"></div>
+    ${account ? '' : costField()}
     <div class="field"><label class="field__label" for="ob-proxy">出口代理（可选）</label>
       <input id="ob-proxy" data-sensitive class="input mono" autocomplete="off" spellcheck="false" value="${esc(account?.proxyUrl || '')}" placeholder="http://… 或 socks5://…"></div>
     <div id="login-import" class="form-stack" hidden>
@@ -169,6 +171,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
     const active = () => !disposed && root.isConnected;
     const showError = (message = '') => { error.textContent = message; error.hidden = !message; };
     const announce = (message = '') => { status.textContent = message; status.hidden = !message; };
+    const costInput = !account && !card ? $('input[name="cost"]') : null;
     const syncStartDisabled = () => { startButton.disabled = method === 'import' && fileReading; };
     close.onclick = closeModal;
     const select = bindMethods(root, (value, action) => {
@@ -385,7 +388,10 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (result.status === 'completed') {
         flow = null;
         saved = true;
-        onSaved(move ? { accountId: result.accountId, moved: true } : { card, accountId: result.accountId });
+        const finish = () => onSaved(move ? { accountId: result.accountId, moved: true } : { card, accountId: result.accountId });
+        const amount = amountOf(costInput);
+        if (amount == null) finish();
+        else recordAmount('cost', result.accountId, amount, toast).then(() => { if (active()) finish(); });
         return;
       }
       if (result.reason === 'not_moved') {
@@ -610,8 +616,57 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (now) return verify.onclick();
       verify.focus();
     }
+    const priced = new Set();
+    let pricingImport = false;
     async function showImport(outcome, request) {
       const committed = outcome.items.filter((it) => it.status === 'committed');
+      const priceRows = [];
+      const pendingCosts = new Set();
+      for (const it of committed) {
+        if (!it.accountId || priced.has(it.accountId) || pendingCosts.has(it.accountId)) continue;
+        pendingCosts.add(it.accountId);
+        priceRows.push({ id: it.accountId, label: '第 ' + it.index + ' 行' });
+      }
+      if (costInput && outcome.settled && priceRows.length && outcome.items.length > 1) {
+        busy = false;
+        pricingImport = true;
+        stage.hidden = false;
+        close.hidden = true;
+        announce(importSummary(outcome));
+        stage.innerHTML = batchFields(priceRows, amountOf(costInput)) + '<div class="toolbar"><button class="btn" id="imp-skip-cost">跳过</button><button class="btn btn--primary" id="imp-save-cost">保存成本</button></div>';
+        bindBatch(stage);
+        const finish = async save => {
+          if (busy) return;
+          busy = true;
+          showError();
+          try {
+            const items = save ? batchValues(stage, priceRows) : [];
+            for (let i = 0; i < items.length; i += 200) {
+              const batch = items.slice(i, i + 200);
+              await api.saveFinance(batch);
+              if (!active()) return;
+              batch.forEach(it => priced.add(it.account));
+            }
+          } catch (err) {
+            if (!active()) return;
+            busy = false;
+            showError(err.message);
+            for (const el of stage.querySelectorAll('[data-cost]')) if (priced.has(el.dataset.cost)) { el.value = ''; el.disabled = true; }
+            return;
+          }
+          pricingImport = false;
+          close.hidden = false;
+          priceRows.forEach(it => priced.add(it.id));
+          if (active()) await showImport(outcome, request);
+        };
+        $('#imp-skip-cost').onclick = () => finish(false);
+        $('#imp-save-cost').onclick = () => finish(true);
+        return;
+      }
+      if (costInput && outcome.items.length === 1 && priceRows.length && amountOf(costInput) != null) {
+        await recordAmount('cost', priceRows[0].id, amountOf(costInput), toast);
+        if (!active()) return;
+      }
       if (committed.length === outcome.items.length) {
         saved = true;
         await onSaved({ imported: committed });
@@ -660,13 +715,14 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (owned && waiting(flow)) cancelOnClose(flow.flowId);
       if (lookup) api.lookupLogin(lookup).then((r) => { if (waiting(r)) cancelOnClose(r.flowId); }).catch(() => {});
       if (previous?.owned && waiting(previous.flow) && previous.flow !== flow) cancelOnClose(previous.flow.flowId);
-      if (!saved && (card || flow || busy)) refreshState(true);
+      if (!saved && (card || flow || busy || pricingImport)) refreshState(true);
     }
     function foreground() {
       if (!document.hidden && !paused && !busy && (flow || lookup)) read();
     }
     document.addEventListener('visibilitychange', foreground);
     startButton.onclick = () => {
+      if (Number.isNaN(amountOf(costInput))) { showError(invalidMoney); return; }
       if (!busy && !startButton.hidden) return method === 'import' ? importJSON() : start(method);
     };
     if (startMethod) { select(startMethod); start(startMethod); }

@@ -1,3 +1,4 @@
+import { amountOf, costField, saleField, invalidMoney, recordAmount } from './finance-input.js';
 import { api } from '../api.js';
 import { bindMethods, methodPicker } from './account-login.js';
 import { esc, setBusy } from '../format.js';
@@ -74,10 +75,10 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
           <button type="button" class="segmented__item" data-signin="user">用户上号时自动登录</button>
           <button type="button" class="segmented__item" data-signin="server">我现在授权</button>
         </div></div>
-      <div class="field" data-signin-part="user"><label class="field__label" for="exclusive-plan">套餐</label>
+      <div class="fin-fields"><div class="field" data-signin-part="user"><label class="field__label" for="exclusive-plan">套餐</label>
         <select class="select" id="exclusive-plan"><option value="">请选择</option><option value="plus">Plus</option><option value="pro">Pro</option></select>
         ${snapshot().clientLogin === 'test' ? '<div class="field__hint">目前只有内测用户能领到这样的账号。</div>' : ''}</div>` : ''}
-      ${daysField('exclusive-days')}
+      ${direct ? '' : '<div class="fin-fields">'}${daysField('exclusive-days')}${costField()}</div>
       ${noteField('exclusive-note')}
       <div data-signin-part="server">${methodPicker()}</div>
       <div class="field__hint" role="status" id="exclusive-saved" hidden></div>
@@ -185,6 +186,8 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       e.preventDefault();
       if (submit.disabled) return;
       err.hidden = true;
+      const cost = $('input[name="cost"]', form), amount = amountOf(cost);
+      if (Number.isNaN(amount)) { showError(err, invalidMoney); return; }
       const entry = line.disabled
         ? { email: email.value.trim(), password: password.value, totpSecret: seed.value }
         : parseLine(line.value);
@@ -210,6 +213,8 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       try {
         const { id } = await api.addExclusive(data);
         if (!id) throw new Error('未收到独享账号编号');
+        if (amount != null) await recordAmount('cost', id, amount, toast);
+        if (cost) cost.value = '';
         if (chosen) keepSource(source.value);
         if (proof) mailTrouble(api.checkMailbox, id, targetEmail, proof.name, signal).then(text => {
           if (!text) return;
@@ -291,6 +296,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       <div class="field"><label class="field__label" for="exclusive-owner">门户用户</label>
         <select id="exclusive-owner" class="select" required></select>
         <div class="field__hint" id="exclusive-users-hint"></div></div>
+      ${saleField()}
       <div class="banner banner--danger"><div class="banner__body" id="exclusive-review"></div></div>
       <label class="checkbox-row"><input type="checkbox" id="exclusive-agree" required>
         <span>我已核对账号和用户，了解分配后无法撤回</span></label>
@@ -338,12 +344,15 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (btn.disabled || submitting) return;
+      const sale = amountOf($('input[name="sale"]', form));
+      if (Number.isNaN(sale)) { showError(err, invalidMoney); return; }
       submitting = true;
       err.hidden = true;
       sync();
       const chosen = owner.value;
       try {
         await api.assignExclusive(a.id, chosen, a.serviceDays);
+        if (sale != null) await recordAmount('sale', a.id, sale, toast);
         if (!form.isConnected) return;
         submitting = false;
         sync();

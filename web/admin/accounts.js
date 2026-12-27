@@ -102,7 +102,7 @@ function soldDetail(i, { clock, busy, chart }) {
       ${fact('取码渠道', i.lapsed && `<span class="is-warn">${i.lapsed}</span>`, act('manage', a.id) + off(busy))}
       ${fact('添加', esc(fmtDateTime(a.createdAt)))}</div>
     <div class="detail__ops">${over ? '' : op('i-key', act('manage', a.id) + off(busy), '资料与登录')}${!over && a.status !== 'pending' && i.readable ? op('i-refresh', act('check', a.id) + off(busy), busy ? '读取中…' : '刷新额度') : ''}
-      ${op('i-log', `data-account-log="${esc(a.id)}"`, '记录')}${op('i-trash', `data-acc-del="${esc(a.id)}"`, '删除', true)}</div>`;
+      ${op('i-finance', `data-fin="account" data-id="${esc(a.id)}"`, '账号收支')}${op('i-log', `data-account-log="${esc(a.id)}"`, '记录')}${op('i-trash', `data-acc-del="${esc(a.id)}"`, '删除', true)}</div>`;
 }
 
 function poolDetail(i, { clock, owner, chart }) {
@@ -115,7 +115,7 @@ function poolDetail(i, { clock, owner, chart }) {
       ${fact('检测结果', health ? esc(health + limit) : '')}${fact('登录有效期', a.atExpiresAt ? `${esc(fmtDay(a.atExpiresAt, now))}，${esc(i.term)}` : '')}${fact('网络出口', esc(a.proxyUrl || ''))}</div>
     <div class="detail__ops">${op('i-refresh', `data-acc-usage="${esc(a.id)}"`, '刷新额度')}${op('i-check', `data-acc-probe="${esc(a.id)}"`, '完整检测')}${op('i-clock', `data-acc-refresh="${esc(a.id)}" ${i.renewable ? '' : 'disabled'}`, '续期登录')}
       <p class="row-note detail__note">刷新和检测可能触发自动换号</p>
-      ${op('i-key', `data-acc-edit="${esc(a.id)}"`, '编辑')}${a.dispatchMode === 'share' ? op('i-budget', `data-budget-account="${esc(a.id)}"`, '个人额度') : ''}${op('i-log', `data-account-log="${esc(a.id)}"`, '记录')}
+      ${op('i-key', `data-acc-edit="${esc(a.id)}"`, '编辑')}${a.dispatchMode === 'share' ? op('i-budget', `data-budget-account="${esc(a.id)}"`, '个人额度') : ''}${op('i-finance', `data-fin="account" data-id="${esc(a.id)}"`, '账号收支')}${op('i-log', `data-account-log="${esc(a.id)}"`, '记录')}
       ${a.mode === 'leased' ? op('i-alert', `data-acc-lost="${esc(a.id)}"`, '标记失联', true) : ''}${op('i-trash', `data-acc-del="${esc(a.id)}"`, '删除', true)}</div>
     <details class="detail__more"><summary>排查信息</summary><div class="facts">${fact('登录版本', `第 ${esc(a.generation ?? 0)} 版${a.hasRefreshToken ? '' : '，不能自动续期'}`)}${fact('续期由', esc(owner(a.refreshOwner)))}
       ${fact('检测方式', esc(probeLevelLabel(a.healthProbeLevel) || ''))}${fact('检测时间', a.healthCheckedAt ? esc(fmtDateTime(a.healthCheckedAt)) : '')}${fact('返回代码', esc(a.healthCode || ''))}${fact('工作区编号', esc(a.chatgptAccountId || ''))}</div></details>`;

@@ -1005,3 +1005,16 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 **额外验证**　`challenge_required` 附带 `challenge` 和 `bits`。求整数字符串 `answer`，使 `SHA-256(challenge + ":" + answer)` 的前 `bits` 位为 0，再连同账号密码重新提交。每题只能用一次，5 分钟内有效。
 
 删除账号的请求新增 `orderAction`：`reissue`、`refund` 或 `none`。预览返回 `order` 时必填。`order.renewalId` 是会一起处理的续费单。
+
+## 财务分析
+
+仅平台管理员网页会话可用，响应为 `Cache-Control: no-store`。客户、设备和公开接口不返回财务记录。算法、补发判定和算例见[财务分析](finance.md)。
+
+- `GET /api/admin/finance?from=2026-01-01&to=2026-01-31`。日期均为北京时间，含首尾日，截止日不晚于今天。可传 `prev`、`prevTo` 指定上一期间，默认紧邻的等长区间。返回 `from, to, total, days, missing, previous, products, inventory, unpriced, losses, issues, entries, categories, rates`。金额为整数分，`income` 含其他收入，`loss` 已减赔回，`cost` 含净货损，`profit` 为收入减总成本。`missing` 是影响本期成本的未填账号数，库存缺项单列 `unpriced`。`issues` 列待核对的补发，每条的 `choices` 给出本单可选旧号的 `id, assigned, deleted`，无分配日期时省略 `assigned`。已核对的货损行用 `match` 返回可重新选择的账号及版本，`link` 是原记录。重复货损标 `noCharge:true`，当次损失为 0。
+- 同一查询加 `view=accounts` 返回 `{cards,total}`，支持 `id`、`offset`（从 0 开始，每页 50 条）和 `filter`（`missing` 本期缺项、`blank` 全部缺项、`stock` 期末库存、`direct` 直接分配）。加 `view=csv` 下载 UTF-8 CSV。
+- `POST /api/admin/finance` 传 `{"items":[{"kind":"cost","account":"example","amount":0,"version":0}]}`。一次 1 至 200 条，同事务成功返回 `{"ok":true}`。版本从 0 新增，改动携带当前版本，冲突返回 409，非法输入返回 400。每次成功后重新读取。收支或赔回可传 `fin_` 加 32 位十六进制随机编号作为 `id` 防重，编辑沿用原编号。删除这些记录传原记录加 `deleted:true`。
+- `cost`、`sale` 传 `account,amount`，售价仅限直接分配。账号的 `sales` 按交付顺序列出直接分配的 `ref,day,amount,version`，`sale` 兼容返回最近一次。补录或编辑时传该次分配的 `ref`，省略时只尝试最后一次交付。留空不新增，清空已有金额传 `null`，0 代表已填。
+- `expense`、`income` 新增时传 `name,category,amount,day`（完整日期），可带 `note,repeat`。周期留空、`month` 或 `year`，创建后不可改。一次性收支编辑时仍传完整日期。
+- 重复收支的报表行用 `id,period` 定位。月期为 `YYYY-MM`，年期为 `YYYY`。`date` 是实际入账日，`day` 是系列扣费日，月费为 `DD`，年费为 `MM-DD`。`until` 是首个不再计入的期次。
+- 每次编辑重复收支只传一条，带 `id,version,kind,repeat,period,scope` 和新值。`single` 只改原期，`day` 传完整日期。`future` 从原期起替换后续规则，`series` 重设全部规则，均用系列扣费日格式。两者清除当前期的单次修改，保留其他期的单次修改和所有作废记录。按相同范围删除传 `deleted:true`。停止重复用 `scope=stop`，`period` 传首个停止期。客户端不能直接写 `rules,singles,until`。
+- `rate` 传 `day,amount`，单位为基点，50 表示 0.5%。`loss` 用 `account,day,name` 登记库存货损，`match` 用 `ref,account,name` 核对补发或改原因，`ref` 来自待核对记录或原货损关联。人工核对时服务端标记 `confirmed`，可沿用原 `ref,version` 改选账号，传原记录加 `deleted:true` 撤销。重选用待核对项的当前版本。`recovery` 用 `account,day,amount,note` 登记上家赔回，累计不超过该账号已填成本。到账日已记货损的计入 `recovered`，其余从账号或号池成本中扣除。
