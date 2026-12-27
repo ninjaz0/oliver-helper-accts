@@ -122,11 +122,19 @@ test('断联、普通拒绝、未知评分和低分都不猜原因', () => {
   x.cloud.result = 'failed'; x.site = 'failed';
   assert.equal(diagnose(x).code, 'network');
   assert.equal(diagnose(x).action, 'again');
-  x.site = 'proxyOff';
-  assert.equal(diagnose(x).code, 'proxyOff');
   x.site = 'timeout'; x.offline = true;
   assert.notEqual(diagnose(x).code, 'offline');
 });
+
+for (const site of ['proxyOff', 'proxyRefused']) {
+  test('两端都连不上时，只有系统报告离线才优先提示电脑没联网 · ' + site, () => {
+    const x = setup();
+    x.cloud.result = 'failed';
+    x.site = site;
+    assert.equal(diagnose({ ...x, offline: false }).code, site);
+    assert.equal(diagnose({ ...x, offline: true }).code, 'offline');
+  });
+}
 
 test('账号与托盘只给出错的目标显示入口，试算与正常不显示', () => {
   const x = setup();

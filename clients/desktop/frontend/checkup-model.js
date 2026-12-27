@@ -191,7 +191,7 @@ export function diagnose({ snap: s, desktop, install, signin, component, id, err
 
   const event = official(r.openaiStatus, now, signing);
   const blocked = relevant(r.ipPause, id) || signinBlock(r.ipSignin, id);
-  if (offline && site === 'failed' && cloud.result === 'failed') retry('offline', '请先连接网络。');
+  if (offline && negative.has(site) && cloud.result === 'failed') retry('offline', '请先连接网络。');
   else if (cloud.result === 'failed' && site === 'failed') retry('network');
   else if (cloud.result === 'unavailable') retry('unavailable', '稍后再查。');
   else if (cloud.result === 'failed' && site === 'ok') retry('server', '请检查网络连接。');
