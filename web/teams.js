@@ -54,13 +54,13 @@ export const teamsLink = `<button type="button" class="link-btn" data-go="teams"
 /** On the card of a product: start a team, or go to the one that waits. */
 export function teamOffer(p, teams = []) {
   const mine = teams.find(t => t.productId === p.id);
-  if (mine) return `<button type="button" class="offer" data-team="${esc(mine.code)}"><span>拼团还差 ${missing(mine)} 人</span>${chevron}</button>`;
+  if (mine) return `<button type="button" class="offer" data-team="${esc(mine.code)}"><span>${mine.closing ? '拼团正在确认付款' : `拼团还差 ${missing(mine)} 人`}</span>${chevron}</button>`;
   return p.team ? `<button type="button" class="offer" data-team-new="${esc(p.id)}"><span>${p.team.need} 人拼团</span><strong class="num">${yuanShort(p.team.price)}</strong>${chevron}</button>` : '';
 }
 
 /** The team that ends first, above the shop. */
-export const teamLine = (t, now) => t ? `<div class="renew-line team-line" data-key="team">${seats(t, 'small')}<strong>${esc(planOf(t))} 拼团还差 ${missing(t)} 人</strong><span class="row-note">剩 ${left(t, now)}</span>
-    <button type="button" class="btn btn--primary" data-team-share="${esc(t.code)}">${shareWord()}</button>${teamsLink}</div>` : '';
+export const teamLine = (t, now) => t ? `<div class="renew-line team-line" data-key="team">${seats(t, 'small')}<strong>${esc(planOf(t))} 拼团${t.closing ? '正在确认付款' : `还差 ${missing(t)} 人`}</strong>${t.closing ? '' : `<span class="row-note">剩 ${left(t, now)}</span>
+    <button type="button" class="btn btn--primary" data-team-share="${esc(t.code)}">${shareWord()}</button>`}${teamsLink}</div>` : '';
 
 /** What makes up the price in a team, above the price itself. */
 export const teamParts = d => d.base > d.price ? [[d.baseName, d.base], ['拼团优惠', d.price - d.base]] : [];

@@ -92,6 +92,8 @@ test('a product offers a team, or leads to the one that waits', () => {
   const { team: _, ...plain } = p;
   for (const shop of [{}, { gifts: true }]) assert.doesNotMatch(productCard(plain, shop, []), /offer|拼团/);
   assert.equal(teamLine(undefined, now), '');
+  assert.match(text(teamLine(team, now)), /Plus 拼团还差 1 人 剩 14:36:05 复制链接 我的拼团/);
+  assert.doesNotMatch(teamLine({ ...team, closing: true }, now), /data-ends|data-team-share/);
   assert.deepEqual(teamParts(p.team), [['普通价', 6800], ['拼团优惠', -700]]);
   assert.deepEqual(teamParts({ price: 6100 }), [], 'whoever must not learn the normal price');
 });

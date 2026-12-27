@@ -249,23 +249,30 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   }
 
   // The clocks of teams run here. When one has reached the end, the server knows
-  // what became of it. A team on screen is asked about while it fills up.
+  // what became of it, within seconds. A team on screen is asked about while it
+  // fills up.
   let ticking, turns = 0;
   function tick() {
     clearInterval(ticking);
-    if (!root.querySelector('[data-ends]') && !(view === 'team' && team?.closing)) return;
+    const shown = { team: team && [team], shop: shop?.teams, teams: mine }[view] || [];
+    const ending = shown.some(t => t.status === 'waiting' && Date.parse(t.endsAt) <= now());
+    if (!ending && !root.querySelector('[data-ends]')) return;
     turns = 0;
     ticking = setInterval(() => {
       const over = tickTeams(root, now());
       if (document.hidden || modal?.instanceId || root.inert) return;
-      if (view === 'team' ? over || ++turns % 8 === 0 : over) again(view);
+      if (over || (ending || view === 'team') && ++turns % 8 === 0) again(view);
     }, 1000);
   }
   /** Reads a page once more without a word if that does not work. */
   async function again(name) {
-    if (name !== 'team') { views[name]?.(); return; }
     const code = teamCode;
     try {
+      if (name !== 'team') {
+        await api.teams();
+        if (view === name && !modal?.instanceId) views[name]();
+        return;
+      }
       const v = await readTeam();
       if (view === 'team' && code === teamCode && !modal?.instanceId) drawTeam(v);
     } catch { /* next time then */ }
