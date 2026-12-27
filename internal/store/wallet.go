@@ -343,6 +343,8 @@ type InviteView struct {
 	RebateBP int64         `json:"rebateBp"` // products may have their own
 	Days     int64         `json:"rebateDays"`
 	Rebates  []RebateEntry `json:"rebates"`
+	// Goal is nil while rewards for inviting are not open to this user.
+	Goal *InviteGoal `json:"goal,omitempty"`
 }
 
 // RebateEntry tells an inviter what was earned, not what was bought.
@@ -380,7 +382,7 @@ func (s *Store) Invite(tenant string) (InviteView, error) {
  COALESCE((SELECT sum(amount) FROM rebates WHERE tenant_id=?1 AND status='paid'),0)`, tenant).Scan(&v.Invited, &v.Pending, &v.Earned); err != nil {
 		return v, err
 	}
-	rows, err := s.db.Query(`SELECT t.name,r.amount,r.status,r.due_at FROM rebates r JOIN shop_orders o ON o.id=r.order_id JOIN tenants t ON t.id=o.tenant_id
+	rows, err := s.db.Query(`SELECT t.name,r.amount,r.status,r.due_at FROM rebates r JOIN shop_orders o ON o.id=r.order_id LEFT JOIN gift_codes g ON g.order_id=o.id JOIN tenants t ON t.id=COALESCE(g.buyer_id,o.tenant_id)
  WHERE r.tenant_id=? ORDER BY r.due_at DESC,r.order_id LIMIT 100`, tenant)
 	if err != nil {
 		return v, err
@@ -395,7 +397,11 @@ func (s *Store) Invite(tenant string) (InviteView, error) {
 		e.Invitee, e.DueAt = maskName(e.Invitee), FormatTime(due)
 		v.Rebates = append(v.Rebates, e)
 	}
-	return v, rows.Err()
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return v, err
+	}
+	v.Goal, err = s.inviteGoal(tenant)
+	return v, err
 }
 
 // --- Settings ---

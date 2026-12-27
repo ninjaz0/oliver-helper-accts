@@ -26,13 +26,21 @@ func payer(b Buyer, c Checkout) Buyer {
 // request is a checkout whose earlier payments nobody has paid, as the provider says.
 func (f *shopFixture) request(b Buyer, c Checkout) (v CheckoutResult, err error) {
 	var open *OpenPaymentError
-	for range 3 {
+	for range 4 {
 		if v, err = f.checkout(b, c); !errors.As(err, &open) {
 			break
 		}
-		c.Checked = open
+		c.ask(open)
 	}
 	return v, err
+}
+
+// ask notes that the provider was asked about a payment, as the server does.
+func (c *Checkout) ask(open *OpenPaymentError) {
+	if c.Checked != nil {
+		c.Asked = append(c.Asked, c.Checked.No)
+	}
+	c.Checked = open
 }
 
 func (f *shopFixture) mustCheckout(b Buyer, c Checkout) CheckoutResult {

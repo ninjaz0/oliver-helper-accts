@@ -533,6 +533,7 @@ func run() error {
 	}
 	srv = newServer(st, oa, coord, h, server.Config{
 		Payments:     payments,
+		PublicURL:    os.Getenv("ACCTS_PUBLIC_URL"),
 		AdminKey:     adminKey,
 		TrustProxy:   *trustProxy,
 		ReleasesDir:  relDir,

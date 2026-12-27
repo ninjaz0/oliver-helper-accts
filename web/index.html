@@ -74,6 +74,7 @@
             <label class="field__label" for="reg-invite">邀请码</label>
             <input id="reg-invite" class="input mono" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="向邀请你的人索取">
           </div>
+          <div id="reg-gift" aria-live="polite" hidden></div>
           <div class="field">
             <label class="field__label" for="reg-user">登录账号</label>
             <input id="reg-user" class="input" type="text" autocomplete="username" autocapitalize="off" spellcheck="false">
@@ -138,6 +139,7 @@
             <svg class="icon"><use href="#i-admin"></use></svg><span>管理后台</span>
           </a>
           <button type="button" class="icon-btn" id="btn-portal-refresh" aria-label="刷新"><svg class="icon"><use href="#i-refresh"></use></svg></button>
+          <button type="button" class="site__level" id="site-level" hidden></button>
           <div class="site__money" id="site-money" hidden>
             <span class="site__balance"><span>余额</span> <strong class="num" id="site-balance"></strong></span>
             <button type="button" class="btn btn--sm" id="site-topup">充值</button>
@@ -162,6 +164,7 @@
       </div>
       <div id="portal-shop" hidden></div>
       <div id="portal-service">
+        <div class="level-up__band" id="level-up" hidden></div>
         <div id="portal-content"></div>
         <section id="portal-budgets" class="wrap panel" hidden></section>
         <section id="portal-history" class="wrap panel" hidden></section>

@@ -57,6 +57,9 @@ type Config struct {
 	UsageFailed bool
 	// Payments is the top-up channel (nil = users cannot top up themselves).
 	Payments PaymentChannel
+	// PublicURL is where this server is reached, for addresses that other sites
+	// read (empty = not known).
+	PublicURL string
 	// ReleaseKeys replaces the keys built into this program (tests).
 	ReleaseKeys []update.ReleaseKey
 	// ContactGrace is how long a computer may go on hosting without hearing from
@@ -107,6 +110,7 @@ type Server struct {
 	ip                  *ipServer
 	puzzles             *puzzles
 	pay                 PaymentChannel
+	publicURL           string
 	proofs              proofs
 	codes               payCodes
 	shopWake            chan struct{}
@@ -152,6 +156,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		ip:             newIPServer(cfg.IP),
 		puzzles:        newPuzzles(),
 		pay:            cfg.Payments,
+		publicURL:      cfg.PublicURL,
 		shopWake:       make(chan struct{}, 1),
 		releaseKeys:    cfg.releaseKeys(),
 		contactGrace:   cfg.ContactGrace,
