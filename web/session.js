@@ -155,7 +155,7 @@ export function createVerifier(byKey) {
     dialog.setAttribute('aria-label', '验证身份');
     dialog.innerHTML = `<div class="modal__head"><h2 class="modal__title">验证身份</h2></div>
       <div class="modal__body"><form class="form-stack" id="verify-form">
-        <p class="field__hint">涉及资金、价格或密码的操作需要重新验证，10 分钟内有效。</p>
+        <p class="field__hint">验证后 10 分钟内有效。</p>
         ${key ? field('verify-value', '管理密钥', 'type="password" autocomplete="off"') : field('verify-value', '两步验证码', codeAttrs)}
         ${failure}</form></div>
       <div class="toast-live" aria-live="polite"></div>

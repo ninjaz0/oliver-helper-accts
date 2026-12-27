@@ -176,6 +176,11 @@ function query(params = {}) {
 
 export const api = {
   errorLogs: (path, method = 'GET', body) => request(method, `/api/${path}`, body),
+  badges: opts => request('GET', '/api/badges', undefined, opts),
+  claimBadges: opts => request('POST', '/api/badges/claim', {}, opts),
+  badgeNotifications: (notify, opts) => request('PUT', '/api/badges/notifications', { notify }, opts),
+  badgeMode: opts => request('GET', '/api/admin/badges', undefined, opts),
+  setBadgeMode: (mode, opts) => request('PUT', '/api/admin/badges', { mode }, opts),
   getUsageReport: (params, opts) => request('GET', `/api/usage/report${query({ granularity: 'day', ...params })}`, undefined, opts),
   getBudgetEligibility: (tenantId, opts) => request('GET', `/api/budgets/eligibility${query({ tenantId })}`, undefined, opts),
   postPortalCheckUsage: ({ tenantId, force = false } = {}, opts) =>
@@ -220,6 +225,8 @@ export const api = {
   checkTopup: (no) => request('POST', `/api/wallet/topups/${encodeURIComponent(no)}/check`, {}),
   invite: (opts) => request('GET', '/api/invite', undefined, opts),
   // Shop administration, path relative to /api/admin/shop.
+  visits: (view, offset, opts) => request('GET', '/api/admin/churn?view=' + view + '&offset=' + offset, undefined, opts),
+  visitAction: (id, action, version, opts) => request('POST', '/api/admin/churn/' + encodeURIComponent(id), { action, version }, opts),
   shopAdmin: (path = '', opts) => request('GET', '/api/admin/shop' + path, undefined, opts),
   shopChange: (method, path, body = {}) => request(method, '/api/admin/shop' + path, body),
   logout: (opts) => request('POST', '/api/auth/logout', {}, opts),
@@ -250,6 +257,12 @@ export const api = {
   revokeExclusiveLogin: (id, login) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/logins/${encodeURIComponent(login)}`),
   clientLogin: () => request('GET', '/api/admin/client-login'),
   saveClientLogin: (body) => request('PUT', '/api/admin/client-login', body),
+  announcements: (id, opts) => request('GET', '/api/announcements' + (id ? '?id=' + encodeURIComponent(id) : ''), undefined, opts),
+  readAnnouncement: ({ id, revision }) => request('POST', '/api/announcements/read', { id, revision }),
+  adminAnnouncements: (offset, opts) => request('GET', '/api/admin/announcements?offset=' + offset, undefined, opts),
+  changeAnnouncement: body => request('POST', '/api/admin/announcements', body),
+  openaiStatus: opts => request('GET', '/api/admin/openai-status', undefined, opts),
+  changeOpenAIStatus: body => request('POST', '/api/admin/openai-status', body),
   clientUpdates: (opts) => request('GET', '/api/admin/client-updates', undefined, opts),
   pushClientUpdate: (build, to, untested = false) => request('POST', '/api/admin/client-updates/push', { build, to, untested }),
   holdClientUpdate: () => request('POST', '/api/admin/client-updates/hold', {}),

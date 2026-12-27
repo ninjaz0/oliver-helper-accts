@@ -248,6 +248,67 @@
 
 ---
 
+### 首页共用提示条与 OpenAI 故障
+
+`GET /api/state` 和 `GET /agent/v1/state` 按当前身份返回相同的可选字段。使用服务器已有结果，不等待外部请求。公告只在首次下发时批量补记送达，后续状态刷新不重复写入。送达记录写入失败不影响提示条显示，后续刷新会再次尝试。网页按登录者本人取，管理员代看不代收。无提醒时省略字段，旧客户端忽略新增字段。桌面显示和体检留给后续版本。
+
+| 字段 | 约定 |
+| --- | --- |
+| `banners[]` | 每条含字符串 `id`、整数 `revision`、`kind`、`level`、纯文本 `text` 和窄屏 `compactText`、`action`、布尔 `dismissible`、RFC3339 `expiresAt`。身份、种类、编号和版本共同确定一次操作。 |
+| `hasAnnouncements` | 当前用户有有效公告或可查历史时为 true。省略时隐藏历史入口。 |
+| `moreAnnouncements` | 除当前公告以外仍有效的未读公告数，省略时为 0。 |
+| `announcementsVersion` | 当前用户可查公告的内容版本字符串。变化时重新获取已打开的详情或历史。已读操作不改内容版本。 |
+| `openaiStatus` | 和故障条同一条记录，含 `id, scope, components, source, level, text, compactText, updatedAt, expiresAt`。范围 `chatgpt_login` 或 `codex`。官方来源 `official` 的组件为 `["chatgpt_login"]` 或 `web / desktop / api / cli / vscode` 中的一项或多项。标题明确提到 Codex 且未限定端时，多端异常合并为一条「Codex」，按组件名升序列出匹配项。仅全部不可用才标为 `outage`。手动来源 `manual` 的组件为空数组，不提供官方确认。 |
+
+- 最多两条，不轮播。第一条是故障（若有），第二条是公告（若有）。本机错误单独保留。用服务器时间判过期，离线、换用户、状态读取失败时先清空提示条。网页仅因刷新失败不关闭已打开的公告弹窗。切回标签页保留有效提醒并立即复核，过期即清空。缺失或过期不代表官方正常。
+- 故障 `incident` 只有 `degraded`（部分受影响）和 `outage`（不可用）。管理员手动提醒优先，自动故障按不可用优先、更新时间倒序、编号升序取一条。`revision` 为事件更新时间的 Unix 毫秒，复查延长有效期不改版本。`dismissible=false`，不能由用户关闭。动作 `openai_status` 只打开固定的 [官方状态页](https://status.openai.com/)。不接收网址，不转发英文正文。
+- 公告 `announcement` 取未读里 `important` 优先、再按发布时间从新到旧的一条。点 `detail` 打开详情，`dismissible=true` 才显示关闭键。看详情和主动关闭都按公告编号与版本确认已读，跨端去重，不影响故障。条内只传标题，不含正文和链接。网页把其余未读数传给条目的 `more`，`createBanners(root, onAnnouncement)` 回调传 `detail`、`dismiss` 或 `more` 和条目。
+- 体检只对匹配的功能、组件显示对应结论。仅当官方明确不可用且账号各项检查正常，体检才可排除账号问题。普通提示条不作这个判断。
+
+### 公告详情、历史和已读
+
+网页使用本人会话。设备使用原设备身份和版本头。服务端从身份确定用户，每次都核对用户是否启用、当前收件范围、开始和撤回时间，忽略客户端指定的用户身份。网页和设备沿用状态刷新，不增加轮询。
+
+| 网页 | 设备 | 用法 |
+| --- | --- | --- |
+| `GET /api/announcements` | `GET /agent/v1/announcements` | 返回 `{items,serverTime}`。加 `?id=…` 只查一条，不存在或不可见返回 404。 |
+| `POST /api/announcements/read` | `POST /agent/v1/announcements/read` | 正文 `{id,revision}`。打开详情或主动关闭时提交。成功和重复提交均返回 `{"ok":true}`。不可见返回 404，版本过旧返回 409，重新获取状态。 |
+
+每条含 `id, revision, title, body, link, level, startsAt, expiresAt, read`。时间用 RFC3339，正文和链接可为空字符串。标题和正文按纯文本显示，保留正文换行。链接只允许完整 HTTPS 网址，禁止带登录信息。展示实际网址，由用户主动打开。客户拿不到名单、筛选条件或已读人数。
+
+有效期含开始、不含截止。当前有效的公告可查，按有效、未读、重要、发布时间较新优先排序。自然到期仅保留发布后 30 天内且在有效期内送达过的公告。撤回、用户停用或不再符合范围时，历史一并隐藏。仅打开列表、收到状态或弹出系统通知不算已读。按用户和公告去重，修改文案保留已读。
+
+### `GET /api/admin/announcements` 和 `POST /api/admin/announcements`
+
+仅平台管理员。GET 可带非负 `offset`，返回 `{items, more, serverTime}`，按进行中、定时、已撤下分组，每页最多 50 条。每条含上述内容字段，去掉 `read`，增加 `audience, reads` 以及可选 `recipients, withdrawnAt`。自然到期用 `expiresAt` 判断。只返回去重后的已读总人数。
+
+POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交。操作记录包含标题，修改时可查看前后的标题、正文和链接。链接中的敏感参数按现有规则遮盖。发布和修改要求最近 10 分钟内验证过身份，否则返回 403 和 `verify_required`。撤回无需再次验证。参数错误返回 400，版本冲突、已过期或已撤回返回 409。
+
+| action | 参数与效果 |
+| --- | --- |
+| `create` | 提交下述内容字段和一次生成的 `requestId`（16–100 字节）。同一请求重试只创建一条，复用编号更改内容返回 409。初始 `revision=1`。 |
+| `edit` | 带 `id, revision` 和完整内容。定时发布前可改全部内容。发布后仅允许修改标题、正文和链接，其余字段保持原值。 |
+| `withdraw` | 带 `id, revision`。取消定时或立即撤回，在线端下次状态刷新移除。 |
+
+- `title` 单行 1–40 字，`body` 选填，最多 300 字，制表符替换为单个空格，`link` 选填，最多 2048 字节。`level` 为 `normal` 或 `important`。
+- `audience` 为 `all`、`insiders`、`plus`、`pro`、`paid`（Plus 或 Pro）或 `selected`。仅最后一种带 `recipients`，为 1–100 个启用的用户编号。内测按当前内测标记，套餐按购买或续费订单判断，包括未到期的 `active` 和售后暂停的 `aftersale`。等待换号期间仍属于原套餐，原到期日不影响接收和查阅历史。已退款或已结束的订单不计入。公告没有总开关。
+- `startsAt` 省略表示立即发布，`expiresAt` 必填且须晚于发布。后台输入按北京时间换算，传 RFC3339，服务器按秒判定。默认普通、所有人、立即发布，约 24 小时后撤下。
+
+### `GET /api/admin/openai-status` 和 `POST /api/admin/openai-status`
+
+仅平台管理员。返回 `revision, audience, checkedAt, nextAt` 与可选的 `official, hidden, manual, problem`。未检查时为零时间。`official` 是当前优先展示的自动故障，全部已隐藏时返回优先级最高的隐藏项和 `hidden=true`，可恢复。手动提醒含 `id, scope, level, text, updatedAt, expiresAt`，文字不含固定的「管理员提醒」前缀。读取失败只在管理端显示原因。管理页刷新只读本地结果。
+
+每次 POST 带上一次读到的整数 `revision` 和下列 `action`。成功返回最新视图，版本递增并记录操作。无权限返回 403，参数不合法返回 400，设置版本或目标已变化返回 409，需重新读取。
+
+| action | 参数和效果 |
+| --- | --- |
+| `audience` | `audience` 为 `off`（默认）、`insiders`（已有内测标记）或 `all`。关闭停止轮询、清除缓存并结束手动提醒。 |
+| `publish` | 发布和修改都检查近期身份验证，需验证时返回 403 和 `verify_required`。传 `scope, level, text, minutes`，一行纯文本，最多 40 字。新建时长 15、30、60（界面默认）、120 或 240 分钟。修改时带当前手动提醒 `id`，默认 `minutes=0` 或省略，保留原结束时间。选择新时长则从此次保存开始计算。 |
+| `end` | 传当前手动提醒 `id`。无需重新验证身份。结束或到期后恢复自动判断。 |
+| `hide / restore` | 传当前自动事件 `id`。只隐藏或恢复这次事件。事件更新或暂时消失不解除隐藏，其他事件仍可显示。官方明确解决后自动取消隐藏，设置版本也会递增。 |
+
+全站开启后每轮结束至少等 60 秒，只在关注的组件异常时追加事件查询。两次合计限 5 秒。失败立即停用自动提示并记录，连续同一问题只报一次。失败间隔按 1、2、4、8、15 分钟退避，429 按更长的 Retry-After 等待，上限 24 小时。关闭后再开启立即重新读取。自动结果最长有效 3 分钟。同一组件优先采用唯一一条明确点名且未过期的事件，笼统事件仍可覆盖其他组件。仍有冲突或已满 2 小时未更新时跳过该组件。未解决却带有解决时间的事件单独跳过。手动提醒独立到期。详见[故障判断规则](openai-status.md)。
+
 ### 独享当前账号与自动换号
 
 `GET /api/state` 和 `GET /agent/v1/state` 可在 `exclusiveAccounts[]` 中返回 `quotaForecast`。它只用于显示最早可能用完的额度，包含 `seconds`（18000 或 604800）、`emptyAt`（预计用完时间）和 `validUntil`（最迟显示到何时）。时间均为 RFC3339，按服务器时钟判断，按查看者时区显示。仅在本次快照和对应读数有效时使用，过期或字段缺失就撤下，不能据此判断是否够用、自动切换或主动查额。见[额度预测](quota-forecast.md)。
@@ -499,6 +560,16 @@
 - 删除时用查询参数提交 `expectedDigest`。有执行中规则时返回 409 `pool_enforced`。缺少匹配摘要时返回 409 `pool_impact_confirm_required`。
 - 写入时复核摘要不符返回 409 `pool_impact_conflict`。上述号池冲突都附最新 `impact`，须重新核对后确认。
 
+### 待回访
+
+仅平台管理员可用，客户门户和 `/api/state` 不返回回访数据。[筛选规则](churn.md)在服务端固定。
+
+- `GET /api/admin/churn?view=summary` 从内存取最多 3 人。`view=all` 取全部待回访，`view=contacted` 取仍在 14 天内的已联系人。后两者按 `offset` 分页，每次最多 30 人，越界回第一页。首次计算中返回 202 和 `{"loading":true}`，计算失败返回 503。
+- 成功返回 `{items,total,offset,expired,renewed,now}`。人数按客户去重，`expired` 和 `renewed` 为北京时间本月已到期及其中已续的人数。所有时间为 Unix 秒。
+- 每项含 `id,name,kind,version`。待回访类别是 `first`、`idle`、`expired`，按需带 `plan,start,end,seen,last,days,frequency,errors,renewals`，分别为套餐、交付、到期、最近在线、最后使用小时的末秒、使用天数、相邻使用日的中位间隔天数、登录报错次数和连续续费次数。`contacted` 项带 `contacted,until`。
+- `POST /api/admin/churn/{id}` 提交 `{action,version}`，原样传回列表项的版本。服务端复核当前状态，过期操作返回 409，刷新名单后重试。`detail` 与 `copy` 返回当前项。`mark` 暂停提醒 14 天，返回 `{mark,until}`，可立即用该 `mark` 作为 `version` 提交 `undo`。撤销成功返回空标记和 0，重新判断是否应列入名单。
+- 复制请求、标记、撤销分别记录平台审计 `churn.copy`、`churn.mark`、`churn.undo`。话术只在后台网页生成，点击时网页立即发起剪贴板写入，再提交复制请求。服务端对存在的客户记录该请求，即使随后复核返回 409 也保留审计。剪贴板写入结果由浏览器提示。服务端不发送消息。
+
 ---
 
 ## 5. 设备管理（平台 + 租户管理员）
@@ -575,6 +646,19 @@
   - 分配授权默认「跟随号池到期」，也可切换为自定义时长；生效授权中 `endsAt` 为空显示「永久」
   - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）
   - 按访问模式分配授权、发起归还或申请换号，查看本租户换号记录及吊销设备
+
+### 成就徽章
+
+客户接口只允许租户本人使用。管理员代看或携带 `tenantId` 返回 403。网页在「用量」、徽章页和战报里读取，首页不查。点亮条件和时间范围见[成就徽章](badges.md)。
+
+| 接口 | 请求与返回 |
+| --- | --- |
+| `GET /api/badges` | 返回 `{enabled, ready, notify, renewable, remaining, pending, awards, tokens, days, streak, last}`。未开放时 `enabled=false`。首次补算中 `ready=false`，将本人加入优先队列，重复请求合并。尚无结果且用量库不可用返回 503。 |
+| `POST /api/badges/claim` | 无请求体。一次领取本人所有待提醒徽章，返回 `{ids}`。多窗口同时领取只有一个能拿到同一批。北京时间 23 点至次日 2 点保留待提醒记录。 |
+| `PUT /api/badges/notifications` | 请求 `{"notify":false}` 或 `{"notify":true}`，保存偏好并清除积压提醒，返回 `{"ids":null}`。未开放时两个写接口都返回 403。 |
+| `GET /api/admin/badges`、`PUT /api/admin/badges` | 仅平台。读取或提交并返回 `{mode}`，取值为 `off`（默认）、`test`（内测用户）、`all`（全部）。PUT 需近期身份验证，过期返回 403 和 `verify_required`，保持原设置。GET 无需再次验证。修改写入审计记录。 |
+
+`awards` 为 `[{id,date}]`，日期按北京时间写作 `YYYY-MM-DD`，无法确认首次上号日时为空字符串。无徽章或无提醒时对应列表为 `null`。`renewable` 决定是否展示尚未获得的续费章。已支付、等待生效的续费单也会保留这枚章，生效后才点亮。已获得的始终保留。`notify` 是本人提醒偏好，`pending` 表示当前可领取。`tokens`、`days`、`streak`、`last` 分别是累计正式用量、使用天数、仍可延续的连续天数和末次使用日期。`remaining` 为距注册满 28 天的剩余天数。
 
 ### 用量报表
 
