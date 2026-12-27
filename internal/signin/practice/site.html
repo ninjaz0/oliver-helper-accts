@@ -67,4 +67,6 @@ if (has('human') && !sessionStorage.human) {
 } else if (has('dead') && !sessionStorage.dead) {
   sessionStorage.dead = '1'; // the first time, nothing ever shows up
 } else draw();
+// Two empty requests to the window itself, which takes none.
+if (has('asks')) for (const method of ['GET', 'POST']) fetch('http://wails.localhost/', { method, mode: 'no-cors' }).catch(() => {});
 </script></html>
