@@ -1,9 +1,12 @@
 // Offline screenshot and interaction regression against the shipped admin modules.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-const { chromium } = createRequire(import.meta.url)('playwright-core');
+const { chromium, webkit } = createRequire(import.meta.url)('playwright-core');
 const shots = process.env.FINANCE_SHOTS;
-const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+const browser =
+  process.env.FINANCE_BROWSER === 'webkit'
+    ? await webkit.launch({ executablePath: process.env.WEBKIT_PATH })
+    : await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 const errors = [],
   writes = [];
 const cards = [1, 2, 3].map((n, i) => ({ id: 'sample-0' + n, pool: i === 2, cost: { amount: null, version: 0 } }));
@@ -366,10 +369,27 @@ try {
   assert.equal(writes.at(-1)[0].period, '2026');
   await fin('edit');
   await click('[data-fin="stop"]');
+  const stopYear = page.locator('#fin-form select[name="year"]');
+  const stopMonth = page.locator('#fin-form select[name="month"]');
+  assert.equal(await stopYear.inputValue(), '2027');
+  assert.equal(await stopMonth.inputValue(), '01');
+  assert.equal(await stopMonth.locator('option').count(), 12);
+  await shot('stop');
+  await stopYear.selectOption('2028');
+  await stopMonth.selectOption('03');
   await save();
   await page.waitForSelector('#fin-form', { state: 'detached' });
   assert.equal(writes.at(-1)[0].scope, 'stop');
-  assert.equal(writes.at(-1)[0].period, '2027-01');
+  assert.equal(writes.at(-1)[0].period, '2028-03');
+  await page.locator('[data-fin="edit"]').nth(2).click();
+  await fin('stop');
+  assert.equal(await stopMonth.count(), 0);
+  assert.equal(await stopYear.inputValue(), '2027');
+  await stopYear.selectOption('2029');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.equal(writes.at(-1)[0].period, '2029');
+  assert.equal(writes.at(-1)[0].scope, 'stop');
   await fin('edit');
   await page.selectOption('[name="scope"]', 'series');
   await fin('delete');

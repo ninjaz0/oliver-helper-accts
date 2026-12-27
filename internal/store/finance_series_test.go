@@ -167,6 +167,9 @@ func TestFinanceSeriesCalendar(t *testing.T) {
 					if op == "" {
 						e.Day, e.Period = first, ""
 					}
+					if days[n].amount > 0 {
+						days[n].special = false
+					}
 					if op == "series" {
 						n = 0
 					}
@@ -251,5 +254,45 @@ func TestFinanceSeriesValidation(t *testing.T) {
 	r := financeRange(t, f, "2024-01-01", "2026-12-19")
 	if r.Total.OtherIncome != 2300 || len(r.Entries) != 2 || r.Entries[1].Date != "2024-02-29" || r.Entries[0].Date != "2025-02-28" || r.Entries[0].Day != "02-29" {
 		t.Fatal(r.Total, r.Entries)
+	}
+}
+
+// Editing March itself must replace its one-off amount, without reviving
+// May or changing the separate June adjustment.
+func TestFinanceSeriesEditFromSingle(t *testing.T) {
+	for _, scope := range []string{"future", "series"} {
+		t.Run(scope, func(t *testing.T) {
+			f := newShop(t)
+			e := FinanceRecord{ID: NewID("fin"), Kind: "expense", Repeat: "month", Day: "2026-02-15", Name: "示例", Category: "其他", Amount: finAmount(1000)}
+			save := func() {
+				t.Helper()
+				exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{e}, "platform"))
+				e.Version++
+			}
+			save()
+			e.Scope, e.Period, e.Day, e.Amount = "single", "2026-03", "2026-03-15", finAmount(700)
+			save()
+			e.Period, e.Deleted = "2026-05", true
+			save()
+			e.Period, e.Day, e.Amount, e.Deleted = "2026-06", "2026-06-16", finAmount(800), false
+			save()
+			e.Scope, e.Period, e.Day, e.Amount = scope, "2026-03", "15", finAmount(1200)
+			save()
+			r := financeRange(t, f, "2026-02-01", "2026-06-30")
+			feb := int64(1000)
+			if scope == "series" {
+				feb = 1200
+			}
+			want := map[string]int64{"2026-02-15": feb, "2026-03-15": 1200, "2026-04-15": 1200, "2026-06-16": 800}
+			if len(r.Entries) != len(want) {
+				t.Fatalf("unexpected entries: %v", r.Entries)
+			}
+			for _, row := range r.Entries {
+				if *row.Amount != want[row.Date] {
+					t.Fatalf("%s got %d, want %d", row.Date, *row.Amount, want[row.Date])
+				}
+				delete(want, row.Date)
+			}
+		})
 	}
 }

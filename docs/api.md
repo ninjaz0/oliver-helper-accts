@@ -1016,5 +1016,5 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 - `cost`、`sale` 传 `account,amount`，售价仅限直接分配。账号的 `sales` 按交付顺序列出直接分配的 `ref,day,amount,version`，`sale` 兼容返回最近一次。补录或编辑时传该次分配的 `ref`，省略时只尝试最后一次交付。留空不新增，清空已有金额传 `null`，0 代表已填。
 - `expense`、`income` 新增时传 `name,category,amount,day`（完整日期），可带 `note,repeat`。周期留空、`month` 或 `year`，创建后不可改。一次性收支编辑时仍传完整日期。
 - 重复收支的报表行用 `id,period` 定位。月期为 `YYYY-MM`，年期为 `YYYY`。`date` 是实际入账日，`day` 是系列扣费日，月费为 `DD`，年费为 `MM-DD`。`until` 是首个不再计入的期次。
-- 每次编辑重复收支只传一条，带 `id,version,kind,repeat,period,scope` 和新值。`single` 只改原期，`day` 传完整日期。`future` 从原期起替换后续规则，`series` 重设全部规则，均用系列扣费日格式并保留单次修改和作废。按相同范围删除传 `deleted:true`。停止重复用 `scope=stop`，`period` 传首个停止期。客户端不能直接写 `rules,singles,until`。
+- 每次编辑重复收支只传一条，带 `id,version,kind,repeat,period,scope` 和新值。`single` 只改原期，`day` 传完整日期。`future` 从原期起替换后续规则，`series` 重设全部规则，均用系列扣费日格式。两者清除当前期的单次修改，保留其他期的单次修改和所有作废记录。按相同范围删除传 `deleted:true`。停止重复用 `scope=stop`，`period` 传首个停止期。客户端不能直接写 `rules,singles,until`。
 - `rate` 传 `day,amount`，单位为基点，50 表示 0.5%。`loss` 用 `account,day,name` 登记库存货损，`match` 用 `ref,account,name` 核对补发或改原因，`ref` 来自待核对记录或原货损关联。人工核对时服务端标记 `confirmed`，可沿用原 `ref,version` 改选账号，传原记录加 `deleted:true` 撤销。重选用待核对项的当前版本。`recovery` 用 `account,day,amount,note` 登记上家赔回，累计不超过该账号已填成本。到账日已记货损的计入 `recovered`，其余从账号或号池成本中扣除。

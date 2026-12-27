@@ -248,10 +248,10 @@ export function createFinance({
     );
     if (!source) return;
     fields.repeat.disabled = true;
+    const options = (n, suffix, first = 1) =>
+      Array.from({ length: n }, (_, i) => [String(i + first).padStart(2, '0'), i + first + suffix]);
     if (recurring) {
       const dateSlot = f.querySelector('[data-entry-date]');
-      const options = (n, suffix) =>
-        Array.from({ length: n }, (_, i) => [String(i + 1).padStart(2, '0'), i + 1 + suffix]);
       fields.scope.onchange = () => {
         if (fields.scope.value === 'single') {
           dateSlot.innerHTML = dateInput('日期', date);
@@ -294,11 +294,17 @@ export function createFinance({
       stop.onclick = () => {
         const annual = old.repeat === 'year';
         const [year, month] = old.period.split('-').map(Number);
-        const next = annual ? String(year + 1) : new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 7);
+        const nextYear = String(annual || month === 12 ? year + 1 : year);
+        const years = select('停止年份', 'year', options(2200 - 1970 + 1, '年', 1970), nextYear);
         form(
           '停止重复',
-          input(annual ? '从哪一年停止' : '从哪一月停止', 'period', next, annual ? 'number' : 'month'),
-          (v) => [{ ...target, scope: 'stop', period: v.period }],
+          annual
+            ? years
+            : pair(
+                years,
+                select('停止月份', 'month', options(12, '月'), String((month % 12) + 1).padStart(2, '0')),
+              ),
+          (v) => [{ ...target, scope: 'stop', period: annual ? v.year : v.year + '-' + v.month }],
           '停止重复',
         );
       };

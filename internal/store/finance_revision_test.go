@@ -120,19 +120,20 @@ func TestFinanceSkipPeriod(t *testing.T) {
 			t.Helper()
 			exclusiveOK(t, f.st.SaveFinance(t.Context(), items, "platform"))
 		}
+		if repeat == "year" {
+			e.Day = "2025-11-15"
+		}
 		save(e)
 		date := "2026-12-15"
-		if repeat == "year" {
-			date = e.Day
-		}
 		e.Scope, e.Version, e.Period, e.Day, e.Amount = "single", 1, date[:7], date, finAmount(700)
 		if repeat == "year" {
 			e.Period = date[:4]
 		}
 		save(e)
-		e.Scope, e.Version, e.Day, e.Amount = "series", 2, "10", finAmount(1000)
+		// Apply the rule from a different period to preserve this override.
+		e.Scope, e.Version, e.Period, e.Day, e.Amount = "series", 2, "2026-11", "10", finAmount(1000)
 		if repeat == "year" {
-			e.Day = "12-10"
+			e.Period, e.Day = "2025", "12-10"
 		}
 		save(e)
 		r := financeRange(t, f, "2026-11-01", "2026-12-19")

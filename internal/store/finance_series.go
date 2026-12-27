@@ -110,6 +110,11 @@ func (r *FinanceRecord) editEntry(old FinanceRecord, today string) error {
 			old.Singles[r.Period] = &rule
 		}
 	case "series", "future":
+		// Use the new rule on the selected period, even if it had a
+		// one-off adjustment. Cancellations and other overrides survive.
+		if old.Singles[r.Period] != nil {
+			delete(old.Singles, r.Period)
+		}
 		rule.From = r.Period
 		if r.Scope == "series" {
 			rule.From = old.Period
