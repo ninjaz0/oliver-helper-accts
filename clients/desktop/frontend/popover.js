@@ -8,6 +8,7 @@ import {
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
 } from './ui.js';
 import { createExclusiveCard } from './exclusive.js';
+import { createBulletins } from './bulletins.js';
 import { createInstaller } from './install.js';
 import { emptyShop } from './shop.js';
 
@@ -21,6 +22,7 @@ const S = {
 
 const session = createSession(render);
 const notices = new NoticeQueue(render);
+const bulletins = createBulletins(session, text => notices.error(text), true);
 session.onWarning = text => notices.error(text);
 const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
 const op = createOperation(S, session, notices, render, key => {
@@ -43,7 +45,7 @@ const foot = document.getElementById('foot');
 const life = document.getElementById('life');
 
 const crashBanner = h('div', { class:'notice notice--warn crash-banner', hidden:true });
-head.after(crashBanner);
+head.after(bulletins.root, crashBanner);
 async function refreshCrashes() {
   crashBanner.hidden = true;
   const epoch = session.epoch;
@@ -95,6 +97,7 @@ const loading = h('div', { class: 'pop-loading', 'aria-label': '正在加载' },
 // ---------- rendering ----------
 
 function render() {
+  bulletins.render();
   const snap = session.snap;
   if (pressing(render)) {
     exclusive.checkAccess(snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
@@ -141,6 +144,7 @@ function render() {
   switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
     '。' + switchNote(v, snap), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
+  bulletins.root.inert = !!S.drawer;
   if (S.drawer) slot.inert = true;
 }
 

@@ -115,6 +115,7 @@ type ActiveAccountRef struct {
 // LocalSnapshot is the complete non-sensitive state pushed to local desktop UI clients.
 // Never contains access_token, refresh_token, id_token, token hashes, device tokens, or private keys.
 type LocalSnapshot struct {
+	Bulletins       *Bulletins  `json:"bulletins,omitempty"`
 	CLIProbeStatus  string      `json:"cliProbeStatus,omitempty"`
 	DesktopUnknown  bool        `json:"-"` // nobody could say whether ChatGPT is installed
 	InventoryAt     string      `json:"inventoryAt,omitempty"`
@@ -629,7 +630,10 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	}
 	c.mu.Unlock()
 	if authMode == "" || err != nil {
-		return false, none, err
+		c.mu.Lock()
+		changed := c.clearBulletinsLocked(gen, reqSeq)
+		c.mu.Unlock()
+		return changed, none, err
 	}
 	defer hc.CloseIdleConnections()
 	reqSent, asked := c.clock(), c.Now().Round(0)
@@ -645,7 +649,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 		c.supersedeGrantReadsLocked()
 		// A failed list request is not a return receipt or proof that the
 		// local login was restored. Only stream cleanup can mark revoked.
-		changed := len(c.cloudGrants) > 0 || len(c.budgets) > 0 || c.swapState != (RemoteSwapState{}) || c.exclusive != nil
+		changed := c.clearBulletinsLocked(gen, c.appliedStateRefreshSeq) || len(c.cloudGrants) > 0 || len(c.budgets) > 0 || c.swapState != (RemoteSwapState{}) || c.exclusive != nil
 		c.cloudGrants = []store.DeviceGrantView{}
 		c.swapState = RemoteSwapState{}
 		c.forgetCardsLocked()
@@ -661,19 +665,23 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 		return changed, read, err
 	}
 	if err != nil {
-		return false, none, err
+		c.mu.Lock()
+		changed := c.clearBulletinsLocked(gen, reqSeq)
+		c.mu.Unlock()
+		return changed, none, err
 	}
 	c.lifeMu.Lock()
 	defer c.lifeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if remote.DeviceID != "" && remote.DeviceID != c.cfg.DeviceID {
-		return false, none, errors.New("设备身份不匹配")
+		return c.clearBulletinsLocked(gen, reqSeq), none, errors.New("设备身份不匹配")
 	}
 	if c.identityGen != gen || reqSeq < c.appliedStateRefreshSeq || c.connectionState == "revoked" || c.authModeLocked() != authMode {
 		return false, none, nil
 	}
 	c.appliedStateRefreshSeq = reqSeq
+	bulletinsChanged := c.hearBulletinsLocked(remote, reqSeq, reqSent)
 	grantsChanged := !slices.Equal(c.cloudGrants, remote.Grants)
 	budgetsChanged := !slices.Equal(c.budgets, remote.Budgets)
 	if c.usage != nil && budgetsChanged && startsBudgetCheck(c.budgets, remote.Budgets) {
@@ -723,7 +731,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 			log.Printf("保存本地配置失败: %s", localError(err))
 		}
 	}
-	return grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged || addressChanged, grantRead{grantsListed, gen, reqSeq, true}, nil
+	return bulletinsChanged || grantsChanged || swapChanged || profileChanged || budgetsChanged || updateChanged || addressChanged, grantRead{grantsListed, gen, reqSeq, true}, nil
 }
 
 func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
@@ -1126,6 +1134,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		return LocalSnapshot{}, false
 	}
 	cloudGrants := append([]store.DeviceGrantView{}, c.cloudGrants...)
+	bulletins := c.currentBulletinsLocked()
 	shopOpen, renewOrders := c.shopOpen, c.renewOrders
 	exclusive, address, pause, signinPause := c.exclusive, c.addressLocked(), c.pauseLocked(), c.signinPauseLocked()
 	if activeRef.Source == "cloud" {
@@ -1146,6 +1155,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 	}
 	snap := LocalSnapshot{
 		ExclusiveState:   exclusive,
+		Bulletins:        bulletins,
 		Shop:             shopOpen,
 		RenewOrders:      renewOrders,
 		SigninWaits:      c.cards.waiting(),
@@ -1256,13 +1266,16 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		return c.refreshExclusive(ctx, raw)
 
-	case "can_register", "shop_get", "shop_buy", "shop_payment", "shop_seen", "shop_payment_link":
+	case "announcements", "announcement_read", "can_register", "shop_get", "shop_buy", "shop_payment", "shop_seen", "shop_payment_link":
 		// Nothing of this touches the login on this computer.
 		c.lifeMu.Lock()
 		err := c.usableLocked()
 		c.lifeMu.Unlock()
 		if err != nil {
 			return nil, err
+		}
+		if method == "announcements" || method == "announcement_read" {
+			return c.announcementRequest(ctx, method, raw)
 		}
 		if method == "can_register" {
 			return map[string]bool{"open": c.canRegister(ctx)}, nil

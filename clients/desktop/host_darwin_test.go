@@ -777,3 +777,26 @@ func TestCancellingWaitsForNothing(t *testing.T) {
 		t.Fatal("takes it for another version")
 	}
 }
+
+func TestIdleAnnouncementUsesOnlyShortLivedHelper(t *testing.T) {
+	dir := stateDir(t)
+	h := testHost(dir, &fakeService{state: "requiresApproval"})
+	h.helper = filepath.Join(dir, "agent")
+	script := "#!/bin/sh\n[ \"$1\" = inspect-announcements ] || exit 1\ncat >/dev/null\necho '{\"ok\":true}'\n"
+	if err := os.WriteFile(h.helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"enrolled":true,"config":{"deviceId":"dev","serverUrl":"https://example.test"},"bulletins":{"hasAnnouncements":true,"announcementsVersion":"v","banners":[{"id":"one","kind":"announcement","revision":1}]}}`), &h.snap); err != nil {
+		t.Fatal(err)
+	}
+	h.snap.Bulletins.Until = time.Now().Add(time.Minute).UnixMilli()
+	raw := json.RawMessage(`{"deviceId":"dev","version":"v","id":"one","revision":1}`)
+	for _, m := range []string{"announcements", "announcement_read"} {
+		if _, err := h.Call(t.Context(), m, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.client != nil || h.inspectSeq != 1 || len(h.Snapshot().Bulletins.Banners) != 0 {
+		t.Fatal("unexpected session or stale banner")
+	}
+}

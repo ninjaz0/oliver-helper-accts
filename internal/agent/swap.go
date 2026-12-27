@@ -34,6 +34,7 @@ type RemoteDeviceProfile struct {
 
 // RemoteDeviceState is the subset of GET /agent/v1/state the local UI needs.
 type RemoteDeviceState struct {
+	bulletins bulletinFields
 	*store.ExclusiveState
 	QuotaWanted    []string                `json:"exclusiveQuotaWanted"`
 	Grants         []store.DeviceGrantView `json:"grants"`
@@ -85,6 +86,10 @@ func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Clie
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
 		return out, err
+	}
+	// Optional presentation data must never invalidate an otherwise valid list.
+	if json.Unmarshal(body, &out.bulletins) != nil {
+		out.bulletins = bulletinFields{}
 	}
 	if out.Grants == nil {
 		// Every server sends a list, if only an empty one. Without it the

@@ -98,6 +98,7 @@ async function page(name, respond = () => undefined) {
     const shop = moduleURL(replaceUI(source('shop.js')).replace("'./exclusive.js'", cards)
       .replace("'./qr.js'", JSON.stringify(new URL('../../../web/qr.js', import.meta.url).href)));
     app = await import(moduleURL(replaceUI(source(name + '.js')).replace("'./install.js'", JSON.stringify(moduleURL(replaceUI(source('install.js')))))
+      .replace("'./bulletins.js'", JSON.stringify(moduleURL(replaceUI(source('bulletins.js')))))
       .replace("'./exclusive.js'", cards).replace("'./shop.js'", JSON.stringify(shop))
       .replace('setInterval(() => {', 'void (() => {') + '\nexport { ' + exports + ' };'));
   }
@@ -989,4 +990,66 @@ test('the environment page installs the Codex command line, and only there', asy
   pop.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
   pop.emit('core:push', { event: 'codex_state', data: { wanted: true, percent: 0 } });
   assert.doesNotMatch(text(pop), /Codex/, 'nobody is asked in the panel');
+});
+
+function withAnnouncement(revision) {
+  const now = Date.now();
+  return snap(revision, { enrolled: true, config: { deviceId: 'dev' }, bulletins: {
+    sentAt: now, until: now + 30000, serverTime: new Date(now).toISOString(),
+    hasAnnouncements: true, announcementsVersion: 'v1',
+    banners: [{ kind: 'announcement', id: 'ann_' + 'a'.repeat(24), revision: 3, level: 'normal', text: '维护',
+      action: 'detail', dismissible: true, expiresAt: new Date(now + 60000).toISOString() }],
+  } });
+}
+
+test('a detail arriving after switching users is never displayed or acknowledged', async () => {
+  let resolve;
+  const { emit, calls, body, shared } = await page('settings', m => {
+    if (m === 'get_snapshot') return withAnnouncement(1);
+    if (m === 'announcements') return new Promise(done => { resolve = done; });
+  });
+  const button = body.querySelector('.announcement');
+  button.emit('click');
+  assert.ok(shared.modalOpen());
+  emit('core:push', { event: 'snapshot', data: snap(2, { enrolled: true, config: { deviceId: 'other' } }) });
+  resolve({ items: [{ id: 'ann_' + 'a'.repeat(24), title: 'old content', revision: 3 }] });
+  await flush();
+  assert.equal(shared.modalOpen(), false);
+  assert.ok(!body.textContent.includes('old content'));
+  assert.equal(calls.some(([m]) => m === 'announcement_read'), false);
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+});
+
+test('the tray navigates to details without marking read, dismiss sends just one receipt', async () => {
+  const { emit, calls, body } = await page('popover', m => m === 'get_snapshot' ? withAnnouncement(1) : undefined);
+  body.querySelector('.announcement').emit('click');
+  assert.equal(calls.find(([m]) => m === 'open_window')[1].section, 'announcement:ann_' + 'a'.repeat(24));
+  assert.equal(calls.some(([m]) => m === 'announcement_read'), false);
+  const dismiss = body.querySelector('.bulletin-dismiss');
+  dismiss.emit('click');
+  dismiss.emit('click');
+  assert.deepEqual(calls.filter(([m]) => m === 'announcement_read'), [
+    ['announcement_read', { deviceId: 'dev', version: 'v1', id: 'ann_' + 'a'.repeat(24), revision: 3 }],
+  ]);
+  window.emit('offline');
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+  emit('ui:hidden', { window: 'popover' });
+});
+
+test('a tray link into a new settings window waits for reveal before reading', async () => {
+  const notice = withAnnouncement(1);
+  const id = notice.bulletins.banners[0].id;
+  const { emit, calls, body, app } = await page('settings', m => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'announcements') return { items: [{ id, revision: 3, title: '维护', body: '今晚', link: 'http://localhost', startsAt: notice.bulletins.serverTime }] };
+  });
+  app.setTab('accounts', 'announcement:' + id);
+  await flush();
+  assert.equal(calls.some(([m]) => m === 'announcements'), false);
+  emit('ui:shown', { window: 'settings' });
+  await flush();
+  assert.equal(body.querySelector('.bulletin-body').textContent, '今晚');
+  assert.equal(body.querySelector('.bulletin-link'), undefined);
+  assert.equal(calls.filter(([m]) => m === 'announcement_read').length, 1);
+  emit('ui:hidden', { window: 'settings' });
 });

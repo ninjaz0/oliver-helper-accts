@@ -315,6 +315,7 @@ func (h *macHost) inspectCloud(parent context.Context, seq uint64, local agent.L
 	}
 	if err != nil || json.Unmarshal(data, &remote) != nil || remote.SchemaVersion != agent.SnapshotSchemaVersion ||
 		remote.Config.DeviceID != local.Config.DeviceID || remote.Config.ServerURL != local.Config.ServerURL || remote.Config.TenantID != local.Config.TenantID {
+		local.Bulletins = nil
 		local.CloudListHint = "云端账号加载失败，稍后自动重试"
 		remote = local
 	} else {
@@ -617,6 +618,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if m == "announcements" || m == "announcement_read" {
+		return h.announcements(ctx, m, raw)
 	}
 	if p := (struct{ Person bool }{}); m == "exclusive_login_cancel" && json.Unmarshal(raw, &p) == nil && p.Person {
 		return h.callDirectly(ctx, m, raw)
