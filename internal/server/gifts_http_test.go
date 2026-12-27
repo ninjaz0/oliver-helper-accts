@@ -68,8 +68,8 @@ func TestGiftsOverHTTP(t *testing.T) {
 	if out := guest.do("GET", "/api/gift", nil, 200); out["open"] != true {
 		t.Fatal(out)
 	}
-	// Cards are not there yet: whoever sends one pays nothing.
-	if out := f.user.do("POST", "/api/shop/gifts", f.gift(id, 6800, map[string]any{"card": map[string]any{"text": "hi"}}), 409); out["code"] != "cards_closed" {
+	// Invalid input is refused before the charge.
+	if out := f.user.do("POST", "/api/shop/gifts", f.gift(id, 6800, map[string]any{"card": map[string]any{"cover": "unknown"}}), 400); out["code"] != "card_cover" {
 		t.Fatal(out)
 	}
 	f.cash(t, 100000)
@@ -79,7 +79,7 @@ func TestGiftsOverHTTP(t *testing.T) {
 		t.Fatal(g, again)
 	}
 	f.cash(t, 93200)
-	if out := f.user.do("POST", "/api/shop/gifts/"+g["id"].(string)+"/card", map[string]any{}, 409); out["code"] != "cards_closed" {
+	if out := f.user.do("POST", "/api/shop/gifts/"+g["id"].(string)+"/card", map[string]any{"card": map[string]any{"text": "https://example.invalid"}}, 400); out["code"] != "card_link" {
 		t.Fatal(out)
 	}
 	code := g["code"].(string)
@@ -346,6 +346,11 @@ func TestGiftPageSaysNothingAboutTheGift(t *testing.T) {
 	if w = get("/gift.png"); w.Code != 200 || w.Header().Get("Content-Type") != "image/png" {
 		t.Fatal(w.Code, w.Header())
 	}
+	for _, cover := range []string{"moon", "birthday", "thanks", "climb", "simple", "newyear"} {
+		if w = get("/card-" + cover + ".jpg"); w.Code != 200 || w.Header().Get("Content-Type") != "image/jpeg" {
+			t.Fatal(cover, w.Code, w.Header())
+		}
+	}
 	if w = get("/gift/x"); w.Code != 404 {
 		t.Fatal(w.Code)
 	}
@@ -372,4 +377,70 @@ func TestGiftCodesStayOutOfTheLog(t *testing.T) {
 			t.Fatal("a code got out")
 		}
 	}
+}
+
+func TestGiftCardPrivacy(t *testing.T) {
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	f := newShopServer(t)
+	p := f.plus(1000)
+	f.fund(3000)
+	guest := f.at(t, "198.51.100.72")
+	card := map[string]any{"cover": "birthday", "to": "小满", "text": "私人祝福"}
+	body := f.gift(p, 1000, map[string]any{"card": card})
+	f.user.do("POST", "/api/shop/gifts", body, 409)
+	f.openGifts(2)
+	g := f.user.do("POST", "/api/shop/gifts", body, 200)
+	id := g["id"].(string)
+	code := map[string]any{"code": g["code"]}
+	path := giftPath + "/sold/" + id + "/card"
+	sold := func() map[string]any {
+		return f.boss.do("GET", giftPath+"/sold", nil, 200)["gifts"].([]any)[0].(map[string]any)
+	}
+	f.boss.do("POST", path, map[string]any{"action": "view"}, 409)
+	if v := guest.do("POST", "/api/gift/cover", code, 200); len(v) != 2 || v["cover"] != "birthday" {
+		t.Fatal(v)
+	}
+	if v := guest.do("POST", "/api/gift/look", code, 200); !reflect.DeepEqual(v["card"], card) {
+		t.Fatal(v)
+	}
+	if v := sold(); v["report"] != nil || v["card"] != nil {
+		t.Fatal(v)
+	}
+	guest.do("POST", "/api/gift/report", map[string]any{"code": g["code"], "card": card}, 200)
+	v := sold()
+	if v["report"] == nil || strings.Contains(fmt.Sprint(v), "私人祝福") {
+		t.Fatal(v)
+	}
+	pending := f.boss.do("GET", giftPath, nil, 200)["reports"].([]any)
+	if len(pending) != 1 || pending[0].(map[string]any)["report"] != v["report"] || strings.Contains(fmt.Sprint(pending), "私人祝福") {
+		t.Fatal(pending)
+	}
+	in := map[string]any{"report": v["report"], "action": "view"}
+	f.user.do("POST", path, in, 403)
+	if got := f.boss.do("POST", path, in, 200); !reflect.DeepEqual(got, card) {
+		t.Fatal(got)
+	}
+	in["action"] = "keep"
+	f.boss.do("POST", path, in, 200)
+	if v := f.boss.do("GET", giftPath, nil, 200); v["reports"] != nil {
+		t.Fatal("reviewed card still pending")
+	}
+	edit := "/api/shop/gifts/" + id + "/card"
+	f.user.do("POST", edit, map[string]any{"card": map[string]any{"text": "新祝福"}}, 200)
+	f.openGifts(0)
+	f.user.do("POST", edit, map[string]any{"card": card}, 409)
+	if v := guest.do("POST", "/api/gift/look", code, 200); v["card"].(map[string]any)["text"] != "新祝福" {
+		t.Fatal(v)
+	}
+	guest.do("POST", "/api/auth/register", map[string]any{"username": "carol", "password": "a long password", "gift": g["code"]}, 200)
+	if v := guest.do("POST", "/api/gift/cover", code, 200); v["status"] != "taken" || v["cover"] != "" {
+		t.Fatal(v)
+	}
+	guest.do("POST", "/api/gift/look", code, 409)
+	if strings.Contains(logs.String(), "私人祝福") || strings.Contains(logs.String(), "新祝福") {
+		t.Fatal("logged greeting")
+	}
+	f.cash(t, 2000)
 }

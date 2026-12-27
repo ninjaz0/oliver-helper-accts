@@ -3,6 +3,7 @@
 import { api, createLatestRequest } from './api.js';
 import { copyFrom, esc, fmtDateTime, labelled, setBusy } from './format.js';
 import { costOf, couponList, couponRow, couponSelect, fitOf, redeemLink, ticket, untold } from './coupons.js';
+import { thumbnail, coverOf, writeCard } from './gift-card.js';
 import { giftStates, giftText, giftWhat } from './gifts.js';
 import { goalPage } from './invites.js';
 import { levelLine, levelTable, priceParts } from './levels.js';
@@ -203,6 +204,9 @@ export async function ordersWith(status, opts) {
 export function createShop({ root, open, modal, toast, refresh, now = Date.now, go, onMoney = () => {}, onInvite = () => {} }) {
   const requests = createLatestRequest();
   let view = '', shop, orders = [], orderNext = 0, bills = null, kind = 'all', watching, returning, draws = 0, session = 0;
+  // One pending purchase per product. Keep the same request number even if
+  // its receipt was lost and the buyer closes the dialog or edits the card.
+  const giftDrafts = new Map();
   let gifts = []; // the codes this user has bought, or null if they cannot be read
   let request, wanted; // a purchase to open in the shop, and one that waits for a top-up
   let retry; // the last top-up that failed, for the same request number
@@ -414,7 +418,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   const giftRow = g => ({ at: g.at, paid: g.status === 'returned' ? 0 : g.price, html: billRow({ key: g.id, at: g.at, name: g.name, amount: -g.price, moved: g.status !== 'returned', note: giftStates[g.status] || '待核对',
     about: [`尾号 <span class="mono">${esc(g.tail)}</span>`, g.status === 'refunded' && g.refunded && `已退回余额 ${yuan(g.refunded)}`].filter(Boolean).join('<br>'),
     action: g.code ? `<button type="button" class="btn btn--sm" data-copy="${esc(giftText(g))}">复制给朋友</button>` : '',
-    more: g.status === 'open' ? (g.code ? menuItem(`data-copy="${esc(g.code)}"`, '复制礼品码', { icon: 'i-copy' }) : '') + menuItem(`data-return-gift="${esc(g.id)}"`, '退回余额', { icon: 'i-refresh' }) : '' }) });
+    more: g.status === 'open' ? (shop.gifts && !g.cardLocked && g.code ? menuItem(`data-edit-card="${esc(g.id)}"`, g.card ? '修改贺卡' : '写贺卡') : '') + (g.code ? menuItem(`data-copy="${esc(g.code)}"`, '复制礼品码', { icon: 'i-copy' }) : '') + menuItem(`data-return-gift="${esc(g.id)}"`, '退回余额', { icon: 'i-refresh' }) : '' }) });
   const renews = o => !shop.paused && renewable([o]).length > 0 && shop.products.some(p => p.effect === 'exclusive_renew' && p.plan === o.plan);
   const orderRow = o => ({ at: o.paidAt, paid: o.cash + o.bonus, html: orderCard(o, renews(o), now()) });
   const topupRow = (t) => {
@@ -649,20 +653,34 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   // The server tells what a code is for. It is looked at first and taken with a
   // second press. A wrong one counts as a guess, so nothing is asked while typing.
   /** A code for somebody else, from the balance. It never uses a coupon. */
-  function give(p) {
+  function give(p, omitCard = false) {
     if (shop.paused || !shop.gifts) return;
     if (!p) { toast('商品已下架', 'error'); return; }
     if (!p.gift) return;
+    if (!giftDrafts.has(p.id)) giftDrafts.set(p.id, { idem: newIdem(), card: { cover: 'moon' } });
+    const draft = giftDrafts.get(p.id), { idem } = draft;
+    const card = omitCard ? null : draft.card;
+    const cover = draft.editing?.cover || card?.cover;
     const cost = p.price, have = shop.wallet.cash + shop.wallet.bonus, short = cost - have;
     const line = (name, n) => `<div><dt>${esc(name)}</dt><dd class="num${n < 0 ? ' is-off' : ''}">${yuan(n)}</dd></div>`;
     open('送人', `<form class="form-stack" id="gift-form" data-pays>
       <div class="shop-what"><strong>${esc(p.name)}</strong><span>${plans[p.plan]} · ${p.days} 天</span></div>
+      ${short > 0 || !card ? '' : `<button class="card-choice" type="button"><img src="${thumbnail(cover)}" alt=""><strong>${coverOf(cover)[2]}</strong><span>${draft.editing ? '继续写' : '写贺卡'} ›</span></button>`}
       <dl class="shop-sum">${priceParts(p).map(([name, n]) => line(name, n)).join('')}${line('价格', cost)}${line('账户余额', have)}${line(short > 0 ? '还差' : '付款后余额', Math.abs(short))}</dl></form>`,
-    `<button type="button" class="btn" data-modal-cancel>取消</button><button type="submit" form="gift-form" class="btn btn--primary">${short <= 0 ? `付款 ${yuan(cost)}` : shop.canTopup ? '去充值' : '余额不足'}</button>`,
+    `<button type="button" class="btn" data-modal-cancel>取消</button><button type="submit" form="gift-form" class="btn btn--primary">${short <= 0 ? draft.editing ? '继续写贺卡' : `付款 ${yuan(cost)}` : shop.canTopup ? '去充值' : '余额不足'}</button>`,
     $(`[data-gift="${CSS.escape(p.id)}"]`) || undefined);
     const form = document.querySelector('#gift-form');
     if (!form) return;
-    const body = { productId: p.id, price: cost, seen: { version: p.version || 0 }, idem: newIdem() };
+    const choice = form.querySelector('.card-choice');
+    // An outside click keeps unfinished edits. Only “写好了” applies them.
+    const resume = next => {
+      draft.card = next;
+      delete draft.editing;
+      give(p);
+    };
+    if (choice) choice.onclick = () => writeCard(open, p, draft.editing || card, resume,
+      () => resume(card), next => { draft.editing = next; });
+    const body = { productId: p.id, price: cost, seen: { version: p.version || 0 }, idem, ...(card ? { card } : {}) };
     form.onsubmit = async (event) => {
       event.preventDefault();
       if (short > 0) {
@@ -671,10 +689,40 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         go('wallet', { id: p.id, short, price: cost, gift: true });
         return;
       }
-      let made;
-      // The same number gives the same code, so a lost reply costs nothing.
-      const send = async () => { made = await api.buyGift(body); };
-      const complete = () => { if (view === 'shop') views.shop(); refresh(); showGift(made); };
+      if (draft.editing && choice) { choice.click(); return; }
+      let made, notice;
+      // A retry can find the original purchase even after its price or status changed.
+      const send = async () => {
+        try {
+          made = await api.buyGift(body);
+        } catch (err) {
+          // BuyGift returns this only after finding a purchase by this buyer and idem.
+          if (err.status !== 409 || err.code !== 'order_reused') throw err;
+          notice = '上次已经付款，礼品码在账单里';
+          return;
+        }
+        if (!made.code) {
+          notice = ['returned', 'redeemed', 'refunded'].includes(made.status)
+            ? '上次那份已退回或已兑换，请重新购买'
+            : '礼品码暂时无法读取，请在账单里查看';
+        }
+      };
+      const complete = () => {
+        if (giftDrafts.get(p.id) !== draft) return; // session changed
+        giftDrafts.delete(p.id);
+        refresh();
+        if (notice) {
+          kind = 'gifts';
+          go('wallet');
+          toast(notice, 'info');
+          return;
+        }
+        if (view === 'shop') views.shop();
+        showGift(made);
+        if (made.card && ['cover', 'to', 'from', 'text'].some(key => made.card[key] !== card?.[key])) {
+          toast('这份礼物已付款，贺卡仍是原来的内容。可在账单里修改。', 'info');
+        }
+      };
       const result = await modal.runPending(send, { message: '正在付款…', async verify(task) {
         try {
           await send();
@@ -682,18 +730,43 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
           return { adopted: true, committed: true };
         } catch (err) { return refused(err, task); }
       } });
-      if (result?.ok && made) complete();
-      else startOver(result?.error);
+      if (result?.ok) complete();
+      else if (choice && clearly(result?.error || {}) && ['cards_closed', 'card_link', 'card_length', 'card_format', 'card_cover'].includes(result.error.code)) {
+        // Never silently discard a greeting or retry a payment with a new key.
+        const omit = document.createElement('button');
+        omit.type = 'button';
+        omit.className = 'link-btn';
+        omit.textContent = '不附贺卡';
+        omit.onclick = () => give(p, true); // omit only for this confirmation
+        form.querySelector('.link-btn')?.remove();
+        choice.after(omit);
+      } else startOver(result?.error);
     };
   }
 
   function showGift(g) {
     open('礼品码', `<div class="form-stack"><div class="shop-what"><strong>${esc(g.name)}</strong><span>${plans[g.plan] || ''} · ${g.days} 天</span></div>
-      <div class="gift-code mono">${esc(g.code)}</div><p class="dl-notes gift-text">${esc(giftText(g))}</p></div>`,
+      ${g.card ? `<div class="card-sent"><img src="${thumbnail(g.card.cover)}" alt="${coverOf(g.card.cover)[2]}"><p>拿到链接或礼品码的人都能兑换，请私下发送。</p></div>` :
+        `<div class="gift-code mono" data-sensitive>${esc(g.code)}</div><p class="dl-notes gift-text" data-sensitive>${esc(giftText(g))}</p>`}</div>`,
     '<button type="button" class="btn" id="gift-copy">复制礼品码</button><button type="button" class="btn btn--primary" id="gift-share">复制给朋友</button>');
     const copy = document.querySelector('#gift-copy'), share = document.querySelector('#gift-share');
     if (copy) copy.onclick = () => copyFrom(copy, g.code);
     if (share) share.onclick = () => copyFrom(share, giftText(g));
+  }
+
+  function editCard(g) {
+    if (!g?.code || g.cardLocked || !shop.gifts) return;
+    writeCard(open, g, g.card, async card => {
+      const done = () => { toast('贺卡已保存', 'success'); views[view]?.(); };
+      const result = await modal.runPending(() => api.editGiftCard(g.id, card), { verify: async task => {
+        const latest = (await api.gifts()).gifts.find(x => x.id === g.id);
+        const committed = !!latest?.card && ['cover', 'to', 'from', 'text'].every(k => latest.card[k] === card[k]);
+        if (committed && modal.isCurrent(task)) setTimeout(done);
+        return { adopted: true, committed };
+      } });
+      if (result?.ok) done();
+      else if (result?.error?.status === 409) views[view]?.();
+    });
   }
 
   function returnGift(g) {
@@ -928,6 +1001,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     else if ('coupons' in d) open('优惠券', couponList(shop.coupons, now()), '<button type="button" class="btn" data-modal-cancel>关闭</button>');
     else if ('redeem' in d) redeem();
     else if (d.gift) give(shop.products.find(p => p.id === d.gift));
+    else if (d.editCard) editCard(gifts?.find(g => g.id === d.editCard));
     else if (d.returnGift) returnGift(gifts?.find(g => g.id === d.returnGift));
     else if (d.bills) { kind = d.bills; drawBills(); }
     else if ('reload' in d) views[view]();
@@ -995,7 +1069,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     /** Opens the renewal of this order. Paying still needs a click. */
     renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
     redeem,
-    reset() { session++; latest = ++requested; asked.clear(); this.hide(); wanted = retry = null; chosen.no = before = ''; aim = false; orderNext = 0; bills = null; kind = 'all'; seen.clear(); shop = undefined; orders = []; gifts = []; },
+    reset() { session++; latest = ++requested; asked.clear(); this.hide(); wanted = retry = null; chosen.no = before = ''; aim = false; orderNext = 0; bills = null; kind = 'all'; seen.clear(); giftDrafts.clear(); shop = undefined; orders = []; gifts = []; },
     /** Reports a problem with an order from another page. */
     help(order) { requestHelp(order, refresh); },
     /** The shop and every order that has an account, or nothing when it cannot be read. */

@@ -932,10 +932,12 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 **错误码**　`insufficient_balance`、`price_changed`、`sold_out`、`limit_reached`、`kind_conflict`、`not_renewable`、`renewal_exists`（已经续费）、`card_changed`（补发时账号已换过）、`shop_paused`、`payment_unclear`（上一笔付款暂时无法核对，稍后重试）、`invite_invalid`、`username_taken`、`too_many_attempts`（含 `Retry-After`）、`challenge_required`、`totp_required`、`totp_setup_required`、`password_change_required`、`verify_required`。
 
+**礼品贺卡**　`card` 的可选字段为 `cover`（默认 `moon`，另有 `birthday`、`newyear`、`thanks`、`climb`、`simple`）、`to` 和 `from`（各 12 字）、`text`（60 字，最多换行两次）。按字素计数，每项另限字数上限的 32 倍字节。每个字最多 4 个叠加符号。非空字段须有可见字符，仅接受纯文本，拒绝常见网址、四组四位横线分隔的礼品码、字母数字混合的连续 16 位礼品码和异常控制字符。校验错误 `card_cover`、`card_length`、`card_format`、`card_link` 均在扣款前返回。不传 `card` 保持无卡。
+
 | 接口 | 说明 |
 | --- | --- |
 | `POST /api/auth/register` | `username`、`password`、`invite`，成功后直接登录。用礼品码注册时传 `gift`，不传 `invite`，同时兑换。回复丢了，10 分钟内用同样的内容再提交就直接登录，不占当天的注册名额。`gift_invalid` 算一次输错 |
-| `GET /api/gift`、`POST /api/gift/look`、`POST /api/gift/cover` | 不用登录。`open`：有没有礼品码可兑换。看一个码（`code`）：`name`、`plan`、`days`、没货时 `waits`。拆开前只看 `cover`（现在总是空）和 `status`（`open`、`waits`、`taken`、`gone`）。输错次数和注册合计 |
+| `GET /api/gift`、`POST /api/gift/look`、`POST /api/gift/cover` | 不用登录。`open`：有没有礼品码可兑换。看一个码（`code`）：`name`、`plan`、`days`、没货时 `waits`，有效贺卡另带 `card`。拆开前只看 `cover`（无卡时为空）和 `status`（`open`、`waits`、`taken`、`gone`）。输错次数和注册合计 |
 | `POST /api/auth/login` | 新增可选字段 `code`（管理员两步码）、`challenge` 和 `answer`。返回 `restricted`：空、`password` 或 `totp` |
 | `POST /api/auth/password` | `old`、`new`、`logoutDevices` |
 | `GET /api/auth/sessions`、`POST /api/auth/sessions/end-others` | 会话和登录记录，退出其他网页，`devices` 为真时也退出电脑 |
@@ -945,12 +947,15 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。会员对这位用户开放时，商品接口另有 `level`（`rank`、`name`、`next`、没看过的升级 `up`、三级的门槛和价格），按会员价卖的商品另有 `listPrice`（没有会员时这个人的价）、它的叫法 `listName`（普通价，有组价的人是原价，组价高于普通价的人两个都没有）和等级名 `priceName`，见[会员等级](shop/levels.md)。没开放时没有这些字段。[优惠券](shop/coupons.md)对这位用户开放时，另有 `redeem: true` 和 `coupons`（`name`、`amount`、`min`、只限的商品名 `only`、`message`、`expiresAt`、`state` 为 `open｜used｜expired｜taken｜unlisted`，还没告诉过用户的 `tell` 为 `new｜soon`），能用券的商品有 `coupons`（`id`、`off`、用它的价 `price`，最划算的在前）和 `ownName`。没开放时没有这些字段。下单可带 `coupon`，`price` 是用券后的价。用不了返回 `coupon_used｜coupon_expired｜coupon_gone｜coupon_unfit｜coupon_no_use`。这张券还在另一张没付的付款单上时先向支付通道核对，查到已付返回 `payment_arrived`，不下单。用过券的订单有 `couponOff`，下单的返回和订单列表相同。这张券已被管理员收回时另有 `couponTaken`，取消订单不会退回它。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
 | `POST /api/shop/quote` | 一件商品用一张券的价格，不下单：`productId`、`coupon`，返回 `price`（不用券）、`off`、`pay` |
 | `POST /api/shop/coupons/seen` | 用户看过这些券，带 `ids` |
-| `POST /api/shop/redeem/look`、`/api/shop/redeem` | 看兑换码是什么（`code`）、领取（`code`、`idem`，同一 `idem` 返回同一张）。返回 `kind`：`coupon` 另带 `coupon`；`gift` 看的时候带 `gift`（同 `/api/gift/look`），领取后带 `order`，同一个人再领返回同一单。不认识的 `kind` 不要当成券。礼品码的错误：`gift_redeemed`、`gift_mine`（自己领过）、`gift_returned`、`gift_disabled`、`gift_paused`（买的人被停用）、`kind_conflict`（正在用号池）、`shop_paused`，都不计输错。`code_unknown` 才算输错，同一来源每小时 10 次（和注册的邀请码合计），每个用户每小时 10 次，超过返回 429。`code_claimed`、`code_gone`、`code_ended` 不计，没开放时也不计 |
+| `POST /api/shop/redeem/look`、`/api/shop/redeem` | 看兑换码是什么（`code`）、领取（`code`、`idem`，同一 `idem` 返回同一张）。返回 `kind`：`coupon` 另带 `coupon`；`gift` 看的时候带 `gift`（同 `/api/gift/look`，不带贺卡），领取后带 `order`，同一个人再领返回同一单。不认识的 `kind` 不要当成券。礼品码的错误：`gift_redeemed`、`gift_mine`（自己领过）、`gift_returned`、`gift_disabled`、`gift_paused`（买的人被停用）、`kind_conflict`（正在用号池）、`shop_paused`，都不计输错。`code_unknown` 才算输错，同一来源每小时 10 次（和注册的邀请码合计），每个用户每小时 10 次，超过返回 429。`code_claimed`、`code_gone`、`code_ended` 不计，没开放时也不计 |
 | `POST /api/shop/level/seen` | 看过升级提示，带 `rank`。没开放、没到这一级的忽略 |
 | `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`、`coupon`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
 | `GET /api/invite` | 自己的邀请码和返利。本人和邀请码均启用、码未过期且有剩余名额时，额外返回 `shareCode`，值同 `code`。字段缺失时战报不附邀请码。 |
 | `GET /api/invite` 的 `goal` | [邀请奖励](invite-progress.md)对这位用户开放时才有：各档 `steps`（`need`、`amount`、拿到了 `got`）、已计入 `counted`、预计计入时间 `soon`、已发奖励 `rewards`、最低实付 `min`、没看过的 `fresh`（`steps` 是第几档，`need`、合计 `amount`）、打码的好友 `friends`（`name`、`state`、`at`、`pending`、`paid`，最近 200 位）、现在能注册的邀请码 `code`、没有码但已有账号 `served`。`GET /api/shop` 此时可能另有 `invite`（`kind` 为 `got｜near`，`steps`、`need`、`amount`），是首页要说的一句 |
-| `GET/POST /api/shop/gifts`、`POST /api/shop/gifts/{id}/return` | 买过的礼品码（没兑换的带 `code`，其他只有 `tail`），买一个送人（`productId`、`price`、`idem`、`seen.version` 都要，只用余额），退回没兑换的。没开放返回 409 `gifts_closed`。带 `card` 返回 409 `cards_closed`，不扣款，`POST /api/shop/gifts/{id}/card` 也是，都留给贺卡 |
+| `GET/POST /api/shop/gifts`、`POST /api/shop/gifts/{id}/return` | 买过的礼品码（没兑换的带 `code`，其他只有 `tail`），买一个送人（`productId`、`price`、`idem`、`seen.version` 都要，只用余额），退回没兑换的。没开放返回 409 `gifts_closed`。购买可选传 `card`，同一 `idem` 重试不改卡。未兑换时买家可见 `card`，不能编辑时带 `cardLocked` |
+| `POST /api/shop/gifts/{id}/card` | 买家传 `{card}` 整张替换，仅限开放时未兑换、未退回、未锁定的礼品。状态不符返回 409 `card_changed` |
+| `POST /api/gift/report` | 持码人传 `{code,card}`，附上看到的原文。共用输错次数限制。仅受理仍有效、含自填文字且与当前内容一致的卡，同一版本重复投诉不重复创建 |
+| `POST /api/admin/shop/gifts/sold/{id}/card` | 管理员近期验证，传 `{report,action}`。仅限待处理投诉，`view` 记审计后返回贺卡，`keep` 保留，`hide` 清空文字并锁定默认卡。后台礼品码概览的 `reports` 最多返回最早 50 条待处理项，售出列表的 `report` 为待处理投诉编号，均不含正文 |
 | `POST /api/invite/seen` | 看过或关掉了那一句，带 `kind` 和给他看过的 `steps` |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |

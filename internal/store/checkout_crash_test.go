@@ -775,7 +775,11 @@ func (w *crashWorld) giftCode(p Product) (g Gift) {
 	w.t.Helper()
 	var in GiftRequest
 	w.calm(func() { in = w.giftRequest(p, p.Price) })
+	in.Card = &GiftCard{Cover: "moon", Text: "一路顺风"}
 	w.until(func() (err error) { g, err = w.st.BuyGift(Buyer{Tenant: w.buyer.Tenant}, in); return err })
+	if g.Card == nil || *g.Card != *in.Card {
+		w.t.Fatal("gift lost its card")
+	}
 	return g
 }
 
