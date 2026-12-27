@@ -34,7 +34,8 @@ func verifyBundle(files map[string]bundleFile, version string, build int) error 
 			if arch.Type != macho.TypeExec || arch.Cpu != arch.File.Cpu || text == nil || text.Size == 0 || uint64(arch.Offset)+uint64(arch.Size) > uint64(len(f.data)) || uint64(text.Offset)+text.Size > uint64(arch.Size) {
 				return fmt.Errorf("%s Mach-O 结构无效", name)
 			}
-			// Both production binaries are built by Go with -X version/build
+			// The linker ends a value of -X with a zero. What comes before it depends
+			// on the layout. Both production binaries are built by Go with -X version/build
 			// overrides. Check each slice independently, including the helper.
 			slice := f.data[arch.Offset:][:arch.Size]
 			info, err := buildinfo.Read(bytes.NewReader(slice))
@@ -42,7 +43,7 @@ func verifyBundle(files map[string]bundleFile, version string, build int) error 
 			if name == "Contents/Helpers/accts-agent" {
 				wantPath = "github.com/ninjaz0/oliver-helper-accts/cmd/accts-agent"
 			}
-			if err != nil || info.Path != wantPath || !bytes.Contains(slice, []byte("\x00"+version+"\x00")) || !bytes.Contains(slice, []byte("\x00"+strconv.Itoa(build)+"\x00")) {
+			if err != nil || info.Path != wantPath || !bytes.Contains(slice, []byte(version+"\x00")) || !bytes.Contains(slice, []byte(strconv.Itoa(build)+"\x00")) {
 				return fmt.Errorf("%s (%s) 缺少预期程序身份或版本 %s build %d", name, arch.Cpu, version, build)
 			}
 			found[arch.Cpu] = true
@@ -225,7 +226,7 @@ func verifyWindows(name, arch, version string, build int) error {
 		i = bytes.Index(b, marker)
 	}
 	// The desktop build embeds the complete SemVer via -X main.AppVersion.
-	if !bytes.Contains(data, []byte("\x00"+version+"\x00")) {
+	if !bytes.Contains(data, []byte(version+"\x00")) {
 		return fmt.Errorf("PE 缺少应用版本 %s", version)
 	}
 	return nil
