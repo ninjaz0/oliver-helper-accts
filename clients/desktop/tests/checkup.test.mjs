@@ -32,9 +32,11 @@ const cases = {
   incompatible: x => x.life.state = 'incompatible', upgrade: x => x.life.state = 'server_upgrade',
   update: x => { x.desktop = { runtime: { build: 75 } }; x.cloud.clientUpdate = { required: true, build: 76 }; }, stale: x => x.snap.stale = true,
   offline: x => { x.site = x.cloud.result = 'failed'; x.offline = true; },
+  network: x => x.site = x.cloud.result = 'failed',
   unavailable: x => x.cloud.result = 'unavailable', server: x => x.cloud.result = 'failed',
   site: x => x.site = 'failed', proxyOff: x => x.site = 'proxyOff', proxyRefused: x => x.site = 'proxyRefused',
   outage: x => { x.site = 'failed'; x.cloud.openaiStatus = incident; },
+  outageUnconfirmed: x => { x.cloud.openaiStatus = incident; x.card.quota = []; },
   degraded: x => x.cloud.openaiStatus = { ...incident, level: 'degraded' },
   signedOut: x => x.snap.enrolled = false, revoked: x => x.cloud.result = 'revoked',
   wiped: x => x.snap.offlineWiped = true, switching: x => x.view.exclusiveSwitching = true,
@@ -113,11 +115,15 @@ test('断联、普通拒绝、未知评分和低分都不猜原因', () => {
   x.cloud.ipSignin = { cardId: 'b' };
   assert.equal(diagnose(x).code, 'ok');
   x.cloud.ip.asking = true;
-  assert.equal(diagnose(x).code, 'partial');
+  assert.equal(diagnose(x).code, 'ok');
+  assert.equal(diagnose(x).rows[1].text, '未确认');
   x.cloud.result = 'rejected';
   assert.equal(diagnose(x).code, 'unknown');
   x.cloud.result = 'failed'; x.site = 'failed';
-  assert.equal(diagnose(x).code, 'unknown');
+  assert.equal(diagnose(x).code, 'network');
+  assert.equal(diagnose(x).action, 'again');
+  x.site = 'proxyOff';
+  assert.equal(diagnose(x).code, 'proxyOff');
   x.site = 'timeout'; x.offline = true;
   assert.notEqual(diagnose(x).code, 'offline');
 });
@@ -131,6 +137,10 @@ test('账号与托盘只给出错的目标显示入口，试算与正常不显�
   assert.equal(selected(x.view), 'a');
   assert.equal(check(), false);
   assert.equal(check('b'), true);
+  // A non-overridable regional refusal is only in the raw snapshot.
+  x.snap.signinPause = { rule: 'region', canContinue: false };
+  assert.equal(check('a'), true);
+  delete x.snap.signinPause;
   pool(x, 'exhausted');
   x.cloud.budgets[0].state = 'observe';
   assert.equal(diagnose(x).code, 'ok');
@@ -157,8 +167,41 @@ test('列表变空且有可靠的到期时间才说已到期', () => {
 test('登录页打不开可指出官方登录事件，不把验证要求归为官方故障', () => {
   const x = setup();
   x.cloud.openaiStatus = { ...incident, scope:'chatgpt_login', components:['chatgpt_login'] };
+  x.cloud.ipSignin = {};
   cases.page(x);
   assert.equal(diagnose(x).action, 'official');
   cases.verify(x);
   assert.equal(diagnose(x).action, 'window');
+});
+
+test('登录或额度未确认时保留官方故障，不排除账号问题', () => {
+  for (const key of ['login','quota','both']) {
+    const x = setup();
+    cases.outage(x);
+    if (key !== 'quota') delete x.card.login;
+    if (key !== 'login') x.card.quotaFailed = true;
+    const result = diagnose(x);
+    assert.equal(result.title, 'OpenAI 官方故障');
+    assert.equal(result.action, 'official');
+    assert.doesNotMatch(reportParams(result).description, /无关/);
+  }
+  const x = setup();
+  cases.outage(x);
+  cases.short(x);
+  assert.equal(diagnose(x).code, 'short');
+});
+
+test('地区拒绝整机生效，空规则和其他卡不误报，缺评分不阻塞', () => {
+  const x = setup();
+  delete x.cloud.ip;
+  for (const ipSignin of [{}, { rule: 'region', cardId: 'b' }]) {
+    x.cloud.ipSignin = ipSignin;
+    assert.equal(diagnose(x).code, 'ok');
+  }
+  x.cloud.ipSignin = { rule: 'region', canContinue: true };
+  cases.broken(x);
+  assert.equal(diagnose(x).code, 'region');
+  assert.equal(diagnose(x).action, 'again');
+  x.cloud.ipSignin = { rule: 'score' };
+  assert.equal(diagnose(x).code, 'restricted');
 });

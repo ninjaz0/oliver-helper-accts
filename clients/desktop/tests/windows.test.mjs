@@ -141,6 +141,7 @@ test('checkup cancels on navigation, network or identity change and discards lat
     const p = await checkupWindow(m => m === 'checkup' ? new Promise(done => { resolve = done; }) : undefined);
     const exam = p.body.querySelector('.exam');
     assert.ok(exam.textContent.includes('正在检查'));
+    assert.equal(exam.querySelector('progress').getAttribute('aria-label'), '体检进度');
     stop(p);
     resolve({ site: 'ok', cloud: { result: 'revoked' } });
     await flush();
@@ -1051,4 +1052,71 @@ test('the environment page installs the Codex command line, and only there', asy
   pop.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
   pop.emit('core:push', { event: 'codex_state', data: { wanted: true, percent: 0 } });
   assert.doesNotMatch(text(pop), /Codex/, 'nobody is asked in the panel');
+});
+
+test('checkup keeps a result across connectivity, address and status changes, closes on account change', async () => {
+  const p = await checkupWindow(m => m === 'checkup' ? { site: 'ok', cloud: { result: 'rejected' } } : undefined);
+  const exam = p.body.querySelector('.exam');
+  const push = data => p.emit('core:push', { event: 'snapshot', data });
+  push(snap(2, { address: { place: 'A' } }));
+  push(snap(3, { address: {}, grant: { generation: 3 }, view: { lifecycle: { desktopPhase: 'waiting_install' } } }));
+  push(snap(4, { address: { place: 'B' } }));
+  window.emit('offline');
+  assert.ok(!exam.removed);
+  push(snap(5, { activeAccount: { source: 'cloud', id: 'b' } }));
+  await flush();
+  assert.ok(exam.removed);
+  assert.match(p.body.textContent, /账号已变化/);
+});
+
+test('checkup follows the account across grant renewal and a transient install', async () => {
+  const snapshot = (revision, accountId, activeAccount) => snap(revision, {
+    grant: { accountId, generation: revision, grantId: 'grant-' + revision }, activeAccount,
+  });
+  const p = await checkupWindow(m => {
+    if (m === 'get_snapshot') return snapshot(1, 'a', { source: 'cloud', id: 'grant-1' });
+    if (m === 'checkup') return { site: 'ok', cloud: { result: 'rejected' } };
+  });
+  const exam = p.body.querySelector('.exam');
+  const push = data => p.emit('core:push', { event: 'snapshot', data });
+  push(snapshot(2, 'a', { source: 'none' }));
+  push(snapshot(3, 'a', { source: 'cloud', id: 'grant-3' }));
+  assert.ok(!exam.removed);
+  push(snapshot(4, 'b', { source: 'cloud', id: 'grant-4' }));
+  await flush();
+  assert.ok(exam.removed);
+});
+
+test('checkup ignores a temporarily empty address during a probe', async () => {
+  let resolve;
+  const p = await checkupWindow(m => m === 'checkup' ? new Promise(done => { resolve = done; }) : undefined);
+  const exam = p.body.querySelector('.exam');
+  for (const [i, place] of ['A', '', 'A'].entries()) p.emit('core:push', { event:'snapshot', data:snap(i + 2, { address: { place } }) });
+  assert.ok(!exam.removed);
+  p.emit('core:push', { event:'snapshot', data:snap(5, { address: { place: 'B' } }) });
+  assert.ok(exam.removed);
+  resolve({});
+  await flush();
+});
+
+test('failed checkup preview can retry with either report button', async () => {
+  for (const primary of [true, false]) {
+    let attempts = 0;
+    const p = await checkupWindow((m, args) => {
+      if (m === 'checkup') return { site: 'ok', cloud: { result: primary ? 'rejected' : 'revoked' } };
+      if (m === 'preview_report') {
+        if (!attempts++) throw new Error('PRIVATE');
+        return { clientReportId:'preview', anonymous:false, destination:'https://example.test', title:args.title, description:args.description };
+      }
+    });
+    const exam = p.body.querySelector('.exam');
+    for (let i = 0; i < 2; i++) {
+      exam.querySelector(primary ? '.exam-primary' : '.exam-report').emit('click');
+      await flush();
+      if (!i) assert.match(exam.textContent, /无法预览/);
+    }
+    assert.ok(p.body.querySelector('.exam-preview'));
+    assert.doesNotMatch(exam.textContent, /无法预览/);
+    assert.equal(attempts, 2);
+  }
 });

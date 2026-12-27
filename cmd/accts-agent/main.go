@@ -39,6 +39,10 @@ func run(args []string, in io.Reader, out, diag io.Writer) int {
 	if action == "serve-local" {
 		fs.StringVar(&mode, "mode", "background", "")
 	}
+	var checkup bool
+	if action == "inspect-cloud" {
+		fs.BoolVar(&checkup, "checkup", false, "")
+	}
 	known := action == "serve-local" || action == "inspect-local" || action == "inspect-cloud" || action == "observe-egress"
 	if !known || fs.Parse(args) != nil || fs.NArg() != 0 || mode != "" && mode != "background" && mode != "session" {
 		fmt.Fprintln(diag, "请使用桌面软件")
@@ -61,6 +65,14 @@ func run(args []string, in io.Reader, out, diag io.Writer) int {
 	case "inspect-local":
 		err = encode(out, agent.InspectLocal(*dir, nil))
 	case "inspect-cloud":
+		if checkup {
+			var expected agent.UIConfig
+			if json.NewDecoder(io.LimitReader(in, 16<<10)).Decode(&expected) != nil {
+				return 2
+			}
+			err = encode(out, agent.InspectCheckup(ctx, *dir, expected))
+			break
+		}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		err = encode(out, agent.InspectCloud(ctx, *dir, nil))

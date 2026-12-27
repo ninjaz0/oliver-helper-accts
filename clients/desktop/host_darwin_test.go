@@ -777,3 +777,38 @@ func TestCancellingWaitsForNothing(t *testing.T) {
 		t.Fatal("takes it for another version")
 	}
 }
+
+func TestCheckupMacHelperSelection(t *testing.T) {
+	dir := stateDir(t)
+	h := testHost(dir, &fakeService{state: "notRegistered"})
+	h.helper = filepath.Join(dir, "helper")
+	script := `#!/bin/sh
+[ "$1" = inspect-cloud ] && [ "$2" = -checkup ] && [ "$3" = -state-dir ] && [ "$(cat)" = '{"deviceId":"d"}' ] || exit 1
+echo '{"result":"ok"}'
+`
+	if err := os.WriteFile(h.helper, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		data, err := h.Call(t.Context(), "checkup_state", json.RawMessage(`{"deviceId":"d"}`))
+		if err != nil || data.(agent.CheckupState).Result != want {
+			t.Fatal(data, err)
+		}
+	}
+	check("ok")
+	h.client = &ipcClient{}
+	check("unknown") // An old helper must never trigger a second, idle check.
+	h.client = nil
+	localServer(t, dir, "background")
+	if err := h.attach(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer h.detach()
+	for range 3 {
+		check("unknown")
+	} // No binding on this Core. Use a dedicated socket each time.
+	if _, err := h.client.Call(t.Context(), "get_snapshot", nil); err != nil {
+		t.Fatal("lost the shared connection", err)
+	}
+}

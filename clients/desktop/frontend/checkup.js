@@ -26,7 +26,7 @@ function symbol(code) {
   if (code === 'ok') return ['success', 'check-circle'];
   if (['unknown','unread','partial'].includes(code)) return ['info','info'];
   if (['week','short','exhausted'].includes(code)) return ['warn','gauge'];
-  if (['proxyOff','proxyRefused','offline','site','server','unavailable','outage','degraded'].includes(code)) return ['warn','globe'];
+  if (['proxyOff','proxyRefused','offline','network','outageUnconfirmed','site','server','unavailable','outage','degraded'].includes(code)) return ['warn','globe'];
   if (['broken','required','revoked','signedOut'].includes(code)) return ['warn','user'];
   return ['warn','alert-triangle'];
 }
@@ -38,10 +38,14 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
     const list = local && (!at || Date.parse(local.inventoryAt) >= Date.parse(at)) ? local.components : session.view?.components;
     return list?.find(c => c.id === 'desktop_app');
   };
-  const binding = () => JSON.stringify([identityKey(session.snap), session.snap?.grant?.grantId,
-    session.snap?.grant?.generation, session.view?.installedEmail, session.view?.exclusiveCurrentId,
-    session.view?.lifecycle?.desktopPhase, session.view?.lifecycle?.pendingReturn?.canRetry,
-    session.view?.exclusiveAccounts?.map(c => [c.id, c.login, c.status]), session.snap?.activeAccount, session.snap?.address?.place]);
+  function binding() {
+    const s = session.snap, v = session.view, active = s?.activeAccount;
+    // A cloud grant may be reissued for the same account. During installation
+    // the active reference can disappear while the underlying account stays.
+    const account = active?.source === 'personal' ? ['personal', active.id] :
+      ['cloud', s?.grant?.accountId || v?.installedEmail || (active?.source === 'cloud' ? active.id : '')];
+    return JSON.stringify([identityKey(s), account, v?.exclusiveCurrentId]);
+  }
   function cancel(job) {
     clearTimeout(job.timer);
     if (!job.result) call('cancel_checkup', { id: job.key }).catch(() => {});
@@ -61,11 +65,20 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
   }
   function valid(job) {
     if (job !== current) return false;
-    if (job.binding !== binding()) { close(); return false; }
+    if (job.binding !== binding()) {
+      close();
+      queueMicrotask(() => notices.info('账号已变化，请重新体检。'));
+      return false;
+    }
+    const place = session.snap?.address?.place;
+    if (!job.result && place) {
+      if (job.place && job.place !== place) { changed(); return false; }
+      job.place = place;
+    }
     return true;
   }
   function changed() {
-    if (current) { close(); notices.info('网络已变化，请重新体检。'); }
+    if (current && !current.result) { close(); notices.info('网络已变化，请重新体检。'); }
   }
   window.addEventListener('online', changed);
   window.addEventListener('offline', changed);
@@ -79,14 +92,14 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
     const back = btn({ title: '返回', variant: 'ghost', size: 'sm', icon: 'chevron-right', iconOnly: true, cls: 'exam-back', onClick: close });
     const end = h('div', { class: 'page-head__actions' });
     const body = h('div', { class: 'card exam-body' });
-    const job = current = { id, key: Date.now() + '-' + ++serial, root, body, end, binding: binding(),
+    const job = current = { id, key: Date.now() + '-' + ++serial, root, body, end, binding: binding(), place: snap?.address?.place,
       error: error || hasError(session, notices, id, viewNow(v)) };
     root.append(h('header', { class: 'page-head' }, back, h('h1', { class: 'page-head__title' }, '一键体检'), end), body);
     document.querySelector('.content').inert = true;
     document.querySelector('.settings').append(root);
     const app = component(), known = app?.state === 'ok' && !session.install?.phase && !v?.lifecycle?.desktopPhase;
     fill(body, h('div', { class: 'exam-count', role: 'status' }, h('strong', null, '正在检查…'), known ? '1 / 5' : '0 / 5'),
-      h('progress', { max: 5, value: known ? 1 : 0 }), groups.map((_, i) => row(i, i === 4 && known ? { text: '已安装', state: 'ok' } : null)));
+      h('progress', { 'aria-label': '体检进度', max: 5, value: known ? 1 : 0 }), groups.map((_, i) => row(i, i === 4 && known ? { text: '已安装', state: 'ok' } : null)));
     back.focus();
     function finish(response) {
       if (!valid(job) || job.result) return;
@@ -107,7 +120,7 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
     const again = () => { if (valid(job)) { close(); start(job.id); } };
     fill(end, r.action === 'again' ? null : btn({ label: '再查一次', icon: 'refresh', variant: 'ghost', size: 'sm', onClick: again }));
     const normal = r.rows.filter(x => x.state === 'ok').length;
-    const details = btn({ label: expanded ? '收起检查结果' : normal === 4 ? '其余 4 项正常' : '查看检查结果',
+    const details = btn({ label: expanded ? '收起检查结果' : normal === 4 && r.code !== 'ok' ? '其余 4 项正常' : '查看检查结果',
       icon: expanded ? 'chevron-down' : 'chevron-right', size: 'sm', variant: 'ghost', cls: 'exam-details',
       onClick: () => { job.expanded = !expanded; render(job); body.querySelector('.exam-details')?.focus(); } });
     details.setAttribute('aria-expanded', String(!!expanded));
@@ -119,7 +132,7 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
       onClick: () => r.action === 'again' ? again() : r.action === 'report' ? report() : act(job) });
     body.classList.toggle('is-expanded', !!expanded);
     fill(body, h('div', { class: 'exam-answer' }, h('div', { class: 'exam-symbol is-' + tone }, icon(glyph)),
-      h('div', { role: 'status' }, h('h2', null, r.title), r.hint ? h('p', null, r.hint) : null), button),
+      h('div', { role: 'status' }, h('h2', null, r.title), r.hint ? h('p', null, r.hint) : null, job.previewError ? h('p', null, job.previewError) : null), button),
       expanded ? r.rows.map((item, i) => row(i, item)) : null,
       h('div', { class: 'exam-foot' }, details, r.action === 'report' ? null : sent ||
         btn({ label: '发给管理员', variant: 'ghost', size: 'sm', cls: 'exam-report', onClick: report })));
@@ -171,6 +184,7 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
     const identity = () => JSON.stringify([binding(), session.snap?.connectionState, session.desktop?.background?.connected]);
     const key = identity();
     job.reviewing = true;
+    if (job.previewError) { job.previewError = ''; render(job); }
     try {
       const { anonymous, destination, ...body } = await call('preview_report', params);
       if (!valid(job) || modalOpen()) return;
@@ -218,7 +232,7 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
       cancelButton.focus();
     } catch {
       if (valid(job)) {
-        job.receipt = '无法预览，请重新体检';
+        job.previewError = '无法预览，请再试一次。';
         render(job);
       }
     } finally { job.reviewing = false; }

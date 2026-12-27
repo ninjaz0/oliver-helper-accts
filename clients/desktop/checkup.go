@@ -55,7 +55,13 @@ func (b *Bridge) checkup(ctx context.Context, method string, raw json.RawMessage
 		if p.DeviceID == "" {
 			return agent.CheckupState{Result: "skipped"}
 		}
-		return agent.InspectCheckup(ctx, b.fallback.Dir, agent.UIConfig{DeviceID: p.DeviceID, TenantID: p.TenantID, BindingID: p.BindingID, ServerURL: p.ServerURL})
+		expected, _ := json.Marshal(agent.UIConfig{DeviceID: p.DeviceID, TenantID: p.TenantID, BindingID: p.BindingID, ServerURL: p.ServerURL})
+		data, err := b.core.Call(ctx, "checkup_state", expected)
+		state, ok := data.(agent.CheckupState)
+		if err != nil || !ok {
+			return agent.CheckupState{Result: "unknown"}
+		}
+		return state
 	}), nil
 }
 
@@ -66,7 +72,12 @@ func runCheckup(ctx context.Context, site func(context.Context) string, cloud fu
 	defer stopCloud()
 	sites := make(chan string, 1)
 	clouds := make(chan agent.CheckupState, 1)
-	go func() { sites <- site(sctx) }()
+	go func() {
+		// Leave time for the probe to classify its own deadline before the hard stop.
+		probe, cancel := context.WithTimeout(sctx, 2300*time.Millisecond)
+		defer cancel()
+		sites <- site(probe)
+	}()
 	go func() { clouds <- cloud(cctx) }()
 	out := checkupResult{Site: "timeout", Cloud: agent.CheckupState{Result: "timeout"}}
 	select {

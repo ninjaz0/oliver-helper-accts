@@ -135,7 +135,7 @@ var shellMethods = map[string]bool{
 // isBridgeMethod reports whether the WebView may call method.
 func isBridgeMethod(method string) bool {
 	switch method {
-	case "hello", "prepare_shutdown",
+	case "hello", "prepare_shutdown", "checkup_state",
 		// The shell updates by itself, see updates.go.
 		"prepare_update", "set_update_lock",
 		// Only this shell drives a sign-in, see signin.go.

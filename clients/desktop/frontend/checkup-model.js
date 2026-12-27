@@ -10,9 +10,9 @@ const titles = {
   returning: '上次归还未完成', held: '归还需管理员处理', approval: '后台需要批准',
   incompatible: '后台版本不兼容', upgrade: '服务器需要升级', update: '请更新 ACCTS',
   stale: '后台状态待核对', offline: '电脑没联网', unavailable: 'ACCTS 暂时不可用',
-  server: '连不上 ACCTS', site: '连不上 ChatGPT', proxyOff: 'ChatGPT 连不上，系统代理没开',
+  server: '连不上 ACCTS', network: '网络连不上', site: '连不上 ChatGPT', proxyOff: 'ChatGPT 连不上，系统代理没开',
   proxyRefused: '连不上本机代理，ChatGPT 无法连接', outage: 'OpenAI 官方故障，和你的账号无关',
-  degraded: 'OpenAI 部分服务异常', signedOut: 'ACCTS 未登录', revoked: 'ACCTS 登录已失效',
+  outageUnconfirmed: 'OpenAI 官方故障', degraded: 'OpenAI 部分服务异常', signedOut: 'ACCTS 未登录', revoked: 'ACCTS 登录已失效',
   wiped: '等待联网核验', switching: '正在切换账号', verify: '需要完成验证', sync: '正在同步登录',
   page: '登录页没打开', mail: '正在等邮箱验证码', region: '当前地区不支持', score: 'IP 评分低，账号已暂停',
   restricted: '暂时不能登录', resume: 'IP 已合格，等待重启 ChatGPT', broken: 'ChatGPT 登录已失效',
@@ -32,6 +32,8 @@ const activeError = n => n.tone === 'danger' || n.id === 'last_error' || n.id ==
 const updateNeeded = (policy, desktop) => policy?.required && policy.build > 0 &&
   policy.build > (desktop?.runtime?.build ?? desktop?.update?.currentBuild);
 const relevant = (p, id) => p && (!p.cardId || p.cardId === id);
+
+const signinBlock = (p, id) => p?.cardId ? p.cardId === id : !!p?.rule;
 
 export function selected(view, id) {
   const cards = view?.exclusiveAccounts || [];
@@ -65,7 +67,7 @@ export function hasError(session, notices, id, now) {
     l.conflicts?.length || l.pendingReturn || l.desktopPhase?.startsWith('waiting_') || l.desktopPhase === 'open_failed' ||
     session.desktop?.background?.needsApprovalAction || session.install?.phase === 'failed' ||
     ['revoked', 'cert_expired', 'login_required'].includes(s?.connectionState) ||
-    relevant(v?.pause, card?.id) || relevant(v?.signinPause, card?.id) || v?.pauseOver ||
+    relevant(v?.pause, card?.id) || signinBlock(s?.signinPause ?? v?.signinPause, card?.id) || v?.pauseOver ||
     sign?.phase === 'failed' && (!sign.kept || v?.signinWaits?.includes(sign.id)) || sign?.ask ||
     card?.login === 'broken' || card?.signinLost || ['fault', 'needs_relogin', 'expired'].includes(card?.status) ||
     reading(card, now)?.length || s?.budgets?.some(b => b.state === 'enforce' && ['frozen','exhausted','waiting'].includes(b.status)));
@@ -149,8 +151,11 @@ export function diagnose({ snap: s, desktop, install, signin, component, id, err
     if (rule === 'region') issue(1, 'region', 'again', '请换一个网络后再查。');
     else if (rule === 'score') issue(1, 'score', canContinue && relevant(v.pause, id) && v.pause.canContinue ? 'continue' : 'again', '换一个网络后再试。');
     else rows[1] = { text: '已暂停', state: 'warn' };
-  } else if (id && r.ipSignin?.cardId === id) issue(1, 'restricted', r.ipSignin.canContinue && v.signinPause?.cardId === id && v.signinPause.canContinue ? 'continue' : 'again', '换一个网络后再试。');
-  else if (online && v.pauseOver && !r.ipPause) issue(1, 'resume', 'desktop', mac ? '请先处理 ChatGPT 的退出提示。' : '重启会中断正在运行的任务。');
+  } else if (signinBlock(r.ipSignin, id)) {
+    const region = r.ipSignin.rule === 'region';
+    const canContinue = !region && r.ipSignin.canContinue && signinBlock(v.signinPause, id) && v.signinPause.canContinue;
+    issue(1, region ? 'region' : 'restricted', canContinue ? 'continue' : 'again', '换一个网络后再试。');
+  } else if (online && v.pauseOver && !r.ipPause) issue(1, 'resume', 'desktop', mac ? '请先处理 ChatGPT 的退出提示。' : '重启会中断正在运行的任务。');
 
   if (v.notices?.some(n => n.id === 'usage_identity_gap')) issue(3, 'history', 'done', '请在当前账号下新建对话。');
   else if (v.notices?.some(n => n.id === 'usage_check' && n.tone === 'warn')) issue(3, 'usage');
@@ -158,7 +163,7 @@ export function diagnose({ snap: s, desktop, install, signin, component, id, err
     const zero = reading(card, now);
     if (zero?.length) {
       const alt = cards.some(a => a.id !== id && v.exclusiveAccounts?.some(c => c.id === a.id) && ['device','server'].includes(a.login) && !a.signinLost &&
-        (!a.endsAt || Date.parse(a.endsAt) > now) && reading(a, now)?.length === 0 && !relevant(r.ipPause, a.id) && r.ipSignin?.cardId !== a.id);
+        (!a.endsAt || Date.parse(a.endsAt) > now) && reading(a, now)?.length === 0 && !relevant(r.ipPause, a.id) && !signinBlock(r.ipSignin, a.id));
       issue(3, zero.some(w => w.seconds === 604800) ? 'week' : 'short', alt ? 'choose' : 'done',
         resetText(Math.max(...zero.map(w => Date.parse(w.resetAt))), now));
     } else if (zero) pass(3, '有剩余');
@@ -185,15 +190,19 @@ export function diagnose({ snap: s, desktop, install, signin, component, id, err
   else if (component?.state === 'missing' && !install?.phase) issue(4, 'missing', 'environment');
 
   const event = official(r.openaiStatus, now, signing);
+  const blocked = relevant(r.ipPause, id) || signinBlock(r.ipSignin, id);
   if (offline && site === 'failed' && cloud.result === 'failed') retry('offline', '请先连接网络。');
+  else if (cloud.result === 'failed' && site === 'failed') retry('network');
   else if (cloud.result === 'unavailable') retry('unavailable', '稍后再查。');
   else if (cloud.result === 'failed' && site === 'ok') retry('server', '请检查网络连接。');
-  else if (event && rows[2].state === 'ok' && rows[3].state === 'ok' && !r.ipPause) issue(0, event, 'official');
-  else if (event && r.openaiStatus.scope === 'chatgpt_login' && findings[0]?.code === 'page' && !r.ipPause && !r.ipSignin) {
+  else if (event && rows[2].state !== 'warn' && rows[3].state !== 'warn' && !blocked) {
+    const verified = rows[2].state === 'ok' && rows[3].state === 'ok';
+    issue(0, event === 'outage' && !verified ? 'outageUnconfirmed' : event, 'official');
+  } else if (event && r.openaiStatus.scope === 'chatgpt_login' && findings[0]?.code === 'page' && !blocked) {
     // We can confirm a login incident, but the account itself is unverified.
     findings[0].action = 'official';
     findings[0].hint = 'OpenAI 登录服务异常。';
-  } else if (online && site === 'proxyOff') retry('proxyOff', '平时用代理的话，打开后再查。');
+  } else if (site === 'proxyOff') retry('proxyOff', '平时用代理的话，打开后再查。');
   else if (site === 'proxyRefused') retry('proxyRefused', '请打开代理或检查代理设置。');
   else if (online && site === 'failed') retry('site', '请检查网络或代理设置。');
 
@@ -206,7 +215,7 @@ export function diagnose({ snap: s, desktop, install, signin, component, id, err
   if (block && ['broken','required','inactive','page'].includes(first.code)) first = block;
   if (!first) {
     const failed = error || s?.connectionState === 'login_required' || cloud.result === 'rejected' || negative.has(site) || cloud.result === 'failed' || rows.some(row => row.state === 'warn');
-    const missing = rows.filter(row => row.state !== 'ok');
+    const missing = rows.filter((row, i) => i !== 1 && row.state !== 'ok');
     const code = failed ? 'unknown' : !missing.length ? 'ok' : missing.length === 1 && missing[0] === rows[3] ? 'unread' : 'partial';
     first = { code, action: failed ? 'report' : code === 'partial' ? 'again' : 'done' };
   }

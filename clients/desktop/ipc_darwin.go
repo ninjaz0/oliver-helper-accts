@@ -178,6 +178,12 @@ func (c *ipcClient) Call(ctx context.Context, m string, raw json.RawMessage) (an
 // display or to use as confirmation of a completed stop.
 func decodeIPCResult(method string, data json.RawMessage) (any, error) {
 	switch method {
+	case "checkup_state":
+		var s agent.CheckupState
+		if json.Unmarshal(data, &s) != nil || s.Result == "" {
+			return nil, errIncompatible
+		}
+		return s, nil
 	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "export_diagnostics", "prepare_update":
 		return data, nil
 	case "shop_get", "shop_buy", "shop_payment", "shop_seen", "shop_payment_link", "can_register":

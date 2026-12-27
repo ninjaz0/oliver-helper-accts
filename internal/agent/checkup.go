@@ -10,10 +10,8 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
-	"path/filepath"
-	"strings"
+	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -76,45 +74,72 @@ type checkupCard struct {
 	} `json:"quota"`
 }
 
-// InspectCheckup reads the same device binding as the desktop reporter. No
-// Core startup, no state locks, no auth.json or home discovery. The expected
-// profile only fences a change of identity. It cannot choose the destination.
+// InspectCheckup is for inspect-cloud on a Mac without a running Core.
+// Use the same read-only lifecycle reconstruction as normal idle presence.
 func InspectCheckup(ctx context.Context, dir string, expected UIConfig) CheckupState {
+	if dir == "" {
+		return CheckupState{Result: "unknown"}
+	}
+	return inspectionCore(dir, nil).checkupState(ctx, expected)
+}
+
+func sameCheckupProfile(cfg, expected UIConfig) bool {
+	return cfg.DeviceID == expected.DeviceID && cfg.TenantID == expected.TenantID &&
+		cfg.BindingID == expected.BindingID && cfg.ServerURL == expected.ServerURL
+}
+
+// The profile only fences identity changes. The running Core owns both the
+// destination and the execution state. Never apply the response as a refresh.
+func (c *Core) checkupState(parent context.Context, expected UIConfig) CheckupState {
+	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
+	defer cancel()
 	unknown := CheckupState{Result: "unknown"}
-	if dir == "" || expected.DeviceID == "" || expected.TenantID == "" {
+	local := c.localExecutionState()
+	if local == "" || expected.DeviceID == "" || expected.TenantID == "" {
 		return unknown
 	}
-	read := func() (UIConfig, bool) {
-		cfg, _, err := (&Reporter{Dir: dir}).config()
-		return cfg, err == nil && cfg.DeviceID == expected.DeviceID && cfg.TenantID == expected.TenantID && cfg.BindingID == expected.BindingID && cfg.ServerURL == expected.ServerURL
-	}
-	cfg, ok := read()
-	if !ok {
+	c.mu.Lock()
+	cfg, gen := c.cfg, c.identityGen
+	if !sameCheckupProfile(cfg, expected) {
+		c.mu.Unlock()
 		return unknown
 	}
-	c := Core{tokenPath: filepath.Join(dir, "device-token"), cfg: cfg}
 	hc, _, err := c.buildClientLocked()
+	c.mu.Unlock()
 	if err != nil {
 		return unknown
 	}
 	defer hc.CloseIdleConnections()
-	if _, ok := read(); !ok {
+	if _, err := ValidateServerURL(cfg.ServerURL, cfg.InsecureLocal); err != nil {
 		return unknown
 	}
-	result := checkupCloud(ctx, hc, cfg)
-	if _, ok := read(); !ok {
+	// A detached inspector has no live identity generation. Recheck the
+	// disk binding after opening the client and after receiving the answer.
+	current := func() bool {
+		if c.HostMode == "none" {
+			disk, _, err := (&Reporter{Dir: c.stateDir}).config()
+			return err == nil && sameCheckupProfile(disk, expected)
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.identityGen == gen && sameCheckupProfile(c.cfg, expected)
+	}
+	if !current() {
+		return unknown
+	}
+	result := checkupCloud(ctx, hc, cfg, local)
+	if !current() {
 		return unknown
 	}
 	return result
 }
 
-func checkupCloud(ctx context.Context, hc *http.Client, cfg UIConfig) CheckupState {
+func checkupCloud(ctx context.Context, hc *http.Client, cfg UIConfig, local string) CheckupState {
 	unknown := CheckupState{Result: "unknown"}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(cfg.ServerURL, "/")+"/agent/v1/state", nil)
-	if err != nil {
+	req, err := deviceStateRequest(ctx, cfg.ServerURL, local)
+	if err != nil || local == "" {
 		return unknown
 	}
-	announce(req)
 	res, err := hc.Do(req)
 	if err != nil {
 		return CheckupState{Result: checkupFailure(ctx, err)}
@@ -172,13 +197,23 @@ func checkupFailure(ctx context.Context, err error) string {
 // Disable h2 (including its preface) and close the fresh connection here.
 func CheckupSite(ctx context.Context) string {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, "https://chatgpt.com/", nil)
+	return checkupSite(req, http.ProxyFromEnvironment, readProxyEnv(), readSystemProxy)
+}
+
+func checkupSite(req *http.Request, fromEnv func(*http.Request) (*url.URL, error), env proxyEnv, system func() proxySettings) string {
 	var settings proxySettings
-	env := readProxyEnv()
-	proxy, err := resolveProxy(req, http.ProxyFromEnvironment, env, func() proxySettings { settings = readSystemProxy(); return settings })
+	readSettings := sync.OnceValue(system)
+	proxy, err := resolveProxy(req, fromEnv, env, readSettings)
 	if err != nil || proxy != nil && proxy.User != nil {
 		return "unknown"
 	}
-	disabled := proxy == nil && settings.Disabled && !settings.PAC && env.all == "" && firstEnv("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy") == ""
+	if proxy == nil {
+		settings = readSettings()
+		if settings.PAC {
+			return "unknown"
+		}
+	}
+	disabled := proxy == nil && settings.Disabled && env.all == "" && firstEnv("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy") == ""
 	tr := newTransport(&tls.Config{MinVersion: tls.VersionTLS12})
 	tr.Proxy = http.ProxyURL(proxy)
 	return checkupTLS(req, tr, proxy, disabled)
@@ -196,7 +231,7 @@ func checkupTLS(req *http.Request, tr *http.Transport, proxy *url.URL, disabled 
 		conn, err := dial(ctx, network, addr)
 		if err == nil {
 			context.AfterFunc(ctx, func() { conn.Close() })
-		} else if proxy != nil && isLoopbackHost(proxy.Hostname()) && errors.Is(err, syscall.ECONNREFUSED) {
+		} else if proxy != nil && isLoopbackHost(proxy.Hostname()) && errors.Is(err, checkupRefused) {
 			refused.Store(true)
 		}
 		return conn, err
@@ -209,7 +244,7 @@ func checkupTLS(req *http.Request, tr *http.Transport, proxy *url.URL, disabled 
 	if res != nil {
 		res.Body.Close()
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() == context.Canceled {
 		return "timeout"
 	}
 	if connected.Load() {
@@ -218,11 +253,11 @@ func checkupTLS(req *http.Request, tr *http.Transport, proxy *url.URL, disabled 
 	if refused.Load() {
 		return "proxyRefused"
 	}
-	if checkupFailure(ctx, err) == "timeout" {
-		return "timeout"
-	}
 	if disabled {
 		return "proxyOff"
+	}
+	if checkupFailure(ctx, err) == "timeout" {
+		return "timeout"
 	}
 	return "failed"
 }

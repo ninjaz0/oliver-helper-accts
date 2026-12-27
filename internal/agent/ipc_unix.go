@@ -347,6 +347,19 @@ func servePeer(ctx context.Context, c *Core, peer *ipcPeer) {
 			}
 			continue
 		}
+		// Checkups use a dedicated one-shot connection. Stop the outbound
+		// request when the window cancels it by closing this socket.
+		if req.Method == "checkup_state" {
+			run, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			go func() { scanner.Scan(); cancel() }()
+			data, err := c.Call(run, req.Method, req.Params)
+			if peer.writeJSON(ipcResponse{ID: req.ID, OK: err == nil, Data: data}) == nil {
+				// Let the caller consume its reply before EOF.
+				<-run.Done()
+			}
+			return
+		}
 		// Call sanitizes every error before it crosses the transport boundary.
 		data, err := c.Call(ctx, req.Method, req.Params)
 		resp := ipcResponse{ID: req.ID, OK: err == nil, Data: data}

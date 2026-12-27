@@ -53,15 +53,23 @@ type RemoteDeviceState struct {
 	revoked bool
 }
 
-func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client, local string) (RemoteDeviceState, error) {
-	var out RemoteDeviceState
+func deviceStateRequest(ctx context.Context, serverURL, local string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(serverURL, "/")+"/agent/v1/state", nil)
 	if err != nil {
-		return out, err
+		return nil, err
 	}
 	announce(req)
 	if local != "" {
 		req.Header.Set("X-ACCTS-Local-State", local)
+	}
+	return req, nil
+}
+
+func fetchRemoteDeviceState(ctx context.Context, serverURL string, hc *http.Client, local string) (RemoteDeviceState, error) {
+	var out RemoteDeviceState
+	req, err := deviceStateRequest(ctx, serverURL, local)
+	if err != nil {
+		return out, err
 	}
 	res, err := hc.Do(req)
 	if err != nil {

@@ -13,16 +13,18 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
+	"time"
 )
 
 func TestCheckupReadOnly(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("CODEX_HOME", t.TempDir())
+	states := []string{"clean", "cleanup"}
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		if r.URL.RequestURI() != "/agent/v1/state" || r.Method != "GET" || !strings.Contains(r.Header.Get("X-ACCTS-Features"), "ip-pause") || r.Header.Get("Authorization") != "Bearer dummy" {
+		index := int(calls.Add(1)) - 1
+		if index >= len(states) || r.Header.Get("X-ACCTS-Local-State") != states[index] || r.URL.RequestURI() != "/agent/v1/state" || r.Method != "GET" || !strings.Contains(r.Header.Get("X-ACCTS-Features"), "ip-pause") || r.Header.Get("Authorization") != "Bearer dummy" {
 			t.Error("unexpected request")
 		}
 		io.WriteString(w, `{"deviceId":"d","tenantId":"t","serverTime":"2026-12-25T12:00:00Z","grants":[],"userKind":"exclusive","username":"PRIVATE","exclusiveQuotaWanted":["a"],"exclusiveAccounts":[{"id":"a","email":"PRIVATE","quotaError":"PRIVATE","quota":[{"seconds":18000}]}],"ipPause":{"text":"PRIVATE","rule":"score"},"openaiStatus":{"text":"PRIVATE","source":"official","level":"outage","scope":"codex","components":["desktop"]}}`)
@@ -41,8 +43,20 @@ func TestCheckupReadOnly(t *testing.T) {
 	if result.Result != "ok" || result.Incident == nil || result.Incident.Level != "outage" || !result.Cards[0].QuotaFailed || result.Cards[0].Quota[0].Remaining != nil || bytes.Contains(data, []byte("PRIVATE")) {
 		t.Fatalf("unsafe or incomplete projection %s", data)
 	}
+	// The live helper knows about a transition that is not in the saved snapshot.
+	c := inspectionCore(dir, nil)
+	c.HostMode = "background"
+	c.desk.phase = "waiting_cleanup"
+	got, err := c.dispatch(t.Context(), "checkup_state", raw)
+	if err != nil || got.(CheckupState).Result != "ok" || c.desk.phase != "waiting_cleanup" || len(c.cloudGrants) != 0 || c.connectionState != "disconnected" {
+		t.Fatal("applied response or failed live checkup", got, err)
+	}
+	c.invalidLife = true
+	if c.checkupState(t.Context(), cfg).Result != "unknown" {
+		t.Fatal("sent empty local state")
+	}
 	cfg.BindingID = "other"
-	if InspectCheckup(t.Context(), dir, cfg).Result != "unknown" || calls.Load() != 1 {
+	if InspectCheckup(t.Context(), dir, cfg).Result != "unknown" || calls.Load() != 2 {
 		t.Fatal("read after binding changed, or extra request")
 	}
 	entries, err := os.ReadDir(dir)
@@ -80,7 +94,7 @@ func TestCheckupStateErrors(t *testing.T) {
 			defer srv.Close()
 			hc, _ := NewBearerClient("dummy", "")
 			defer hc.CloseIdleConnections()
-			got := checkupCloud(t.Context(), hc, UIConfig{ServerURL: srv.URL, DeviceID: "d", TenantID: "t"})
+			got := checkupCloud(t.Context(), hc, UIConfig{ServerURL: srv.URL, DeviceID: "d", TenantID: "t"}, "clean")
 			if got.Result != tt.want {
 				t.Fatal(got.Result)
 			}
@@ -121,7 +135,7 @@ func TestCheckupProxyAndCancel(t *testing.T) {
 		}
 		tr := newTransport(nil)
 		tr.Proxy = http.ProxyURL(proxy)
-		tr.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, syscall.ECONNREFUSED }
+		tr.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, checkupRefused }
 		if got := checkupTLS(req, tr, proxy, tt.off); got != tt.want {
 			t.Errorf("%s want %s", got, tt.want)
 		}
@@ -198,5 +212,44 @@ func TestCheckupReportPreview(t *testing.T) {
 	}
 	if _, err = c.reports.Call(t.Context(), "submit_report", p); err != nil || calls.Load() != 1 {
 		t.Fatal(err, calls.Load())
+	}
+}
+
+func TestCheckupClosedLocalProxy(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := url.Parse("http://" + listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "HEAD", "https://example.invalid/", nil)
+	tr := newTransport(nil)
+	tr.Proxy = http.ProxyURL(proxy)
+	if got := checkupTLS(req, tr, proxy, false); got != "proxyRefused" {
+		t.Fatal(got)
+	}
+}
+
+func TestCheckupPACAndProxyOffTimeout(t *testing.T) {
+	req, _ := http.NewRequestWithContext(t.Context(), "HEAD", "https://example.invalid/", nil)
+	for _, env := range []proxyEnv{{}, {noProxy: "example.invalid"}} {
+		if got := checkupSite(req, nil, env, func() proxySettings { return proxySettings{PAC: true} }); got != "unknown" {
+			t.Fatal(got)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	tr := newTransport(nil)
+	tr.Proxy = nil
+	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }
+	if got := checkupTLS(req.WithContext(ctx), tr, nil, true); got != "proxyOff" {
+		t.Fatal(got)
 	}
 }
