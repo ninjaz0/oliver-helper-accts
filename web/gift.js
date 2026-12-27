@@ -191,7 +191,7 @@ function saveCard(card) {
   image.src = art(card.cover);
   save.onclick = () => {
     // In-app browsers may ignore download. Keep the actual image available.
-    hint.hidden = false;
+    if (navigator.maxTouchPoints > 0) hint.hidden = false;
     const a = document.createElement('a');
     a.href = preview.src;
     a.download = '贺卡.png';

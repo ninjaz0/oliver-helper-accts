@@ -104,6 +104,7 @@ test('gift card unwrap, skip and export do not redeem, registration handoff is e
   if (save) await result.saveAs(resolve(save, '09share.png'));
   assert.deepEqual(calls.map(x => x[0]), ['/api/gift/cover', '/api/gift/look']);
   assert.equal(await q('.parcel-modal').isVisible(), true);
+  assert.equal(await q('.save-hint').isVisible(), false); // narrow desktop window
   assert.ok(await q('.parcel-image').evaluate(img => img.src.startsWith('data:image/png;base64,') && img.naturalWidth === 1080));
   await click('.parcel-modal .btn:not(.btn--primary)');
   await page.waitForTimeout(650);
@@ -378,7 +379,10 @@ test('gift draft is cleared when the portal detects another signed-in account', 
 
 test('gift image remains available for long press if the browser ignores downloads', async () => {
   await mobile(); await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.addInitScript(() => { HTMLAnchorElement.prototype.click = () => {}; });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 });
+    HTMLAnchorElement.prototype.click = () => {};
+  });
   await follow(); await click('.wrapped'); await click('#save-card');
   const png = q('.parcel-image');
   await q('.parcel-modal .btn--primary:enabled').waitFor();
@@ -394,4 +398,67 @@ test('gift image remains available for long press if the browser ignores downloa
   await shot('16longpress');
   await click('.parcel-modal .btn:not(.btn--primary)');
   await q('.parcel-modal').waitFor({ state: 'detached' });
+});
+
+for (const [outcome, message] of [
+  ['returned', '上次那份已退回或已兑换，请重新购买'],
+  ['redeemed', '上次那份已退回或已兑换，请重新购买'],
+  ['open', '礼品码暂时无法读取，请在账单里查看'],
+  ['order_reused', '上次已经付款，礼品码在账单里'],
+]) {
+  test('gift payment reconciles a missing receipt after ' + outcome, async () => {
+    const attempts = [];
+    await page.route(origin + '/api/shop/gifts', route => {
+      const body = route.request().postDataJSON();
+      if (!body) return route.fallback();
+      attempts.push(body);
+      if (attempts.length === 1) { shop.giftCodes = true; return route.abort(); }
+      if (attempts.length === 2) return route.fulfill({ status: 429, json: { error: '请稍后再试' } });
+      if (attempts.length === 3) {
+        if (outcome === 'order_reused') return route.fulfill({ status: 409, json: { code: outcome, error: '请求编号已用于其他商品，请刷新页面' } });
+        return route.fulfill({ json: gift });
+      }
+      return route.fulfill({ json: { ...gift, code, status: 'open', card: body.card } });
+    });
+    const pay = async () => {
+      await click('[data-gift]'); await page.waitForTimeout(650); await click('[form=gift-form]');
+    };
+    await enter(); await pay();
+    await page.getByText('刷新核对', { exact: true }).click();
+    await q('dialog[data-phase=ready] #gift-form').waitFor();
+    await page.keyboard.press('Escape');
+    if (outcome === 'order_reused') shop.products[0].price += 100;
+    else gift = { ...gift, status: outcome, code: undefined, card: undefined };
+    await click('button[data-view=wallet]'); await q('[data-bills=gifts]').waitFor();
+    await click('button[data-view=shop]'); await pay();
+    await page.getByText(message, { exact: true }).waitFor();
+    await q('[data-bills=gifts][aria-pressed=true]').waitFor();
+    assert.equal(await q('#gift-copy, #gift-share').count(), 0);
+    assert.doesNotMatch(await q('body').innerText(), /gift=undefined/);
+    assert.equal(new Set(attempts.map(a => a.idem)).size, 1);
+    if (outcome === 'order_reused') assert.notEqual(attempts[0].price, attempts[2].price);
+    await click('button[data-view=shop]'); await pay(); await q('#gift-share').waitFor();
+    assert.notEqual(attempts[3].idem, attempts[0].idem);
+  });
+}
+
+test('gift payment can include the draft again after closing the no-card confirmation', async () => {
+  const attempts = [];
+  await page.route(origin + '/api/shop/gifts', route => {
+    const body = route.request().postDataJSON();
+    if (!body) return route.fallback();
+    attempts.push(body);
+    if (attempts.length === 1) return route.fulfill({ status: 409, json: { code: 'cards_closed', error: '贺卡还没有开放' } });
+    return route.fallback();
+  });
+  await enter(); await click('[data-gift]'); await click('.card-choice');
+  await q('#write-card textarea').fill('新年快乐'); await click('[form=write-card]');
+  await page.waitForTimeout(650); await click('[form=gift-form]');
+  await page.getByText('不附贺卡').click();
+  assert.equal(await q('.card-choice').count(), 0);
+  await page.keyboard.press('Escape'); await click('[data-gift]'); await click('.card-choice');
+  assert.equal(await q('#write-card textarea').inputValue(), '新年快乐');
+  await click('[form=write-card]'); await page.waitForTimeout(650); await click('[form=gift-form]');
+  await q('#gift-copy').waitFor();
+  assert.deepEqual(attempts[1], attempts[0]);
 });

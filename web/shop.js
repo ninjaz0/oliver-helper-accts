@@ -653,12 +653,13 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   // The server tells what a code is for. It is looked at first and taken with a
   // second press. A wrong one counts as a guess, so nothing is asked while typing.
   /** A code for somebody else, from the balance. It never uses a coupon. */
-  function give(p) {
+  function give(p, omitCard = false) {
     if (shop.paused || !shop.gifts) return;
     if (!p) { toast('商品已下架', 'error'); return; }
     if (!p.gift) return;
     if (!giftDrafts.has(p.id)) giftDrafts.set(p.id, { idem: newIdem(), card: { cover: 'moon' } });
-    const draft = giftDrafts.get(p.id), { card, idem } = draft;
+    const draft = giftDrafts.get(p.id), { idem } = draft;
+    const card = omitCard ? null : draft.card;
     const cover = draft.editing?.cover || card?.cover;
     const cost = p.price, have = shop.wallet.cash + shop.wallet.bonus, short = cost - have;
     const line = (name, n) => `<div><dt>${esc(name)}</dt><dd class="num${n < 0 ? ' is-off' : ''}">${yuan(n)}</dd></div>`;
@@ -689,14 +690,34 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         return;
       }
       if (draft.editing && choice) { choice.click(); return; }
-      let made;
-      // The same number gives the same code, so a lost reply costs nothing.
-      const send = async () => { made = await api.buyGift(body); };
+      let made, notice;
+      // A retry can find the original purchase even after its price or status changed.
+      const send = async () => {
+        try {
+          made = await api.buyGift(body);
+        } catch (err) {
+          // BuyGift returns this only after finding a purchase by this buyer and idem.
+          if (err.status !== 409 || err.code !== 'order_reused') throw err;
+          notice = '上次已经付款，礼品码在账单里';
+          return;
+        }
+        if (!made.code) {
+          notice = ['returned', 'redeemed', 'refunded'].includes(made.status)
+            ? '上次那份已退回或已兑换，请重新购买'
+            : '礼品码暂时无法读取，请在账单里查看';
+        }
+      };
       const complete = () => {
         if (giftDrafts.get(p.id) !== draft) return; // session changed
         giftDrafts.delete(p.id);
-        if (view === 'shop') views.shop();
         refresh();
+        if (notice) {
+          kind = 'gifts';
+          go('wallet');
+          toast(notice, 'info');
+          return;
+        }
+        if (view === 'shop') views.shop();
         showGift(made);
         if (made.card && ['cover', 'to', 'from', 'text'].some(key => made.card[key] !== card?.[key])) {
           toast('这份礼物已付款，贺卡仍是原来的内容。可在账单里修改。', 'info');
@@ -709,14 +730,14 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
           return { adopted: true, committed: true };
         } catch (err) { return refused(err, task); }
       } });
-      if (result?.ok && made) complete();
+      if (result?.ok) complete();
       else if (choice && clearly(result?.error || {}) && ['cards_closed', 'card_link', 'card_length', 'card_format', 'card_cover'].includes(result.error.code)) {
         // Never silently discard a greeting or retry a payment with a new key.
         const omit = document.createElement('button');
         omit.type = 'button';
         omit.className = 'link-btn';
         omit.textContent = '不附贺卡';
-        omit.onclick = () => resume(null);
+        omit.onclick = () => give(p, true); // omit only for this confirmation
         form.querySelector('.link-btn')?.remove();
         choice.after(omit);
       } else startOver(result?.error);
