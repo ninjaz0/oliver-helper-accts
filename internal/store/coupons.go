@@ -155,60 +155,85 @@ func (s *Store) catchUpCoupons() error {
 		return err
 	}
 	defer tx.Rollback()
-	if err = catchUpCouponsTx(tx, "", s.Now().Unix()); err != nil {
+	last, err := s.catchUpCouponsTx(tx, "", s.Now().Unix())
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err == nil {
+		s.couponEvents.Store(last)
+	}
+	return err
 }
 
 // catchUpCouponsTx notes what an older server has done with orders and payments
 // that have a coupon, this one or any. It knew nothing of coupons, but it kept to
 // the prices that were agreed, so it may have sold a renewal, and it may have
-// cancelled orders.
-func catchUpCouponsTx(tx *sql.Tx, coupon string, now int64) error {
+// cancelled orders. Both leave an event of the order, so only those since the last
+// time are looked at. last is where to go on once this is committed.
+func (s *Store) catchUpCouponsTx(tx *sql.Tx, coupon string, now int64) (last int64, err error) {
+	var any bool
+	if err = tx.QueryRow(`SELECT COALESCE((SELECT max(id) FROM shop_order_events),0),EXISTS(SELECT 1 FROM coupons)`).Scan(&last, &any); err != nil || !any {
+		return last, err
+	}
+	after := s.couponEvents.Load()
+	// What was cancelled comes first: its coupon may have been sold again since.
+	if err = returnCancelledTx(tx, coupon, after); err != nil {
+		return last, err
+	}
 	type sale struct {
 		order, payment, coupon string
 		at, cancelled          int64
 	}
 	var sold []sale
-	if err := eachRow(tx, `SELECT p.order_id,p.topup_no,q.coupon_id,u.created_at,CASE WHEN o.status='cancelled' THEN o.closed_at ELSE 0 END
- FROM price_quotes q JOIN topup_purchases p ON p.topup_no=q.ref JOIN topups u ON u.no=q.ref JOIN shop_orders o ON o.id=p.order_id
- WHERE q.coupon_id<>'' AND (?1='' OR q.coupon_id=?1) AND p.status='placed' AND NOT EXISTS(SELECT 1 FROM coupon_uses c WHERE c.order_id=p.order_id) ORDER BY u.created_at,u.no`, func(rows *sql.Rows) error {
+	if err = eachRow(tx, `SELECT o.id,u.no,q.coupon_id,u.created_at,CASE WHEN o.status='cancelled' THEN o.closed_at ELSE 0 END
+ FROM shop_order_events e JOIN shop_orders o ON o.id=e.order_id JOIN topup_purchases p ON p.topup_no=substr(o.idem,7) AND p.order_id=o.id AND p.status='placed'
+ JOIN price_quotes q ON q.ref=p.topup_no JOIN topups u ON u.no=p.topup_no
+ WHERE e.id>?2 AND e.status='queued' AND o.idem LIKE 'topup:%' AND q.coupon_id<>'' AND (?1='' OR q.coupon_id=?1) AND NOT EXISTS(SELECT 1 FROM coupon_uses c WHERE c.order_id=o.id) ORDER BY o.seq`, func(rows *sql.Rows) error {
 		var v sale
 		err := rows.Scan(&v.order, &v.payment, &v.coupon, &v.at, &v.cancelled)
 		sold = append(sold, v)
 		return err
-	}, coupon); err != nil {
-		return err
+	}, coupon, after); err != nil {
+		return last, err
 	}
-	for _, v := range sold {
+	for _, v := range sold { // in the order in which they were sold
 		res, err := tx.Exec(`INSERT INTO coupon_uses(order_id,coupon_id,used_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`, v.order, v.coupon, v.at)
 		if err != nil {
-			return err
+			return last, err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			if err = usedTwiceTx(tx, v.order, v.coupon, v.at, v.cancelled, now); err != nil {
-				return err
-			}
+			err = usedTwiceTx(tx, v.order, v.coupon, v.at, v.cancelled, now)
+		} else if v.cancelled != 0 {
+			err = returnCancelledTx(tx, v.coupon, after)
+		}
+		if err != nil {
+			return last, err
 		}
 		if _, err := tx.Exec(`INSERT INTO price_quotes(ref,list,base,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off)
  SELECT ?,list,base,own,pay,kind,kind_id,kind_name,coupon_id,coupon_name,coupon_off FROM price_quotes WHERE ref=? ON CONFLICT DO NOTHING`, v.order, v.payment); err != nil {
-			return err
+			return last, err
 		}
 	}
+	return last, nil
+}
+
+// returnCancelledTx gives the coupons of orders back that an older server has
+// cancelled since that event.
+func returnCancelledTx(tx *sql.Tx, coupon string, after int64) error {
 	type end struct {
 		order  string
 		at     int64
 		byUser bool
 	}
 	var ended []end
-	if err := eachRow(tx, `SELECT o.id,o.closed_at,COALESCE((SELECT e.actor FROM shop_order_events e WHERE e.order_id=o.id AND e.status='cancelled' ORDER BY e.id DESC LIMIT 1),'')='tenant:'||o.tenant_id
- FROM coupon_uses u JOIN shop_orders o ON o.id=u.order_id WHERE u.returned_at=0 AND o.status='cancelled' AND (?1='' OR u.coupon_id=?1)`, func(rows *sql.Rows) error {
+	if err := eachRow(tx, `SELECT o.id,o.closed_at,e.actor='tenant:'||o.tenant_id
+ FROM shop_order_events e JOIN coupon_uses u ON u.order_id=e.order_id JOIN shop_orders o ON o.id=e.order_id
+ WHERE e.id>?2 AND e.status='cancelled' AND u.returned_at=0 AND o.status='cancelled' AND (?1='' OR u.coupon_id=?1) ORDER BY e.id`, func(rows *sql.Rows) error {
 		var v end
 		err := rows.Scan(&v.order, &v.at, &v.byUser)
 		ended = append(ended, v)
 		return err
-	}, coupon); err != nil {
+	}, coupon, after); err != nil {
 		return err
 	}
 	for _, v := range ended {
@@ -566,22 +591,24 @@ func (s *Store) issueCoupons() error {
 		return err
 	}
 	since := map[string]int64{}
-	// Every change of who is an insider leaves a record, also on an older server.
-	if err = eachRow(tx, `SELECT id,insider,CASE WHEN insider=1 THEN COALESCE((SELECT max(a.at) FROM audit_logs a WHERE a.tenant_id=tenants.id AND a.action='tenant.insider'),0) ELSE 0 END
- FROM tenants WHERE is_admin=0 AND status='active' AND (insider=1 OR ?=2)`, func(rows *sql.Rows) error {
+	// Every change of who is an insider leaves a record, also on an older server. If
+	// there is none, nobody knows since when, and what is due may be from before.
+	if err = eachRow(tx, `SELECT id,insider,CASE WHEN insider=1 THEN COALESCE((SELECT max(a.at) FROM audit_logs a WHERE a.tenant_id=tenants.id AND a.action='tenant.insider'),?2) ELSE 0 END
+ FROM tenants WHERE is_admin=0 AND status='active' AND (insider=1 OR ?1=2)`, func(rows *sql.Rows) error {
 		var id string
 		var insider bool
 		var at int64
 		err := rows.Scan(&id, &insider, &at)
 		from := set.allAt
 		if insider {
+			// Once coupons are open to everybody that counts for insiders as well.
 			if at = max(at, set.insidersAt); set.open != FeatureOn || at < from {
 				from = at
 			}
 		}
 		since[id] = from
 		return err
-	}, set.open); err != nil {
+	}, set.open, now+1); err != nil {
 		return err
 	}
 	turns := map[string][]turn{}

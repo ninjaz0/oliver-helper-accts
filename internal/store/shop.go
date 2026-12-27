@@ -447,7 +447,7 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		return Order{}, false, err
 	}
 	if in.Coupon != "" {
-		if err = catchUpCouponsTx(tx, in.Coupon, now); err != nil {
+		if _, err = s.catchUpCouponsTx(tx, in.Coupon, now); err != nil {
 			return Order{}, false, err
 		}
 	}
