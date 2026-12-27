@@ -91,7 +91,7 @@ func currentQuota(s desktopSnapshot) (q quotaReading) {
 				continue
 			}
 			reset, _ := agent.ParseISO8601(w.ResetAt)
-			if found != nil || !(w.Remaining >= 0 && w.Remaining <= 100) || !reset.After(q.now) && (w.ResetAt != "" || w.Remaining <= 20) {
+			if found != nil || !(w.Remaining >= 0 && w.Remaining <= 100) || !reset.After(q.now) && (w.ResetAt != "" || w.Remaining <= quotaLowPercent) {
 				return
 			}
 			found = &quotaWindow{seconds, reset, w.Remaining}
@@ -192,7 +192,7 @@ func (r *quotaReminders) next(s desktopSnapshot, out notifier) func() {
 			switch {
 			case w.left == 0 && old.left > 0:
 				change.empty = append(change.empty, w)
-			case w.left > 0 && w.left <= 20 && old.left > 20:
+			case w.left > 0 && w.left <= quotaLowPercent && old.left > quotaLowPercent:
 				change.low = append(change.low, w)
 			}
 		}
@@ -200,7 +200,7 @@ func (r *quotaReminders) next(s desktopSnapshot, out notifier) func() {
 	// A pending warning must previously have been low. Ordinary readings
 	// above the threshold need no file or permission checks.
 	if len(change.low)+len(change.empty)+len(change.recover) == 0 &&
-		!slices.ContainsFunc(prev.windows, func(w quotaWindow) bool { return w.left > 0 && w.left <= 20 }) {
+		!slices.ContainsFunc(prev.windows, func(w quotaWindow) bool { return w.left > 0 && w.left <= quotaLowPercent }) {
 		return nil
 	}
 	n, ok := out.(*backendNotifier)
@@ -294,7 +294,7 @@ func (r *quotaReminders) prepare(c quotaChange) quotaPlan {
 			continue
 		}
 		if m.Account != q.account || !slices.ContainsFunc(q.windows, func(w quotaWindow) bool {
-			return w.matches(m.Seconds, m.Reset) && w.left > 0 && w.left <= 20
+			return w.matches(m.Seconds, m.Reset) && w.left > 0 && w.left <= quotaLowPercent
 		}) {
 			log[i].PendingLow = false
 			dirty = true

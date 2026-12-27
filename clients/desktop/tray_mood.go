@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	// Keep this boundary shared with the low-quota reminder when integrating 0.7.5.
-	trayLowPercent    = 20
+	// The tray face and the low-quota reminder change at the same point.
+	quotaLowPercent   = 20
 	trayHappyPercent  = 60
 	trayBlinkDuration = 120 * time.Millisecond
 )
@@ -123,7 +123,7 @@ func cardFace(a store.ExclusiveCard, server time.Time) (brand.Face, time.Duratio
 			}
 			found = true
 			left = min(left, w.Remaining)
-			if w.ResetAt != "" || w.Remaining <= trayLowPercent {
+			if w.ResetAt != "" || w.Remaining <= quotaLowPercent {
 				reset, ok := agent.ParseISO8601(w.ResetAt)
 				if !ok {
 					return brand.Plain, 0
@@ -143,7 +143,7 @@ func cardFace(a store.ExclusiveCard, server time.Time) (brand.Face, time.Duratio
 		return brand.Plain, 0
 	case left == 0:
 		return brand.Asleep, ttl
-	case left <= trayLowPercent:
+	case left <= quotaLowPercent:
 		return brand.Sleepy, ttl
 	case left >= trayHappyPercent:
 		return brand.Happy, ttl
