@@ -44,6 +44,7 @@ type UIConfig struct {
 	InsecureLocal         bool     `json:"insecureLocal,omitempty"`
 	AutoSendCrashReports  bool     `json:"autoSendCrashReports"`
 	NotifyExpiry          bool     `json:"notifyExpiry"`
+	QuotaRemindersOff     bool     `json:"quotaRemindersOff"`
 	BackgroundMode        bool     `json:"backgroundMode"`
 	Theme                 string   `json:"theme,omitempty"` // "" | "system" | "light" | "dark"
 }
@@ -127,6 +128,7 @@ type LocalSnapshot struct {
 	ServerConfirmed bool        `json:"serverConfirmed"`
 
 	*store.ExclusiveState
+	QuotaSessionAt int64 `json:"quotaSessionAt,omitempty"` // first online card sync, server milliseconds
 	// Shop: this user can buy here. RenewOrders maps cards to the orders that
 	// can be renewed.
 	Shop             bool                       `json:"shop,omitempty"`
@@ -704,6 +706,7 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	}
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState) || c.shopOpen != remote.Shop || !maps.Equal(c.renewOrders, remote.RenewOrders)
 	c.shopOpen, c.renewOrders = remote.Shop, remote.RenewOrders
+	grantsChanged = c.quotaSyncLocked(asked, remote.ServerTime, remote.ExclusiveState != nil) || grantsChanged
 	c.exclusive, c.quotaWanted, c.cardsAsked, c.cardsSeq = remote.ExclusiveState, remote.QuotaWanted, asked, reqSeq
 	c.cards.nudge()
 	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
@@ -752,6 +755,9 @@ func (c *Core) handleDaemonEvent(gen, run uint64, ev DaemonEvent) {
 	switch ev.Kind {
 	case "connection":
 		c.connectionState = ev.State
+		if ev.State != "online" {
+			c.quotaSessionAt = 0
+		}
 		level := "INFO"
 		if ev.State != "online" {
 			level = "WARN"
@@ -1146,6 +1152,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		addressUntil = c.addressEnds.UnixMilli()
 	}
 	skew, skewKnown := c.serverSkew, c.serverSkewKnown
+	quotaSessionAt := c.quotaSessionAt
 	budgets := slices.Clone(c.budgets)
 	budgetCleaned := st.GrantID != "" && c.budgetCleanedGrant == st.GrantID
 	fresh := c.budgetStateFresh
@@ -1168,6 +1175,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		Config:           cfg,
 		Grant:            toGrantSnapshot(st),
 		CloudGrants:      cloudGrants,
+		QuotaSessionAt:   quotaSessionAt,
 		Budgets:          budgets,
 		PersonalAccounts: personalSlots,
 		ActiveAccount:    activeRef,
@@ -1894,6 +1902,7 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 			UsageDedicatedHomes   *[]string `json:"usageDedicatedHomes"`
 			AutoSendCrashReports  *bool     `json:"autoSendCrashReports"`
 			NotifyExpiry          *bool     `json:"notifyExpiry"`
+			QuotaRemindersOff     *bool     `json:"quotaRemindersOff"`
 			BackgroundMode        *bool     `json:"backgroundMode"`
 			PortalURL             *string   `json:"portalUrl"`
 			Theme                 *string   `json:"theme"`
@@ -1933,6 +1942,9 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 		}
 		if p.NotifyExpiry != nil {
 			c.cfg.NotifyExpiry = *p.NotifyExpiry
+		}
+		if p.QuotaRemindersOff != nil {
+			c.cfg.QuotaRemindersOff = *p.QuotaRemindersOff
 		}
 		if p.BackgroundMode != nil {
 			c.cfg.BackgroundMode = *p.BackgroundMode

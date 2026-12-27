@@ -187,6 +187,7 @@ type Core struct {
 	shopOpen               bool
 	renewOrders            map[string]string
 	shop                   shopState
+	quotaSessionAt         int64
 	cardsAsked             time.Time // when the state above was requested, zero if it does not count any more
 	cardsSeq               uint64    // of that request, see stateRefreshSeq
 	secretEpoch            uint64    // invalidate pending field reads on a pause or identity change

@@ -102,6 +102,7 @@ async function page(name, respond = () => undefined) {
     app = await import(moduleURL(replaceUI(source(name + '.js')).replace("'./install.js'", JSON.stringify(moduleURL(replaceUI(source('install.js')))))
       .replace("'./bulletins.js'", JSON.stringify(moduleURL(replaceUI(source('bulletins.js')))))
       .replace("'./exclusive.js'", cards).replace("'./shop.js'", JSON.stringify(shop))
+      .replace("'./quota.js'", JSON.stringify(moduleURL(replaceUI(source('quota.js')))))
       .replace('setInterval(() => {', 'void (() => {') + '\nexport { ' + exports + ' };'));
   }
   await flush();
@@ -721,6 +722,31 @@ test('dedicated directory conflict keeps the selected path and the original vers
   assert.deepEqual(calls.find(([m]) => m === 'update_preferences_if_match')[1],
     { expectedVersion: 'h1', usageDedicatedHomes: [home] });
   assert.match(app.homesCard.textContent, /重新核对/);
+});
+
+test('exclusive quota preference defaults on and remembers the local choice under the master switch', async () => {
+  const state = (version, config, userKind = 'exclusive') => snap(version, { enrolled: true, connectionState: 'online',
+    config: { notifyExpiry: true, ...config }, view: { userKind, lifecycle: {}, exclusiveAccounts: [] } });
+  const { app, body, calls, emit } = await page('settings', (method, params) => {
+    if (method === 'get_snapshot') return state(1);
+    if (method === 'get_desktop_state') return { preferencesWritable: true };
+    if (method === 'update_preferences') return state(2, params);
+  });
+  app.setTab('general');
+  const control = body.all().find(n => n.dataset.fkey === 'pref:quota');
+  const row = body.all().find(n => n.names.has('setting-row') && n.contains(control));
+  assert.equal(row.hidden, false);
+  assert.equal(control.getAttribute('aria-checked'), 'true');
+  assert.equal(control.disabled, false);
+  control.emit('click', { stopPropagation() {} });
+  await flush();
+  assert.deepEqual(calls.filter(([m]) => m === 'update_preferences'), [['update_preferences', { quotaRemindersOff: true }]]);
+  assert.equal(control.getAttribute('aria-checked'), 'false');
+  emit('core:push', { event: 'snapshot', data: state(3, { notifyExpiry: false, quotaRemindersOff: true }) });
+  assert.equal(control.disabled, true);
+  assert.equal(control.getAttribute('aria-checked'), 'false');
+  emit('core:push', { event: 'snapshot', data: state(4, {}, 'pool') });
+  assert.equal(row.hidden, true);
 });
 
 test('settings distinguish notification states and show global versus removable queue counts', async () => {
