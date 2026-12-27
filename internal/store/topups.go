@@ -48,7 +48,8 @@ type Topup struct {
 }
 
 const topupColumns = `u.no,u.tenant_id,u.provider,u.amount,u.status,u.provider_no,u.created_at,u.paid_at,u.checked_at,u.problem,
-(SELECT json_object('productId',b.product_id,'parentId',b.parent_id,'name',b.name,'price',b.price,'status',b.status,'orderId',b.order_id,'reason',b.reason,'effect',b.effect,'plan',b.plan,'days',b.days) FROM topup_purchases b WHERE b.topup_no=u.no),` + byCode
+(SELECT json_object('productId',b.product_id,'parentId',b.parent_id,'name',b.name,'price',b.price,'status',b.status,'orderId',b.order_id,'reason',b.reason,'effect',b.effect,'plan',b.plan,'days',b.days,
+ 'coupon',COALESCE((SELECT q.coupon_id FROM price_quotes q WHERE q.ref=b.topup_no),'')) FROM topup_purchases b WHERE b.topup_no=u.no),` + byCode
 
 func scanTopup(row interface{ Scan(...any) error }, extra ...any) (Topup, error) {
 	var t Topup
@@ -117,6 +118,11 @@ func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider str
 		if _, err = tx.Exec(`INSERT INTO topup_purchases(topup_no,product_id,parent_id,name,price,effect,plan,days,rebate_bp,group_id,group_name) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			no, buy.ProductID, buy.ParentID, buy.Name, buy.Price, buy.terms.effect, buy.terms.plan, buy.terms.days, buy.terms.rebateBP, buy.terms.groupID, buy.terms.groupName); err != nil {
 			return Topup{}, err
+		}
+		if q := buy.terms.quote; q != nil {
+			if err = saveQuoteTx(tx, no, *q); err != nil {
+				return Topup{}, err
+			}
 		}
 	}
 	return scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, no))

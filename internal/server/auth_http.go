@@ -213,13 +213,39 @@ const (
 )
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	var in store.RegisterInput
-	if !decodeStrictJSON(w, r, &in, "请填写邀请码、登录账号和密码") {
+	var body struct {
+		store.RegisterInput
+		Gift string `json:"gift"`
+	}
+	if !decodeStrictJSON(w, r, &body, "请填写邀请码、登录账号和密码") {
 		return
+	}
+	in := body.RegisterInput
+	if in.Gift = body.Gift; in.Gift != "" && in.Invite != "" {
+		writeErr(w, http.StatusBadRequest, "邀请码和礼品码只能填一个")
+		return
+	}
+	if in.Gift != "" {
+		// Before there are any codes a wrong one is no guess at anything.
+		known, err := s.store.GiftsKnown()
+		if err == nil && !known {
+			err = store.ErrGiftUnknown
+		}
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 	}
 	var id string
 	var version int64
-	if !s.signup(w, r, in.Username, r.UserAgent(), func() (tenant string, err error) {
+	var resume func() (string, error)
+	if in.Gift != "" {
+		resume = func() (tenant string, err error) {
+			id, version, err = s.store.ResumeGiftSignup(in)
+			return id, err
+		}
+	}
+	if !s.signup(w, r, in.Username, r.UserAgent(), resume, func() (tenant string, err error) {
 		id, version, err = s.store.Register(in)
 		return id, err
 	}) {
@@ -230,38 +256,59 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 
 // signup limits registrations, the same for the website and the client: how often
 // one place may guess at invitations, and how many users it may create.
-func (s *Server) signup(w http.ResponseWriter, r *http.Request, username, agent string, register func() (tenant string, err error)) bool {
+//
+// resume finds the user of a registration whose answer was lost, or answers "". That
+// is no new user, so it works after the last one of the day as well.
+func (s *Server) signup(w http.ResponseWriter, r *http.Request, username, agent string, resume, register func() (tenant string, err error)) bool {
 	src := s.loginSource(r)
 	guess, daily := "invite:"+src, "signup:"+src
-	for _, l := range []struct {
-		key    string
-		max    int64
-		window time.Duration
-	}{{guess, inviteGuesses, time.Hour}, {daily, dailySignups, 24 * time.Hour}} {
-		wait, err := s.store.Hit(l.key, l.max, l.window)
+	admit := func(key string, limit int64, window time.Duration) bool {
+		wait, err := s.store.Hit(key, limit, window)
 		if err != nil {
 			writeStoreErr(w, err)
-			return false
-		}
-		if wait > 0 {
-			if l.key == daily {
+		} else if wait > 0 {
+			if key == daily {
 				_ = s.store.Unhit(guess)
 			}
 			tooMany(w, wait)
+		}
+		return err == nil && wait == 0
+	}
+	if !admit(guess, inviteGuesses, time.Hour) {
+		return false
+	}
+	var id string
+	var err error
+	if resume != nil {
+		id, err = resume()
+	}
+	again := id != ""
+	if !again && err == nil {
+		if !admit(daily, dailySignups, 24*time.Hour) {
 			return false
 		}
+		id, err = register()
+		if resume != nil && store.IsGiftTaken(err) { // maybe by the first try, just now
+			if user, failed := resume(); user != "" || failed != nil {
+				id, err, again = user, failed, user != ""
+			}
+		}
+		if err != nil || again { // only a new user is a signup
+			_ = s.store.Unhit(daily)
+		}
 	}
-	id, err := register()
-	// Only a wrong code is a guess, and only a success is a signup.
-	if !store.IsInviteError(err) {
+	if !store.IsInviteError(err) { // only a wrong code is a guess
 		_ = s.store.Unhit(guess)
 	}
 	if err != nil {
-		_ = s.store.Unhit(daily)
 		writeStoreErr(w, err)
 		return false
 	}
-	if code, n, err := s.store.RecentSignups(id, s.store.Now().Add(-time.Hour).Unix()); err == nil && n > signupBurst {
+	if again {
+		_ = s.store.RecordAuth(username, "web", true, src, agent)
+		return true
+	}
+	if code, n, err := s.store.RecentSignups(id, s.store.Now().Add(-time.Hour).Unix()); err == nil && code != "" && n > signupBurst {
 		_ = s.store.Alert("signup_burst", code, "该邀请码 1 小时内注册了 "+strconv.Itoa(n)+" 人")
 	}
 	_ = s.store.RecordAuth(username, "register", true, src, agent)

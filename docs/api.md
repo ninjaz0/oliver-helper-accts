@@ -842,20 +842,38 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 | 接口 | 说明 |
 | --- | --- |
-| `POST /api/auth/register` | `username`、`password`、`invite`，成功后直接登录 |
+| `POST /api/auth/register` | `username`、`password`、`invite`，成功后直接登录。用礼品码注册时传 `gift`，不传 `invite`，同时兑换。回复丢了，10 分钟内用同样的内容再提交就直接登录，不占当天的注册名额。`gift_invalid` 算一次输错 |
+| `GET /api/gift`、`POST /api/gift/look`、`POST /api/gift/cover` | 不用登录。`open`：有没有礼品码可兑换。看一个码（`code`）：`name`、`plan`、`days`、没货时 `waits`。拆开前只看 `cover`（现在总是空）和 `status`（`open`、`waits`、`taken`、`gone`）。输错次数和注册合计 |
 | `POST /api/auth/login` | 新增可选字段 `code`（管理员两步码）、`challenge` 和 `answer`。返回 `restricted`：空、`password` 或 `totp` |
 | `POST /api/auth/password` | `old`、`new`、`logoutDevices` |
 | `GET /api/auth/sessions`、`POST /api/auth/sessions/end-others` | 会话和登录记录，退出其他网页，`devices` 为真时也退出电脑 |
 | `POST /api/auth/verify` | 管理员重新验证，`code` 或 `key`，10 分钟有效 |
 | `POST /api/auth/totp/start`、`/confirm` | 设置两步验证 |
 | `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
-| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
-| `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
+| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。会员对这位用户开放时，商品接口另有 `level`（`rank`、`name`、`next`、没看过的升级 `up`、三级的门槛和价格），按会员价卖的商品另有 `listPrice`（没有会员时这个人的价）、它的叫法 `listName`（普通价，有组价的人是原价，组价高于普通价的人两个都没有）和等级名 `priceName`，见[会员等级](shop/levels.md)。没开放时没有这些字段。[优惠券](shop/coupons.md)对这位用户开放时，另有 `redeem: true` 和 `coupons`（`name`、`amount`、`min`、只限的商品名 `only`、`message`、`expiresAt`、`state` 为 `open｜used｜expired｜taken｜unlisted`，还没告诉过用户的 `tell` 为 `new｜soon`），能用券的商品有 `coupons`（`id`、`off`、用它的价 `price`，最划算的在前）和 `ownName`。没开放时没有这些字段。下单可带 `coupon`，`price` 是用券后的价。用不了返回 `coupon_used｜coupon_expired｜coupon_gone｜coupon_unfit｜coupon_no_use`。这张券还在另一张没付的付款单上时先向支付通道核对，查到已付返回 `payment_arrived`，不下单。用过券的订单有 `couponOff`，下单的返回和订单列表相同。这张券已被管理员收回时另有 `couponTaken`，取消订单不会退回它。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
+| `POST /api/shop/quote` | 一件商品用一张券的价格，不下单：`productId`、`coupon`，返回 `price`（不用券）、`off`、`pay` |
+| `POST /api/shop/coupons/seen` | 用户看过这些券，带 `ids` |
+| `POST /api/shop/redeem/look`、`/api/shop/redeem` | 看兑换码是什么（`code`）、领取（`code`、`idem`，同一 `idem` 返回同一张）。返回 `kind`：`coupon` 另带 `coupon`；`gift` 看的时候带 `gift`（同 `/api/gift/look`），领取后带 `order`，同一个人再领返回同一单。不认识的 `kind` 不要当成券。礼品码的错误：`gift_redeemed`、`gift_mine`（自己领过）、`gift_returned`、`gift_disabled`、`gift_paused`（买的人被停用）、`kind_conflict`（正在用号池）、`shop_paused`，都不计输错。`code_unknown` 才算输错，同一来源每小时 10 次（和注册的邀请码合计），每个用户每小时 10 次，超过返回 429。`code_claimed`、`code_gone`、`code_ended` 不计，没开放时也不计 |
+| `POST /api/shop/level/seen` | 看过升级提示，带 `rank`。没开放、没到这一级的忽略 |
+| `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`、`coupon`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
 | `GET /api/invite` | 自己的邀请码和返利 |
+| `GET /api/invite` 的 `goal` | [邀请奖励](invite-progress.md)对这位用户开放时才有：各档 `steps`（`need`、`amount`、拿到了 `got`）、已计入 `counted`、预计计入时间 `soon`、已发奖励 `rewards`、最低实付 `min`、没看过的 `fresh`（`steps` 是第几档，`need`、合计 `amount`）、打码的好友 `friends`（`name`、`state`、`at`、`pending`、`paid`，最近 200 位）、现在能注册的邀请码 `code`、没有码但已有账号 `served`。`GET /api/shop` 此时可能另有 `invite`（`kind` 为 `got｜near`，`steps`、`need`、`amount`），是首页要说的一句 |
+| `GET/POST /api/shop/gifts`、`POST /api/shop/gifts/{id}/return` | 买过的礼品码（没兑换的带 `code`，其他只有 `tail`），买一个送人（`productId`、`price`、`idem`、`seen.version` 都要，只用余额），退回没兑换的。没开放返回 409 `gifts_closed`。带 `card` 返回 409 `cards_closed`，不扣款，`POST /api/shop/gifts/{id}/card` 也是，都留给贺卡 |
+| `POST /api/invite/seen` | 看过或关掉了那一句，带 `kind` 和给他看过的 `steps` |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
-| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
+| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `price` 是成交时的报价（普通价 `list`、没有会员时的价 `base`、`own`、`pay`、`kind`、`kindName`，用了券另有 `couponName`、`couponOff`），以前的订单没有。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
 | `DELETE /api/admin/shop/products/{id}` | 删除商品，带读到的 `version`，商品已改过返回 `product_changed`。已经删除的（包括重复删除、旧页面再保存）返回 404 `product_deleted`。之后它不在任何商品列表里，购买返回 404，和下架相同 |
+| `GET /api/admin/shop/levels` | 会员：`open`（0 不开放，1 只给内测用户，2 所有人）、`version`、`levels`（`rank`、`name`、`spent`）、`products`（`version`、普通价 `price`、三级的 `prices`、最低成交价 `floor`，0 表示没有）、`users`（`spent`、`atLeast`、`rank`）、`cheaper`（开放给内测用户 `insiders`、所有人 `all` 时，多少人的价格比没开放时低） |
+| `PUT /api/admin/shop/levels`、`/levels/open`、`/levels/products/{id}`、`/levels/users/{id}` | 改等级（三级 `levels`、`version`，`keep` 让现有用户保留等级）、开放范围（`open`、`version`）、一件商品的会员价（商品的 `version`、恰好三级的 `prices`、`floor`，`levels` 是读到的会员 `version`）、手动定级（`atLeast`，0 为按累计消费，`version`）。字段都必填，缺失、`null`、多给或个数不对返回 400，清空要明确传 0。期间有人改过返回 409 `levels_changed` 或 `product_changed` |
+| `GET /api/admin/shop/coupons`、`/coupons/kinds/{id}` | 优惠券：`open`、`version`、合计 `sum`（`issued`、`usable`、`used`、`expired`、减了 `off`、实付减退款 `paid`）、活动 `kinds`、单独发的 `given`（最近 200 张）、`products`、能登录的 `users`（`open` 表示对他开放）、没有最低成交价的在售商品 `unfloored`。后者列出一个活动最近 200 张的领取人 |
+| `PUT /api/admin/shop/coupons/open`、`POST /coupons/kinds`、`PUT /coupons/kinds/{id}`、`POST /coupons/kinds/{id}/stop`、`POST /coupons/give`、`POST /coupons/take` | 开放范围（`open`）、新建活动（`way` 为 `code｜signup｜lapsed｜days`，`name`、`amount`、`min`、`days`，口令另需 `code`、`total`、`perUser`，到期没续另需 `after`、`again`，满天数另需 `every`）、编辑（不含 `way` 和 `code`）、停用（`take` 同时收回没用的）、发给用户（`users`、`message`、`amount`、`min`、`days`、`idem`）、收回一张（`id`）。都带读到的 `version`，期间有人改过返回 409 `coupons_changed`。适用商品必须写明 `all: true`，或 `all: false` 加 `products`。缺字段、`null` 返回 400，清空要明确传 0。同一 `idem` 重复发券不会多发，内容不同返回 409 `request_reused` |
+| `GET /api/admin/shop/gifts`、`/gifts/batches/{id}`、`/gifts/sold` | 礼品码：`open`、`version`、后台生成的各批 `batches`（`readable` 是现在导出会有几个；`exported` 在还有能兑换、没导出过的码时为空）；一批里每个码的尾号和状态；客户买的，`before` 用上一页最后的 `seq`。都没有完整的码 |
+| `PUT /api/admin/shop/gifts/open`、`POST …/gifts/batches`、`PUT …/gifts/batches/{id}/disabled`、`PUT …/gifts/codes/{id}/disabled` | 开放范围（`open`）、生成（`productId`、`count` 1 至 200、`note`、`idem`）、停用或启用一批或一个（`disabled`）。都带 `version`，期间有人改过返回 409 `gifts_changed`，缺字段返回 400 |
+| `POST /api/admin/shop/gifts/batches/{id}/export`、`POST …/gifts/sold/{id}/return` | 导出一批里现在能兑换的（`note`、`codes`），每个码导出后 10 分钟内可重复。没有可导出的返回 409：都导出过是 `gift_exported`，都停用了是 `gift_disabled`，什么都不改。停用着没导出的，启用后仍能导出。替客户退回没兑换的码 |
+| `GET /api/admin/shop/goal` | 邀请奖励：`open`、`version`、四档 `steps`、最低实付 `min`、合计 `sum` 和邀请过人的用户 `users`（最多 200 人，注册 `joined`、已计入 `counted`、待计入 `waiting`、奖励 `rewards`、返利 `rebates`、好友实付 `spent`、下一档 `next`）。没开放时 `counted` 是开放后会算的人数 |
+| `PUT /api/admin/shop/goal`、`POST …/goal/try` | 保存，和预演保存会马上发多少（返回 `people`、`amount`，不改数据）。都要写全 `open`、`min`、四个 `steps`、`version`，保存另需 `due`（预演的结果）。缺字段、`null`、档数不对返回 400，不用的一档两个数都明确传 0。期间有人改过返回 409 `goal_changed`，要发的数变了返回 409 `goal_due`，都不发也不改 |
+| `POST /api/admin/shop/coupons/limits` | 这样的券有多少人会因为最低成交价减不满：`amount`、`min`、`all`、`products`，可选 `users`。返回 `users` 人数和减得最少的 `user`、`product`、`off`。不改数据 |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
 
 ### 桌面客户端的商店

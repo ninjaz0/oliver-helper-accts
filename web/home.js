@@ -5,6 +5,7 @@ import { formatDeviceLabel } from './devices.js';
 import { quotaFreshness, windowFreshness } from './freshness.js';
 import { esc, fmtPlan, fmtRelative, fmtSystem, fmtTime } from './format.js';
 import { cardsInService, exclusiveDevices, exclusiveExhausted, exclusivePlan, exclusiveSelect, inUseOrder } from './exclusive.js';
+import { costOf } from './coupons.js';
 import { menu, menuItem } from './menu.js';
 import { yuan } from './shop.js';
 
@@ -139,7 +140,7 @@ export function renewalOf(card, market) {
 
 function dueCard(card, market, clock) {
   const { order, product, can } = renewalOf(card, market), wrong = trouble(card, clock);
-  const renew = can ? `<button type="button" class="btn btn--primary btn--lg btn--block" data-home-renew="${esc(order.id)}">续费 ${yuan(product.price).replace(/\.00$/, '')}</button>` : '';
+  const renew = can ? `<button type="button" class="btn btn--primary btn--lg btn--block" data-home-renew="${esc(order.id)}">续费 ${yuan(costOf(product)).replace(/\.00$/, '')}</button>` : '';
   const answer = order?.helpReply ? `<p class="due__text">管理员回复：${esc(order.helpReply)}</p>` : '';
   if (wrong) {
     return `<aside class="due due--wrong" data-key="due"><h2 class="due__title">${order?.excluded ? '账号被封' : wrong}</h2>${order?.excluded ? '<p class="due__text">不在质保内</p>' : ''}

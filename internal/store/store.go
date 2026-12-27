@@ -220,6 +220,7 @@ type Store struct {
 	exclusiveMu       sync.Mutex
 	failedMu          sync.Mutex
 	failed            map[string]failedChecks // by card
+	couponEvents      atomic.Int64            // the last event of an order that catchUpCoupons has seen
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.
@@ -320,6 +321,11 @@ func (s *Store) initialize() (err error) {
 	if err := guardExclusiveCarriers(tx, s.now().Unix()); err != nil {
 		return err
 	}
+	noted, err := s.catchUpCouponsTx(tx, "", s.now().Unix())
+	if err != nil {
+		return err
+	}
+	s.couponEvents.Store(noted)
 	if s.installationID, err = ensureInstallationID(tx); err != nil {
 		return err
 	}
