@@ -678,7 +678,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       const result = await modal.runPending(send, { message: '正在付款…', async verify(task) {
         try {
           await send();
-          if (modal.isCurrent(task)) complete();
+          if (modal.isCurrent(task)) setTimeout(complete); // this window has to close before the code is shown
           return { adopted: true, committed: true };
         } catch (err) { return refused(err, task); }
       } });
@@ -703,12 +703,14 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     const form = document.querySelector('#return-form');
     if (form) form.onsubmit = async (event) => {
       event.preventDefault();
-      const result = await modal.runPending(() => api.returnGift(g.id), { verify: async () => {
-        const latest = (await api.gifts()).gifts.find(x => x.id === g.id);
-        return { adopted: !!latest, committed: latest?.status === 'returned' };
+      const done = () => { toast('礼品码已退回，金额已退回余额', 'success'); views[view]?.(); };
+      const result = await modal.runPending(() => api.returnGift(g.id), { verify: async (task) => {
+        const latest = (await api.gifts()).gifts.find(x => x.id === g.id), committed = latest?.status === 'returned';
+        if (committed && modal.isCurrent(task)) setTimeout(done);
+        return { adopted: !!latest, committed };
       } });
-      if (result?.ok) toast('礼品码已退回，金额已退回余额', 'success');
-      if (result?.ok || result?.error?.status === 409) views[view]();
+      if (result?.ok) done();
+      else if (result?.error?.status === 409) views[view]();
     };
   }
 

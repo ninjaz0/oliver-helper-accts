@@ -2056,9 +2056,69 @@ test('a code is looked at first and taken with a second press, never while typin
 });
 
 test('a code of a kind that this page does not know is not shown as a coupon', async () => {
-  const out = await couponShop(0, `api.redeemLook = async () => ({ kind: 'gift' }); press('[data-redeem]'); await flush(); dialog.querySelector('#redeem-code').value = 'abcd'; press('#redeem-ok'); await flush(); return [text(), dialog.querySelector('#redeem-ok').textContent];`);
+  const out = await couponShop(0, `api.redeemLook = async () => ({ kind: 'voucher' }); press('[data-redeem]'); await flush(); dialog.querySelector('#redeem-code').value = 'abcd'; press('#redeem-ok'); await flush(); return [text(), dialog.querySelector('#redeem-ok').textContent];`);
   assert.match(out[0], /请刷新页面后再兑换/);
   assert.equal(out[1], '兑换');
+});
+
+// A server that forgets to answer once. What it was asked is kept.
+const forgetful = `const idems = []; let lost = true; const once = (answer) => async (...a) => { idems.push(a); if (lost) { lost = false; throw Object.assign(new Error('断线'), { status: 0 }); } return answer; };
+  const accounts = { id: 'x', name: 'Plus 独享账号', effect: 'exclusive', plan: 'plus', days: 28, price: 6300, listPrice: 6800, listName: '普通价', priceName: '弦月', stock: 1, allowQueue: true, version: 4, coupons: [{ id: 'big', off: 800, price: 5500 }] };
+  const code = { id: 'g', code: 'K7QM-3XRD-9FWT-HB2V', tail: 'HB2V', name: 'Plus 独享账号', plan: 'plus', days: 28, price: 6300, status: 'open', at: new Date().toISOString() };
+  world.gifts = true; world.products = [accounts]; show('wallet'); await flush(); show('shop'); await flush(); await flush();`;
+
+test('a gift is paid for once although the answer got lost, and never with a coupon', async () => {
+  const out = await couponShop(10000, `${forgetful}
+    api.buyGift = once(code); press('[data-gift]'); await flush(); const asks = text();
+    press('[form="gift-form"]'); press('[form="gift-form"]'); await flush(); await flush();
+    const check = [...dialog.querySelectorAll('button')].find(b => /核对/.test(b.textContent)); check?.click(); await flush(); await flush(); await flush();
+    return { asks, idems, shown: text() };`);
+  assert.match(out.asks, /普通价¥68\.00弦月优惠-¥5\.00价格¥63\.00/);
+  assert.doesNotMatch(out.asks, /优惠券/);
+  assert.equal(out.idems.length, 2);
+  assert.deepEqual(out.idems[0], out.idems[1]);
+  const { idem, ...body } = out.idems[0][0];
+  assert.deepEqual(body, { productId: 'x', price: 6300, seen: { version: 4 } });
+  assert.match(out.shown, /K7QM-3XRD-9FWT-HB2V.*\/gift\/#gift=K7QM-3XRD-9FWT-HB2V/);
+});
+
+test('a gift is given back once although the answer got lost', async () => {
+  const out = await couponShop(10000, `${forgetful}
+    world.giftCodes = true; let back = 0; api.gifts = async () => ({ gifts: [{ ...code, status: back ? 'returned' : 'open', ...(back && { code: undefined }) }] });
+    api.returnGift = async () => { back++; throw Object.assign(new Error('断线'), { status: 0 }); };
+    show('wallet'); await flush(); await flush(); press('[data-bills="gifts"]'); press('[data-return-gift]'); await flush(); const asks = text();
+    press('[form="return-form"]'); await flush(); await flush();
+    [...dialog.querySelectorAll('button')].find(b => /核对/.test(b.textContent)).click(); await flush(); await flush(); await flush(); await flush();
+    return { asks, back, said, open: dialog.open, list: root.querySelector('#bill-list').textContent };`);
+  assert.match(out.asks, /退回后这个码不能再兑换，¥63\.00 退回余额/);
+  assert.deepEqual([out.back, out.open, out.said], [1, false, ['礼品码已退回，金额已退回余额']]);
+  assert.match(out.list, /已退回/);
+});
+
+test('without enough money a gift leads to the top-up, and back to the gift', async () => {
+  const out = await couponShop(1000, `${forgetful}
+    press('[data-gift]'); await flush(); press('[form="gift-form"]'); await flush(); await flush();
+    const amount = root.querySelector('#topup-amount').value; world.wallet.cash = 9000; show('wallet'); await flush(); await flush(); await flush();
+    return { went, amount, back: text() };`);
+  assert.deepEqual([out.went[0][0], out.went[0][1].id, out.went[0][1].gift], ['wallet', 'x', true]);
+  assert.equal(out.amount, '53.00');
+  assert.match(out.back, /送人.*付款 ¥63\.00/);
+});
+
+test('a gift code is looked at first, then taken, also if the answer got lost', async () => {
+  const out = await couponShop(0, `${forgetful}
+    api.redeemLook = async () => ({ kind: 'gift', gift: { name: 'Plus 独享账号', plan: 'plus', days: 28, waits: true } });
+    api.redeem = once({ kind: 'gift', order: { status: 'queued' } });
+    press('[data-redeem]'); await flush(); dialog.querySelector('#redeem-code').value = 'k7qm3xrd9fwthb2v'; press('#redeem-ok'); await flush(); const found = text();
+    press('#redeem-ok'); await flush(); await flush();
+    [...dialog.querySelectorAll('button')].find(b => /核对/.test(b.textContent))?.click(); await flush(); await flush(); await flush();
+    return { found, idems, said, went, open: dialog.open };`);
+  assert.match(out.found, /Plus 独享账号28 天，补货后交付.*领取/);
+  assert.equal(out.idems.length, 2);
+  assert.deepEqual(out.idems[0], out.idems[1]);
+  assert.ok(out.said.includes('领取成功，已进入队列'), out.said.join());
+  assert.deepEqual(out.went.at(-1)[0], 'orders');
+  assert.equal(out.open, false);
 });
 
 test('cancelling an order speaks of its coupon only if that comes back', async () => {
