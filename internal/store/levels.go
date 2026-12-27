@@ -52,8 +52,10 @@ func (p memberPrices) upTo(rank int) (best int64) {
 
 // spentSQL sums up what orders have taken from the money a user paid in, less
 // what came back, as rebates and invitations count it. An order counts once it
-// is delivered. Until then it can be cancelled for its full price.
-const spentSQL = `SELECT tenant_id,sum(cash-refunded_cash) AS spent FROM shop_orders WHERE status NOT IN ('queued','cancelled')`
+// is delivered. Until then it can be cancelled for its full price. An order from a
+// gift code counts for whoever has bought the code.
+const spentSQL = `SELECT tenant_id,sum(paid) AS spent FROM (SELECT tenant_id,cash-refunded_cash AS paid FROM shop_orders WHERE status NOT IN ('queued','cancelled')
+ UNION ALL SELECT g.buyer_id,g.cash-g.refunded_cash FROM gift_codes g JOIN shop_orders o ON o.id=g.order_id WHERE g.buyer_id IS NOT NULL AND o.status NOT IN ('queued','cancelled')) WHERE true`
 
 func spentTx(q queryRower, tenant string) (spent int64, err error) {
 	err = q.QueryRow(`SELECT COALESCE((SELECT spent FROM (`+spentSQL+` AND tenant_id=?)),0)`, tenant).Scan(&spent)
@@ -382,8 +384,8 @@ func levelReach(q reader, levels []Level, users []LevelUser, products []Product,
 	return out, err
 }
 
-func eachRow(q reader, query string, scan func(*sql.Rows) error) error {
-	rows, err := q.Query(query)
+func eachRow(q reader, query string, scan func(*sql.Rows) error, args ...any) error {
+	rows, err := q.Query(query, args...)
 	if err != nil {
 		return err
 	}

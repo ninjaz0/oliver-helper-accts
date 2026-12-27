@@ -1,6 +1,6 @@
 # 计价接口
 
-2026-12-26 · 会员等级（21）已实现，优惠券（23）、拼团（22）、礼品码、邀请进度条（24）照这里接
+2026-12-26 · 会员等级（21）和优惠券（23）已实现，拼团（22）、礼品码、邀请进度条（24）照这里接
 
 全店只有一个函数决定价格。各功能只提供「我这里减多少」或「我这里卖多少」，自己不算最终价，也不在网页上算。
 
@@ -26,7 +26,7 @@ func (v pricing) quote(p Product, o offer) (Quote, error)
 
 type offer struct {
 	gift   bool
-	coupon *couponOffer // 23: id, name, off(own int64) int64
+	coupon *couponOffer // 23: id, name, amount
 	team   *teamOffer   // 22: id, name, price, floor (as they were when the team was started)
 }
 
@@ -67,9 +67,9 @@ limit = min(最低成交价, own)
 | 支付宝到账 | `settleTx` → `placeOrderTx` | 见「锁定」 |
 | 买礼品码 | 礼品码自己的事务 | `quote(p, offer{gift: true})`，同样核对提交的 `price`。兑换不计价 |
 | 开团、参团 | 拼团自己的事务 | `quote(p, offer{team: …})`，同样核对提交的 `price` |
-| 选券后看价格 | 新增 `POST /api/shop/quote`（23 做） | 传商品和券，返回 `Quote`。网页只显示，不自己减 |
+| 选券后看价格 | `priceTx` | 商品接口已经带上每张能用的券和用它的价（`coupons`），网页只显示，不自己减。单独查一件用 `POST /api/shop/quote`，返回你的价格、减多少、实付，不返回普通价 |
 
-`OrderRequest` 增加 `coupon`（23）。`Checkout.what()` 只在有券时加上 ` coupon=…`，否则旧请求的编号会对不上。`TopupPurchase.same` 也要比较券，换了券就换一张付款单。
+`OrderRequest` 有 `coupon`。`Checkout.what()` 只在有券时加上 ` coupon=…`，否则旧请求的编号会对不上。`TopupPurchase.same` 也要比较券，换了券就换一张付款单。
 
 24 不碰计价。奖励用券就调用 23 的发券，用钱就走现有余额流水。
 
@@ -107,7 +107,7 @@ CREATE TABLE price_quotes (
 - `saveQuoteTx(tx, ref, q)` 和写订单、付款单、礼品码在同一个事务。写后不改。名称存当时的，等级改名、券删除不影响。
 - `shop_orders.cash+bonus` 仍是成交价，等于 `pay`。退款、返利、会员消费都只看它，不看 `price_quotes`。
 - 来源是价格组时，`group_id`、`group_name` 照旧写，旧版后台看得懂。没有快照的旧订单照旧显示。
-- 券的占用、消耗和退回由 23 写，时机是：开付款单时占用，`placeOrderTx` 写完订单后消耗，`endPaymentTx` 和到账没下单时放回。取消和退款退不退券由 23 定。
+- 券的「占用」就是还会下单的付款单上记着的 `coupon_id`，不另存，付款单结束就等于放回。`placeOrderTx` 写完订单后消耗，记在 `coupon_uses`。没交付就取消的退回，见[优惠券](coupons.md)。
 
 ## 返回给网页和客户端
 
@@ -118,17 +118,19 @@ CREATE TABLE price_quotes (
 | `price` | 你的价格，含义不变，下单时原样提交 |
 | `listPrice`、`listName`、`priceName` | 来源是会员价时才有：没有会员时的价（`Quote.Base`）、它的叫法、等级名。没有组价的人是普通价，叫「普通价」。有组价的人是组价，叫「原价」。组价高于普通价的人没有前两个，等级表和升级提示里也没有这件商品，只有实际成交价 |
 | `special` | 来源是价格组时为真，含义不变 |
+| `coupons`、`ownName` | 有能用的券时才有：每张券的 `id`、减多少 `off`、用它的价 `price`，减得最多的在前。`ownName` 是 `price` 的叫法（普通价、弦月价、老用户价，或有组价但没按组价付的人的「原价」）。客户端商店没有这两项 |
 
 有组价的人看不到普通价，沿用「用户只能看到自己的价格」，新加的字段和文字也要守住这一条。`price_quotes` 里的 `list` 只给管理员看。旧网页和现在的客户端只读 `price`，不用改。
 
-付款确认统一这样列，没有的行不显示：普通价（或原价）、弦月优惠、优惠券、价格。拼团是普通价（或原价）、拼团优惠、价格。网页用 `web/levels.js` 的 `priceParts`。
+付款确认统一这样列，没有的行不显示：普通价（或原价）、弦月优惠、优惠券、价格。拼团是普通价（或原价）、拼团优惠、价格。网页用 `web/levels.js` 的 `priceParts(商品, 券)`。没有会员优惠时，用券的第一行是 `ownName`。
 
 ## 给各功能的约定
 
-- 23 和 22 上线时，把 `pricing.floors` 的读取移到会员开关之外：最低成交价也限制它们，不能只在会员开放后才有。
+- `pricing.floors` 已经在会员开关之外读取，拼团直接用。没有券、会员没开放时它不影响任何价格。
 - **不要给 `tenants` 加字段。** 上一版服务端看到不认识的 `tenants` 字段会拒绝启动，就退不回去了。新数据都放新表，引用商品的外键写 `ON DELETE CASCADE` 或自己处理好，否则退回旧版后删不了商品。
 - 开关各自一个 `shop_settings` 键（0 不开放，1 只给内测用户，2 所有人），用 `featureOpen(q, key, tenant)` 判断，各走自己的接口，放在各自的后台页面里，保存时带上读到的版本，在事务里核对，不加进 `ShopSettings`，免得几个分支都改同一段。
 - 后台请求里影响价格的字段，缺失、`null`、个数不对都拒绝，只有明确传 0 才清空。
 - 会员消费由 `spentTx(q, tenant)` 一处加总。礼品码接上时把付钱的人那一份加进这里。
 - 后台页面都放在「商店 → 优惠」里：价格组、会员、优惠券、拼团、礼品码，按这个顺序。21 做好外壳，各功能往 `web/admin/shop.js` 的 `deals` 里加一项和自己的页面，合并上线前不加。
-- 先合并 21。`offer` 的券和拼团字段先留着，传了就返回 `offer_conflict`，23 和 22 各自实现。
+- `offer` 的拼团字段先留着，传了就返回 `offer_conflict`，22 实现。
+- 「兑换」窗口和 `/api/shop/redeem`、`/redeem/look` 已有，按 `kind` 区分。商品接口的 `redeem` 为真时商店显示入口，礼品码接上时一起决定它。

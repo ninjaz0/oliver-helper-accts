@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -34,6 +35,9 @@ type Checkout struct {
 	// Checked is an unpaid payment for the same purpose, about which the caller
 	// has asked the provider just now. It ends if another one is made.
 	Checked *OpenPaymentError
+	// Asked are those the provider was asked about before that one. A purchase with
+	// a coupon can take the place of two.
+	Asked []string
 	// Way says how a computer wants to top up: in the browser, or WayCode.
 	Way string
 	// Instead is the payment whose code has run out in front of the user. If it
@@ -106,7 +110,7 @@ func (c *Checkout) check(b Buyer) error {
 	if !webID(c.Idem) || !b.web() && !hexID(c.Idem) {
 		return fmt.Errorf("%w: 缺少请求编号，请刷新页面", ErrInvalid)
 	}
-	if c.Buy != nil && c.Buy.ProductID == "" {
+	if c.Buy != nil && (c.Buy.ProductID == "" || len(c.Buy.Coupon) > 64) {
 		return fmt.Errorf("%w: 请重新选择商品", ErrInvalid)
 	}
 	// A computer buys from the balance only. Paying for a product is for the website.
@@ -140,6 +144,9 @@ func (c Checkout) what() string {
 	v := fmt.Sprintf("amount=%d", c.Amount)
 	if c.Buy != nil {
 		v += fmt.Sprintf(" product=%s parent=%s price=%d", c.Buy.ProductID, c.Buy.ParentID, c.Buy.Price)
+		if c.Buy.Coupon != "" { // or a request to an older server would not be the same
+			v += " coupon=" + c.Buy.Coupon
+		}
 	}
 	if c.Way != "" {
 		v += " way=" + c.Way
@@ -194,7 +201,7 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 		// A request that an older server has answered. It kept the number only here.
 		t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.tenant_id=? AND u.idem=?`, b.Tenant, c.Idem))
 		if err == nil {
-			if t.Amount != c.Amount || (t.Purchase == nil) != (c.Buy == nil) || c.Buy != nil && (t.Purchase.ProductID != c.Buy.ProductID || t.Purchase.ParentID != c.Buy.ParentID || t.Purchase.Price != c.Buy.Price) {
+			if t.Amount != c.Amount || (t.Purchase == nil) != (c.Buy == nil) || c.Buy != nil && (t.Purchase.ProductID != c.Buy.ProductID || t.Purchase.ParentID != c.Buy.ParentID || t.Purchase.Price != c.Buy.Price || t.Purchase.Coupon != c.Buy.Coupon) {
 				return CheckoutResult{}, conflict("order_reused", "请求编号已用于其他金额或商品，请刷新页面")
 			}
 			return CheckoutResult{Topup: &t}, nil
@@ -411,7 +418,7 @@ func (c Checkout) stillWanted(tx *sql.Tx, tenant string) error {
 		return nil // an older website
 	}
 	var bought bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=? AND product_id=? AND seq>? AND status NOT IN ('cancelled','refunded'))`, tenant, c.Buy.ProductID, after).Scan(&bought); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders o WHERE o.tenant_id=? AND o.product_id=? AND o.seq>? AND o.status NOT IN ('cancelled','refunded') AND NOT `+fromGiftSQL("o")+`)`, tenant, c.Buy.ProductID, after).Scan(&bought); err != nil {
 		return err
 	}
 	if bought {
@@ -428,9 +435,15 @@ func (s *Store) orderFromBalanceTx(tx *sql.Tx, b Buyer, c Checkout, now int64) (
 		return v, false, err
 	}
 	for _, no := range open {
+		if err = c.couponIsFree(tx, no); err != nil {
+			return v, false, err
+		}
 		if err = endPaymentTx(tx, no, "已用余额购买"); err != nil {
 			return v, false, err
 		}
+	}
+	if err = freeCouponTx(tx, b.Tenant, c, now); err != nil {
+		return v, false, err
 	}
 	in := *c.Buy
 	in.Idem = c.Idem
@@ -467,7 +480,7 @@ func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, 
 		}
 	}
 	if c.Buy != nil {
-		buy = &TopupPurchase{ProductID: c.Buy.ProductID, ParentID: c.Buy.ParentID, Price: c.Buy.Price}
+		buy = &TopupPurchase{ProductID: c.Buy.ProductID, ParentID: c.Buy.ParentID, Price: c.Buy.Price, Coupon: c.Buy.Coupon}
 		// The balance and the price are the same for the trial and the payment.
 		if buy.terms, err = s.tryPurchaseTx(tx, tenant, c.Amount, *c.Buy); err != nil {
 			return v, err
@@ -476,6 +489,9 @@ func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, 
 		kept, err := s.oneOpenPaymentTx(tx, tenant, provider, c, buy, now)
 		if err != nil || kept != nil {
 			return CheckoutResult{Topup: kept}, err
+		}
+		if err = freeCouponTx(tx, tenant, c, now); err != nil {
+			return v, err
 		}
 	}
 	t, err := s.createTopupTx(tx, set, tenant, provider, c.Amount, c.Idem, buy, TopupPending, "")
@@ -601,24 +617,90 @@ func (s *Store) oneOpenPaymentTx(tx *sql.Tx, tenant, provider string, c Checkout
 			case same:
 				kept = &t
 				continue
-			case c.Checked == nil || c.Checked.No != no:
-				e := &OpenPaymentError{No: no}
-				if c.Checked != nil {
-					e.after = c.Checked.after
-				} else if err = tx.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM shop_orders`).Scan(&e.after); err != nil {
-					return nil, err
-				}
-				return nil, e
+			case !c.asked(no):
+				return nil, c.askAbout(tx, no)
 			default:
 				checked = true
 			}
 		}
-		// Those that an older server left open besides are not worth a question.
+		// Those that an older server left open besides are not worth a question,
+		// unless they have the coupon.
+		if err = c.couponIsFree(tx, no); err != nil {
+			return nil, err
+		}
 		if err = endPaymentTx(tx, no, reason); err != nil {
 			return nil, err
 		}
 	}
 	return kept, nil
+}
+
+// asked reports whether the provider has just said that nobody has paid this one.
+func (c Checkout) asked(no string) bool {
+	return c.Checked != nil && (c.Checked.No == no || c.Buy.Coupon != "" && slices.Contains(c.Asked, no))
+}
+
+func (c Checkout) askAbout(tx *sql.Tx, no string) error {
+	e := &OpenPaymentError{No: no}
+	if c.Checked != nil {
+		e.after = c.Checked.after
+	} else if err := tx.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM shop_orders`).Scan(&e.after); err != nil {
+		return err
+	}
+	return e
+}
+
+// couponIsFree refuses to end a payment that has the coupon of this purchase before
+// the provider was asked about it. Once it is paid, the coupon belongs to it.
+func (c Checkout) couponIsFree(tx *sql.Tx, no string) error {
+	if c.Buy.Coupon == "" || c.asked(no) {
+		return nil
+	}
+	var has bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM price_quotes WHERE ref=? AND coupon_id=?)`, no, c.Buy.Coupon).Scan(&has); err != nil || !has {
+		return err
+	}
+	return c.askAbout(tx, no)
+}
+
+// freeCouponTx ends the other payments that would use the same coupon once their
+// money arrives. A coupon is not hidden while somebody has a payment page open, or
+// it would be gone for as long as that page is good, also if nobody pays there.
+func freeCouponTx(tx *sql.Tx, tenant string, c Checkout, now int64) error {
+	if c.Buy.Coupon == "" {
+		return nil
+	}
+	rows, err := tx.Query(`SELECT u.no,u.status='paid' FROM topup_purchases p JOIN price_quotes q ON q.ref=p.topup_no JOIN topups u ON u.no=p.topup_no
+ WHERE p.status='waiting' AND q.coupon_id=? AND u.tenant_id=? AND (u.status='paid' OR u.status IN ('pending','expired') AND (p.parent_id<>'' OR u.created_at>=?))
+ ORDER BY u.created_at DESC,u.no DESC`, c.Buy.Coupon, tenant, now-topupTTL-purchaseGrace)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var open []string
+	for rows.Next() {
+		var no string
+		var paid bool
+		if err = rows.Scan(&no, &paid); err != nil {
+			return err
+		}
+		if paid {
+			return conflict("purchase_waiting", "上一笔付款已到账，正在下单，请稍候")
+		}
+		open = append(open, no)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, no := range open {
+		if !c.asked(no) {
+			return c.askAbout(tx, no)
+		}
+		if err = endPaymentTx(tx, no, "优惠券已用在别的订单"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // openPaymentsTx lists unpaid payments that would still buy this once their

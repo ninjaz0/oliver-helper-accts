@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -129,6 +130,8 @@ type crashWorld struct {
 	codes  map[string]bool // in the memory of the server
 	noCode bool            // the provider makes none
 	paid   string          // the provider knows that somebody has paid this
+
+	coupons []string // of the buyer, in the order in which they were given
 }
 
 func (w *crashWorld) boot() {
@@ -219,7 +222,7 @@ func (w *crashWorld) serve(c Checkout) (v CheckoutResult, err error, lost bool) 
 		}
 		var open *OpenPaymentError
 		if errors.As(err, &open) {
-			if c.Checked = open; open.No != w.paid {
+			if c.ask(open); open.No != w.paid {
 				continue
 			}
 			t, err := w.st.Topup(open.No, "")
@@ -237,7 +240,7 @@ func (w *crashWorld) serve(c Checkout) (v CheckoutResult, err error, lost bool) 
 		if v.Instead != "" {
 			c.Instead = v.Instead
 		}
-		c.Checked = nil // making a code takes time, so the server asks again
+		c.Checked, c.Asked = nil, nil // making a code takes time, so the server asks again
 		if c.NoCode = w.noCode; !c.NoCode {
 			c.Made, w.codes[v.Topup.No] = v.Topup.No, true
 		}
@@ -288,12 +291,16 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 		"two open payments for one thing":           `SELECT p.product_id FROM topup_purchases p JOIN topups u ON u.no=p.topup_no WHERE p.status='waiting' GROUP BY u.tenant_id,p.parent_id,CASE WHEN p.parent_id='' THEN p.product_id END HAVING count(*)>1`,
 		"a payment credited twice":                  `SELECT ref FROM wallet_entries WHERE kind='topup' GROUP BY ref HAVING count(*)>1`,
 		"a trial that left something":               `SELECT idem FROM shop_orders WHERE idem LIKE 'try:%' UNION SELECT ref FROM wallet_entries WHERE ref LIKE 'try:%'`,
-		"an order nobody asked for":                 `SELECT o.id FROM shop_orders o WHERE o.idem NOT LIKE 'topup:%' AND o.idem<>'before' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=o.id)`,
+		"an order nobody asked for":                 `SELECT o.id FROM shop_orders o WHERE o.idem NOT LIKE 'topup:%' AND o.idem<>'before' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=o.id) AND NOT EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id)`,
 		"a payment nobody asked for":                `SELECT u.no FROM topups u WHERE (u.status<>'expired' OR u.idem NOT LIKE 'code:%') AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.topup_no=u.no)`,
 		"a request with two results":                `SELECT idem FROM client_requests WHERE order_id<>'' AND topup_no<>''`,
-		"an order at another price than was agreed": `SELECT o.id FROM shop_orders o LEFT JOIN price_quotes q ON q.ref=o.id WHERE q.ref IS NULL OR q.pay<>o.cash+o.bonus`,
+		"an order at another price than was agreed": `SELECT o.id FROM shop_orders o LEFT JOIN price_quotes q ON q.ref=o.id WHERE (q.ref IS NULL OR q.pay<>o.cash+o.bonus) AND NOT EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id)`,
 		"a payment at another price":                `SELECT p.topup_no FROM topup_purchases p LEFT JOIN price_quotes q ON q.ref=p.topup_no WHERE q.ref IS NULL OR q.pay<>p.price`,
-		"a quote for nothing":                       `SELECT ref FROM price_quotes WHERE ref NOT IN (SELECT id FROM shop_orders UNION SELECT topup_no FROM topup_purchases)`,
+		"a coupon in two orders":                    `SELECT coupon_id FROM coupon_uses WHERE returned_at=0 GROUP BY coupon_id HAVING count(*)>1`,
+		"an order that says too much of a coupon":   `SELECT o.id FROM shop_orders o LEFT JOIN price_quotes q ON q.ref=o.id LEFT JOIN coupon_uses u ON u.order_id=o.id WHERE COALESCE(q.coupon_id,'')<>COALESCE(u.coupon_id,'')`,
+		"a coupon that did not come back":           `SELECT o.id FROM shop_orders o JOIN coupon_uses u ON u.order_id=o.id WHERE (o.status='cancelled')<>(u.returned_at<>0)`,
+		"a coupon that waits for two payments":      `SELECT q.coupon_id FROM topup_purchases p JOIN price_quotes q ON q.ref=p.topup_no JOIN topups u ON u.no=p.topup_no WHERE q.coupon_id<>'' AND p.status='waiting' GROUP BY q.coupon_id HAVING count(*)>1`,
+		"a quote for nothing":                       `SELECT ref FROM price_quotes WHERE ref NOT IN (SELECT id FROM shop_orders UNION SELECT topup_no FROM topup_purchases UNION SELECT id FROM gift_codes)`,
 	} {
 		ids, err := w.st.queryIDs(q)
 		exclusiveOK(w.t, err)
@@ -301,6 +308,7 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 			w.t.Fatal(what, ids)
 		}
 	}
+	w.giftBooks()
 }
 
 type crashCase struct {
@@ -369,6 +377,30 @@ func crashCases() []crashCase {
 			return list
 		}
 	}
+	// The buyer has some coupons for 10.00 each.
+	couponed := func(before func(*shopFixture, string) []Product, n int) func(*shopFixture, string) []Product {
+		return func(f *shopFixture, u string) []Product {
+			list := before(f, u)
+			f.openCoupons(FeatureOn)
+			for range n {
+				f.coupon(u, 1000, 0, 14)
+			}
+			return list
+		}
+	}
+	// Codes can be bought, and Bob is there to redeem them.
+	gifted := func(before func(*shopFixture, string) []Product) func(*shopFixture, string) []Product {
+		return func(f *shopFixture, u string) []Product {
+			list := before(f, u)
+			f.quickUser("bob")
+			f.openGifts(FeatureOn)
+			return list
+		}
+	}
+	couple := func(f *shopFixture, u string) []Product {
+		f.readyCard("one", "plus")
+		return []Product{f.plus(10000), f.product(Product{Effect: EffectManual, Price: 3000})}
+	}
 	return []crashCase{
 		{"balance at a level price", levelled(stocked(12000, 500)), func(w *crashWorld, p []Product) {
 			_, err := w.submit(Checkout{}.with(p[0], ""))
@@ -388,6 +420,137 @@ func crashCases() []crashCase {
 			w.promote(0)
 			w.pay(v.Topup)
 			w.finish(2, 0, 0)
+		}},
+		{"balance with a coupon", couponed(stocked(12000, 500), 1), func(w *crashWorld, p []Product) {
+			_, err := w.submit(Checkout{}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.finish(1, 3500, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"payment with a coupon that runs out", couponed(stocked(2000, 500), 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 6500}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.takeBack(w.coupons[0])
+			w.pay(v.Topup)
+			w.finish(1, 0, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"renewal paid with a coupon", couponed(owned(0), 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 8000}.with(p[0], w.parent()).using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(2, 0, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"coupon moved to the balance, then the payment arrives", couponed(couple, 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.more(2000)
+			_, err = w.submit(Checkout{}.with(p[1], "").using(p[1], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(1, 9000, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"balance instead of the payment that has the coupon", couponed(couple, 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.more(9000)
+			_, err = w.submit(Checkout{}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(v.Topup)
+			w.finish(1, 9000, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"coupon moved to another payment, both paid", couponed(couple, 1), func(w *crashWorld, p []Product) {
+			a, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			b, err := w.submit(Checkout{Amount: 2000}.with(p[1], "").using(p[1], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(b.Topup)
+			w.pay(a.Topup)
+			w.finish(1, 9000, 0)
+			w.couponIs(0, CouponUsed)
+		}},
+		{"two payments make room for one", couponed(couple, 2), func(w *crashWorld, p []Product) {
+			_, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			_, err = w.submit(Checkout{Amount: 2000}.with(p[1], "").using(p[1], w.coupons[1], 1000))
+			exclusiveOK(w.t, err)
+			c, err := w.submit(Checkout{Amount: 9000}.with(p[0], "").using(p[0], w.coupons[1], 1000))
+			exclusiveOK(w.t, err)
+			w.pay(c.Topup)
+			w.finish(1, 0, 0)
+			w.couponIs(0, CouponOpen)
+			w.couponIs(1, CouponUsed)
+		}},
+		{"gift, redeemed at once", gifted(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
+			g := w.giftCode(p[0])
+			o := w.redeemed("bob", g.Code)
+			w.finish(0, 1000, 0)
+			if len(w.orders(w.named("bob"), 1)) != 1 || w.order(o.ID).Status != OrderActive {
+				w.t.Fatal("not delivered")
+			}
+			w.wallet(w.named("bob"), 0, 0)
+		}},
+		{"gift that waits, delivered and refunded", gifted(func(f *shopFixture, u string) []Product { f.fund(u, 9000, 2000); return []Product{f.plus(10000)} }), func(w *crashWorld, p []Product) {
+			o := w.redeemed("bob", w.giftCode(p[0]).Code)
+			w.calm(func() { w.readyCard("late", "plus") })
+			w.background()
+			w.calm(func() { w.now = w.now.Add(14 * 24 * time.Hour) })
+			w.until(func() error { _, err := w.st.RefundOrder(o.ID, "", "platform"); return err }, "not_refundable")
+			w.finish(0, 5000, 1000)
+		}},
+		{"gift returned", gifted(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
+			g := w.giftCode(p[0])
+			w.until(func() error { return w.st.ReturnGift(g.ID, w.buyer.Tenant, "tenant:"+w.buyer.Tenant) })
+			w.until(func() error { _, err := w.st.RedeemGift(w.named("bob"), g.Code); return err }, "gift_returned")
+			w.finish(0, 8000, 3000)
+			w.orders(w.named("bob"), 0)
+		}},
+		{"gift cancelled in the queue", gifted(func(f *shopFixture, u string) []Product { f.fund(u, 9000, 2000); return []Product{f.plus(10000)} }), func(w *crashWorld, p []Product) {
+			o := w.redeemed("bob", w.giftCode(p[0]).Code)
+			w.until(func() error { return w.st.CancelOrder(o.ID, "", "platform", "") })
+			w.finish(0, 9000, 2000)
+			w.wallet(w.named("bob"), 0, 0)
+		}},
+		{"gift for somebody who registers with it", gifted(stocked(10000, 0)), func(w *crashWorld, p []Product) {
+			g := w.giftCode(p[0])
+			var id string
+			w.until(func() (err error) {
+				in := RegisterInput{Username: "carol", Password: "correct horse", Gift: g.Code}
+				if id, _, err = w.st.ResumeGiftSignup(in); id == "" && err == nil { // as signup does
+					id, _, err = w.st.Register(in)
+				}
+				return err
+			})
+			w.finish(0, 0, 0)
+			if o := w.orders(id, 1)[0]; id != w.named("carol") || o.Status != OrderActive {
+				w.t.Fatalf("%s %+v", id, o)
+			}
+		}},
+		{"gift bought beside an open payment", gifted(stocked(12000, 0)), func(w *crashWorld, p []Product) {
+			w.calm(func() { w.reprice(p[0], 13000) })
+			p[0].Price = 13000
+			v, err := w.submit(Checkout{Amount: 1000}.with(p[0], ""))
+			exclusiveOK(w.t, err)
+			w.more(1000)
+			w.giftCode(p[0])
+			w.pay(v.Topup)
+			w.finish(0, 1000, 0) // the money was spent on the gift, so the payment stays in the balance
+		}},
+		{"cancelled in the queue", couponed(func(f *shopFixture, u string) []Product { f.fund(u, 9000, 0); return []Product{f.plus(10000)} }, 1), func(w *crashWorld, p []Product) {
+			v, err := w.submit(Checkout{}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			for w.after(w.st.CancelOrder(v.Order.ID, w.buyer.Tenant, "tenant:"+w.buyer.Tenant, "")) {
+			}
+			w.faults.at = 0
+			w.wallet(w.buyer.Tenant, 9000, 0)
+			w.couponIs(0, CouponOpen)
+			v, err = w.submit(Checkout{}.with(p[0], "").using(p[0], w.coupons[0], 1000))
+			exclusiveOK(w.t, err)
+			w.finish(2, 0, 0)
+			w.couponIs(0, CouponUsed)
 		}},
 		{"balance", stocked(12000, 500), func(w *crashWorld, p []Product) {
 			v, err := w.submit(Checkout{}.with(p[0], ""))
@@ -577,6 +740,52 @@ func (w *crashWorld) promote(rank int) {
 	}
 }
 
+// until repeats something that can be repeated, as long as the answer gets lost. It
+// may end with one of these refusals: then it went through before.
+func (w *crashWorld) until(do func() error, refusals ...string) {
+	w.t.Helper()
+	for range 20 {
+		err := do()
+		if w.after(err) {
+			continue
+		}
+		if err == nil || !slices.Contains(refusals, DenialCode(err)) {
+			exclusiveOK(w.t, err)
+		}
+		return
+	}
+	w.t.Fatal("never answered")
+}
+
+// calm does something that is no part of what is tried.
+func (w *crashWorld) calm(do func()) {
+	hold := *w.faults
+	w.faults.at = 0
+	do()
+	w.faults.n, w.faults.at = hold.n, hold.at
+}
+
+func (w *crashWorld) named(user string) (id string) {
+	w.t.Helper()
+	w.calm(func() { exclusiveOK(w.t, w.st.db.QueryRow(`SELECT id FROM tenants WHERE username=?`, user).Scan(&id)) })
+	return id
+}
+
+func (w *crashWorld) giftCode(p Product) (g Gift) {
+	w.t.Helper()
+	var in GiftRequest
+	w.calm(func() { in = w.giftRequest(p, p.Price) })
+	w.until(func() (err error) { g, err = w.st.BuyGift(Buyer{Tenant: w.buyer.Tenant}, in); return err })
+	return g
+}
+
+func (w *crashWorld) redeemed(user, code string) (o Order) {
+	w.t.Helper()
+	id := w.named(user)
+	w.until(func() (err error) { o, err = w.st.RedeemGift(id, code); return err })
+	return o
+}
+
 func (w *crashWorld) parent() string {
 	ids, err := w.st.queryIDs(`SELECT id FROM shop_orders WHERE idem='before'`)
 	w.t.Helper()
@@ -617,6 +826,11 @@ func TestCheckoutSurvivesEveryFault(t *testing.T) {
 				}
 				exclusiveOK(t, os.WriteFile(w.path, image, 0o600))
 				w.boot()
+				at := plan.at
+				plan.at = 0
+				w.coupons, err = w.st.queryIDs(`SELECT id FROM coupons ORDER BY rowid`)
+				exclusiveOK(t, err)
+				plan.n, plan.at = 0, at
 				defer func() { _ = w.st.db.Close() }()
 				defer func() {
 					if t.Failed() {

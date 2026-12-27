@@ -3,6 +3,9 @@
 import { api, createLatestRequest } from '../api.js';
 import { enter, morph } from '../motion.js';
 import { copyFrom, endOfLocalDayISO, esc, fmtDate, fmtDateTime, labelled, setBusy } from '../format.js';
+import { couponText, limitText, presets, untilText, wayNames, wayText } from '../coupons.js';
+import { giftFile, giftFileName, giftStates } from '../gifts.js';
+import { dueButton, dueText, readSteps } from '../invites.js';
 import { discounted, losing, moon, priceParts, reachText } from '../levels.js';
 import { menu, menuItem } from '../menu.js';
 import { effects, entriesTable, forCard, newIdem, orderStatus, parseYuan, productTerms, purchaseNote, topupNames, yuan } from '../shop.js';
@@ -61,13 +64,13 @@ const actionText = {
   refund: ['退款', '已退回余额', '按剩余时间比例退回用户余额，并收回当前的卡。'],
 };
 const alertNames = {
-  order_help: '用户申请售后', auto_reissue_limit: '自动补发已达上限', product_unlisted: '商品已下架',
+  order_help: '用户申请售后', auto_reissue_limit: '自动补发已达上限', product_unlisted: '商品已下架', coupon_twice: '一张优惠券用了两次', gift_guessing: '兑换码被反复尝试',
   account_guessing: '账号被反复尝试登录', totp_guessing: '两步验证码多次输错', admin_key_used: '使用了管理密钥', admin_key_failed: '管理密钥登录失败', signup_burst: '邀请码短时间大量注册', large_adjust: '大额手动加款',
   payment_foreign: '收到其他站点的支付通知', payment_mismatch: '付款与充值单不一致', payment_unknown: '付款找不到充值单', refund_unclear: '退款结果不明确', wallet_mismatch: '钱包与流水不一致',
 };
-const views = [['overview', '概览'], ['orders', '订单'], ['products', '商品'], ['users', '余额'], ['topups', '充值'], ['entries', '流水'], ['invites', '邀请码'], ['groups', '优惠'], ['alerts', '提醒'], ['settings', '设置']];
+const views = [['overview', '概览'], ['orders', '订单'], ['products', '商品'], ['users', '余额'], ['topups', '充值'], ['entries', '流水'], ['invites', '邀请'], ['groups', '优惠'], ['alerts', '提醒'], ['settings', '设置']];
 // Everything that lowers a price shares one tab, which has the name of its first page.
-const deals = [['groups', '价格组'], ['levels', '会员']];
+const deals = [['groups', '价格组'], ['levels', '会员'], ['coupons', '优惠券'], ['gifts', '礼品码']];
 const isDeal = view => deals.some(([id]) => id === view);
 const places = views.flatMap(([id]) => id === 'groups' ? deals.map(([id]) => id) : [id]);
 const scopes = ['不开放', '只给内测用户', '所有人'];
@@ -83,7 +86,7 @@ const button = (attrs, text, cls = '') => `<button type="button" class="btn btn-
 
 export function createShopAdmin({ workspace, snapshot, openModal, closeModal, dialogs, toast, changed = () => {} }) {
   const requests = createLatestRequest();
-  let view = 'overview', data, orderFilter = '', userSearch = '', attention = false, unseen = 0;
+  let view = 'overview', inviteList = 'people', couponList = 'kinds', giftList = 'batches', data, orderFilter = '', userSearch = '', attention = false, unseen = 0;
   let unread = false; // something was saved, and the page still shows what was there before
   const $ = (sel, root = workspace()) => root?.querySelector(sel);
   const d = sel => document.querySelector(sel);
@@ -162,9 +165,11 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     orders: task => api.shopAdmin(`/orders?limit=50&status=${orderFilter}`, task),
     topups: task => api.shopAdmin(`/topups?limit=50${attention ? '&attention=1' : ''}`, task),
     entries: task => api.shopAdmin('/entries?limit=50', task),
-    invites: async task => { const [list, groups] = await Promise.all([api.shopAdmin('/invites', task), api.shopAdmin('/groups', task)]); return { ...list, groups: groups.groups }; },
+    invites: async task => { const [list, groups, goal] = await Promise.all([api.shopAdmin('/invites', task), api.shopAdmin('/groups', task), api.shopAdmin('/goal', task)]); return { ...list, groups: groups.groups, goal }; },
     groups: async task => { const [groups, shop] = await Promise.all([api.shopAdmin('/groups', task), api.shopAdmin('', task)]); return { ...groups, products: shop.products }; },
     levels: task => api.shopAdmin('/levels', task),
+    coupons: task => api.shopAdmin('/coupons', task),
+    gifts: async task => { const [v, shop, sold] = await Promise.all([api.shopAdmin('/gifts', task), api.shopAdmin('', task), api.shopAdmin('/gifts/sold?limit=50', task)]); return { ...v, products: shop.products.filter(p => p.effect === 'exclusive'), sold: sold.gifts }; },
     users: async task => { const [list, levels] = await Promise.all([api.shopAdmin('/groups', task), api.shopAdmin('/levels', task)]); return { ...list, levels }; },
     alerts: task => api.alerts(task),
   };
@@ -205,10 +210,11 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       table(['用户', '商品', '状态', '实付', ''], orders.map(orderRow)) + more(next),
     topups: ({ topups }) => bar(`<label class="checkbox-row"><input type="checkbox" role="switch" id="topup-attention" ${attention ? 'checked' : ''}><span>只看待核对</span></label>`) + table(['用户', '金额', '状态', ''], topups.map(topupRow)) + more(topups.length === 50 && 50),
     entries: ({ entries }) => `<div id="entry-list">${entriesTable(entries, nameOf)}</div>${more(entries.length === 50 && entries.at(-1).id)}`,
-    invites: ({ invites, groups }) => bar(button('data-invite=""', '新建邀请码', 'btn--primary')) + table(['邀请码', '归属', '已用', '有效期', '价格组', ''], invites.map(v => `<tr data-key="${esc(v.code)}">
-        <td><div class="cell-main mono">${esc(v.code)}</div>${v.status === 'active' ? '' : `<div class="cell-sub">${{ disabled: '已停用', replaced: '已更换' }[v.status] || '未知'}</div>`}</td><td>${esc(v.owner || '官方')}<div class="cell-sub">${esc(v.note || '')}</div></td><td class="num">${v.used}${v.maxUses ? ` / ${v.maxUses}` : ''}</td>
-        <td>${v.expiresAt ? esc(fmtDateTime(v.expiresAt)) : '长期'}</td><td>${esc(groups.find(g => g.id === v.priceGroup)?.name || '—')}</td>
-        ${actions(button(`data-copy="${esc(v.code)}"`, '复制') + (v.status === 'replaced' ? '' : button(`data-invite="${esc(v.code)}"`, '编辑')))}</tr>`), '还没有邀请码，新用户现在无法注册'),
+    invites(v) {
+      const people = inviteList === 'people';
+      return `<div class="tools"><div class="segmented" role="group" aria-label="邀请" data-key="lists">${[['people', '邀请记录'], ['codes', '邀请码']].map(([id, name]) => `<button type="button" class="segmented__item${id === inviteList ? ' is-active' : ''}" aria-pressed="${id === inviteList}" data-key="${id}" data-invite-list="${id}">${name}</button>`).join('')}</div><div class="level-tools" data-key="do">${
+        people ? button('data-goal-edit', '奖励设置') : button('data-invite=""', '新建邀请码', 'btn--primary')}</div></div>${people ? inviters(v.goal) : inviteCodes(v)}`;
+    },
     groups: ({ groups, products }) => dealBar(button('data-group=""', '新建价格组', 'btn--primary')) + table(['价格组', '成员', '固定价格', ''], groups.map(g => `<tr data-key="${esc(g.id)}"><td class="cell-main">${esc(g.name)}</td><td class="num">${g.members} 人</td>
         <td>${products.filter(p => p.id in g.prices).map(p => `<div>${esc(p.name)} <span class="num">${yuan(g.prices[p.id])}</span></div>`).join('') || '—'}
           ${g.missing?.length ? `<div class="is-warn">续费没有组价：${esc(g.missing.join('、'))}</div>` : ''}</td>
@@ -217,6 +223,31 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       `<div class="level-cards">${levels.map(l => `<div class="level-card" data-key="${l.rank}">${moon(l.rank, 'moon--lg')}<div class="level-card__name"><div class="cell-main">${esc(l.name)}</div><div class="cell-sub">累计消费 ${yuan(l.spent)}</div></div><strong class="num">${users.filter(u => u.rank === l.rank).length} 人</strong></div>`).join('')}</div>` +
       table(['商品', '普通价', ...levels.map(l => esc(l.name)), '最低成交价', ''], products.map(p => `<tr data-key="${esc(p.id)}"><td class="cell-main">${esc(p.name)}</td><td class="num">${yuan(p.price)}</td>${[...p.prices, p.floor].map(n => `<td class="num">${n ? yuan(n) : '—'}</td>`).join('')}
         ${actions(button(`data-level-prices="${esc(p.id)}"`, '改价'))}</tr>`), '还没有商品'),
+    gifts({ open, batches, sold }) {
+      const lists = [['batches', '批量生成'], ['sold', '客户买的']], own = giftList === 'batches';
+      return dealBar(`<label class="level-scope"><span>开放给</span><select class="select" id="gift-scope">${scopes.map((name, i) => `<option value="${i}" ${i === open ? 'selected' : ''}>${name}</option>`).join('')}</select></label>`) +
+        `<div class="tools" data-key="lists"><div class="segmented" role="group" aria-label="谁的礼品码">${lists.map(([id, name]) => `<button type="button" class="segmented__item${id === giftList ? ' is-active' : ''}" aria-pressed="${id === giftList}" data-key="${id}" data-gift-list="${id}">${name}</button>`).join('')}</div>${own && open ? button('data-gift-new', '生成礼品码', 'btn--primary') : ''}</div>` +
+        (own ? table(['备注', '商品', '已兑换', '状态', ''], batches.map(b => `<tr data-key="${esc(b.id)}"><td><div class="cell-main">${esc(b.note || '没有备注')}</div><div class="cell-sub">${esc(fmtDateTime(b.at))}</div></td><td>${esc(b.name)}</td><td class="num">${b.redeemed} / ${b.count}</td>
+          <td>${b.disabled ? '<span class="muted">已停用</span>' : b.exported ? '已导出' : '<span class="is-warn">没导出</span>'}</td>${actions(b.readable && !b.exported ? button(`data-gift-export="${esc(b.id)}"`, '导出') : button(`data-gift-batch="${esc(b.id)}"`, '查看'),
+            menu('gifts-' + b.id, `${b.note || '这批礼品码'} 的更多操作`, (b.readable ? b.exported ? menuItem(`data-gift-export="${esc(b.id)}"`, '再次导出') : menuItem(`data-gift-batch="${esc(b.id)}"`, '查看') : '') + menuItem(`data-gift-off="${esc(b.id)}"`, b.disabled ? '启用' : '停用', { danger: !b.disabled })))}</tr>`), '还没有礼品码')
+        : table(['客户', '商品', '状态', '实付', ''], sold.map(giftRow), '还没有客户买过') + more(sold.length > 0 && sold.length % 50 === 0 && sold.at(-1).seq));
+    },
+    coupons({ open, sum, kinds, given }) {
+      const kpi = (label, value, sub = '') => `<div class="kpi-card"><div class="kpi-card__label">${label}</div><div class="kpi-card__value">${value}</div><div class="kpi-card__sub">${sub}</div></div>`;
+      const lists = [['kinds', '活动'], ['given', '发给用户']], byKind = couponList === 'kinds';
+      const cut = list => list.length >= 200 ? '<p class="cell-sub">只列出最近 200 张</p>' : '';
+      return dealBar(`<label class="level-scope"><span>开放给</span><select class="select" id="coupon-scope">${scopes.map((name, i) => `<option value="${i}" ${i === open ? 'selected' : ''}>${name}</option>`).join('')}</select></label>`) +
+        (sum.issued ? `<div class="kpi-grid kpi-grid--shop" data-key="sum">${kpi('发出', `${sum.issued} 张`, `能用的 ${sum.usable}`)}${kpi('用掉', `${sum.used} 张`)}${kpi('减了', yuan(sum.off))}${kpi('用券订单实付', yuan(sum.paid))}</div>` : '') +
+        `<div class="tools coupon-tools" data-key="lists"><div class="segmented" role="group" aria-label="怎么发的">${lists.map(([id, name]) => `<button type="button" class="segmented__item${id === couponList ? ' is-active' : ''}" aria-pressed="${id === couponList}" data-key="${id}" data-coupon-list="${id}">${name}</button>`).join('')}</div>${
+          byKind ? button('data-coupon-kind=""', '新建活动', 'btn--primary') : button('data-coupon-give=""', '发优惠券', 'btn--primary')}</div>` +
+        (byKind ? table(['活动', '怎么发', '领到', '用掉', '减了', '状态', ''], kinds.map(k => `<tr data-key="${esc(k.id)}"><td><div class="cell-main">${esc(k.name)}</div><div class="cell-sub">${esc(couponText(k))}</div></td>
+          <td>${esc(wayText(k))}${k.code ? `<div class="cell-sub mono">${esc(k.code)}</div>` : ''}</td><td class="num">${k.issued}${k.total ? ` / ${k.total}` : ''}</td><td class="num">${k.used}</td><td class="num">${yuan(k.off)}</td>
+          <td>${!k.active ? '<span class="muted">已停用</span>' : k.total && k.issued >= k.total ? '<span class="muted">领完了</span>' : open ? '发放中' : '<span class="muted">没有开放</span>'}</td>
+          ${actions(button(`data-coupon-look="${esc(k.id)}"`, '查看'), k.active ? menu('coupon-' + k.id, `${k.name} 的更多操作`, (k.code ? menuItem(`data-copy="${esc(k.code)}"`, '复制口令') : '') + menuItem(`data-coupon-kind="${esc(k.id)}"`, '编辑') + menuItem(`data-coupon-stop="${esc(k.id)}"`, '停用', { danger: true })) : '')}</tr>`), '还没有活动')
+          : table(['用户', '优惠券', '写给客户的话', '状态', ''], given.map(c => `<tr data-key="${esc(c.id)}"><td><div class="cell-main">${esc(c.user)}</div><div class="cell-sub">${esc(fmtDateTime(c.createdAt))}</div></td>
+          <td>${esc(couponText(c))}</td><td class="cell-note">${esc(c.message || '—')}</td><td>${couponState(c)}<div class="cell-sub">${esc(c.order || (c.state === 'open' ? untilText(c.expiresAt, Date.now()) : ''))}</div></td>
+          ${actions(c.state === 'open' ? button(`data-coupon-take="${esc(c.id)}"`, '收回') : '')}</tr>`), '还没有单独发过') + cut(given));
+    },
     users({ users, groups, levels }) {
       const level = (id) => {
         const u = levels?.users?.find(u => u.id === id), l = levels?.levels?.find(l => l.rank === u?.rank);
@@ -226,11 +257,24 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       return bar(`<input class="input input--search" id="shop-user-search" type="search" aria-label="搜索用户或邀请码" placeholder="搜索用户或邀请码" value="${esc(userSearch)}">`) + table(['用户', '充值余额', '返利余额', '会员等级', '价格组', '邀请来源', ''], list.map(u => `<tr data-key="${esc(u.id)}"><td><div class="cell-main">${esc(u.name)}</div><div class="cell-sub">${esc(fmtDate(u.createdAt))} 开通</div></td>
         <td class="num">${yuan(u.cash)}</td><td class="num">${yuan(u.bonus)}</td><td>${level(u.id)}</td><td>${esc(groups.find(g => g.id === u.group)?.name || '—')}</td>
         <td>${u.inviteCode ? `${esc(u.invitedBy ? nameOf(u.invitedBy) : '官方')}<div class="cell-sub mono">${esc(u.inviteCode)}</div>` : '—'}</td>
-        ${actions(button(`data-adjust="${esc(u.id)}"`, '调整余额'), menu('wallet-' + u.id, `${u.name} 的更多操作`, menuItem(`data-ledger="${esc(u.id)}"`, '看流水', { icon: 'i-log' }) + menuItem(`data-user-level="${esc(u.id)}"`, '会员等级', { icon: 'i-users' })))}</tr>`), '没有匹配的用户');
+        ${actions(button(`data-adjust="${esc(u.id)}"`, '调整余额'), menu('wallet-' + u.id, `${u.name} 的更多操作`, menuItem(`data-ledger="${esc(u.id)}"`, '看流水', { icon: 'i-log' }) + menuItem(`data-user-level="${esc(u.id)}"`, '会员等级', { icon: 'i-users' }) + menuItem(`data-coupon-give="${esc(u.id)}"`, '发优惠券', { icon: 'i-plus' })))}</tr>`), '没有匹配的用户');
     },
     alerts: ({ alerts }) => (alerts.some(a => !a.seen) ? bar(button('data-alerts-seen', '全部标为已读')) : '') + table(['提醒', '对象', '说明', '次数', '最近一次'], alerts.map(a => `<tr data-key="${esc(a.id)}"><td class="cell-main">${a.seen ? '' : '<span class="dot dot--revoked"></span> '}${esc(alertNames[a.kind] || a.kind)}</td>
         <td>${esc(snapshot()?.tenants?.find(t => t.id === a.subject)?.name || '—')}</td><td class="cell-note">${esc(a.detail)}${a.subject ? `<details class="raw"><summary>编号</summary><code>${esc(a.subject)}</code></details>` : ''}</td><td class="num">${a.count}</td><td class="num">${esc(fmtDateTime(a.lastAt))}</td></tr>`), '没有提醒'),
   };
+  const inviteCodes = ({ invites, groups }) => table(['邀请码', '归属', '已用', '有效期', '价格组', ''], invites.map(v => `<tr data-key="${esc(v.code)}">
+      <td><div class="cell-main mono">${esc(v.code)}</div>${v.status === 'active' ? '' : `<div class="cell-sub">${{ disabled: '已停用', replaced: '已更换' }[v.status] || '未知'}</div>`}</td><td>${esc(v.owner || '官方')}<div class="cell-sub">${esc(v.note || '')}</div></td><td class="num">${v.used}${v.maxUses ? ` / ${v.maxUses}` : ''}</td>
+      <td>${v.expiresAt ? esc(fmtDateTime(v.expiresAt)) : '长期'}</td><td>${esc(groups.find(g => g.id === v.priceGroup)?.name || '—')}</td>
+      ${actions(button(`data-copy="${esc(v.code)}"`, '复制') + (v.status === 'replaced' ? '' : button(`data-invite="${esc(v.code)}"`, '编辑')))}</tr>`), '还没有邀请码，新用户现在无法注册');
+  const inviters = ({ sum, users }) => {
+    const kpi = (label, value, sub = '') => `<div class="kpi-card"><div class="kpi-card__label">${label}</div><div class="kpi-card__value">${value}</div><div class="kpi-card__sub">${sub}</div></div>`;
+    return (users.length || sum.rebates || sum.rewards ? `<div class="kpi-grid kpi-grid--shop" data-key="sum">${kpi('已计入的好友', sum.counted, `注册 ${sum.joined}${sum.waiting ? `，待计入 ${sum.waiting}` : ''}`)}${kpi('已发奖励', yuan(sum.rewards), sum.paid ? `${sum.paid} 人拿到` : '')}${kpi('已发返利', yuan(sum.rebates))}${kpi('好友实付', yuan(sum.spent))}</div>` : '') +
+      table(['用户', '注册', '已计入', '下一档', '奖励', '返利', '好友实付'], users.map(u => `<tr data-key="${esc(u.id)}"><td class="cell-main">${esc(u.name)}</td><td class="num">${u.joined}</td><td class="num">${u.counted}${u.waiting ? `<div class="cell-sub">待计入 ${u.waiting}</div>` : ''}</td>
+      <td>${u.next ? `满 ${u.next.need} 位，还差 ${u.next.need - u.counted} 位` : '—'}</td><td class="num">${yuan(u.rewards)}</td><td class="num">${yuan(u.rebates)}</td><td class="num">${yuan(u.spent)}</td></tr>`), '还没有人邀请到好友') + (users.length >= 200 ? '<p class="cell-sub">只列出前 200 人</p>' : '');
+  };
+  const giftRow = g => `<tr data-key="${esc(g.id)}"><td><div class="cell-main">${esc(g.buyer)}</div><div class="cell-sub">${esc(fmtDateTime(g.at))}</div></td><td>${esc(g.name)}<div class="cell-sub">尾号 <span class="mono">${esc(g.tail)}</span></div></td>
+    <td>${esc(giftStates[g.status] || '待核对')}${g.user ? `<div class="cell-sub">${esc(g.user)}</div>` : ''}</td><td class="num">${yuan(g.price)}${g.refunded ? `<div class="cell-sub">已退回余额 ${yuan(g.refunded)}</div>` : ''}</td>${actions(g.status === 'open' ? button(`data-gift-return="${esc(g.id)}"`, '退回余额') : '')}</tr>`;
+  const couponState = c => ({ open: '没用', used: '用掉了' })[c.state] || `<span class="muted">${c.state === 'taken' ? '收回了' : '过期了'}</span>`;
   const bar = html => `<div class="tools tools--end">${html}</div>`;
   const dealBar = html => `<div class="tools"><div class="segmented" role="group" aria-label="优惠" data-key="deals">${deals.map(([id, name]) => `<button type="button" class="segmented__item${id === view ? ' is-active' : ''}" aria-pressed="${id === view}" data-key="${id}" data-shop-view="${id}">${name}</button>`).join('')}</div><div class="level-tools" data-key="do">${html}</div></div>`;
   const more = next => next ? `<div class="shop-more">${button(`data-more="${next}"`, '更多')}</div>` : '';
@@ -270,6 +314,14 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       const scope = $('#level-scope');
       scope.onchange = () => { const to = Number(scope.value); scope.value = result.open; openLevels(result, to); };
     },
+    gifts(result) {
+      const scope = $('#gift-scope');
+      scope.onchange = () => { const to = Number(scope.value); scope.value = result.open; openGifts(result, to); };
+    },
+    coupons(result) {
+      const scope = $('#coupon-scope');
+      scope.onchange = () => { const to = Number(scope.value); scope.value = result.open; openCoupons(result, to); };
+    },
     users(result) {
       const search = $('#shop-user-search');
       search.oninput = () => {
@@ -282,8 +334,9 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
 
   // --- Dialogs ---
 
-  /** build returns the request body, or throws what is wrong with the form. */
-  function edit(title, bodyHTML, { confirm = '保存', danger = false, message, build = () => ({}), send, ready, done, repeatable = false }) {
+  /** build returns the request body, or throws what is wrong with the form. refused is
+   * called when the form is there again because the server did not want it. */
+  function edit(title, bodyHTML, { confirm = '保存', danger = false, message, build = () => ({}), send, ready, done, refused, repeatable = false }) {
     openModal(title, `<form id="shop-edit" class="form-stack" novalidate>${bodyHTML}<div class="form-error" role="alert" data-error hidden></div></form>`,
       `<button type="button" class="btn" data-modal-cancel>取消</button><button type="submit" form="shop-edit" class="btn ${danger ? 'btn--danger' : 'btn--primary'}">${confirm}</button>`);
     const form = d('#shop-edit');
@@ -313,7 +366,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         if (adopted) toast('列表已更新，请核对后再决定是否重试', '');
         return { adopted, committed: true };
       } });
-      if (result === undefined) return;
+      if (result === undefined) { refused?.(); return; }
       const text = typeof message === 'function' ? message(result) : message;
       if (text) toast(text, 'success');
       unread = !!$('#shop-body');
@@ -427,6 +480,219 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     if (p && (p.floor || p.prices.some(Boolean)) && !dialogs.instanceId) editLevelPrices(p, all);
   }
 
+  // --- Coupons ---
+
+  function openCoupons({ open: from, version, kinds, sum, unfloored }, open) {
+    const auto = kinds.filter(k => k.active && k.way !== 'code').map(k => k.name);
+    const text = open > from ? `${auto.length ? `开始自动发${auto.join('、')}，只算以后发生的。` : ''}${sum.usable ? `已经发出的 ${sum.usable} 张可以用了。` : ''}`
+      : open ? '其他人的券暂时不能用，有效期照走。' : '已经发出的券暂时不能用，有效期照走。已经打开的付款页照常成交。';
+    edit(open === 2 ? '开放给所有人' : open === 1 ? '只开放给内测用户' : '关闭优惠券', `${text ? `<p>${esc(text)}</p>` : ''}${open > from && unfloored.length ? `<p class="is-warn">没有最低成交价，用券后可能只剩 1 分：${esc(unfloored.join('、'))}</p>` : ''}`, {
+      confirm: open > from ? '开放' : open ? '改为内测' : '关闭', message: '已保存', send: () => api.shopChange('PUT', '/coupons/open', { open, version }),
+    });
+  }
+
+  const unit = (id, value, after) => `<span class="unit">${input(id, value, 'inputmode="decimal"')}<span aria-hidden="true">${after}</span></span>`;
+  const only = (products, chosen = []) => `<fieldset class="fieldset-plain coupon-only" id="c-only"><legend class="field__label">适用商品</legend>
+    <div class="segmented segmented--fill">${[['1', '全部商品', !chosen.length], ['', '选几个', !!chosen.length]].map(([v, name, on]) => `<label class="segmented__item${on ? ' is-active' : ''}"><input type="radio" name="c-all" value="${v}" ${on ? 'checked' : ''}>${name}</label>`).join('')}</div>
+    <div class="shop-members" ${chosen.length ? '' : 'hidden'}>${products.map(p => `<label class="checkbox-row"><input type="checkbox" value="${esc(p.id)}" ${chosen.some(x => x.id === p.id) ? 'checked' : ''}><span>${esc(p.name)}</span></label>`).join('')}</div></fieldset>`;
+  /** What all coupons have. Every product or some has to be said, never guessed. */
+  function couponTerms(form) {
+    const money = id => parseYuan(value(form, id)), whole = id => /^\d{1,6}$/.test(value(form, id).trim()) ? Number(value(form, id)) : NaN;
+    const all = !!form.querySelector('[name="c-all"]:checked').value, products = all ? [] : [...form.querySelectorAll('#c-only [type="checkbox"]:checked')].map(el => el.value);
+    const terms = { amount: money('c-amount'), min: money('c-min'), days: whole('c-days'), all, ...(!all && { products }) };
+    if (!(terms.amount >= 1)) throw new Error('请填写减多少，最多两位小数');
+    if (Number.isNaN(terms.min)) throw new Error('请填写满多少可用，不限就填 0');
+    if (!(terms.days >= 1)) throw new Error('请填写有效期');
+    if (!all && !products.length) throw new Error('请选择适用的商品');
+    return { terms, whole };
+  }
+  /** Says while typing whose coupon would take off less, users for these only. */
+  function watchLimits(form, users) {
+    const reads = createLatestRequest();
+    let timer;
+    const look = () => {
+      clearTimeout(timer);
+      reads.abort();
+      timer = setTimeout(async () => {
+        const line = form.querySelector('#c-limit');
+        let terms;
+        try { ({ terms } = couponTerms(form)); } catch { line.hidden = true; return; }
+        const { days, ...rest } = terms, chosen = users?.(), task = reads.next('limits');
+        if (chosen && !chosen.length) { line.hidden = true; return; }
+        try {
+          const v = await api.shopChange('POST', '/coupons/limits', { ...rest, ...(chosen && { users: chosen }) });
+          if (!reads.isCurrent(task) || !form.isConnected) return;
+          line.textContent = limitText(v, chosen?.length === 1 || v.users === 1);
+          line.hidden = !line.textContent;
+        } catch { /* it is only a hint, the server keeps to the lowest price anyway */ }
+      }, 300);
+    };
+    form.addEventListener('input', () => {
+      for (const el of form.querySelectorAll('[name="c-all"]')) el.parentElement.classList.toggle('is-active', el.checked);
+      form.querySelector('#c-only .shop-members').hidden = !!form.querySelector('[name="c-all"]:checked').value;
+      look();
+    });
+    look();
+    return look;
+  }
+  const sums = (amount, min, days) => `<div class="form-grid form-grid--3">${field('c-amount', '减', unit('c-amount', amount, '元'))}${field('c-min', '满多少可用', unit('c-min', min, '元'))}${field('c-days', '有效期', unit('c-days', days, '天'))}</div><p class="is-warn coupon-limit" id="c-limit" role="status" hidden></p>`;
+  // The numbers that belong to one way only.
+  const extras = {
+    code: v => `<div class="form-grid">${field('c-total', '总共几张', unit('c-total', v.total, '张'))}${field('c-perUser', '每人几张', unit('c-perUser', v.perUser, '张'))}</div>`,
+    signup: () => '',
+    lapsed: v => `<div class="form-grid">${field('c-after', '到期后几天还没续', unit('c-after', v.after, '天'))}${field('c-again', '同一个人隔多久再发', unit('c-again', v.again, '天'))}</div>`,
+    days: v => field('c-every', '每用满', unit('c-every', v.every, '天')),
+  };
+  const extraKeys = { code: ['total', 'perUser'], signup: [], lapsed: ['after', 'again'], days: ['every'] };
+
+  function editCoupons(k, { version, products, kinds }) {
+    const short = cents => String(cents / 100), taken = way => way !== 'code' && kinds.some(x => x.active && x.way === way);
+    const first = Object.keys(wayNames).find(way => !taken(way));
+    const fill = (way, v) => `${field('c-name', '名称', input('c-name', v.name, 'maxlength="20"'))}${way === 'code' && !k ? field('c-code', '口令', input('c-code', '', 'maxlength="30" placeholder="例如 NEWYEAR"'), '4 至 20 个字母、数字或汉字') : ''}${extras[way](v)}${sums(v.amount, v.min, v.days)}`;
+    edit(k ? '编辑活动' : '新建活动', `${k ? `<p class="cell-sub">${esc(wayText(k))}${k.code ? `，<span class="mono">${esc(k.code)}</span>` : ''}</p>` : field('c-way', '怎么发', `<select class="select" id="c-way">${Object.entries(wayNames).map(([id, name]) => `<option value="${id}" ${taken(id) ? 'disabled' : id === first ? 'selected' : ''}>${name}${taken(id) ? '（已经有了）' : ''}</option>`).join('')}</select>`)}
+      <div class="form-stack" id="c-fields">${fill(k?.way || first, k ? { ...k, amount: short(k.amount), min: short(k.min) } : presets[first])}</div>${only(products, k?.products)}`, {
+      confirm: k ? '保存' : '开始发放', message: k ? '活动已保存' : '活动已开始',
+      send: body => k ? api.shopChange('PUT', '/coupons/kinds/' + encodeURIComponent(k.id), body) : api.shopChange('POST', '/coupons/kinds', body),
+      ready(form) {
+        const way = form.querySelector('#c-way'), look = watchLimits(form);
+        if (way) way.onchange = () => { form.querySelector('#c-fields').innerHTML = fill(way.value, presets[way.value]); look(); };
+      },
+      build(form) {
+        const way = k?.way || value(form, 'c-way'), name = value(form, 'c-name').trim(), { terms, whole } = couponTerms(form);
+        if (!name) throw new Error('请填写名称');
+        const more = Object.fromEntries(extraKeys[way].map(key => [key, whole('c-' + key)]));
+        if (Object.values(more).some(n => !(n >= 1))) throw new Error('天数和张数须为大于 0 的整数');
+        if (!k && way === 'code' && !value(form, 'c-code').trim()) throw new Error('请填写口令');
+        return { ...(!k && { way }), ...(!k && way === 'code' && { code: value(form, 'c-code') }), name, ...terms, ...more, version };
+      },
+    });
+  }
+
+  async function giveCoupons(id) {
+    let all = data;
+    if (id) {
+      try { all = await api.shopAdmin('/coupons'); } catch (err) { if (err.status !== 401) toast(err.message, 'error'); return; }
+    }
+    const people = all.users.filter(u => u.open), chosen = new Set(people.filter(u => u.id === id).map(u => u.id)), idem = newIdem();
+    if (id && !chosen.size) { toast(`优惠券没有对${nameOf(id)}开放`, 'error'); return; }
+    if (!people.length) { toast('请先开放优惠券', 'error'); return; }
+    edit('发优惠券', `<div class="field"><label class="field__label" for="c-find">发给</label><div class="picked" id="c-picked"></div>
+        <input class="input" id="c-find" type="search" placeholder="搜索用户" autocomplete="off"><div class="shop-members" id="c-found" hidden></div></div>
+      ${field('c-word', '写给客户的话', input('c-word', '', 'maxlength="60" placeholder="例如：周二断线耽误你了，抱歉"'))}${sums('5', '0', '30')}${only(all.products)}`, {
+      confirm: '发出', message: '已发出', repeatable: true, send: body => api.shopChange('POST', '/coupons/give', body),
+      ready(form) {
+        const find = form.querySelector('#c-find'), found = form.querySelector('#c-found'), picked = form.querySelector('#c-picked'), ok = d('[form="shop-edit"][type="submit"]');
+        const look = watchLimits(form, () => [...chosen]);
+        const draw = () => {
+          const q = find.value.trim().toLowerCase(), hits = q ? people.filter(u => !chosen.has(u.id) && u.name.toLowerCase().includes(q)).slice(0, 20) : [];
+          picked.innerHTML = people.filter(u => chosen.has(u.id)).map(u => `<button type="button" class="chip" data-drop="${esc(u.id)}" aria-label="不发给 ${esc(u.name)}">${esc(u.name)}<svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>`).join('');
+          found.hidden = !q;
+          found.innerHTML = hits.map(u => `<button type="button" class="pick" data-pick="${esc(u.id)}">${esc(u.name)}</button>`).join('') || '<p class="muted">没有这个用户</p>';
+          ok.textContent = chosen.size > 1 ? `发给 ${chosen.size} 人` : '发出';
+        };
+        form.addEventListener('click', (event) => {
+          const { pick, drop } = event.target.closest('[data-pick], [data-drop]')?.dataset || {};
+          if (!pick && !drop) return;
+          if (pick) { chosen.add(pick); find.value = ''; } else chosen.delete(drop);
+          draw();
+          look();
+          find.focus();
+        });
+        find.addEventListener('input', draw);
+        find.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); found.querySelector('[data-pick]')?.click(); } });
+        draw();
+      },
+      build(form) {
+        const { terms } = couponTerms(form);
+        if (!chosen.size) throw new Error('请选择用户');
+        return { users: [...chosen], message: value(form, 'c-word').trim(), ...terms, idem, version: all.version };
+      },
+    });
+  }
+
+  function stopCoupons(k, { version }) {
+    edit('停用活动', `<p>停用「${esc(k.name)}」后不再发新的，已经领到的还能用。</p>${k.usable ? `<label class="checkbox-row"><input type="checkbox" id="c-take"><span>同时收回没用的 ${k.usable} 张</span></label>` : ''}`, {
+      confirm: '停用', danger: true, message: '活动已停用', build: form => ({ take: !!form.querySelector('#c-take')?.checked, version }),
+      send: body => api.shopChange('POST', `/coupons/kinds/${encodeURIComponent(k.id)}/stop`, body),
+    });
+  }
+
+  function takeCoupon(c, { version }) {
+    edit('收回优惠券', `<p>收回${esc(c.user)}的 ${yuan(c.amount).replace(/\.00$/, '')} 优惠券，之后不能再用。</p>`, {
+      confirm: '收回', danger: true, message: '已收回', send: () => api.shopChange('POST', '/coupons/take', { id: c.id, version }),
+    });
+  }
+
+  async function lookAtCoupons(k) {
+    const line = (name, text) => `<div><dt>${name}</dt><dd class="num">${text}</dd></div>`;
+    openModal(k.name, `<dl class="shop-sum">${line('优惠', esc(couponText(k)))}${line('怎么发', esc(wayText(k)))}${line('领到', `${k.issued} 张`)}${line('用掉', `${k.used} 张`)}${line('过期', `${k.expired} 张`)}${line('减了', yuan(k.off))}${line('用券订单实付', yuan(k.paid))}</dl>
+      <div id="coupon-people" role="status"><span class="is-late">载入中…</span></div>`, '<button type="button" class="btn" data-modal-cancel>关闭</button>');
+    const slot = d('#coupon-people');
+    try {
+      const { coupons } = await api.shopAdmin('/coupons/kinds/' + encodeURIComponent(k.id));
+      if (slot?.isConnected) slot.innerHTML = coupons.length ? table(['用户', '领到', '状态'], coupons.map(c => `<tr><td class="cell-main">${esc(c.user)}</td><td class="num">${esc(fmtDateTime(c.createdAt))}</td><td>${couponState(c)}</td></tr>`)) + (coupons.length >= 200 ? '<p class="cell-sub">只列出最近 200 张</p>' : '') : '';
+    } catch (err) { if (slot?.isConnected) slot.textContent = err.message; }
+  }
+
+  // --- Gift codes ---
+
+  function openGifts({ open: from, version }, open) {
+    edit(open === 2 ? '开放给所有人' : open === 1 ? '只开放给内测用户' : '关闭礼品码', open < from ? '<p>之后不能再买和生成，已有的码照样能兑换和退回。</p>' : '', {
+      confirm: open > from ? '开放' : open ? '改为内测' : '关闭', message: '已保存', send: () => api.shopChange('PUT', '/gifts/open', { open, version }),
+    });
+  }
+  function makeGifts({ products, version }) {
+    const idem = newIdem();
+    edit('生成礼品码', `${field('g-product', '商品', `<select class="select" id="g-product">${products.map(p => `<option value="${esc(p.id)}">${esc(p.name)}，库存 ${p.stock}</option>`).join('')}</select>`)}
+      ${field('g-count', '数量', input('g-count', 10, 'type="number" min="1" max="200"'))}${field('g-note', '备注', input('g-note', '', 'maxlength="100" placeholder="例如在哪里卖"'))}`, {
+      confirm: '生成', message: '礼品码已生成', repeatable: true,
+      build(form) {
+        const count = Number(value(form, 'g-count')), productId = value(form, 'g-product');
+        if (!productId) throw new Error('请先新建一件独享账号商品');
+        if (!Number.isInteger(count) || count < 1 || count > 200) throw new Error('一次可生成 1 至 200 个');
+        return { productId, count, note: value(form, 'g-note').trim(), idem, version };
+      },
+      send: body => api.shopChange('POST', '/gifts/batches', body),
+    });
+  }
+  function exportGifts(b) {
+    edit('导出礼品码', `<p>「${esc(b.note || b.name)}」共 ${b.readable} 个，只能导出一次，请保存好文件。</p>`, {
+      confirm: '导出', repeatable: true, message: '文件已保存到下载目录',
+      async send() {
+        const { note, codes } = await api.shopChange('POST', `/gifts/batches/${encodeURIComponent(b.id)}/export`);
+        const url = URL.createObjectURL(new Blob([giftFile(codes)], { type: 'text/csv' })), a = document.createElement('a');
+        a.href = url;
+        a.download = giftFileName(note, Date.now());
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        return true;
+      },
+    });
+  }
+  function stopGifts(b, { version }) {
+    const off = !b.disabled, set = () => api.shopChange('PUT', `/gifts/batches/${encodeURIComponent(b.id)}/disabled`, { disabled: off, version });
+    edit(off ? '停用礼品码' : '启用礼品码', `<p>${off ? `停用「${esc(b.note || b.name)}」里还没兑换的 ${b.open} 个，已兑换的不受影响。` : `「${esc(b.note || b.name)}」里还没兑换的 ${b.open} 个可以再次兑换。`}</p>`, { confirm: off ? '停用' : '启用', danger: off, message: off ? '已停用' : '已启用', send: set });
+  }
+  async function lookAtGifts(b, { version }) {
+    openModal(b.note || b.name, '<div id="gift-codes" role="status"><span class="is-late">载入中…</span></div>', '<button type="button" class="btn" data-modal-cancel>关闭</button>');
+    const slot = d('#gift-codes');
+    let gifts;
+    try { ({ gifts } = await api.shopAdmin('/gifts/batches/' + encodeURIComponent(b.id))); } catch (err) { if (slot?.isConnected) slot.textContent = err.message; return; }
+    if (!slot?.isConnected) return;
+    slot.innerHTML = table(['尾号', '状态', ''], gifts.map(g => `<tr data-key="${esc(g.id)}"><td class="mono">${esc(g.tail)}</td><td>${esc(giftStates[g.status] || '待核对')}${g.user ? `<div class="cell-sub">${esc(g.user)}，${esc(fmtDateTime(g.closedAt))}</div>` : ''}</td>
+      ${actions(!b.disabled && (g.status === 'open' || g.status === 'disabled') ? button(`data-gift-one="${esc(g.id)}"`, g.status === 'open' ? '停用' : '启用') : '')}</tr>`));
+    for (const btn of slot.querySelectorAll('[data-gift-one]')) btn.onclick = () => {
+      const g = gifts.find(g => g.id === btn.dataset.giftOne), off = g.status === 'open';
+      edit(off ? '停用礼品码' : '启用礼品码', `<p>${off ? '停用' : '启用'}尾号 ${esc(g.tail)} 的礼品码。</p>`, { confirm: off ? '停用' : '启用', danger: off, message: off ? '已停用' : '已启用',
+        send: () => api.shopChange('PUT', `/gifts/codes/${encodeURIComponent(g.id)}/disabled`, { disabled: off, version }) });
+    };
+  }
+  function returnGift(g) {
+    edit('退回余额 · ' + g.buyer, `<p>退回后尾号 ${esc(g.tail)} 的码不能再兑换，${yuan(g.price)} 退回${esc(g.buyer)}的余额。</p>`, {
+      confirm: '退回', danger: true, message: '金额已退回余额', send: () => api.shopChange('POST', `/gifts/sold/${encodeURIComponent(g.id)}/return`),
+    });
+  }
+
   function editUserLevel(u, { levels, users, version }) {
     const m = users.find(x => x.id === u.id), now = levels.find(l => l.rank === m.rank);
     edit('会员等级 · ' + u.name, `<dl class="shop-sum"><div><dt>累计消费</dt><dd class="num">${yuan(m.spent)}</dd></div><div><dt>现在</dt><dd>${now ? `<span class="level-name">${moon(now.rank)}${esc(now.name)}</span>` : '没有等级'}</dd></div></dl>
@@ -447,6 +713,14 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     });
   }
 
+  /** What becomes of the money of an order that somebody else has paid for. */
+  function giftText(act, { gift, refund }, renewal) {
+    const to = gift.buyer && `退回${gift.buyer}的余额`;
+    if (act === 'cancel') return gift.buyer ? `${yuan(gift.cash + gift.bonus)} 全额${to}。` : '这个码是后台生成的，没有可退的钱。';
+    if (act === 'refund') return `收回当前的卡。${gift.buyer ? `按剩余时间，${yuan(refund.gift.cash + refund.gift.bonus)} ${to}。` : '这个码是后台生成的，没有可退的钱。'}${renewal ? `取消续费，${yuan(renewal.cash + renewal.bonus)} 退回用户。` : ''}`;
+    return '';
+  }
+
   async function openOrder(o) {
     openModal('订单 · ' + o.name, '<p role="status" id="order-loading" class="is-late">正在读取订单…</p>');
     const loading = d('#order-loading');
@@ -459,7 +733,9 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     const actions = orderActions(o), renewal = detail.refund?.parts.find(x => x.cancelled);
     openModal('订单 · ' + o.name, `${exclusionHTML(detail.exclusion)}<dl class="shop-sum"><div><dt>订单号</dt><dd class="mono">${esc(o.id)}</dd></div><div><dt>用户</dt><dd>${esc(o.tenantName)}</dd></div><div><dt>状态</dt><dd>${badge(orderStatus(o))}</dd></div>
         <div><dt>实付</dt><dd>${yuan(o.cash)} 充值余额 + ${yuan(o.bonus)} 返利余额</dd></div>${detail.refund ? `<div><dt>现在退款，退回余额</dt><dd>${yuan(detail.refund.cash)} + ${yuan(detail.refund.bonus)}</dd></div>` : ''}
+        ${detail.gift ? `<div><dt>礼品码</dt><dd>${detail.gift.buyer ? `${esc(detail.gift.buyer)}送的，实付 ${yuan(detail.gift.cash + detail.gift.bonus)}` : `后台生成${detail.gift.note ? `，${esc(detail.gift.note)}` : ''}`}，尾号 <span class="mono">${esc(detail.gift.tail)}</span></dd></div>` : ''}${detail.refund?.gift?.buyer ? `<div><dt>退给${esc(detail.refund.gift.buyer)}</dt><dd>${yuan(detail.refund.gift.cash)} + ${yuan(detail.refund.gift.bonus)}</dd></div>` : ''}
         ${detail.price?.kind === 'level' ? priceParts({ listPrice: detail.price.base, listName: detail.price.base < detail.price.list ? '原价' : '普通价', price: detail.price.own, priceName: detail.price.kindName }).map(([name, n]) => `<div><dt>${esc(name)}</dt><dd class="num">${yuan(n)}</dd></div>`).join('') : ''}
+        ${detail.price?.couponOff ? `<div><dt>优惠券</dt><dd class="num">${esc(detail.price.couponName)} ${yuan(-detail.price.couponOff)}</dd></div>` : ''}
         ${o.cardEmail ? `<div><dt>账号</dt><dd>${esc(o.cardEmail)}</dd></div>` : ''}${o.endsAt ? `<div><dt>到期</dt><dd>${esc(fmtDateTime(o.endsAt))}</dd></div>` : ''}
         ${o.parentId ? `<div><dt>续费自</dt><dd class="mono">${esc(o.parentId)}</dd></div>` : ''}${o.renewalId ? `<div><dt>续费单</dt><dd class="mono">${esc(o.renewalId)}</dd></div>` : ''}</dl>
       <h3 class="field__label">处理记录</h3><ul class="shop-events">${detail.events.map(e => `<li><span class="num muted">${esc(fmtDateTime(e.at))}</span> ${esc(e.status === 'queued' ? '等待交付' : orderStatus({ ...o, status: e.status, reissue: false })[0])}
@@ -467,7 +743,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     '<button type="button" class="btn" data-modal-cancel>关闭</button>' + actions.map(a => `<button type="button" class="btn ${a === 'cover' || a === 'reissue' && o.excluded ? '' : a === 'complete' || a === 'reissue' || a === 'answer' ? 'btn--primary' : 'btn--ghost-danger'}" data-order-action="${a}">${actionText[a][0]}</button>`).join(''));
     for (const btn of document.querySelectorAll('[data-order-action]')) btn.onclick = () => {
       const act = btn.dataset.orderAction, [name, done, text] = actionText[act];
-      edit(name + ' · ' + o.tenantName, `<p>${esc(text)}${act === 'refund' && detail.refund ? ` 预计退回 ${yuan(detail.refund.cash + detail.refund.bonus)}${renewal ? `，其中取消续费退回 ${yuan(renewal.cash + renewal.bonus)}` : ''}。` : ''}</p>${act === 'cover' ? '' : field('o-note', act === 'answer' ? '回复内容' : '处理说明', input('o-note', '', 'maxlength="200"'), act === 'answer' ? '用户会看到' : '记录在订单里')}`, {
+      edit(name + ' · ' + o.tenantName, `<p>${esc(detail.gift && giftText(act, detail, renewal) || text)}${act === 'refund' && detail.refund && !detail.gift ? ` 预计退回 ${yuan(detail.refund.cash + detail.refund.bonus)}${renewal ? `，其中取消续费退回 ${yuan(renewal.cash + renewal.bonus)}` : ''}。` : ''}</p>${act === 'cover' ? '' : field('o-note', act === 'answer' ? '回复内容' : '处理说明', input('o-note', '', 'maxlength="200"'), act === 'answer' ? '用户会看到' : '记录在订单里')}`, {
         confirm: name, danger: act === 'refund' || act === 'cancel', message: done, build: form => act === 'cover' ? {} : ({ note: value(form, 'o-note').trim(), ...(act === 'answer' && { helpNo: o.helpNo }), ...(act === 'reissue' && { cardId: o.cardId }) }),
         send: body => api.shopChange('POST', `/orders/${encodeURIComponent(o.id)}/${act}`, body),
       });
@@ -498,6 +774,67 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       const { entries } = await api.shopAdmin(`/wallets/${encodeURIComponent(u.id)}?limit=100`);
       if (slot?.isConnected) slot.innerHTML = entriesTable(entries);
     } catch (err) { if (slot?.isConnected) slot.textContent = err.message; }
+  }
+
+  function editGoal({ open, steps, min, version }) {
+    const none = { people: 0, amount: 0 };
+    let due = none, look = () => {}, other = false; // other: something else is due by now
+    const read = form => {
+      const least = parseYuan(value(form, 'goal-min'));
+      const list = readSteps(steps.map((_, i) => [value(form, 'goal-need-' + i), value(form, 'goal-amount-' + i)]), parseYuan);
+      if (!value(form, 'goal-min').trim() || !(least >= 0)) throw new Error('请填写好友单笔最低实付，最多两位小数');
+      const to = Number(value(form, 'goal-open'));
+      if (to && !list.some(s => s.need)) throw new Error('请至少填写一档');
+      return { open: to, min: least, steps: list, version };
+    };
+    edit('奖励设置', `${field('goal-open', '开放给', `<select class="select" id="goal-open">${scopes.map((name, i) => `<option value="${i}" ${i === open ? 'selected' : ''}>${name}</option>`).join('')}</select>`)}
+      <div class="goal-rows"><span class="field__label">邀请满（位）</span><span class="field__label">一次性奖励（元）</span>${steps.map((s, i) =>
+        input('goal-need-' + i, s.need || '', `inputmode="numeric" aria-label="第 ${i + 1} 档，邀请满几位"`) + input('goal-amount-' + i, s.amount ? plain(s.amount) : '', `inputmode="decimal" aria-label="第 ${i + 1} 档，奖励多少元"`)).join('')}</div>
+      ${field('goal-min', '好友单笔最低实付（元）', input('goal-min', plain(min), 'inputmode="decimal"'))}
+      <div class="banner banner--warn" id="goal-due" role="status" hidden><div class="banner__body"></div></div>
+      <div class="form-error goal-unknown" id="goal-unknown" role="alert" hidden><span></span> <button type="button" class="btn btn--sm">重试</button></div>`, {
+      message: '已保存', build: form => ({ ...read(form), due }),
+      send: body => api.shopChange('PUT', '/goal', body).catch((err) => { other = err.code === 'goal_due'; throw err; }),
+      refused() { if (other) look(); other = false; },
+      // What this pays at once is worked out by the server. Until it has said so for
+      // what is in the form now, nothing can be saved.
+      ready(form) {
+        const reads = createLatestRequest(), act = d('[form="shop-edit"][type="submit"]'), line = form.querySelector('#goal-due'), unknown = form.querySelector('#goal-unknown');
+        let timer;
+        const show = (v) => {
+          due = v;
+          line.hidden = !v.people;
+          line.firstElementChild.textContent = dueText(v);
+          act.textContent = dueButton(v);
+          act.disabled = false;
+        };
+        look = () => {
+          clearTimeout(timer);
+          reads.abort();
+          form.querySelector('[data-error]').hidden = true; // it was about what is gone now
+          unknown.hidden = true;
+          let body;
+          try { body = read(form); } catch { show(none); return; } // saving says what is wrong
+          show(none);
+          act.disabled = true;
+          timer = setTimeout(async () => {
+            const task = reads.next('due');
+            const current = () => reads.isCurrent(task) && form.isConnected;
+            try {
+              const v = await api.shopChange('POST', '/goal/try', body);
+              if (current()) show(v);
+            } catch (err) {
+              if (!current() || err.status === 401) return;
+              unknown.firstElementChild.textContent = err.message;
+              unknown.hidden = false;
+            }
+          }, 250);
+        };
+        form.addEventListener('input', look);
+        unknown.lastElementChild.onclick = look;
+        look();
+      },
+    });
   }
 
   function editInvite(v) {
@@ -573,8 +910,22 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     else if (set.order) openOrder(find('orders', 'id', set.order));
     else if (set.adjust) adjust(find('users', 'id', set.adjust));
     else if (set.ledger) ledger(find('users', 'id', set.ledger));
+    else if (set.inviteList) { inviteList = set.inviteList; morph($('#shop-body'), drawers.invites(data)); }
+    else if ('goalEdit' in set) editGoal(data.goal);
     else if ('invite' in set) editInvite(find('invites', 'code', set.invite));
     else if ('group' in set) editGroup(find('groups', 'id', set.group));
+    else if (set.couponList) { couponList = set.couponList; morph($('#shop-body'), drawers.coupons(data)); }
+    else if ('couponKind' in set) editCoupons(find('kinds', 'id', set.couponKind), data);
+    else if ('couponGive' in set) giveCoupons(set.couponGive);
+    else if (set.couponLook) lookAtCoupons(find('kinds', 'id', set.couponLook));
+    else if (set.couponStop) stopCoupons(find('kinds', 'id', set.couponStop), data);
+    else if (set.couponTake) takeCoupon(find('given', 'id', set.couponTake), data);
+    else if (set.giftList) { giftList = set.giftList; morph($('#shop-body'), drawers.gifts(data)); }
+    else if ('giftNew' in set) makeGifts(data);
+    else if (set.giftExport) exportGifts(find('batches', 'id', set.giftExport));
+    else if (set.giftBatch) lookAtGifts(find('batches', 'id', set.giftBatch), data);
+    else if (set.giftOff) stopGifts(find('batches', 'id', set.giftOff), data);
+    else if (set.giftReturn) returnGift(find('sold', 'id', set.giftReturn));
     else if ('levelsEdit' in set) editLevels(data);
     else if (set.levelPrices) editLevelPrices(find('products', 'id', set.levelPrices), data);
     else if (set.userLevel) editUserLevel(find('users', 'id', set.userLevel), data.levels);
@@ -604,10 +955,15 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
 
   async function loadMore(btn, from) {
     const at = view, body = $('#shop-body');
-    const path = { orders: `/orders?limit=50&status=${orderFilter}&before=${from}`, topups: `/topups?limit=50&offset=${from}${attention ? '&attention=1' : ''}`, entries: `/entries?limit=50&before=${from}` }[at];
+    const path = { orders: `/orders?limit=50&status=${orderFilter}&before=${from}`, topups: `/topups?limit=50&offset=${from}${attention ? '&attention=1' : ''}`, entries: `/entries?limit=50&before=${from}`, gifts: `/gifts/sold?limit=50&before=${from}` }[at];
     const before = data, page = await api.shopAdmin(path);
     if (view !== at || !btn.isConnected) return;
     if (data !== before) { load(); return; } // the list was read again meanwhile
+    if (at === 'gifts') {
+      data.sold = data.sold.concat(page.gifts);
+      morph(body, drawers.gifts(data));
+      return;
+    }
     data[at] = data[at].concat(page[at]);
     const next = at === 'orders' ? page.next : page[at].length < 50 ? 0 : at === 'topups' ? Number(from) + 50 : page[at].at(-1).id;
     if (at === 'entries') {
@@ -625,7 +981,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     show,
     close() { requests.abort(); },
     reload() { if ($('#shop-admin')) load(); },
-    reset() { requests.abort(); view = 'overview'; data = undefined; unread = false; orderFilter = userSearch = ''; attention = false; unseen = 0; publish(); },
+    reset() { requests.abort(); view = 'overview'; couponList = 'kinds'; giftList = 'batches'; inviteList = 'people'; data = undefined; unread = false; orderFilter = userSearch = ''; attention = false; unseen = 0; publish(); },
     /** Another page sends somebody here, for one kind of work. */
     open(name) {
       orderFilter = name === 'queued' ? 'queued' : '';
