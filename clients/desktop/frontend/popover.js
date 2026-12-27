@@ -161,12 +161,27 @@ const lifeHandlers = {
     .catch((e) => notices.error(e.message)),
 };
 
+// Keep the account card and controls untouched while the eyes blink.
+const plainMark = brand(24);
+const moodMark = h('img', { class: 'brand-mark brand-mark--mood', alt: '', 'aria-hidden': 'true' });
+function headerMark() {
+  const image = session.trayMood?.image;
+  if (!image) return plainMark;
+  if (moodMark.getAttribute('src') !== image) moodMark.setAttribute('src', image);
+  return moodMark;
+}
+session.onTrayMood = () => {
+  const mark = headerMark();
+  const current = head.firstElementChild;
+  if (current && current !== mark) current.replaceWith(mark);
+};
+
 function renderHead(v) {
   const title = v ? v.headerTitle : 'Oliver ACCTS';
   const sub = v ? v.headerSubtitle : '';
   const pillView = v || { statusText: '连接中', pillTone: 'busy' };
   carry(head, () => fill(head,
-    brand(24),
+    headerMark(),
     h('div', { class: 'pop-head__text' },
       h('div', { class: 'pop-head__title', title }, title),
       sub ? h('div', { class: 'pop-head__sub', title: sub }, sub) : null),

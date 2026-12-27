@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 )
@@ -37,6 +38,7 @@ func loginTarget(s agent.LocalSnapshot) serverTarget {
 }
 
 type desktopSnapshot struct {
+	trayReceived time.Time // local receipt of a queued snapshot, before any UI work
 	agent.LocalSnapshot
 	serverTarget
 	HostRevision     uint64 `json:"hostRevision"`

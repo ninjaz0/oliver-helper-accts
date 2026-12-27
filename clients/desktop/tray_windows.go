@@ -14,7 +14,6 @@ import (
 const (
 	trayWindowOffset     = popoverMargin
 	trayRightClickMenu   = true
-	trayTemplateCapable  = false
 	popoverAnchorsToTray = false
 )
 
@@ -113,3 +112,10 @@ func resizeKeepingTop(unsafe.Pointer, int, int) bool { return false }
 
 // roundPopoverCorners is a macOS concern; DWM rounds the popover on Windows 11.
 func roundPopoverCorners(unsafe.Pointer) {}
+
+// SPI_GETCLIENTAREAANIMATION. A failed read disables optional motion.
+func reduceTrayMotion() bool {
+	var enabled int32
+	ok, _, _ := user32.NewProc("SystemParametersInfoW").Call(0x1042, 0, uintptr(unsafe.Pointer(&enabled)), 0)
+	return ok == 0 || enabled == 0
+}

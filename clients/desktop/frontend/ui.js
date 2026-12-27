@@ -1330,6 +1330,7 @@ export function createSession(render) {
         const d = await call('get_desktop_state');
         if (seq !== desktopSeq) return;
         if (bg !== bgSeq) d.background = s.desktop?.background;
+        takeTrayMood(d.trayMood);
         s.desktop = d;
         applyEnv(d);
         if (d.update && update === updateSeq) s.update = d.update;
@@ -1382,6 +1383,13 @@ export function createSession(render) {
   onWindow('ui:hidden', () => { s.visible = false; invalidate(); });
   onWindow('ui:reset', invalidate);
   onWindow('ui:shown', () => { s.visible = true; watchAddress(); });
+  // A desktop read can arrive after a newer blink, timeout or switch.
+  function takeTrayMood(next) {
+    if (!Number.isSafeInteger(next?.serial) || next.serial <= (s.trayMood?.serial || 0)) return;
+    s.trayMood = next;
+    s.onTrayMood?.(next);
+  }
+  if (WINDOW !== 'login') on('ui:tray-mood', takeTrayMood);
   const clipboardWarning = () => s.onWarning?.('剪贴板被占用，请稍后手动清空');
   on('core:push', msg => {
     switch (msg?.event) {
