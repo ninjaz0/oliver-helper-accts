@@ -15,9 +15,10 @@ func (f *shopFixture) checkout(b Buyer, c Checkout) (CheckoutResult, error) {
 	return f.st.Checkout(payer(b, c), "zpay", c)
 }
 
-// payer is who can make a request: only the website pays for a product directly.
+// payer is who can make a request: only the website pays for a product directly and
+// knows about teams.
 func payer(b Buyer, c Checkout) Buyer {
-	if c.Amount > 0 && c.Buy != nil {
+	if c.Buy != nil && (c.Amount > 0 || c.Buy.Team != nil) {
 		return Buyer{Tenant: b.Tenant}
 	}
 	return b

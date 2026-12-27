@@ -42,6 +42,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("GET /api/shop", user(s.handleShop))
 	s.registerGiftRoutes(mux, user)
+	s.registerTeamRoutes(mux, user)
 	mux.HandleFunc("POST /api/shop/level/seen", user(s.handleLevelSeen))
 	mux.HandleFunc("POST /api/shop/quote", user(s.handleQuote))
 	mux.HandleFunc("POST /api/shop/coupons/seen", user(s.handleCouponsSeen))
@@ -145,13 +146,16 @@ func (s *Server) handleShop(w http.ResponseWriter, r *http.Request, a authCtx) {
 	if v.Coupons != nil {
 		out["coupons"] = v.Coupons
 	}
-	for name, on := range map[string]bool{"redeem": v.Redeem, "gifts": v.Gifts, "giftCodes": v.GiftCodes} {
+	for name, on := range map[string]bool{"redeem": v.Redeem, "gifts": v.Gifts, "giftCodes": v.GiftCodes, "hasTeams": v.HasTeams} {
 		if on {
 			out[name] = true
 		}
 	}
 	if v.Invite != nil {
 		out["invite"] = v.Invite
+	}
+	if len(v.Teams) > 0 {
+		out["teams"] = v.Teams
 	}
 	reply(w, out, err)
 }
@@ -233,6 +237,10 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 			Price     int64           `json:"price"`
 			Seen      *store.SeenShop `json:"seen"`
 			Coupon    string          `json:"coupon"`
+			// Team is there for a place in a team, with a code if it is not a new one.
+			Team *struct {
+				Code string `json:"code"`
+			} `json:"team"`
 		} `json:"buy"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请填写充值金额") {
@@ -248,6 +256,9 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 	c := store.Checkout{Idem: in.Idem, Amount: in.Amount}
 	if b := in.Buy; b != nil {
 		c.Buy = &store.OrderRequest{ProductID: b.ProductID, ParentID: b.ParentID, Price: b.Price, Seen: b.Seen, Coupon: b.Coupon}
+		if b.Team != nil {
+			c.Buy.Team = &store.TeamClaim{Code: b.Team.Code}
+		}
 	}
 	if in.Amount <= 0 {
 		writeErr(w, http.StatusBadRequest, "请填写充值金额")
@@ -305,7 +316,13 @@ func (s *Server) checkout(ctx context.Context, b store.Buyer, c store.Checkout) 
 }
 
 func (s *Server) checkedOut(v store.CheckoutResult, err error) (store.CheckoutResult, error) {
-	if err == nil && v.Order != nil {
+	if err == nil && v.Team != nil && v.Team.Status == store.TeamDone {
+		// The orders are there. Whoever was last sees the account right away.
+		if err := s.store.DispatchShop(); err != nil {
+			s.shopProblem("自动交付失败", err)
+		}
+	}
+	if err == nil && (v.Order != nil || v.Team != nil) {
 		s.wakeShop()
 	}
 	return v, err
@@ -506,6 +523,9 @@ func (s *Server) RunShop(ctx context.Context) {
 		}
 		if err := s.store.SettlePurchases(); err != nil {
 			s.shopProblem("付款后自动下单失败", err)
+		}
+		if err := s.store.SettleTeams(); err != nil {
+			s.shopProblem("拼团到期退款失败", err)
 		}
 		if err := s.store.DispatchShop(); err != nil {
 			s.shopProblem("自动交付失败", err)

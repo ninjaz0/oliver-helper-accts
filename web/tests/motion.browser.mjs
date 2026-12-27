@@ -2260,3 +2260,90 @@ test('what rewards would pay is known before they can be saved, and only for wha
   assert.equal(result.after, false);
   assert.deepEqual([result.half, result.error, result.sent], [['保存', false], '第 2 档的人数须为 1 至 1000', 2]);
 });
+
+// ---------- buying together ----------
+
+const together = `${forgetful}
+  const team = { id: 'team_1', code: 'K7QM3XRD9FWT', productId: 'x', name: 'Plus 独享账号', plan: 'plus', days: 28, price: 6100, need: 3, status: 'waiting', in: true, started: true, people: [{ name: '我', me: true }], endsAt: new Date(Date.now() + 8.64e7).toISOString(), at: new Date().toISOString() };
+  const deal = { price: 6100, need: 3, hours: 24, base: 6800, baseName: '普通价' }; let seen = team; accounts.team = deal;
+  const looks = []; api.lookTeam = async code => { looks.push(code); return seen; }; api.teams = async () => ({ teams: [seen] });
+  show('wallet'); await flush(); show('shop'); await flush(); await flush();
+  const check = async () => { [...dialog.querySelectorAll('button')].find(b => /核对/.test(b.textContent))?.click(); for (let i = 0; i < 5; i++) await flush(); };`;
+
+test('a team is started once although the answer got lost, and its page follows', async () => {
+  const out = await couponShop(10000, `${together}
+    api.joinTeam = once(team); press('[data-team-new]'); await flush(); const asks = text();
+    press('[form="team-form"]'); press('[form="team-form"]'); await flush(); await flush(); await check();
+    return { asks, idems, went, open: dialog.open, page: root.textContent.replace(/\\s+/g, ' '), said };`);
+  assert.match(out.asks, /开团.*普通价¥68\.00拼团优惠-¥7\.00价格¥61\.00账户余额¥100\.00付款后余额¥39\.00 24 小时内凑够 3 人就各自交付，没凑够全额退回余额/);
+  assert.doesNotMatch(out.asks, /优惠券|弦月/);
+  assert.equal(out.idems.length, 2);
+  assert.deepEqual(out.idems[0], out.idems[1]);
+  const { idem, ...body } = out.idems[0][0];
+  assert.deepEqual(body, { productId: 'x', code: '', price: 6100, seen: { after: 'last', version: 4 } });
+  assert.deepEqual(out.went.at(-1), ['team', { code: 'K7QM3XRD9FWT' }]);
+  assert.equal(out.open, false);
+  assert.match(out.page, /还差 2 人/);
+});
+
+test('without enough money a team leads to the top-up, and back to the window', async () => {
+  const out = await couponShop(1000, `${together}
+    press('[data-team-new]'); await flush(); const asks = text(); press('#team-topup'); await flush(); await flush();
+    const amount = root.querySelector('#topup-amount').value; world.wallet.cash = 9000; show('wallet'); await flush(); await flush(); await flush();
+    return { asks, went, amount, back: text() };`);
+  assert.match(out.asks, /支付宝支付¥51\.00.*支付宝支付 ¥51\.00/);
+  assert.equal(out.amount, '51.00');
+  const [name, back] = out.went.at(-1);
+  assert.deepEqual([name, back.id, back.team], ['shop', 'x', true]);
+  assert.match(out.back, /开团.*付款开团 ¥61\.00/);
+});
+
+test('leaving a team pays back once although the answer got lost', async () => {
+  const out = await couponShop(10000, `${together}
+    api.joinTeam = async () => team; press('[data-team-new]'); await flush(); await new Promise(r => setTimeout(r, 520)); press('[form="team-form"]'); await flush(); await flush(); await flush();
+    let left = 0; api.leaveTeam = async id => { left++; seen = { ...team, in: undefined, left: true, people: [], status: 'failed', own: 6800 }; throw Object.assign(new Error('断线'), { status: 0 }); };
+    press('[data-team-leave]'); await flush(); const asks = text(); press('[form="leave-form"]'); await flush(); await flush(); await check();
+    return { asks, left, said, open: dialog.open, page: root.textContent };`);
+  assert.match(out.asks, /退出拼团¥61\.00 退回余额。团里没有其他人，这个团就结束了/);
+  assert.deepEqual([out.left, out.open, out.said.at(-1)], [1, false, '已退出，款项已退回余额']);
+  assert.match(out.page, /这个团结束了/);
+});
+
+test('a friend sees the team first, registers without a code and lands in it', async () => {
+  const code = 'K7QM3XRD9FWT', team = { id: '', code, productId: 'x', name: 'Plus 独享账号', plan: 'plus', days: 28, price: 6100, list: 6800, need: 3, status: 'waiting', people: [{ name: '小' }], endsAt: new Date(Date.now() + 8.64e7).toISOString() };
+  const requests = [];
+  page.setDefaultTimeout(4000);
+  let state = null;
+  await page.route('https://motion.test/index.html', route => route.fulfill({ path: new URL('../index.html', import.meta.url).pathname }));
+  await page.route('https://motion.test/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    requests.push([path, route.request().postData()]);
+    if (path === '/api/state') return state ? route.fulfill({ json: { ...state, serverTime: new Date().toISOString() } }) : route.fulfill({ status: 401, json: {} });
+    if (path === '/api/auth/register') state = customer();
+    const shop = { products: [], wallet: { cash: 0, bonus: 0 }, topupMin: 100, topupMax: 200000, canTopup: true };
+    return route.fulfill({ json: { '/api/team/look': team, '/api/shop': shop, '/api/shop/orders': { orders: [] }, '/api/shop/teams/look': { ...team, id: 'team_1', own: 6800, deal: { price: 6100, need: 3, base: 6800, baseName: '普通价' } } }[path] || {} });
+  });
+  await page.goto('https://motion.test/index.html#group=' + code);
+  await page.locator('.guest__plan').waitFor();
+  assert.equal(new URL(page.url()).hash, '#group=' + code, 'another browser can take the address over');
+  await page.locator('[data-guest=register]').click();
+  assert.equal(await page.locator('#reg-invite').isVisible(), false);
+  assert.match(await page.locator('#auth-team').textContent(), /还差 2 人/);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'reg-user');
+  await page.locator('#reg-user').fill('bob');
+  await page.locator('#reg-pass').fill('correct horse');
+  await page.locator('#reg-again').fill('correct horse');
+  await page.locator('#register-form [type=submit]').click();
+  await page.locator('[data-team-join]').waitFor();
+  assert.deepEqual(JSON.parse(requests.find(r => r[0] === '/api/auth/register')[1]), { team: code, username: 'bob', password: 'correct horse' });
+  assert.equal(new URL(page.url()).hash, '');
+  assert.equal(await page.locator('#portal-nav [aria-current=page]').textContent(), '商店');
+  // Signed out again, the form asks for a code as before.
+  state = null;
+  await page.locator('#btn-account').click();
+  await page.locator('#btn-portal-logout').click();
+  await page.locator('#portal-login').waitFor();
+  await page.locator('[data-auth-mode=register]').click();
+  assert.equal(await page.locator('#reg-invite').isVisible(), true);
+  assert.equal(await page.locator('#auth-team').isVisible(), false);
+});

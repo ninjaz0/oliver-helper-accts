@@ -51,6 +51,12 @@
     </section>
   </main>
 
+  <!-- Somebody with the link of a team, before signing in -->
+  <main id="portal-guest" class="guest" hidden>
+    <div class="guest__top"><span class="brand-mark" aria-hidden="true"><svg class="brand-mark__glyph"><use href="#i-brand"></use></svg></span>Oliver ACCTS</div>
+    <div class="guest__body" id="guest-body"></div>
+  </main>
+
   <!-- Tenant Login -->
   <main id="portal-login" class="auth" hidden>
     <div class="auth__art" aria-hidden="true">
@@ -69,8 +75,9 @@
           <button type="button" class="segmented__item" aria-pressed="false" data-auth-mode="register">注册</button>
         </div>
         <div id="auth-step" hidden></div>
+        <div id="auth-team" hidden></div>
         <form id="register-form" class="form-stack" novalidate hidden>
-          <div class="field">
+          <div class="field" id="reg-invite-field">
             <label class="field__label" for="reg-invite">邀请码</label>
             <input id="reg-invite" class="input mono" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="向邀请你的人索取">
           </div>

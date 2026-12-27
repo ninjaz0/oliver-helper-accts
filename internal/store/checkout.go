@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -66,6 +67,7 @@ const byCode = `EXISTS(SELECT 1 FROM client_requests r WHERE r.tenant_id=u.tenan
 // one: the same request again, or the same purchase that is still open.
 type CheckoutResult struct {
 	Order *Order
+	Team  *TeamView // instead of an order, for a place in a team
 	Topup *Topup
 	Ended bool // CloseRequest only: nothing came of the request, and nothing will
 	// Reserved: the payment only has its number. The caller gets a code for it and
@@ -76,6 +78,8 @@ type CheckoutResult struct {
 	// there is something else to pay, and goes with the second request: it may be
 	// paid in between, and if nobody can say, the next request asks about it first.
 	Instead string
+
+	seat string
 }
 
 // OpenPaymentError names an unpaid payment for the same purpose. Before another
@@ -113,6 +117,9 @@ func (c *Checkout) check(b Buyer) error {
 	if c.Buy != nil && (c.Buy.ProductID == "" || len(c.Buy.Coupon) > 64) {
 		return fmt.Errorf("%w: 请重新选择商品", ErrInvalid)
 	}
+	if c.Buy != nil && c.Buy.Team != nil && (!b.web() || c.Buy.Coupon != "" || c.Buy.ParentID != "") {
+		return conflict("offer_conflict", "这几种优惠不能一起使用")
+	}
 	// A computer buys from the balance only. Paying for a product is for the website.
 	if c.Amount < 0 || c.Amount == 0 && c.Buy == nil || c.Amount > 0 && c.Buy != nil && !b.web() {
 		return fmt.Errorf("%w: 请检查付款金额", ErrInvalid)
@@ -147,6 +154,9 @@ func (c Checkout) what() string {
 		if c.Buy.Coupon != "" { // or a request to an older server would not be the same
 			v += " coupon=" + c.Buy.Coupon
 		}
+		if c.Buy.Team != nil {
+			v += " team=" + cmp.Or(plainTeam(c.Buy.Team.Code), TeamNew)
+		}
 	}
 	if c.Way != "" {
 		v += " way=" + c.Way
@@ -173,7 +183,7 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 	if err = b.identify(tx); err != nil {
 		return CheckoutResult{}, err
 	}
-	switch v, what, err := requestTx(tx, b.Tenant, c.Idem); {
+	switch v, what, err := s.requestTx(tx, b.Tenant, c.Idem); {
 	case err != nil && !errors.Is(err, ErrNotFound):
 		return CheckoutResult{}, err
 	case err == nil && v.Ended:
@@ -201,7 +211,7 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 		// A request that an older server has answered. It kept the number only here.
 		t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.tenant_id=? AND u.idem=?`, b.Tenant, c.Idem))
 		if err == nil {
-			if t.Amount != c.Amount || (t.Purchase == nil) != (c.Buy == nil) || c.Buy != nil && (t.Purchase.ProductID != c.Buy.ProductID || t.Purchase.ParentID != c.Buy.ParentID || t.Purchase.Price != c.Buy.Price || t.Purchase.Coupon != c.Buy.Coupon) {
+			if t.Amount != c.Amount || (t.Purchase == nil) != (c.Buy == nil) || c.Buy != nil && (t.Purchase.ProductID != c.Buy.ProductID || t.Purchase.ParentID != c.Buy.ParentID || t.Purchase.Price != c.Buy.Price || t.Purchase.Coupon != c.Buy.Coupon || (t.Purchase.Team != "") != (c.Buy.Team != nil)) {
 				return CheckoutResult{}, conflict("order_reused", "请求编号已用于其他金额或商品，请刷新页面")
 			}
 			return CheckoutResult{Topup: &t}, nil
@@ -247,6 +257,8 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 	order, no, what := "", "", c.what()
 	if v.Order != nil {
 		order = v.Order.ID
+	} else if v.Team != nil {
+		order = v.seat // that of the order it becomes
 	} else {
 		no = v.Topup.No
 		if c.Way == WayCode && !v.Topup.ByCode && v.Topup.Status == TopupPending {
@@ -279,7 +291,7 @@ func (s *Store) CloseRequest(b Buyer, idem string) (CheckoutResult, error) {
 	if err = b.identify(tx); err != nil {
 		return CheckoutResult{}, err
 	}
-	v, _, err := requestTx(tx, b.Tenant, idem)
+	v, _, err := s.requestTx(tx, b.Tenant, idem)
 	if err == nil || !errors.Is(err, ErrNotFound) {
 		return v, err
 	}
@@ -349,7 +361,7 @@ func clientShopOpen(setting int64, insider bool) bool {
 }
 
 // requestTx finds what came of a request, as that is now.
-func requestTx(tx *sql.Tx, tenant, idem string) (v CheckoutResult, what string, err error) {
+func (s *Store) requestTx(tx *sql.Tx, tenant, idem string) (v CheckoutResult, what string, err error) {
 	var order, no string
 	err = tx.QueryRow(`SELECT what,order_id,topup_no FROM client_requests WHERE tenant_id=? AND idem=?`, tenant, idem).Scan(&what, &order, &no)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -360,6 +372,10 @@ func requestTx(tx *sql.Tx, tenant, idem string) (v CheckoutResult, what string, 
 	}
 	switch {
 	case order != "":
+		if v.Team, err = s.teamOfSeat(tx, order); err != nil || v.Team != nil {
+			v.seat = order
+			return v, what, err
+		}
 		o, err := orderTx(tx, order)
 		v.Order = &o
 		return v, what, err
@@ -426,6 +442,15 @@ func (s *Store) orderFromBalanceTx(tx *sql.Tx, b Buyer, c Checkout, now int64) (
 	}
 	in := *c.Buy
 	in.Idem = c.Idem
+	if in.Team != nil {
+		place, err := s.takeSeatTx(tx, b.Tenant, in)
+		if err != nil {
+			return v, false, err
+		}
+		v.seat = place.id
+		v.Team, err = s.teamOfSeat(tx, place.id)
+		return v, false, err
+	}
 	o, delivered, err := s.placeOrderTx(tx, b.Tenant, in)
 	v.Order = &o
 	return v, delivered, err
@@ -465,6 +490,9 @@ func (s *Store) openPaymentTx(tx *sql.Tx, b Buyer, provider string, c Checkout, 
 			return v, err
 		}
 		buy.Name = buy.terms.name
+		if c.Buy.Team != nil {
+			buy.Team = cmp.Or(plainTeam(c.Buy.Team.Code), TeamNew)
+		}
 		kept, err := s.oneOpenPaymentTx(tx, tenant, provider, c, buy, now)
 		if err != nil || kept != nil {
 			return CheckoutResult{Topup: kept}, err
@@ -710,6 +738,9 @@ func samePaymentTx(tx *sql.Tx, t Topup, provider string, amount int64, buy *Topu
 		return false, nil
 	}
 	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM topup_purchases WHERE topup_no=? AND name=? AND effect=? AND plan=? AND days=?)`, t.No, buy.Name, buy.terms.effect, buy.terms.plan, buy.terms.days).Scan(&same)
+	if m := buy.terms.team; same && err == nil && m != nil {
+		err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_payments WHERE topup_no=? AND need=? AND hours=? AND floor=?)`, t.No, m.need, m.hours, m.floor).Scan(&same)
+	}
 	return same, err
 }
 

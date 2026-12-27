@@ -25,6 +25,7 @@ type PriceGroup struct {
 const (
 	KindGroup = "group"
 	KindLevel = "level"
+	KindTeam  = "team"
 )
 
 // Quote is what one user pays for one product, and why.
@@ -33,7 +34,7 @@ type Quote struct {
 	Base int64 `json:"base"` // the price of this user without a level
 	Own  int64 `json:"own"`  // the price of this user
 	Pay  int64 `json:"pay"`  // what is charged
-	// Where Pay comes from: "", KindGroup or KindLevel.
+	// Where Pay comes from: "", KindGroup, KindLevel or KindTeam.
 	Kind       string `json:"kind,omitempty"`
 	KindID     string `json:"kindId,omitempty"`
 	KindName   string `json:"kindName,omitempty"`
@@ -42,8 +43,7 @@ type Quote struct {
 	CouponOff  int64  `json:"couponOff,omitempty"`
 }
 
-// offer is what a purchase claims besides the user's own price. Teams are not
-// sold yet: whoever adds them says here what they need.
+// offer is what a purchase claims besides the user's own price.
 type offer struct {
 	gift   bool
 	coupon *couponOffer
@@ -55,7 +55,13 @@ type couponOffer struct {
 	id, name string
 	amount   int64
 }
-type teamOffer struct{}
+
+// teamOffer is the price of a team, with the floor from when it was started: everybody
+// in it pays the same, whatever the administrator changes meanwhile.
+type teamOffer struct {
+	id, name     string
+	price, floor int64
+}
 
 // pricing is what the prices of one user depend on.
 type pricing struct {
@@ -121,7 +127,7 @@ func (s *Store) pricingTx(q reader, tenant string) (v pricing, err error) {
 // price. Of prices that are the same the first counts: the normal one, that of
 // the group, that of the level.
 func (v pricing) quote(p Product, o offer) (Quote, error) {
-	if o.team != nil || o.coupon != nil && o.gift {
+	if o.coupon != nil && o.gift || o.team != nil && (o.coupon != nil || o.gift || p.Effect != EffectExclusive) {
 		return Quote{}, conflict("offer_conflict", "这几种优惠不能一起使用")
 	}
 	q := Quote{List: p.Price, Own: p.Price}
@@ -138,6 +144,9 @@ func (v pricing) quote(p Product, o offer) (Quote, error) {
 		}
 	}
 	q.Pay = q.Own
+	if t := o.team; t != nil { // the caller compares it with Own
+		q.Pay, q.Kind, q.KindID, q.KindName = max(t.price, t.floor), KindTeam, t.id, t.name
+	}
 	if c := o.coupon; c != nil {
 		// The price of a group may be below the floor already. Then it stays there.
 		low := min(max(v.floors[p.ID], 1), q.Own)

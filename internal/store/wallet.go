@@ -489,6 +489,11 @@ func (s *Store) SaveShopSettings(v ShopSettings, actor string) error {
 			return err
 		}
 	}
+	if before.Paused && !v.Paused {
+		if err = reopenTeamsTx(tx, s.Now().Unix()); err != nil {
+			return err
+		}
+	}
 	if err = s.recordAuditTx(tx, "", actor, "shop.settings", "shop", "", fmt.Sprintf("%+v", v), s.Now().Unix()); err != nil {
 		return err
 	}

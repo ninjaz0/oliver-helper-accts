@@ -278,7 +278,7 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 		v, err := w.st.Checkout(payer(w.buyer, c), "zpay", c)
 		if err != nil {
 			wantCode(w.t, err, "request_ended")
-		} else if v.Order == nil && v.Topup == nil {
+		} else if v.Order == nil && v.Topup == nil && v.Team == nil {
 			w.t.Fatal("a request without a result")
 		}
 	}
@@ -291,7 +291,7 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 		"two open payments for one thing":           `SELECT p.product_id FROM topup_purchases p JOIN topups u ON u.no=p.topup_no WHERE p.status='waiting' GROUP BY u.tenant_id,p.parent_id,CASE WHEN p.parent_id='' THEN p.product_id END HAVING count(*)>1`,
 		"a payment credited twice":                  `SELECT ref FROM wallet_entries WHERE kind='topup' GROUP BY ref HAVING count(*)>1`,
 		"a trial that left something":               `SELECT idem FROM shop_orders WHERE idem LIKE 'try:%' UNION SELECT ref FROM wallet_entries WHERE ref LIKE 'try:%'`,
-		"an order nobody asked for":                 `SELECT o.id FROM shop_orders o WHERE o.idem NOT LIKE 'topup:%' AND o.idem<>'before' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=o.id) AND NOT EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id)`,
+		"an order nobody asked for":                 `SELECT o.id FROM shop_orders o WHERE o.idem NOT LIKE 'topup:%' AND o.idem NOT LIKE 'team:%' AND o.idem<>'before' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=o.id) AND NOT EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id)`,
 		"a payment nobody asked for":                `SELECT u.no FROM topups u WHERE (u.status<>'expired' OR u.idem NOT LIKE 'code:%') AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.topup_no=u.no)`,
 		"a request with two results":                `SELECT idem FROM client_requests WHERE order_id<>'' AND topup_no<>''`,
 		"an order at another price than was agreed": `SELECT o.id FROM shop_orders o LEFT JOIN price_quotes q ON q.ref=o.id WHERE (q.ref IS NULL OR q.pay<>o.cash+o.bonus) AND NOT EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id)`,
@@ -300,7 +300,9 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 		"an order that says too much of a coupon":   `SELECT o.id FROM shop_orders o LEFT JOIN price_quotes q ON q.ref=o.id LEFT JOIN coupon_uses u ON u.order_id=o.id WHERE COALESCE(q.coupon_id,'')<>COALESCE(u.coupon_id,'')`,
 		"a coupon that did not come back":           `SELECT o.id FROM shop_orders o JOIN coupon_uses u ON u.order_id=o.id WHERE (o.status='cancelled')<>(u.returned_at<>0)`,
 		"a coupon that waits for two payments":      `SELECT q.coupon_id FROM topup_purchases p JOIN price_quotes q ON q.ref=p.topup_no JOIN topups u ON u.no=p.topup_no WHERE q.coupon_id<>'' AND p.status='waiting' GROUP BY q.coupon_id HAVING count(*)>1`,
-		"a quote for nothing":                       `SELECT ref FROM price_quotes WHERE ref NOT IN (SELECT id FROM shop_orders UNION SELECT topup_no FROM topup_purchases UNION SELECT id FROM gift_codes)`,
+		"a quote for nothing":                       `SELECT ref FROM price_quotes WHERE ref NOT IN (SELECT id FROM shop_orders UNION SELECT topup_no FROM topup_purchases UNION SELECT id FROM gift_codes UNION SELECT id FROM team_seats)`,
+		"a payment for a team without its terms":    `SELECT m.topup_no FROM team_payments m WHERE NOT EXISTS(SELECT 1 FROM topup_purchases p WHERE p.topup_no=m.topup_no AND p.price=m.price)`,
+		"a place nobody asked for":                  `SELECT s.id FROM team_seats s WHERE s.idem NOT LIKE 'topup:%' AND NOT EXISTS(SELECT 1 FROM client_requests r WHERE r.order_id=s.id)`,
 	} {
 		ids, err := w.st.queryIDs(q)
 		exclusiveOK(w.t, err)
@@ -309,6 +311,7 @@ func (w *crashWorld) finish(orders int, cash, bonus int64) {
 		}
 	}
 	w.giftBooks()
+	w.teamBooks()
 }
 
 type crashCase struct {
@@ -394,6 +397,16 @@ func crashCases() []crashCase {
 			list := before(f, u)
 			f.quickUser("bob")
 			f.openGifts(FeatureOn)
+			return list
+		}
+	}
+	// Three people pay 90.00 instead of 100.00. Bob and Carol have the money for it.
+	teamed := func(before func(*shopFixture, string) []Product) func(*shopFixture, string) []Product {
+		return func(f *shopFixture, u string) []Product {
+			list := before(f, u)
+			f.rich("bob", "carol")
+			f.openTeams(FeatureOn)
+			f.offer(list[0], TeamOfferInput{Active: true, Price: 9000, Need: 3, Hours: 24})
 			return list
 		}
 	}
@@ -483,6 +496,66 @@ func crashCases() []crashCase {
 			w.finish(1, 0, 0)
 			w.couponIs(0, CouponOpen)
 			w.couponIs(1, CouponUsed)
+		}},
+		{"team started, then left", teamed(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
+			v := w.joined("", p[0], "")
+			w.until(func() error { return w.st.LeaveTeam(v.ID, w.buyer.Tenant) })
+			w.finish(0, 8000, 3000)
+		}},
+		{"team filled up", teamed(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
+			v := w.joined("", p[0], "")
+			w.joined("bob", p[0], v.Code)
+			w.joined("carol", p[0], v.Code)
+			w.finish(1, 2000, 0)
+			w.teamIs(v.ID, TeamDone, 3)
+			w.orders(w.named("bob"), 1)
+			w.orders(w.named("carol"), 1)
+		}},
+		{"team started with a payment, then filled up", teamed(stocked(2000, 500)), func(w *crashWorld, p []Product) {
+			w.pay(w.teamPayment(p[0], 6500, ""))
+			w.background()
+			var v TeamView
+			w.calm(func() { list, _ := w.st.Teams(w.buyer.Tenant); v = list[0] })
+			w.joined("bob", p[0], v.Code)
+			w.joined("carol", p[0], v.Code)
+			w.finish(1, 0, 0)
+			w.teamIs(v.ID, TeamDone, 3)
+		}},
+		{"last place in a team with a payment", teamed(stocked(2000, 500)), func(w *crashWorld, p []Product) {
+			v := w.joined("bob", p[0], "")
+			w.joined("carol", p[0], v.Code)
+			w.pay(w.teamPayment(p[0], 6500, v.Code))
+			w.finish(1, 0, 0)
+			w.teamIs(v.ID, TeamDone, 3)
+		}},
+		{"last place taken while paying", teamed(stocked(2000, 500)), func(w *crashWorld, p []Product) {
+			v := w.joined("bob", p[0], "")
+			w.joined("carol", p[0], v.Code)
+			t := w.teamPayment(p[0], 6500, v.Code)
+			w.calm(func() { w.team(w.rich("dave")[0], p[0], v.Code) })
+			w.pay(t)
+			w.finish(0, 8500, 500)
+			w.teamIs(v.ID, TeamDone, 3)
+		}},
+		{"team that is late, with a payment on its way", teamed(stocked(2000, 500)), func(w *crashWorld, p []Product) {
+			v := w.joined("bob", p[0], "")
+			w.calm(func() { w.now = w.now.Add(24*time.Hour - time.Minute) })
+			t := w.teamPayment(p[0], 6500, v.Code)
+			w.calm(func() { w.now = w.now.Add(5 * time.Minute) })
+			w.until(func() error { return w.st.SettleTeams() })
+			w.pay(t)
+			w.background()
+			w.until(func() error { return w.st.SettleTeams() })
+			w.finish(0, 8500, 500)
+			w.teamIs(v.ID, TeamFailed, 2)
+			w.wallet(w.named("bob"), 9000, 1000)
+		}},
+		{"team ended by the administrator", teamed(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
+			v := w.joined("", p[0], "")
+			w.joined("bob", p[0], v.Code)
+			w.until(func() error { return w.st.EndTeam(v.ID, "platform") })
+			w.finish(0, 8000, 3000)
+			w.wallet(w.named("bob"), 9000, 1000)
 		}},
 		{"gift, redeemed at once", gifted(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
 			g := w.giftCode(p[0])
@@ -769,6 +842,32 @@ func (w *crashWorld) named(user string) (id string) {
 	w.t.Helper()
 	w.calm(func() { exclusiveOK(w.t, w.st.db.QueryRow(`SELECT id FROM tenants WHERE username=?`, user).Scan(&id)) })
 	return id
+}
+
+// joined takes a place from the balance: the buyer as a client does it, anybody else
+// with the same number again and again.
+func (w *crashWorld) joined(user string, p Product, code string) TeamView {
+	w.t.Helper()
+	c := teamBuy(p, 9000, code)
+	if user == "" {
+		v, err := w.submit(c)
+		exclusiveOK(w.t, err)
+		return *v.Team
+	}
+	var v CheckoutResult
+	b := Buyer{Tenant: w.named(user)}
+	c.Idem = newIdem()
+	w.until(func() (err error) { v, err = w.st.Checkout(b, "zpay", c); return err })
+	return *v.Team
+}
+
+func (w *crashWorld) teamPayment(p Product, amount int64, code string) *Topup {
+	w.t.Helper()
+	c := teamBuy(p, 9000, code)
+	c.Amount = amount
+	v, err := w.submit(c)
+	exclusiveOK(w.t, err)
+	return v.Topup
 }
 
 func (w *crashWorld) giftCode(p Product) (g Gift) {

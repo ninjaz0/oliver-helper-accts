@@ -4,6 +4,7 @@ import {
 } from './api.js';
 import { couponNews, untold } from './coupons.js';
 import { giftCode, giftFrom, giftWhat } from './gifts.js';
+import { guestPage, joinCard, teamFrom, teamLink, tickTeams } from './teams.js';
 import { inviteNews } from './invites.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { levelTable, levelUp, moon, newsOf } from './levels.js';
@@ -18,7 +19,7 @@ import { accountAbout, chosenDevice, computers, exclusiveHome, hero, poolAccount
 import { menuTrigger, startMenus } from './menu.js';
 import { createWarningHistory, currentBudget, managedStopReason, renderPortalBudgets } from './budgets.js';
 import {
-  esc, fmtDateTime, grantStatusMeta,
+  copyFrom, esc, fmtDateTime, grantStatusMeta,
   createToaster, reveal, setBusy, portalHealthMeta, swapStatusMeta, fmtBytes, fmtDate, fmtTime, ticked,
   USAGE_TZ, usageRange, usageTotals, fmtExactInt, fmtRatio,
   renderUsageTrendChart, toEpochMs,
@@ -106,8 +107,11 @@ function startPortal() {
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
   takeInvite();
   takeGift();
+  takeTeam();
+  $('#guest-body').onclick = guestClick;
   window.addEventListener?.('hashchange', () => {
     if (takeInvite() && !$('#portal-login').hidden) useInvite();
+    if (takeTeam()) { if (!$('#portal-login').hidden || !$('#portal-guest').hidden) useTeam(); else if (state.snap) openTeam(); }
     if (takeGift()) { if (!$('#portal-login').hidden) useGift(); else if (state.snap) openGift(); }
   });
   $('#reg-invite').addEventListener('input', () => { state.giftSeen = ''; aboutCode(); });
@@ -179,9 +183,10 @@ function setPage(page, purchase) {
   const side = Math.sign(place(name) - place(view));
   const other = view !== name;
   view = name;
+  const tab = name === 'team' || name === 'teams' ? 'shop' : name;
   const nav = $('#portal-nav');
   for (const btn of document.querySelectorAll('#portal-nav [data-view]')) {
-    const on = btn.dataset.view === name;
+    const on = btn.dataset.view === tab;
     btn.classList.toggle('is-active', on);
     if (on) btn.setAttribute('aria-current', 'page'); else btn.removeAttribute('aria-current');
     // The row scrolls sideways on a phone.
@@ -228,12 +233,72 @@ function openGift() {
   setPage('shop');
   shop.redeem(code);
 }
+// A team stays in the address bar until somebody has signed in: chat programs open
+// that address in another browser, and nobody is hurt by whoever reads it.
+function takeTeam() {
+  const code = teamFrom(globalThis.location?.hash || '');
+  if (!code || code === state.team) return false;
+  state.team = code;
+  state.cover = null;
+  return true;
+}
+function openTeam() {
+  const code = state.team;
+  if (!code || state.snap?.role === 'platform') return;
+  dropTeam();
+  setPage('team', { code });
+}
+function dropTeam() {
+  if (state.team && teamFrom(globalThis.location?.hash || '')) history.replaceState(null, '', location.pathname + location.search);
+  delete state.team;
+  delete state.cover;
+  aboutTeam();
+}
+/** Shows a friend what they were invited to. Signing in or up comes after that. */
+async function useTeam() {
+  const code = state.team, epoch = state.epoch;
+  if (!code || !$('#auth-step').hidden) return;
+  const body = $('#guest-body');
+  body.innerHTML = '<div class="guest__card is-late" role="status">载入中…</div>';
+  showView('guest');
+  try { state.cover = await api.teamCover(code); } catch (err) {
+    if (epoch !== state.epoch || code !== state.team || $('#portal-guest').hidden) return;
+    body.innerHTML = `<div class="guest__card" role="alert"><p>${esc(err.message)}</p><div class="guest__do"><button type="button" class="btn btn--lg btn--block" data-guest="${err.status === 400 ? 'login' : 'again'}">${err.status === 400 ? '去登录' : '重试'}</button></div></div>`;
+    return;
+  }
+  if (epoch !== state.epoch || code !== state.team || $('#portal-guest').hidden) return;
+  const draw = () => { body.innerHTML = guestPage(state.cover, { now: Date.now(), inWeChat: /MicroMessenger/i.test(navigator.userAgent) }); };
+  draw();
+  clearInterval(state.guestClock);
+  state.guestClock = setInterval(() => {
+    if ($('#portal-guest').hidden || code !== state.team) { clearInterval(state.guestClock); return; }
+    if (tickTeams(body, Date.now())) useTeam();
+  }, 1000);
+}
+function guestClick(e) {
+  const btn = e.target.closest('[data-guest]'), act = btn?.dataset.guest;
+  if (act === 'again') useTeam();
+  else if (act === 'copy') copyFrom(btn, teamLink(state.team));
+  else if (act) {
+    if (!state.cover) dropTeam();
+    showView('login');
+    setAuthMode(act);
+  }
+}
+/** Who comes for a team needs no code. */
+const joining = () => state.cover?.status === 'waiting' ? state.team : '';
+function aboutTeam() {
+  const on = !!joining(), slot = $('#auth-team');
+  slot.hidden = !on;
+  slot.innerHTML = on ? joinCard(state.cover) : '';
+  $('#reg-invite-field').hidden = on;
+}
 /** The field takes a gift code as well as soon as there is one, or somebody brings it. */
 const asGift = () => state.giftsOpen || state.gift ? giftCode($('#reg-invite').value) : '';
 function aboutCode() {
   const either = !!(state.giftsOpen || state.gift);
   $('label[for="reg-invite"]').textContent = either ? '邀请码或礼品码' : '邀请码';
-  $('#register-form [type="submit"]').textContent = asGift() ? '注册并兑换' : '注册并登录';
+  $('#register-form [type="submit"]').textContent = joining() ? '注册并参团' : asGift() ? '注册并兑换' : '注册并登录';
   if (!state.giftSeen) forgetLook();
 }
 function forgetLook() {
@@ -276,23 +341,24 @@ function setAuthMode(mode) {
   $('#register-form').hidden = mode !== 'register';
   if (mode !== 'step') $('#auth-step').replaceChildren();
   if (!$('#portal-login').hidden) refresh($({ login: '#portal-login-form', register: '#register-form', step: '#auth-step' }[mode]));
-  if (mode === 'register') { askGifts(); aboutCode(); $($('#reg-invite').value ? '#reg-user' : '#reg-invite').focus(); }
+  aboutTeam();
+  if (mode === 'register') { askGifts(); aboutCode(); $($('#reg-invite').value || joining() ? '#reg-user' : '#reg-invite').focus(); }
   if (mode === 'login') $('#portal-user').focus();
 }
 async function register(e) {
   e.preventDefault();
   const epoch = state.epoch, error = $('#register-error'), btn = $('[type="submit"]', e.currentTarget);
   if (btn.disabled) return;
-  const gift = asGift(), invite = $('#reg-invite').value.trim(), username = $('#reg-user').value.trim(), password = $('#reg-pass').value;
+  const team = joining(), gift = team ? '' : asGift(), invite = $('#reg-invite').value.trim(), username = $('#reg-user').value.trim(), password = $('#reg-pass').value;
   const wrong = passwordProblem(password, $('#reg-again').value).replace('新密码', '密码');
-  const [text, field] = !invite ? [`请填写${state.giftsOpen ? '邀请码或礼品码' : '邀请码'}`, '#reg-invite'] : !username ? ['请填写登录账号', '#reg-user'] :
+  const [text, field] = !invite && !team ? [`请填写${state.giftsOpen ? '邀请码或礼品码' : '邀请码'}`, '#reg-invite'] : !username ? ['请填写登录账号', '#reg-user'] :
     [wrong, /不一致/.test(wrong) ? '#reg-again' : '#reg-pass'];
   error.textContent = text;
   error.hidden = !text;
   if (text) { $(field).focus(); return; }
   setBusy(btn, true, '注册中…');
   try {
-    await api.register(gift ? { gift, username, password } : { invite, username, password });
+    await api.register(team ? { team, username, password } : gift ? { gift, username, password } : { invite, username, password });
     if (epoch !== state.epoch) return;
     delete state.invite;
     if (gift) delete state.gift;
@@ -327,7 +393,7 @@ function finishSteps(restricted) {
   });
 }
 function showView(view) {
-  for (const id of ['boot', 'login', 'app']) {
+  for (const id of ['boot', 'login', 'app', 'guest']) {
     const el = $('#portal-' + id), shown = id === view && el.hidden;
     el.hidden = id !== view;
     if (shown && id !== 'boot') refresh(el);
@@ -387,7 +453,7 @@ function returnToLogin() {
   delete state.firstPage;
   resetLogin();
   showView('login');
-  if (state.gift) useGift(); else if (state.invite) useInvite(); else setAuthMode('login');
+  if (state.team) useTeam(); else if (state.gift) useGift(); else if (state.invite) useInvite(); else setAuthMode('login');
 }
 
 async function boot() {
@@ -679,6 +745,7 @@ async function startCustomer(snap) {
   const customer = snap.role !== 'platform';
   for (const id of ['#portal-nav', '#menu-security', '#foot-security']) $(id).hidden = !customer;
   setPage(customer && state.firstPage || 'service');
+  if (customer) openTeam();
   if (customer) openGift();
   delete state.firstPage;
   delete state.invite; // somebody who is signed in needs none

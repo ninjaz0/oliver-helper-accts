@@ -4,6 +4,7 @@ import { api, createLatestRequest } from './api.js';
 import { copyFrom, esc, fmtDateTime, labelled, setBusy } from './format.js';
 import { costOf, couponList, couponRow, couponSelect, fitOf, redeemLink, ticket, untold } from './coupons.js';
 import { giftStates, giftText, giftWhat } from './gifts.js';
+import { canShare, teamLine, teamList, teamOffer, teamPage, teamParts, teamsLink, teamText, tickTeams } from './teams.js';
 import { goalPage } from './invites.js';
 import { levelLine, levelTable, priceParts } from './levels.js';
 import { menu, menuItem } from './menu.js';
@@ -80,6 +81,7 @@ export function productCard(p, shop, orders, compared = false) {
   const [stock, can] = availability(p, orders), big = p.effect === 'exclusive', text = describe(p.description, compared);
   // With a coupon the price is what is left to pay, and what it was is crossed out.
   const fit = fitOf(p), cost = costOf(p), kind = [p.special ? '老用户价' : p.priceName ? `${esc(p.priceName)}价` : '', fit && '券后'].filter(Boolean).join('，');
+  const together = big && !shop.paused ? teamOffer(p, shop.teams) : '', send = shop.gifts && big;
   const [wasName, was] = p.listPrice > p.price ? [p.listName, p.listPrice] : fit ? [p.ownName, p.price] : [];
   return `<article class="product${p.plan === 'pro' ? ' product--pro' : ''}${big ? '' : ' product--small'}" data-key="${esc(p.id)}">
     <div class="product__top"><span class="product__line">${esc(text.line)}</span>
@@ -87,8 +89,8 @@ export function productCard(p, shop, orders, compared = false) {
     <h2 class="product__name">${esc(big && plans[p.plan] || p.name)}</h2>
     ${text.more ? `<p class="product__text">${esc(text.more)}</p>` : ''}
     <div class="product__foot"><div>${kind ? `<div class="product__special">${kind}</div>` : ''}<div class="product__give">${esc(big ? facts(p)[1][1] : stock.replace(' · ', '，'))}${p.maxPerUser ? `，每人限购 ${p.maxPerUser} 件` : ''}</div>
-      <div class="product__price"><strong class="num">${price(cost)}</strong>${was ? `<s class="num"><span class="sr-only">${esc(wasName)} </span>${price(was)}</s>` : ''}${p.days ? `<span>${p.days} 天</span>` : ''}</div></div>
-      ${shop.gifts && big ? `<div class="product__do"><button type="button" class="btn btn--lg" data-gift="${esc(p.id)}" ${p.gift && !shop.paused ? '' : 'disabled'}>送人</button>` : ''}<button type="button" class="btn btn--lg btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button>${shop.gifts && big ? '</div>' : ''}</div></article>`;
+      <div class="product__price"><strong class="num">${price(cost)}</strong>${was ? `<s class="num"><span class="sr-only">${esc(wasName)} </span>${price(was)}</s>` : ''}${p.days ? `<span>${p.days} 天</span>` : ''}</div>${send ? '' : together}</div>${send ? together : ''}
+      ${send ? `<div class="product__do"><button type="button" class="btn btn--lg" data-gift="${esc(p.id)}" ${p.gift && !shop.paused ? '' : 'disabled'}>送人</button>` : ''}<button type="button" class="btn btn--lg btn--primary" data-buy="${esc(p.id)}" ${can && !shop.paused ? '' : 'disabled'}>${p.effect === 'exclusive_renew' ? '续费' : '购买'}</button>${send ? '</div>' : ''}</div></article>`;
 }
 
 /** Two products or more side by side, only with what is really known. */
@@ -160,10 +162,12 @@ export function directPay(price, shop) {
 export function purchaseNote(t) {
   const p = t.purchase;
   if (!p) return '';
-  if (p.status === 'placed') return `已购买「${p.name}」`;
+  // A place in a team is not an order yet.
+  const doing = p.team ? '拼团' : '购买';
+  if (p.status === 'placed') return p.team ? `已参加「${p.name}」的拼团` : `已购买「${p.name}」`;
   // Nothing went wrong with a payment that was never made, and there is no money.
-  if (p.status === 'failed') return t.status === 'paid' ? `未能购买「${p.name}」：${p.reason}。款项在充值余额中` : `「${p.name}」：${p.reason}`;
-  return t.status === 'paid' ? `正在购买「${p.name}」` : `用于购买「${p.name}」`;
+  if (p.status === 'failed') return t.status === 'paid' ? `未能${doing}「${p.name}」：${p.reason}。款项在充值余额中` : `「${p.name}」：${p.reason}`;
+  return t.status === 'paid' ? `正在${doing}「${p.name}」` : `用于${doing}「${p.name}」`;
 }
 
 export function entriesTable(entries, who) {
@@ -204,6 +208,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   const requests = createLatestRequest();
   let view = '', shop, orders = [], orderNext = 0, bills = null, kind = 'all', watching, returning, draws = 0, session = 0;
   let gifts = []; // the codes this user has bought, or null if they cannot be read
+  let team, teamCode = '', teamPaid = 0; // the team on screen, and what was paid too late for it
   let request, wanted; // a purchase to open in the shop, and one that waits for a top-up
   let retry; // the last top-up that failed, for the same request number
   // The payment that was opened last, also after the page was loaded again. There
@@ -240,6 +245,30 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     remember(false);
     if (root.dataset.view === view) morph(root, html);
     else { root.dataset.view = view; root.innerHTML = html; }
+    tick();
+  }
+
+  // The clocks of teams run here. When one has reached the end, the server knows
+  // what became of it. A team on screen is asked about while it fills up.
+  let ticking, turns = 0;
+  function tick() {
+    clearInterval(ticking);
+    if (!root.querySelector('[data-ends]') && !(view === 'team' && team?.closing)) return;
+    turns = 0;
+    ticking = setInterval(() => {
+      const over = tickTeams(root, now());
+      if (document.hidden || modal?.instanceId || root.inert) return;
+      if (view === 'team' ? over || ++turns % 8 === 0 : over) again(view);
+    }, 1000);
+  }
+  /** Reads a page once more without a word if that does not work. */
+  async function again(name) {
+    if (name !== 'team') { views[name]?.(); return; }
+    const code = teamCode;
+    try {
+      const v = await readTeam();
+      if (view === 'team' && code === teamCode && !modal?.instanceId) drawTeam(v);
+    } catch { /* next time then */ }
   }
 
   // A remembered page with prices or payments can be looked at, not used.
@@ -254,7 +283,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
 
   // A view that was open before shows what it showed then, without the payment
   // that was open, and is brought up to date in place.
-  const paying = name => name === 'shop' || name === 'wallet';
+  const paying = name => name === 'shop' || name === 'wallet' || name === 'team';
   async function load(name, read, draw) {
     const task = requests.next(name);
     if (root.dataset.view !== name) {
@@ -291,10 +320,12 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   }
 
   /** The renewal on the left, what there is besides prices on the right. */
-  const shopTop = renew => shop.redeem ? `<div class="shop-top" data-key="top">${renew}<div class="shop-top__side" data-key="side">${shop.level ? levelLine(shop.level) : ''}${redeemLink}</div></div>`
+  const shopTop = renew => shop.redeem || shop.hasTeams && !shop.teams ? `<div class="shop-top" data-key="top">${renew}<div class="shop-top__side" data-key="side">${shop.level ? levelLine(shop.level) : ''}${shop.hasTeams && !shop.teams ? teamsLink : ''}${shop.redeem ? redeemLink : ''}</div></div>`
     : shop.level ? `<div class="shop-top" data-key="top">${renew}${levelLine(shop.level)}</div>` : renew;
   /** Where a top-up came from, with the coupon that was chosen there. */
-  const back = w => ({ id: w.id, parent: w.parent, ...('coupon' in w && { coupon: w.coupon }), ...(w.gift && { gift: true }) });
+  const back = w => ({ id: w.id, parent: w.parent, ...('coupon' in w && { coupon: w.coupon }), ...(w.gift && { gift: true }), ...(w.team && { team: true }) });
+  /** Goes on with what the money was for. */
+  const resume = w => w.teamCode ? go('team', { code: w.teamCode, join: true }) : go('shop', back(w));
 
   const views = {
     shop: () => load('shop', task => Promise.all([api.shop(task), ordersWith('active', task)]), ([data, list]) => {
@@ -305,7 +336,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       // The shortcuts cover the first product of each plan. Keep alternate offers for sale.
       const other = shop.products.filter(p => p.effect === 'manual' ||
         (renewals.includes(p) && p !== renewals.find(r => r.plan === p.plan)));
-      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${shopTop(renewLine(renewals))}${couponRow(shop.coupons, now())}${own.length || other.length || renewals.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
+      paint(paused() + `<div class="wrap page page--shop"><h1 class="sr-only">商店</h1>${teamLine(shop.teams?.[0], now())}${shopTop(renewLine(renewals))}${couponRow(shop.coupons, now())}${own.length || other.length || renewals.length ? `${own.length ? `<div class="products${own.length % 2 ? ' products--odd' : ''}">${own.map(p => productCard(p, shop, orders, own.length > 1)).join('')}</div>` : ''}
         ${other.length ? `<div class="products products--small">${other.map(p => productCard(p, shop, orders)).join('')}</div>` : ''}${compare(own)}`
         : '<div class="empty"><div class="empty__title">暂无上架商品</div></div>'}</div>`);
       // Here they are, so there is nothing left to tell about them.
@@ -315,7 +346,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         api.couponsSeen(news).catch(() => {}); // said once more next time then
       }
       // The requested purchase opens once.
-      const { id, plan, parent, coupon, gift } = request || {}, asked = !!request;
+      const { id, plan, parent, coupon, gift, team: together } = request || {}, asked = !!request;
       request = null;
       if (!asked || shop.paused || modal?.instanceId) return;
       const product = shop.products.find(p => id ? p.id === id : p.effect === 'exclusive_renew' && p.plan === plan);
@@ -323,7 +354,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         go('orders');
         return;
       }
-      if (gift) give(product); else buy(product, parent, coupon);
+      if (gift) give(product); else if (together) startTeam(product); else buy(product, parent, coupon);
     }),
     wallet: () => load('wallet', (task) => { readOrders(); return Promise.all([api.wallet({}, task), api.shop(task).then(async data => [data, await readGifts(data, task)])]); }, ([w, [data, codes]]) => {
       shop = data; gifts = codes;
@@ -342,10 +373,10 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       const forProduct = !!wanted, done = [own, w.topups.find(t => t.no === watching?.no)].find(t => t && settle(t, true));
       if (done?.status === 'paid' && (done.purchase || forProduct)) return; // it has led elsewhere
       const target = wanted && data.products?.find(p => p.id === wanted.id);
-      const cost = wanted && (target ? 'coupon' in wanted ? costOf(target, wanted.coupon) : target.price : wanted.price);
+      const cost = wanted && (target && !wanted.team && !wanted.teamCode ? 'coupon' in wanted ? costOf(target, wanted.coupon) : target.price : wanted.price);
       if (cost) { // the balance or the price may be another one since the window was open
         wanted.short = cost - w.wallet.cash - w.wallet.bonus;
-        if (wanted.short <= 0) { go('shop', back(wanted)); return; }
+        if (wanted.short <= 0) { resume(wanted); return; }
       }
       const input = $('#topup-amount');
       if (wanted && input && (!input.value || input.value === wanted.filled)) {
@@ -354,6 +385,16 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       if (aim) { aim = false; input?.focus(); }
       if (open) watch(open);
       if (returning) { returning = false; lookUp(); }
+    }),
+    teams: () => load('teams', task => Promise.all([api.teams(task), api.orders({ limit: 100 }, task)]), ([v, list]) => {
+      mine = v.teams;
+      paint(teamList(mine, now(), list.orders));
+    }),
+    team: () => load('team', readTeam, (v) => {
+      drawTeam(v);
+      const { join } = request || {};
+      request = null;
+      if (join && team.deal && !team.in && team.status === 'waiting' && !shop.paused && !modal?.instanceId) joinTeam();
     }),
     invite: () => load('invite', task => api.invite(task), (v) => {
       if (v.goal) {
@@ -387,6 +428,98 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
           : '<div class="empty">暂无记录</div>')));
     }),
   };
+
+  // ---------- buying together ----------
+
+  let mine = []; // the teams of this user, on the page that lists them
+  const known = code => [team, ...(shop?.teams || []), ...mine].find(t => t?.code === code);
+
+  async function readTeam(task) {
+    const [t, data] = await Promise.all([api.lookTeam(teamCode, task), api.shop(task)]);
+    return [t, data, t.order ? (await api.orders({ limit: 100 }, task)).orders.find(o => o.id === t.order) : null];
+  }
+  function drawTeam([t, data, order]) {
+    team = t; shop = data;
+    onMoney(shop.wallet, shop);
+    paint(paused() + teamPage(t, { now: now(), order, paid: teamPaid }), ''); // never shown for another one
+  }
+
+  /** The window before paying, for a new team or a place in the one on screen. */
+  function payTeam({ product, name, plan, days, deal, code, title, act, trigger }) {
+    const cost = deal.price, have = shop.wallet.cash + shop.wallet.bonus, short = cost - have, pay = directPay(cost, shop);
+    const line = (label, n) => `<div><dt>${esc(label)}</dt><dd class="num${n < 0 ? ' is-off' : ''}">${yuan(n)}</dd></div>`;
+    open(title, `<form class="form-stack" id="team-form" data-pays>
+      <div class="shop-what"><strong>${esc(name)}</strong><span>${[plans[plan], `${days} 天`].filter(Boolean).join(' · ')}</span></div>
+      <dl class="shop-sum">${teamParts(deal).map(([label, n]) => line(label, n)).join('')}${line('价格', cost)}${line('账户余额', have)}${line(pay ? '支付宝支付' : short > 0 ? '还差' : '付款后余额', pay || Math.abs(short))}${pay > short && short > 0 ? line('多付的进余额', pay - short) : ''}</dl>
+      <p class="muted">${deal.hours ? `${deal.hours} 小时内` : ''}凑够 ${deal.need} 人就各自交付，没凑够全额退回余额。</p></form>`,
+    `<button type="button" class="btn" data-modal-cancel>取消</button>${short > 0
+      ? `<button type="${pay ? 'button' : 'submit'}" ${pay ? 'id="team-topup"' : 'form="team-form"'} class="btn ${pay ? '' : 'btn--primary'}">${shop.canTopup ? '去充值' : '余额不足'}</button>${pay ? `<button type="submit" form="team-form" class="btn btn--primary">支付宝支付 ${yuan(pay)}</button>` : ''}`
+      : `<button type="submit" form="team-form" class="btn btn--primary">${act} ${yuan(cost)}</button>`}`, trigger);
+    const form = document.querySelector('#team-form');
+    if (!form) return;
+    const idem = newIdem(), listed = shop.products.find(p => p.id === product);
+    const seen = { after: shop.lastOrder || '', version: listed?.version || 0 };
+    const topUpFirst = () => {
+      if (!shop.canTopup) { toast('余额不足，请联系管理员加款', 'error'); return; }
+      modal.close();
+      go('wallet', { id: product, short, price: cost, ...(code ? { teamCode: code } : { team: true }) });
+    };
+    if (pay) document.querySelector('#team-topup').onclick = topUpFirst;
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (pay) { await payDirectly({ amount: pay, idem, buy: { productId: product, parentId: '', price: cost, seen, team: { code } } }, name); return; }
+      if (short > 0) { topUpFirst(); return; }
+      let got;
+      // The same number gives the same place, so a lost reply costs nothing.
+      const send = async () => { got = await api.joinTeam({ productId: product, code, price: cost, seen, idem }); };
+      const complete = () => {
+        toast(got.status === 'done' ? '拼成了' : code ? '已参团' : '已开团', 'success');
+        go('team', { code: got.code });
+        refresh();
+      };
+      const result = await modal.runPending(send, { message: '正在付款…', async verify(task) {
+        try {
+          await send();
+          if (modal.isCurrent(task)) complete();
+          return { adopted: true, committed: true };
+        } catch (err) { return refused(err, task); }
+      } });
+      if (result?.ok && got) complete();
+      else startOver(result?.error);
+    };
+  }
+  function startTeam(p) {
+    if (shop.paused) return;
+    if (!p?.team) { toast('这件商品现在不能拼团', 'error'); return; }
+    payTeam({ product: p.id, name: p.name, plan: p.plan, days: p.days, deal: p.team, code: '', title: '开团', act: '付款开团', trigger: $(`[data-team-new="${CSS.escape(p.id)}"]`) || undefined });
+  }
+  const joinTeam = () => payTeam({ product: team.productId, name: team.name, plan: team.plan, days: team.days, deal: team.deal, code: team.code, title: '参团', act: '付款参团' });
+
+  function leaveTeam(t) {
+    open('退出拼团', `<form id="leave-form"><p>${yuan(t.price)} 退回余额。${t.people.length > 1 ? '其他人留在团里，空位可以再找人。' : '团里没有其他人，这个团就结束了。'}</p></form>`,
+      '<button type="button" class="btn" data-modal-cancel>取消</button><button type="submit" form="leave-form" class="btn btn--danger">退出并退款</button>');
+    const form = document.querySelector('#leave-form');
+    if (form) form.onsubmit = async (event) => {
+      event.preventDefault();
+      const done = () => { toast('已退出，款项已退回余额', 'success'); views[view]?.(); };
+      const result = await modal.runPending(() => api.leaveTeam(t.id), { verify: async (task) => {
+        const latest = await api.lookTeam(t.code), committed = !latest.in;
+        if (committed && modal.isCurrent(task)) setTimeout(done);
+        return { adopted: true, committed };
+      } });
+      if (result?.ok) done();
+      else if (result?.error?.status === 409) views[view]();
+    };
+  }
+
+  async function shareTeam(btn, t) {
+    if (!t) return;
+    const text = teamText(t);
+    if (canShare()) {
+      try { await navigator.share({ text }); return; } catch (err) { if (err.name === 'AbortError') return; }
+    }
+    copyFrom(btn, text);
+  }
 
   // ---------- orders and money on one page ----------
 
@@ -488,7 +621,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
 
   const outdated = ['price_changed', 'amount_changed', 'balance_enough', 'insufficient_balance', 'sold_out', 'renewal_exists', 'not_renewable',
     'payment_unclear', 'purchase_waiting', 'already_bought', 'product_changed', 'request_ended',
-    'gifts_closed', 'shop_paused', 'coupon_used', 'coupon_expired', 'coupon_gone', 'coupon_unfit', 'coupon_no_use', 'payment_arrived'];
+    'gifts_closed', 'shop_paused', 'team_full', 'team_over', 'team_mine', 'team_gone', 'teams_closed', 'team_no_use', 'coupon_used', 'coupon_expired', 'coupon_gone', 'coupon_unfit', 'coupon_no_use', 'payment_arrived'];
   /** The window no longer says what is to be paid: close it and read again. */
   function startOver(error) {
     if (!outdated.includes(error?.code)) return false;
@@ -596,7 +729,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     } });
     if (result?.ok && made) {
       const { status, amount, purchase: q } = made.topup;
-      const agreed = amount === body.amount && q?.productId === body.buy.productId && (q?.parentId || '') === body.buy.parentId && q?.price === body.buy.price && (q?.coupon || '') === (body.buy.coupon || '') && q?.name === name;
+      const agreed = amount === body.amount && q?.productId === body.buy.productId && (q?.parentId || '') === body.buy.parentId && q?.price === body.buy.price && (q?.coupon || '') === (body.buy.coupon || '') && !!q?.team === !!body.buy.team && q?.name === name;
       if (status !== 'pending' || !agreed) page?.close();
       else if (page && !page.closed) page.location.replace(made.payUrl);
       paid();
@@ -821,7 +954,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     }
   }
 
-  const waiting = t => t.status === 'paid' ? `<div class="banner banner--info"><div class="banner__body">${esc(purchaseNote(t))}</div></div>` : `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${t.purchase ? `用于购买「${esc(t.purchase.name)}」，` : ''}${esc(fmtDateTime(t.expiresAt))} 前有效
+  const waiting = t => t.status === 'paid' ? `<div class="banner banner--info"><div class="banner__body">${esc(purchaseNote(t))}</div></div>` : `<div class="banner banner--info"><div class="banner__body">等待付款 ${yuan(t.amount)}，${t.purchase ? `${esc(purchaseNote(t))}，` : ''}${esc(fmtDateTime(t.expiresAt))} 前有效
       <div class="toolbar"><a class="btn btn--sm btn--primary" href="/pay/${esc(t.no)}" target="_blank" rel="noopener">打开付款页</a>
       <button type="button" class="btn btn--sm" data-check-topup="${esc(t.no)}">我已付款</button></div></div></div>`;
 
@@ -901,13 +1034,15 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     if (t.purchase) {
       const placed = t.purchase.status === 'placed';
       toast(placed ? `付款成功，${purchaseNote(t)}` : purchaseNote(t), placed ? 'success' : 'error');
-      go(placed ? 'orders' : 'wallet');
+      const code = t.purchase.team; // 'new' if there is none after all
+      if (code && code !== 'new') go('team', { code, paid: placed ? 0 : t.amount });
+      else go(placed ? 'orders' : 'wallet');
       if (placed) refresh();
       return true;
     }
     toast(`充值 ${yuan(t.amount)} 已到账`, 'success');
     // Back to what the money was for. Paying still needs a click.
-    if (wanted) go('shop', back(wanted));
+    if (wanted) resume(wanted);
     else if (view === 'wallet' && !read) views.wallet();
     return true;
   }
@@ -928,6 +1063,13 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     else if ('coupons' in d) open('优惠券', couponList(shop.coupons, now()), '<button type="button" class="btn" data-modal-cancel>关闭</button>');
     else if ('redeem' in d) redeem();
     else if (d.gift) give(shop.products.find(p => p.id === d.gift));
+    else if (d.team) go('team', { code: d.team });
+    else if (d.teamNew) startTeam(shop.products.find(p => p.id === d.teamNew));
+    else if (d.teamAgain) go('shop', { id: d.teamAgain, team: true });
+    else if (d.teamAlone) go('shop', { id: d.teamAlone });
+    else if ('teamJoin' in d) joinTeam();
+    else if ('teamLeave' in d) leaveTeam(team);
+    else if (d.teamShare) shareTeam(btn, known(d.teamShare));
     else if (d.returnGift) returnGift(gifts?.find(g => g.id === d.returnGift));
     else if (d.bills) { kind = d.bills; drawBills(); }
     else if ('reload' in d) views[view]();
@@ -975,18 +1117,22 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     show(name, purchase) {
       // Orders are a part of the bills. Whoever comes from a purchase gets there
       // anew, also from the bills themselves: nothing old can be paid meanwhile.
-      const enters = name === 'orders' || view !== name || !!purchase?.short || !!purchase?.paid;
+      const enters = name === 'orders' || view !== name || !!purchase?.short || !!purchase?.paid || name === 'team' && !!purchase;
       if (name === 'orders') name = 'wallet';
       if (enters) { stopWatching(); delete root.dataset.view; }
-      if (purchase || enters) request = name === 'shop' ? purchase : null;
-      if (name === 'shop') wanted = null;
+      if (purchase || enters) request = name === 'shop' || name === 'team' ? purchase : null;
+      if (name === 'team' && purchase) {
+        if (purchase.code !== teamCode) team = null;
+        teamCode = purchase.code; teamPaid = purchase.paid || 0;
+      }
+      if (name === 'shop' || name === 'team') wanted = null;
       else if (purchase?.short) wanted = purchase;
       aim = name === 'wallet' && !!(purchase?.short || purchase?.topup);
       view = name;
       if (name !== 'wallet') orderReads.abort();
       views[name]();
     },
-    hide() { remember(false); request = null; view = ''; stopWatching(); requests.abort(); orderReads.abort(); root.replaceChildren(); delete root.dataset.view; },
+    hide() { clearInterval(ticking); remember(false); request = null; view = ''; stopWatching(); requests.abort(); orderReads.abort(); root.replaceChildren(); delete root.dataset.view; },
     /** The page is looked at again. */
     back() {
       if (offered()) lookUp();
@@ -995,7 +1141,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
     /** Opens the renewal of this order. Paying still needs a click. */
     renew(order) { go('shop', { plan: order.plan, parent: order.id }); },
     redeem,
-    reset() { session++; latest = ++requested; asked.clear(); this.hide(); wanted = retry = null; chosen.no = before = ''; aim = false; orderNext = 0; bills = null; kind = 'all'; seen.clear(); shop = undefined; orders = []; gifts = []; },
+    reset() { session++; latest = ++requested; asked.clear(); this.hide(); wanted = retry = null; chosen.no = before = ''; aim = false; orderNext = 0; bills = null; kind = 'all'; seen.clear(); shop = undefined; orders = []; gifts = []; team = null; teamCode = ''; teamPaid = 0; mine = []; },
     /** Reports a problem with an order from another page. */
     help(order) { requestHelp(order, refresh); },
     /** The shop and every order that has an account, or nothing when it cannot be read. */
