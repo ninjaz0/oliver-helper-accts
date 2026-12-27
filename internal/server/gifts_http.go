@@ -52,36 +52,48 @@ func (s *Server) handleGiftPage(w http.ResponseWriter, _ *http.Request) {
 
 // guess runs try under the limits for wrong codes. Only a wrong code counts, and
 // only if there is any code that could be right: sign-ups from the same place share
-// the limit and must not suffer before.
+// the limit and must not suffer before. A right one takes up nothing at any moment, so
+// many people behind one address can open a link at once.
 func (s *Server) guess(w http.ResponseWriter, keys []string, there bool, tenant string, try func() (any, error)) {
 	if !there {
 		keys = nil
 	}
-	for i, key := range keys {
-		wait, err := s.store.Hit(key, inviteGuesses, time.Hour)
-		if err == nil && wait == 0 {
-			continue
-		}
-		for _, before := range keys[:i] {
-			_ = s.store.Unhit(before)
-		}
-		if err != nil {
-			writeStoreErr(w, err)
-			return
-		}
-		if known, err := s.store.GiftsKnown(); err == nil && known {
-			_ = s.store.Alert("gift_guessing", tenant, "有人反复输错礼品码或口令，已暂停一小时内的尝试")
-		}
-		tooMany(w, wait)
+	v, wait, err := s.guessed(keys, try)
+	if wait == 0 {
+		reply(w, v, err)
 		return
 	}
-	v, err := try()
-	if !store.IsCodeError(err) && !store.IsInviteError(err) {
-		for _, key := range keys {
-			_ = s.store.Unhit(key)
+	if known, err := s.store.GiftsKnown(); err == nil && known {
+		_ = s.store.Alert("gift_guessing", tenant, "有人反复输错礼品码或口令，已暂停一小时内的尝试")
+	}
+	tooMany(w, wait)
+}
+
+// guessed tries one code after the other: whoever sends many at once gets no more
+// answers than the limit allows. Sign-ups count on their own. If they have used up
+// the limit meanwhile, a wrong code is not told apart from one that was not tried.
+func (s *Server) guessed(keys []string, try func() (any, error)) (v any, wait int64, err error) {
+	if len(keys) > 0 {
+		s.guessing.Lock()
+		defer s.guessing.Unlock()
+	}
+	for _, key := range keys {
+		if wait, err = s.store.Held(key, inviteGuesses, time.Hour); err != nil || wait > 0 {
+			return nil, wait, err
 		}
 	}
-	reply(w, v, err)
+	v, err = try()
+	if !store.IsCodeError(err) && !store.IsInviteError(err) {
+		return v, 0, err
+	}
+	for _, key := range keys {
+		late, failed := s.store.Hit(key, inviteGuesses, time.Hour)
+		if failed != nil {
+			return nil, 0, failed
+		}
+		wait = max(wait, late)
+	}
+	return v, wait, err
 }
 
 // ---------- without an account ----------

@@ -76,6 +76,9 @@ type Shop struct {
 	// Gifts: this user may buy gift codes. GiftCodes: they have bought some.
 	// Redeem: there is something to redeem.
 	Gifts, GiftCodes, Redeem bool
+	// Teams are those of this user that wait. HasTeams: they have been in one.
+	Teams    []TeamView
+	HasTeams bool
 }
 
 // ClientShop adds what the page of a client shows besides.
@@ -113,7 +116,21 @@ func (s *Store) Shop(tenant string) (v Shop, err error) {
 	}
 	v.Redeem, err = giftsToRedeem(tx, tenant)
 	v.Redeem = v.Redeem || v.Coupons != nil
-	return v, err
+	if err != nil {
+		return v, err
+	}
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_seats WHERE tenant_id=?)`, tenant).Scan(&v.HasTeams); err != nil {
+		return v, err
+	}
+	if v.HasTeams {
+		if v.Teams, err = s.teamsTx(tx, tenant, `AND b.status='waiting' AND EXISTS(SELECT 1 FROM team_seats s WHERE s.team_id=b.id AND s.tenant_id=?1 AND s.status='waiting') ORDER BY b.ends_at`); err != nil {
+			return v, err
+		}
+	}
+	if open, err := featureOpen(tx, teamsKey, tenant); err != nil || !open {
+		return v, err
+	}
+	return v, s.addTeamsTx(tx, tenant, v.Products)
 }
 
 func (s *Store) shopTx(tx *sql.Tx, tenant string) (v Shop, err error) {

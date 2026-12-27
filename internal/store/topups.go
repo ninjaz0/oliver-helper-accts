@@ -49,7 +49,9 @@ type Topup struct {
 
 const topupColumns = `u.no,u.tenant_id,u.provider,u.amount,u.status,u.provider_no,u.created_at,u.paid_at,u.checked_at,u.problem,
 (SELECT json_object('productId',b.product_id,'parentId',b.parent_id,'name',b.name,'price',b.price,'status',b.status,'orderId',b.order_id,'reason',b.reason,'effect',b.effect,'plan',b.plan,'days',b.days,
- 'coupon',COALESCE((SELECT q.coupon_id FROM price_quotes q WHERE q.ref=b.topup_no),'')) FROM topup_purchases b WHERE b.topup_no=u.no),` + byCode
+ 'coupon',COALESCE((SELECT q.coupon_id FROM price_quotes q WHERE q.ref=b.topup_no),''),
+ 'team',COALESCE((SELECT x.code FROM team_seats s JOIN team_buys x ON x.id=s.team_id WHERE s.id=b.order_id),
+ (SELECT COALESCE(x.code,'` + TeamNew + `') FROM team_payments m LEFT JOIN team_buys x ON x.id=m.team_id WHERE m.topup_no=b.topup_no),'')) FROM topup_purchases b WHERE b.topup_no=u.no),` + byCode
 
 func scanTopup(row interface{ Scan(...any) error }, extra ...any) (Topup, error) {
 	var t Topup
@@ -121,6 +123,11 @@ func (s *Store) createTopupTx(tx *sql.Tx, set ShopSettings, tenant, provider str
 		}
 		if q := buy.terms.quote; q != nil {
 			if err = saveQuoteTx(tx, no, *q); err != nil {
+				return Topup{}, err
+			}
+		}
+		if m := buy.terms.team; m != nil {
+			if err = saveTeamPaymentTx(tx, no, *m); err != nil {
 				return Topup{}, err
 			}
 		}

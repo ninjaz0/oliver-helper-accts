@@ -54,6 +54,8 @@ type Product struct {
 	OwnName string      `json:"ownName,omitempty"`
 	// Gift: this user can buy a code for it now. Only there while they may buy codes.
 	Gift bool `json:"gift,omitempty"`
+	// Team is there if this user can start a team for it now, and pays less in one.
+	Team *TeamDeal `json:"team,omitempty"`
 	// Bought counts the orders of this user in the last 30 days, for a client.
 	Bought   int64  `json:"bought,omitempty"`
 	BoughtAt string `json:"boughtAt,omitempty"` // the last of them
@@ -407,6 +409,8 @@ type OrderRequest struct {
 	Coupon string `json:"coupon,omitempty"`
 	// Seen is what the shop looked like when the user decided.
 	Seen *SeenShop `json:"seen,omitempty"`
+	// Team is there for a place in a team, see takeSeatTx.
+	Team *TeamClaim `json:"-"`
 
 	// A renewal whose money has arrived keeps the terms that were agreed when
 	// its buyer went to pay, and counts from the moment it was paid.
@@ -647,7 +651,8 @@ func limitTx(tx *sql.Tx, tenant string, p Product) error {
 	}
 	var n int64
 	if err := tx.QueryRow(`SELECT (SELECT count(*) FROM shop_orders o WHERE o.tenant_id=?1 AND o.product_id=?2 AND o.status NOT IN ('cancelled','refunded') AND NOT `+fromGiftSQL("o")+`)
- +(SELECT count(*) FROM gift_codes g LEFT JOIN shop_orders o ON o.id=g.order_id WHERE g.buyer_id=?1 AND g.product_id=?2 AND g.status<>'returned' AND COALESCE(o.status,'') NOT IN ('cancelled','refunded'))`, tenant, p.ID).Scan(&n); err != nil {
+ +(SELECT count(*) FROM gift_codes g LEFT JOIN shop_orders o ON o.id=g.order_id WHERE g.buyer_id=?1 AND g.product_id=?2 AND g.status<>'returned' AND COALESCE(o.status,'') NOT IN ('cancelled','refunded'))
+ +(SELECT count(*) FROM team_seats WHERE tenant_id=?1 AND product_id=?2 AND status='waiting')`, tenant, p.ID).Scan(&n); err != nil {
 		return err
 	}
 	if n >= p.MaxPerUser {

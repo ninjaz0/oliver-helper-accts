@@ -31,6 +31,8 @@ type TopupPurchase struct {
 	Days      int64  `json:"days,omitempty"`
 	// Coupon is the one it is paid with.
 	Coupon string `json:"coupon,omitempty"`
+	// Team is the code of the one it is a place in, or TeamNew as long as there is none.
+	Team string `json:"team,omitempty"`
 
 	terms purchaseTerms // only set to create a payment
 }
@@ -42,7 +44,11 @@ type purchaseTerms struct {
 	days, rebateBP     int64
 	groupID, groupName string
 	quote              *Quote // nil if an older server has opened the payment
+	team               *teamTerms
 }
+
+// TeamNew is a payment that starts a team.
+const TeamNew = "new"
 
 // errPurchaseFault says that a payment is fine, but not what it was meant to buy.
 var errPurchaseFault = errors.New("付款后下单失败")
@@ -51,7 +57,7 @@ func (p *TopupPurchase) same(q *TopupPurchase) bool {
 	if p == nil || q == nil {
 		return p == q
 	}
-	return p.ProductID == q.ProductID && p.ParentID == q.ParentID && p.Price == q.Price && p.Coupon == q.Coupon
+	return p.ProductID == q.ProductID && p.ParentID == q.ParentID && p.Price == q.Price && p.Coupon == q.Coupon && p.Team == q.Team
 }
 
 // tryPurchaseTx places the order as if the money were there and undoes it, so
@@ -81,6 +87,18 @@ func (s *Store) tryPurchaseTx(tx *sql.Tx, tenant string, amount int64, in OrderR
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "topup", ref: in.Idem, actor: "system", cash: amount}, s.Now().Unix()); err != nil {
 		return v, err
 	}
+	if in.Team != nil {
+		seat, err := s.takeSeatTx(tx, tenant, in)
+		if err != nil {
+			return v, err
+		}
+		if v, err = termsOfSeatTx(tx, seat, in.Team.Code != ""); err != nil {
+			return v, err
+		}
+		_, err = tx.Exec(`ROLLBACK TO trial; RELEASE trial`)
+		s.takeGrantActivity(tx)
+		return v, err
+	}
 	o, _, err := s.placeOrderTx(tx, tenant, in)
 	if err != nil {
 		return v, err
@@ -98,9 +116,11 @@ func (s *Store) tryPurchaseTx(tx *sql.Tx, tenant string, amount int64, in OrderR
 }
 
 // SettlePurchases places the orders whose payment has arrived. Everything is
-// in the database, so a restart in between loses nothing.
+// in the database, so a restart in between loses nothing. Those for a team are left
+// to SettleTeamPayments, with rounds of their own.
 func (s *Store) SettlePurchases() error {
-	rows, err := s.db.Query(`SELECT b.topup_no FROM topup_purchases b JOIN topups u ON u.no=b.topup_no WHERE b.status='waiting' AND u.status='paid' ORDER BY u.paid_at,u.no LIMIT 50`)
+	rows, err := s.db.Query(`SELECT b.topup_no FROM topup_purchases b JOIN topups u ON u.no=b.topup_no WHERE b.status='waiting' AND u.status='paid'
+ AND NOT EXISTS(SELECT 1 FROM team_payments m WHERE m.topup_no=b.topup_no) ORDER BY u.paid_at,u.no LIMIT 50`)
 	if err != nil {
 		return err
 	}
@@ -160,10 +180,19 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 	if v.quote, err = quoteOf(tx, t.No); err != nil {
 		return false, err
 	}
+	if v.team, err = teamPaymentTx(tx, t.No); err != nil {
+		return false, err
+	}
 	if done, err := purchaseDoneTx(tx, t); err != nil {
 		return false, err
 	} else if done {
 		return false, requireOne(tx.Exec(`UPDATE topup_purchases SET status='failed',reason='付款期间已购买过这件商品' WHERE topup_no=? AND status='waiting'`, t.No))
+	}
+	if v.team != nil {
+		// Whoever paid before goes first, see SettleTeamPayments.
+		if behind, err := teamBehindTx(tx, v.team.id, p.ProductID, t.No); err != nil || behind {
+			return false, err
+		}
 	}
 	if _, err = tx.Exec(`SAVEPOINT purchase`); err != nil {
 		return false, err
@@ -185,8 +214,14 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 		o, delivered, err = s.placeOrderTx(tx, t.TenantID, in)
 	case p.ParentID != "":
 		err = conflict("terms_unknown", "商品在付款后有变动，没有自动续费")
-	case s.Now().Unix() > t.created+topupTTL+purchaseGrace:
+	// It counts when the money arrived, not when this got its turn.
+	case v.team != nil && t.paid > t.created+topupTTL+purchaseGrace, v.team == nil && s.Now().Unix() > t.created+topupTTL+purchaseGrace:
 		err = conflict("paid_late", "付款到账太晚，没有自动下单")
+	case v.team != nil:
+		in.paidFor, in.paid, in.Team = &v, t.paid, &TeamClaim{terms: v.team}
+		var place seat
+		place, err = s.takeSeatTx(tx, t.TenantID, in)
+		o.ID = place.id // that of the order it becomes
 	default:
 		if v.effect != "" {
 			in.paidFor = &v
