@@ -518,7 +518,10 @@ func crashCases() []crashCase {
 			g := w.giftCode(p[0])
 			var id string
 			w.until(func() (err error) {
-				id, _, err = w.st.Register(RegisterInput{Username: "carol", Password: "correct horse", Gift: g.Code})
+				in := RegisterInput{Username: "carol", Password: "correct horse", Gift: g.Code}
+				if id, _, err = w.st.ResumeGiftSignup(in); id == "" && err == nil { // as signup does
+					id, _, err = w.st.Register(in)
+				}
 				return err
 			})
 			w.finish(0, 0, 0)
