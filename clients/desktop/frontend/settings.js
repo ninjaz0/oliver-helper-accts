@@ -9,6 +9,7 @@ import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
 import { createAutoSwitch, createExclusiveCard } from './exclusive.js';
 import { createInstaller } from './install.js';
 import { createShop, emptyShop } from './shop.js';
+import { quotaPreference } from './quota.js';
 
 const TABS = [
   { id: 'accounts', icon: 'user', label: '账号' },
@@ -574,6 +575,7 @@ function toggleRow(titleText, id, desc, control, ...extra) {
   return row;
 }
 
+const quotaPref = quotaPreference(toggleRow, session, notices, render);
 const launchRow = toggleRow('开机自启', 'pref-launch', launchDesc, launchToggle);
 const launchTitle = launchRow.querySelector('.setting-row__title');
 const bgRow = toggleRow('登录 Mac 后在后台保持托管', 'pref-bg', bgDesc, bgToggle, bgApprove);
@@ -667,7 +669,7 @@ pages.general.append(slots.general,
     bgRow,
     autoRow,
     toggleRow('自动发送崩溃报告', 'pref-crash', null, crashToggle),
-    toggleRow('系统通知', 'pref-expiry', expiryDesc, expiryToggle))),
+    toggleRow('系统通知', 'pref-expiry', expiryDesc, expiryToggle), quotaPref.row)),
   privacySection,
   updateSection,
   maintSection,
@@ -896,6 +898,7 @@ function renderGeneral(snap, v) {
   if (!crashToggle.hasAttribute('aria-disabled')) crashToggle.setAttribute('aria-checked', String(!!snap?.config?.autoSendCrashReports));
   crashToggle.disabled = expiryToggle.disabled = prefLocked;
   toggleBusy(expiryToggle, S.expiryBusy);
+  quotaPref.render(snap, prefLocked || S.expiryBusy);
   const blocked = { denied: '已拒绝，请在系统设置中允许后回到应用', not_authorized: '尚未授权，请在系统设置中允许',
     unsupported: '系统不支持', disabled: '系统已关闭通知，请检查通知设置或系统策略',
     unavailable: '通知渠道不可用，请检查安装', delivery_failed: '通知投递失败，请检查系统设置' }[d.notificationStatus];

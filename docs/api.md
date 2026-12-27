@@ -313,6 +313,8 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 
 `GET /api/state` 和 `GET /agent/v1/state` 可在 `exclusiveAccounts[]` 中返回 `quotaForecast`。它只用于显示最早可能用完的额度，包含 `seconds`（18000 或 604800）、`emptyAt`（预计用完时间）和 `validUntil`（最迟显示到何时）。时间均为 RFC3339，按服务器时钟判断，按查看者时区显示。仅在本次快照和对应读数有效时使用，过期或字段缺失就撤下，不能据此判断是否够用、自动切换或主动查额。见[额度预测](quota-forecast.md)。
 
+本机桌面端的 `update_preferences` 可单独写入 `quotaRemindersOff`，缺省为 `false`。关闭 `notifyExpiry` 会同时静音，不改变这个选择。本机快照的 `quotaSessionAt` 是本轮连续在线同步独享卡片的起点（服务器 Unix 毫秒），缺失或变化时不补发提醒。两个字段只在本机使用。
+
 `GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭，用户有第二个有效账号时自动开启，改过的保持不变）。每台电脑使用的卡在 `devices[].exclusiveCurrentId`。这张卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，`devices[].exclusiveCurrentId` 省略（`GET /agent/v1/state` 则返回空字符串），用户可手动选择其他有效卡。自动换号开启且某台电脑的卡确认耗尽、暂无可信目标时返回 `devices[].exclusiveAllExhausted: true`，其他情况省略。候选卡都已用完或查询失败时才算没有，正在查的不算。`devices[].exclusiveNeedsLogin` 列出这台电脑还没有登录、因此暂时不能选用的卡，`devices[].signsIn` 表示它的客户端支持登录。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。
 
 两个接口都使用浏览器会话和 `application/json`。门户会话按登录身份限定归属，可省略 `tenantId`，指定他人返回 403。平台管理员须额外提交 `"tenantId":"ten_xxx"`，遗漏返回 400。非独享用户返回 409。

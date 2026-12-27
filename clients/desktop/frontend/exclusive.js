@@ -1,7 +1,7 @@
 // exclusive.js — the account card of an exclusive user (docs/exclusive/prototype.html).
 // Shared by the popover and the settings window; each window owns one instance.
 import {
-  refresh as renew, h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow, addressRow, openModal,
+  refresh as renew, h, btn, icon, spinner, toggle, toggleBusy, openMenu, closeMenu, call, copyText, copySecret, accountsLocked, viewNow, liveSnapshot, addressRow, openModal,
 } from './ui.js';
 
 const PASSWORD_MS = 15000; // a revealed password hides itself
@@ -56,6 +56,35 @@ function trustedQuota(card, now) {
   return card.status === 'assigned' && !card.quotaError && age >= 0 && age < SAMPLE_MS &&
     windows.length > 0 && windows.every(seconds => liveWindow(card, seconds, now));
 }
+// Keep the wording in sync with the portal. The server supplies the estimate.
+const DAY = 86400000;
+const weekday = date => '周' + '日一二三四五六'[date.getDay()];
+
+function forecastText(seconds, empty, reset, now) {
+  const delta = empty - now;
+  if (delta <= 1800000) return '半小时内用完';
+  if (delta > 2 * DAY) return '撑不到' + weekday(new Date(reset)) + '重置';
+  if (delta > DAY) return weekday(new Date(empty)) + '用完';
+  const short = seconds === 18000;
+  const d = new Date(empty);
+  if (short) d.setMinutes(d.getMinutes() + 30);
+  const h = d.getHours(), today = d.toDateString() === new Date(now).toDateString();
+  const day = today ? '今天' : '明天';
+  const when = h >= 18 ? (today ? '今晚' : '明晚') : day + (h < 6 ? '凌晨' : h < 12 ? '上午' : h < 13 ? '中午' : '下午');
+  return when + (short ? ` ${h > 12 ? h - 12 : h} 点左右` : '') + '用完';
+}
+
+function forecast(card, w, now) {
+  const p = card.quotaForecast;
+  if (!p || p.seconds !== w?.seconds || !card.autoCandidate || card.signinLost || card.quotaFailed ||
+      !trustedQuota(card, now) || now - Date.parse(card.quotaUpdatedAt) >= 15 * 60000 ||
+      !(Date.parse(card.quotaValidUntil) > now && Date.parse(p.validUntil) > now) ||
+      !card.quota.every(q => q.remaining > 0 && Date.parse(q.resetAt) > now)) return null;
+  const empty = Date.parse(p.emptyAt);
+  if (!(empty > now && empty < Math.min(Date.parse(w.resetAt), Date.parse(card.endsAt)))) return null;
+  return h('div', { class: 'xc-warn xc-forecast' }, '照现在的速度，' + forecastText(w.seconds, empty, w.resetAt, now));
+}
+
 export function exclusiveExhausted(card, now) {
   return trustedQuota(card, now) && requiredWindows(card).some(seconds => liveWindow(card, seconds, now).remaining === 0);
 }
@@ -377,7 +406,10 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
     if (!list.length) return;
     let next = 60000;
     for (const a of list) {
-      for (const t of [Date.parse(a.endsAt), ...(a.quota || []).map((w) => Date.parse(w.resetAt))]) {
+      const deadlines = [Date.parse(a.endsAt), ...(a.quota || []).map((w) => Date.parse(w.resetAt))];
+      if (a.quotaForecast) deadlines.push(Date.parse(a.quotaForecast.validUntil), Date.parse(a.quotaForecast.emptyAt),
+        Date.parse(a.quotaUpdatedAt) + 15 * 60000, Date.parse(a.quotaValidUntil));
+      for (const t of deadlines) {
         if (t > now) next = Math.min(next, t - now + 50);
       }
       // Count down each second only before expiry; an expired card waits for a snapshot.
@@ -483,7 +515,8 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       const reset = !w ? '待更新 · 待核验' : w.resetAt ? dateText(w.resetAt) + ' 重置' : r === 0 ? '重置时间待更新' : '';
       return h('div', { class: 'xc-window' + (w && r <= 10 ? ' is-low' : '') },
         h('div', { class: 'xc-window__head' }, h('span', null, name), h('small', null, reset), h('strong', null, value)),
-        w ? h('progress', { class: seconds === 604800 ? 'is-week' : null, max: 100, value: r, dataset: { bar: seconds }, 'aria-label': name + '剩余额度' }) : null);
+        w ? h('progress', { class: seconds === 604800 ? 'is-week' : null, max: 100, value: r, dataset: { bar: seconds }, 'aria-label': name + '剩余额度' }) : null,
+        w && liveSnapshot(view) && codeError !== OFFLINE ? forecast(card, w, now) : null);
     });
     const uncertain = stateText(card, now) === '额度待核验' || card.status === 'quota_pending';
     const note = [card.quotaError, uncertain ? '额度待核验，请刷新重查' : '', refreshStatus].filter(Boolean).join(' · ');

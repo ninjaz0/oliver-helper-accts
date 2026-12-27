@@ -68,6 +68,7 @@ type Shell struct {
 	autostart autostarter
 	notifier  notifier
 	rules     notifyRules
+	quota     quotaReminders
 	queue     *eventQueue
 
 	coreCtx    context.Context
@@ -126,6 +127,7 @@ func run() int {
 	}
 	s := &Shell{
 		core:      core,
+		quota:     quotaReminders{dir: dir},
 		runtime:   rt,
 		queue:     newEventQueue(),
 		windows:   map[string]*shellWindow{},
@@ -358,6 +360,7 @@ func (s *Shell) deliver(ev pushEvent) {
 }
 
 func (s *Shell) onSnapshot(snap desktopSnapshot) {
+	s.quota.observe(snap, s.notifier)
 	s.updates.follow(snap.ClientUpdate)
 	s.setTrayTone(snap.View.TrayTone, snap.View.StatusText)
 	for _, n := range s.rules.snapshot(snap.LocalSnapshot, time.Now()) {
@@ -817,7 +820,7 @@ func (s *Shell) desktopState() desktopState {
 		LaunchAtLoginSupported: supported,
 		LaunchAtLoginStatus:    loginItemStatus(enabled, supported, err),
 		NotificationStatus:     s.notifier.status(),
-		NotificationScope:      []string{"grant_expiry", "certificate", "revocation", "budget"},
+		NotificationScope:      []string{"grant_expiry", "certificate", "revocation", "budget", "quota"},
 		Theme:                  s.currentTheme(),
 		Backdrop:               bds[windowSettings],
 		Backdrops:              bds,

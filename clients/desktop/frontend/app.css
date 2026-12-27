@@ -723,6 +723,7 @@ button.xc-pick:focus-visible { outline: 2px solid var(--accent-ink); outline-off
 .xc-window__head strong { font-weight: var(--fw-semibold); }
 .xc-window progress { display: block; width: 100%; height: 6px; margin-top: 5px; -webkit-appearance: none; appearance: none;
                       border: 0; border-radius: 99px; overflow: hidden; background: var(--surface-3); --meter: var(--accent); }
+.xc-forecast { margin-top: 5px; font-weight: var(--fw-medium); }
 .xc-window progress.is-week { --meter: var(--success); }
 .xc-window.is-low progress { --meter: var(--warn); }
 .xc-window.is-low strong, .xc-warn { color: var(--warn-ink); }
