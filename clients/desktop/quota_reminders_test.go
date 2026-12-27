@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
@@ -174,11 +175,12 @@ func TestQuotaBaselinesAndSuppression(t *testing.T) {
 	}
 }
 func TestQuotaQuietChannel(t *testing.T) {
-	for _, mode := range []string{"denied", "disabled", "failed", "corrupt", "cancelled", "windows"} {
+	for _, mode := range []string{"denied", "disabled", "failed", "cancelled", "windows"} {
 		t.Run(mode, func(t *testing.T) {
 			f := quotaTest(t)
 			switch mode {
 			case "denied":
+				f.n.asked = true
 				f.n.b.Check = func() (bool, error) { return false, nil }
 			case "disabled", "windows":
 				f.n.needsConsent = false
@@ -190,10 +192,6 @@ func TestQuotaQuietChannel(t *testing.T) {
 				}
 			case "failed":
 				f.n.b.Send = func(notification) error { return errors.New("unavailable") }
-			case "corrupt":
-				if err := os.WriteFile(filepath.Join(f.r.dir, "quota-reminders.json"), []byte("{"), 0600); err != nil {
-					t.Fatal(err)
-				}
 			}
 			f.step(quotaSnap(0, 21, 87))
 			send := f.r.next(quotaSnap(1, 0, 75), f.n)
@@ -230,4 +228,223 @@ func TestQuotaProAndScope(t *testing.T) {
 		}
 	}
 	f.check(t, "本周额度快用完了", "本周额度已用完", "额度已恢复", "本周额度快用完了", "本周额度已用完", "额度已恢复")
+}
+
+func TestQuotaDeferredLow(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		start, next desktopSnapshot
+		first       []string
+	}{
+		{"with-empty", quotaSnap(0, 10, 22), quotaSnap(1, 0, 19), []string{"5 小时额度已用完", "额度已恢复"}},
+		{"with-recovery", quotaSnap(0, 10, 22), quotaSnap(1, 0, 21), []string{"5 小时额度已用完", "额度已恢复"}},
+		{"both-low", quotaSnap(0, 25, 22), quotaSnap(1, 15, 19), []string{"5 小时额度快用完了"}},
+		{"restart", quotaSnap(0, 25, 22), quotaSnap(1, 15, 19), []string{"5 小时额度快用完了"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := quotaTest(t)
+			f.step(tc.start)
+			f.step(tc.next)
+			f.step(tc.next)
+			if tc.name == "restart" {
+				f.r = &quotaReminders{dir: f.r.dir}
+				f.step(quotaSnap(2, 14, 18)) // first sync only
+			}
+			if tc.name == "with-empty" || tc.name == "with-recovery" {
+				f.step(quotaSnap(2, 0, tc.next.ExclusiveAccounts[0].Quota[1].Remaining))
+				f.step(quotaSnap(150, 1, 19))
+			}
+			f.check(t, tc.first...)
+			f.step(quotaSnap(151, 1, 15))
+			f.step(quotaSnap(152, 1, 8))
+			f.check(t, append(tc.first, "本周额度快用完了")...)
+		})
+	}
+}
+
+func TestQuotaPendingCancelled(t *testing.T) {
+	for _, reason := range []string{"reset", "above", "disabled", "account", "user"} {
+		t.Run(reason, func(t *testing.T) {
+			f := quotaTest(t)
+			f.step(quotaSnap(0, 25, 22))
+			f.step(quotaSnap(1, 15, 19))
+			s := quotaSnap(2, 14, 18)
+			switch reason {
+			case "reset":
+				s.ExclusiveAccounts[0].Quota[1].ResetAt = quotaAt(8000)
+			case "above":
+				s.ExclusiveAccounts[0].Quota[1].Remaining = 35
+			case "disabled":
+				s.Config.QuotaRemindersOff = true
+			case "account":
+				s.Grant.AccountID = "other"
+				s.ExclusiveCurrentID = "other"
+				s.ExclusiveAccounts[0].ID = "other"
+			case "user":
+				s.Config.TenantID = "other"
+			}
+			f.step(s)
+			f.step(quotaSnap(3, 13, 18))
+			f.step(quotaSnap(4, 12, 17))
+			if reason == "above" {
+				f.check(t, "5 小时额度快用完了", "本周额度快用完了") // a new crossing
+			} else {
+				f.check(t, "5 小时额度快用完了")
+			}
+		})
+	}
+}
+
+func TestQuotaFirstConsent(t *testing.T) {
+	for _, answer := range []string{"allow", "deny", "disable", "switch", "timeout"} {
+		t.Run(answer, func(t *testing.T) {
+			f := quotaTest(t)
+			asked := 0
+			f.n.b.Check = func() (bool, error) { return false, nil }
+			f.n.b.Authorize = func() (bool, error) {
+				asked++
+				s := quotaSnap(3, 19, 75)
+				switch answer {
+				case "disable":
+					s.Config.QuotaRemindersOff = true
+					f.step(s)
+				case "switch":
+					s.Config.TenantID = "other"
+					f.step(s)
+				case "timeout":
+					time.Sleep(time.Minute)
+				}
+				return answer != "deny", nil
+			}
+			run := func() {
+				f.step(quotaSnap(0, 35, 80))
+				f.step(quotaSnap(1, 28, 76))
+				if asked != 0 {
+					t.Fatal("prompt without a reminder")
+				}
+				f.step(quotaSnap(2, 20, 75))
+			}
+			if answer == "timeout" {
+				synctest.Test(t, func(t *testing.T) { run() })
+			} else {
+				run()
+			}
+			if asked != 1 {
+				t.Fatalf("asked %d times", asked)
+			}
+			if answer == "allow" {
+				f.check(t, "5 小时额度快用完了")
+				return
+			}
+			f.check(t)
+			log, err := agent.LoadQuotaReminderLog(f.r.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range log {
+				if m.Low {
+					t.Fatal("counted a cancelled delivery")
+				}
+			}
+			if answer == "deny" {
+				f.step(quotaSnap(3, 0, 70))
+				if asked != 1 {
+					t.Fatal("prompt repeated")
+				}
+				f.check(t)
+			}
+		})
+	}
+}
+
+func TestQuotaDamagedLog(t *testing.T) {
+	for _, bad := range []string{"", "{", "[{},1]"} {
+		f := quotaTest(t)
+		path := filepath.Join(f.r.dir, "quota-reminders.json")
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f.step(quotaSnap(0, 35, 80))
+		f.step(quotaSnap(1, 19, 75))
+		f.step(quotaSnap(2, 25, 70))
+		f.step(quotaSnap(3, 18, 65))
+		f.check(t, "5 小时额度快用完了")
+	}
+}
+
+func TestQuotaPermissionDoesNotBlockSnapshots(t *testing.T) {
+	f := quotaTest(t)
+	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	f.n.b.Check = func() (bool, error) { return false, nil }
+	f.n.b.Authorize = func() (bool, error) { close(entered); <-release; close(finished); return true, nil }
+	f.r.observe(quotaSnap(0, 35, 90), f.n)
+	f.r.observe(quotaSnap(1, 19, 85), f.n)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing consent request")
+	}
+	stopped := quotaSnap(2, 17, 80)
+	stopped.Lifecycle.Intent = "stopped"
+	f.r.observe(stopped, f.n)
+	select {
+	case <-f.r.prepared:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("blocked by consent")
+	}
+	close(release)
+	<-finished
+	f.n.mu.Lock()
+	defer f.n.mu.Unlock()
+	f.check(t)
+}
+
+func TestQuotaNoPromptForDuplicatesOrUnreportedRecovery(t *testing.T) {
+	f := quotaTest(t)
+	f.step(quotaSnap(0, 35, 90))
+	f.step(quotaSnap(1, 18, 85))
+	f.n.b.Check = func() (bool, error) { return false, nil }
+	f.step(quotaSnap(2, 25, 80))
+	f.step(quotaSnap(3, 18, 75))
+	f.r = &quotaReminders{dir: f.r.dir}
+	f.step(quotaSnap(4, 0, 70))
+	f.step(quotaSnap(5, 1, 65))
+	f.check(t, "5 小时额度快用完了")
+}
+
+func TestQuotaFailedLowAndUnreadableLedger(t *testing.T) {
+	f := quotaTest(t)
+	send := f.n.b.Send
+	f.n.b.Send = func(notification) error { return errors.New("failed") }
+	f.step(quotaSnap(0, 35, 80))
+	f.step(quotaSnap(1, 19, 75))
+	f.n.b.Send = send
+	f.step(quotaSnap(2, 16, 70))
+	f.step(quotaSnap(3, 12, 65))
+	f.check(t, "5 小时额度快用完了")
+	f = quotaTest(t)
+	path := filepath.Join(f.r.dir, "quota-reminders.json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.step(quotaSnap(0, 35, 80))
+	f.step(quotaSnap(1, 19, 75))
+	f.check(t)
+	if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+		t.Fatal("replaced an unreadable path", err)
+	}
+}
+
+func TestQuotaFresherReadingOvertakesDelivery(t *testing.T) {
+	f := quotaTest(t)
+	f.step(quotaSnap(0, 25, 22))
+	old := f.r.next(quotaSnap(1, 15, 19), f.n)
+	if old == nil {
+		t.Fatal("missing first attempt")
+	}
+	f.step(quotaSnap(2, 14, 18))
+	old()
+	f.step(quotaSnap(3, 12, 15))
+	f.check(t, "5 小时额度快用完了", "本周额度快用完了")
 }

@@ -28,6 +28,7 @@ type QuotaReminderCycle struct {
 	Account                      string
 	Seconds, Reset               int64
 	Low, Empty, AwaitingRecovery bool
+	PendingLow                   bool `json:",omitempty"`
 }
 
 func LoadQuotaReminderLog(dir string) (QuotaReminderLog, error) {
@@ -36,8 +37,12 @@ func LoadQuotaReminderLog(dir string) (QuotaReminderLog, error) {
 		return nil, err
 	}
 	var log QuotaReminderLog
-	err = json.Unmarshal(b, &log)
-	return log, err
+	// The ledger is a cache. A truncated write must not silence all future
+	// alerts. Never use a partial decode, or mistake an I/O error for bad JSON.
+	if json.Unmarshal(b, &log) != nil {
+		return nil, nil
+	}
+	return log, nil
 }
 
 func (l QuotaReminderLog) Save(dir string) error {

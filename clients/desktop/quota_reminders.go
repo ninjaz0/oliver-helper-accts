@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,8 +18,10 @@ const (
 
 type quotaReminders struct {
 	dir      string
-	last     quotaReading // owned by the shell event queue
+	last     quotaReading  // only accessed by next, in snapshot order
+	prepared chan struct{} // only accessed by the shell event queue
 	revision atomic.Uint64
+	ledger   sync.Mutex // serialize short file operations, never held while asking for permission
 }
 
 type quotaWindow struct {
@@ -115,15 +118,27 @@ func currentQuota(s desktopSnapshot) (q quotaReading) {
 }
 
 type quotaChange struct {
+	send       bool
 	reading    quotaReading
 	low, empty []quotaWindow
 	recover    []quotaWindow
 }
 
 func (r *quotaReminders) observe(s desktopSnapshot, out notifier) {
-	if send := r.next(s, out); send != nil {
-		go send()
-	}
+	// Keep disk access off the shell event queue. Prepare snapshots in order,
+	// but let the next one invalidate a delivery while the OS asks for consent.
+	prev, done := r.prepared, make(chan struct{})
+	r.prepared = done
+	go func() {
+		if prev != nil {
+			<-prev
+		}
+		send := r.next(s, out)
+		close(done)
+		if send != nil {
+			send()
+		}
+	}()
 }
 
 func (r *quotaReminders) next(s desktopSnapshot, out notifier) func() {
@@ -131,7 +146,8 @@ func (r *quotaReminders) next(s desktopSnapshot, out notifier) func() {
 	first := q.account == "" || prev.account != q.account || q.session != prev.session || !prev.complete
 	if !q.complete {
 		r.revision.Add(1)
-		if first {
+		if first && prev.complete {
+			r.prepare(quotaChange{}) // stopped, disabled, disconnected or switched
 			r.last = quotaReading{}
 		}
 		return nil
@@ -154,10 +170,17 @@ func (r *quotaReminders) next(s desktopSnapshot, out notifier) func() {
 	}
 	r.last = q
 	rev := r.revision.Add(1)
+	change := quotaChange{reading: q}
 	if first {
+		// Keep a pending low from a restart only if the first reading still
+		// supports it. The first sync never sends a notification.
+		if prev.complete {
+			r.prepare(quotaChange{}) // connection or identity changed
+		} else {
+			r.prepare(change)
+		}
 		return nil
 	}
-	change := quotaChange{reading: q}
 	if !q.empty() {
 		change.recover = prev.blocked
 	}
@@ -169,104 +192,180 @@ func (r *quotaReminders) next(s desktopSnapshot, out notifier) func() {
 			switch {
 			case w.left == 0 && old.left > 0:
 				change.empty = append(change.empty, w)
-			case !q.empty() && w.left <= 20 && old.left > 20:
+			case w.left > 0 && w.left <= 20 && old.left > 20:
 				change.low = append(change.low, w)
 			}
 		}
 	}
-	n, ok := out.(*backendNotifier)
-	if !ok || len(change.low)+len(change.empty) == 0 && len(change.recover) == 0 {
+	// A pending warning must previously have been low. Ordinary readings
+	// above the threshold need no file or permission checks.
+	if len(change.low)+len(change.empty)+len(change.recover) == 0 &&
+		!slices.ContainsFunc(prev.windows, func(w quotaWindow) bool { return w.left > 0 && w.left <= 20 }) {
 		return nil
 	}
-	// Native permission checks can block. Do not delay snapshots or wait behind
-	// a prompt and then notify about an account that has already been replaced.
+	n, ok := out.(*backendNotifier)
+	if !ok || n.b.Send == nil {
+		return nil
+	}
+	change.send = true
 	started := time.Now()
+	plan := r.prepare(change)
+	if plan.msg.ID == "" {
+		return nil
+	}
+	valid := func() bool {
+		elapsed := time.Now().Round(0).Sub(started.Round(0))
+		return r.revision.Load() == rev && elapsed >= 0 && elapsed < time.Minute && q.now.Add(elapsed).Before(q.until)
+	}
 	return func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if rev != r.revision.Load() || !n.quotaAllowed() || n.b.Send == nil {
+		allowed := valid() && n.quotaAllowed()
+		r.ledger.Lock()
+		defer r.ledger.Unlock()
+		// A newer reading owns the queue now. It can still deliver a low
+		// that remains true, or discard it after a reset or a change of user.
+		if r.revision.Load() != rev {
 			return
 		}
-		change.deliver(r.dir, func(msg notification) bool {
-			elapsed := time.Now().Round(0).Sub(started.Round(0))
-			return rev == r.revision.Load() && elapsed >= 0 && elapsed < time.Minute && q.now.Add(elapsed).Before(q.until) && n.b.Send(msg) == nil
-		})
+		if !allowed || !valid() {
+			if plan.lowIndex >= 0 {
+				plan.before[plan.lowIndex].PendingLow = false
+				_ = plan.before.Save(r.dir)
+			}
+			return
+		}
+		if plan.reserved.Save(r.dir) != nil {
+			return
+		}
+		if !valid() || n.b.Send(plan.msg) != nil {
+			// Restore pending lows. Failed empty alerts cannot earn a recovery.
+			_ = plan.before.Save(r.dir)
+			return
+		}
+		if len(plan.alerts) > 0 {
+			for _, i := range plan.alerts {
+				plan.reserved[i].AwaitingRecovery = true
+			}
+			_ = plan.reserved.Save(r.dir)
+		}
 	}
 }
 
-// A quota reminder is optional. Neither ask for permission nor publish a
-// settings warning. Windows exposes the actual permission only via WinRT.
 func (n *backendNotifier) quotaAllowed() bool {
-	if !n.start() {
-		return false
+	if n.needsConsent {
+		return n.ready(true)
 	}
-	if !n.needsConsent {
-		return n.channelStatus != nil && n.channelStatus() == "authorized"
-	}
-	if n.b.Check == nil {
-		return false
-	}
-	allowed, err := n.b.Check()
-	return err == nil && allowed
+	// Windows exposes the actual permission only via WinRT.
+	return n.start() && n.channelStatus != nil && n.channelStatus() == "authorized"
 }
 
-// The log is serialized by the notification backend lock. Save the reservation
-// before delivery. Only a successful empty notification can earn a recovery.
-func (c quotaChange) deliver(dir string, send func(notification) bool) {
-	log, err := agent.LoadQuotaReminderLog(dir)
+type quotaPlan struct {
+	msg              notification
+	before, reserved agent.QuotaReminderLog
+	alerts           []int
+	lowIndex         int
+}
+
+func cycleIndex(log *agent.QuotaReminderLog, account string, w quotaWindow) int {
+	for i, m := range *log {
+		if m.Account == account && w.matches(m.Seconds, m.Reset) {
+			return i
+		}
+	}
+	*log = append(*log, agent.QuotaReminderCycle{Account: account, Seconds: w.seconds, Reset: w.reset.Unix()})
+	return len(*log) - 1
+}
+
+// Update the queue in observation order, before waiting for the system dialog.
+// Reserve only the chosen message, and only after permission is granted.
+func (r *quotaReminders) prepare(c quotaChange) quotaPlan {
+	r.ledger.Lock()
+	defer r.ledger.Unlock()
+	log, err := agent.LoadQuotaReminderLog(r.dir)
 	if err != nil {
-		return
+		return quotaPlan{}
 	}
 	q := c.reading
 	log = slices.DeleteFunc(log, func(m agent.QuotaReminderCycle) bool { return m.Reset < q.now.Unix()-oneWeek })
-	var msg notification
-	var alerts []int
-	if len(c.recover) > 0 {
-		for i, m := range log {
-			if m.Account == q.account && m.AwaitingRecovery && slices.ContainsFunc(c.recover, func(w quotaWindow) bool { return w.matches(m.Seconds, m.Reset) }) {
-				log[i].AwaitingRecovery = false
-				msg = notification{ID: quotaID(m, "back"), Title: "额度已恢复"}
-			}
+	dirty := false
+	for i, m := range log {
+		if !m.PendingLow {
+			continue
+		}
+		if m.Account != q.account || !slices.ContainsFunc(q.windows, func(w quotaWindow) bool {
+			return w.matches(m.Seconds, m.Reset) && w.left > 0 && w.left <= 20
+		}) {
+			log[i].PendingLow = false
+			dirty = true
 		}
 	}
-	if msg.ID == "" {
-		windows := c.low
-		empty := len(c.empty) > 0
-		if empty {
-			windows = c.empty
+	for _, w := range c.low {
+		i := cycleIndex(&log, q.account, w)
+		if !log[i].Low && !log[i].Empty {
+			log[i].PendingLow = true
+			dirty = true
 		}
+	}
+	var plan quotaPlan
+	if c.send {
+		plan = c.choose(log)
+		plan.before = log
+	}
+	if dirty && log.Save(r.dir) != nil {
+		return quotaPlan{}
+	}
+	return plan
+}
+
+func (c quotaChange) choose(log agent.QuotaReminderLog) quotaPlan {
+	q := c.reading
+	plan := quotaPlan{reserved: slices.Clone(log), lowIndex: -1}
+	if q.empty() {
 		var selected quotaWindow
-		for _, w := range windows {
-			i := slices.IndexFunc(log, func(m agent.QuotaReminderCycle) bool {
-				return m.Account == q.account && w.matches(m.Seconds, m.Reset)
-			})
-			if i < 0 {
-				i = len(log)
-				log = append(log, agent.QuotaReminderCycle{Account: q.account, Seconds: w.seconds, Reset: w.reset.Unix()})
-			}
-			mark := &log[i]
-			if mark.Empty || !empty && mark.Low {
+		for _, w := range c.empty {
+			i := cycleIndex(&plan.reserved, q.account, w)
+			m := &plan.reserved[i]
+			if m.Empty {
 				continue
 			}
-			if empty {
-				mark.Empty = true
-				alerts = append(alerts, i)
-			} else {
-				mark.Low = true
-			}
-			if msg.ID == "" || empty && w.reset.After(selected.reset) || !empty && w.left < selected.left {
+			m.Empty = true
+			plan.alerts = append(plan.alerts, i)
+			if plan.msg.ID == "" || w.reset.After(selected.reset) {
 				selected = w
-				msg = q.message(*mark, w)
+				plan.msg = q.message(*m, w)
+			}
+		}
+		return plan
+	}
+	for i, m := range log {
+		if m.Account == q.account && m.AwaitingRecovery && slices.ContainsFunc(c.recover, func(w quotaWindow) bool { return w.matches(m.Seconds, m.Reset) }) {
+			plan.reserved[i].AwaitingRecovery = false
+			plan.msg = notification{ID: quotaID(m, "back"), Title: "额度已恢复"}
+		}
+	}
+	if plan.msg.ID != "" {
+		return plan
+	}
+	best := -1
+	var selected quotaWindow
+	for i, m := range log {
+		if m.Account != q.account || !m.PendingLow || m.Low || m.Empty {
+			continue
+		}
+		for _, w := range q.windows {
+			if w.matches(m.Seconds, m.Reset) && (best < 0 || w.left < selected.left) {
+				best, selected = i, w
 			}
 		}
 	}
-	if msg.ID == "" || log.Save(dir) != nil || !send(msg) || len(alerts) == 0 {
-		return
+	if best >= 0 {
+		plan.lowIndex = best
+		plan.reserved[best].PendingLow = false
+		plan.reserved[best].Low = true
+		plan.msg = q.message(log[best], selected)
 	}
-	for _, i := range alerts {
-		log[i].AwaitingRecovery = true
-	}
-	_ = log.Save(dir)
+	return plan
 }
 
 func quotaID(m agent.QuotaReminderCycle, kind string) string {
