@@ -104,7 +104,6 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
     function finish(response) {
       if (!valid(job) || job.result) return;
       clearTimeout(job.timer);
-      job.officialURL = response?.officialURL;
       job.result = diagnose({ snap: session.snap, desktop: session.desktop, signin: session.signin, install: session.install,
         component: component(), offline: globalThis.navigator?.onLine === false, mac: isMac(), id, error: job.error, ...response });
       render(job);
@@ -143,7 +142,7 @@ export function createCheckup({ session, notices, navigate, inventory, exclusive
     const { action } = job.result, id = job.id, v = session.view;
     close();
     if (action === 'done') return;
-    if (action === 'official') return call('open_external', { url: job.officialURL }).catch(e => notices.error(e.message));
+    if (action === 'official') return call('open_external', { target: 'openai_status' }).catch(e => notices.error(e.message));
     if (action === 'settings') return actions.settings();
     if (action === 'update') return navigate('general', 'update');
     if (action === 'login' || action === 'signin') return actions.login();

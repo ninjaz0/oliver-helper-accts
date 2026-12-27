@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -82,16 +81,5 @@ func TestCheckupBridgeScope(t *testing.T) {
 	}
 	if len(c.methods()) != 0 {
 		t.Fatal("checkup must not issue Core operations", c.methods())
-	}
-}
-
-func TestCheckupOfficialPage(t *testing.T) {
-	var state agent.CheckupState
-	if err := json.Unmarshal([]byte(`{"result":"ok","openaiStatus":{"source":"official","url":"https://example.test/"}}`), &state); err != nil {
-		t.Fatal(err)
-	}
-	out := runCheckup(t.Context(), func(context.Context) string { return "ok" }, func(context.Context) agent.CheckupState { return state })
-	if out.OfficialURL != "https://status.openai.com/" {
-		t.Fatal("expected built-in official site")
 	}
 }

@@ -18,10 +18,8 @@ type checkupJobs struct {
 	cancel context.CancelFunc
 }
 type checkupResult struct {
-	// Set by the shell, never read from an incident or the server.
-	OfficialURL string             `json:"officialURL,omitempty"`
-	Site        string             `json:"site"`
-	Cloud       agent.CheckupState `json:"cloud"`
+	Site  string             `json:"site"`
+	Cloud agent.CheckupState `json:"cloud"`
 }
 
 func (b *Bridge) checkup(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -86,9 +84,6 @@ func runCheckup(ctx context.Context, site func(context.Context) string, cloud fu
 	}
 	select {
 	case out.Cloud = <-clouds:
-		if out.Cloud.Incident != nil {
-			out.OfficialURL = "https://status.openai.com/"
-		}
 	case <-cctx.Done():
 	}
 	return out

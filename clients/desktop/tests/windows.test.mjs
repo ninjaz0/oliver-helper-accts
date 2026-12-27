@@ -1251,6 +1251,16 @@ test('checkup ignores a temporarily empty address during a probe', async () => {
   await flush();
 });
 
+test('checkup opens the built-in official status page, never an address from the server', async () => {
+  const openaiStatus = { source: 'official', scope: 'codex', components: ['desktop'], level: 'outage',
+    url: 'https://example.test/', expiresAt: new Date(Date.now() + 60000).toISOString() };
+  const p = await checkupWindow(m => m === 'checkup' ? { site: 'ok', cloud: { result: 'ok', serverTime: new Date().toISOString(), openaiStatus } } : undefined);
+  const button = p.body.querySelector('.exam-primary');
+  assert.match(button.textContent, /看官方页面/);
+  button.emit('click');
+  assert.deepEqual(p.calls.filter(([m]) => m === 'open_external'), [['open_external', { target: 'openai_status' }]]);
+});
+
 test('failed checkup preview can retry with either report button', async () => {
   for (const primary of [true, false]) {
     let attempts = 0;
