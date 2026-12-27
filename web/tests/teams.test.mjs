@@ -50,8 +50,11 @@ test('each state of a team says one thing and offers what can be done', () => {
     assert.match(text(page(late)), /时间到了 正在确认结果/);
     for (const html of [page(late), page({ ...guest, ...late, in: undefined, deal: guest.deal }), teamList([late], now), teamLine(late, now), teamOffer({ id: 'p' }, [late], now), guestPage(late, { now })]) {
       assert.match(html, /正在确认结果/);
-      assert.doesNotMatch(html, /data-ends|data-team-leave|data-team-share|data-team-join|data-guest="register"/);
+      assert.doesNotMatch(html, /data-ends|data-team-share|data-team-join|data-guest="register"/);
     }
+    // Whoever does not want to wait can always have the money back.
+    assert.match(page(late), /data-team-leave>退出拼团/);
+    assert.doesNotMatch(page({ ...guest, ...late, in: undefined }), /data-team-leave/);
   }
 
   const done = { ...team, status: 'done', order: 'ord_1' };

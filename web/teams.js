@@ -78,7 +78,11 @@ export function teamPage(t, { now, order, paid = 0 }) {
   const again = text => `<button type="button" class="btn btn--primary btn--lg" data-team-again="${esc(t.productId)}">${text}</button>`;
   const back = wait ? '' : paid ? `你付的 <strong>${yuanShort(paid)}</strong> 在余额里` : '';
   let title, note, act = '';
-  if (closing) { title = '时间到了'; note = '正在确认结果'; }
+  if (closing) {
+    title = '时间到了';
+    note = '正在确认结果';
+    if (t.in) act = '<button type="button" class="btn btn--lg" data-team-leave>退出拼团</button>';
+  }
   else if (wait) {
     title = `还差 ${missing(t)} 人`;
     note = `剩 ${left(t, now, 'team__left')}，没凑够自动退回 ${yuanShort(t.price)}`;

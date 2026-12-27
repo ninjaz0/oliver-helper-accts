@@ -528,6 +528,9 @@ func (s *Server) RunShop(ctx context.Context) {
 		if err := s.store.SettleTeams(); err != nil {
 			s.shopProblem("拼团到期退款失败", err)
 		}
+		if err := s.store.ReportStuckTeams(); err != nil {
+			s.shopProblem("拼团付款检查失败", err)
+		}
 		if err := s.store.DispatchShop(); err != nil {
 			s.shopProblem("自动交付失败", err)
 		}

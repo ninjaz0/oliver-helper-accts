@@ -2389,6 +2389,40 @@ for (const [name, open] of [['the page of a team', "press('[data-team]');"],
   });
 }
 
+test('the page of a team asks only about the team, and reads the shop once when it is full', async () => {
+  const out = await couponShop(10000, `${quick}${together}
+    world.teams = [team]; world.hasTeams = true; show('wallet'); await flush(); show('shop'); for (let i = 0; i < 4; i++) await flush();
+    press('[data-team]'); for (let i = 0; i < 4; i++) await flush();
+    const asked = { shop: 0, orders: 0, team: 0 }, count = (name, key) => { const was = api[name]; api[name] = (...args) => { asked[key]++; return was(...args); }; };
+    count('shop', 'shop'); count('orders', 'orders'); count('lookTeam', 'team');
+    const some = async () => { const n = asked.team; for (let i = 0; i < 100 && asked.team < n + 3; i++) await new Promise(r => setTimeout(r, 20)); await flush(); return { ...asked, text: root.textContent.replace(/\\s+/g, ' ') }; };
+    const idle = await some(); seen = { ...team, people: [...team.people, { name: '小' }] };
+    const joined = await some(); seen = { ...seen, status: 'done', order: 'ord_1', people: [...seen.people, { name: '林' }] };
+    await new Promise(r => setTimeout(r, 400)); const full = { ...asked, text: root.textContent.replace(/\\s+/g, ' ') };
+    return { idle, joined, full };`);
+  assert.equal(out.idle.team >= 3, true);
+  assert.match(out.idle.text, /还差 2 人/);
+  assert.match(out.joined.text, /还差 1 人/);
+  assert.deepEqual([out.joined.shop, out.joined.orders], [0, 0]);
+  assert.doesNotMatch(out.full.text, /还差/);
+  assert.equal(out.full.shop, 1);
+});
+
+test('whoever does not want to wait for the result can leave', async () => {
+  const out = await couponShop(10000, `${quick}${together}
+    Object.assign(team, { endsAt: new Date(Date.now() - 1000).toISOString() }); world.teams = [team]; world.hasTeams = true;
+    show('wallet'); await flush(); show('shop'); for (let i = 0; i < 4; i++) await flush();
+    press('[data-team]'); for (let i = 0; i < 4; i++) await flush();
+    const waiting = root.textContent.includes('正在确认结果'), places = [];
+    api.leaveTeam = async (id, seat) => { places.push([id, seat]); seen = { ...team, in: undefined, left: true, people: [], status: 'failed', own: 6800 }; return seen; };
+    press('[data-team-leave]'); await flush(); const asks = text(); await new Promise(r => setTimeout(r, 520)); press('[form="leave-form"]'); for (let i = 0; i < 6; i++) await flush();
+    return { waiting, places, asks, after: root.textContent.replace(/\\s+/g, ' ') };`);
+  assert.equal(out.waiting, true);
+  assert.match(out.asks, /61/);
+  assert.deepEqual(out.places, [['team_1', 'ord_1']]);
+  assert.doesNotMatch(out.after, /正在确认结果/);
+});
+
 /** Two users one after the other in the same page. Answers can be held back. */
 async function twoUsers(hash, now) {
   page.setDefaultTimeout(4000);

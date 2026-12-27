@@ -186,6 +186,12 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 	} else if done {
 		return false, requireOne(tx.Exec(`UPDATE topup_purchases SET status='failed',reason='付款期间已购买过这件商品' WHERE topup_no=? AND status='waiting'`, t.No))
 	}
+	if v.team != nil {
+		// Whoever paid before goes first. If that does not work now, this waits as well.
+		if ready, err := s.teamTurnTx(tx, v.team.id, p.ProductID, t.No); err != nil || !ready {
+			return false, err
+		}
+	}
 	if _, err = tx.Exec(`SAVEPOINT purchase`); err != nil {
 		return false, err
 	}

@@ -1214,16 +1214,18 @@ func TestLateTeamsAmongManyPayments(t *testing.T) {
 	exclusiveOK(t, f.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50)
  INSERT INTO team_buys(id,code,product_id,name,plan,days,rebate_bp,list,price,floor,need,created_at,ends_at) SELECT 'team'||i,'c'||i,?1,'x','plus',28,0,10000,9000,1,3,?2,?3 FROM n`, p.ID, f.unix(-time.Hour), f.unix(-time.Minute)))
 	exclusiveOK(t, f.exec(`INSERT INTO team_payments(topup_no,team_id,price,floor,need,hours) SELECT no,'team'||(1+rowid%50),9000,1,3,24 FROM topups`))
-	var plan []string
-	exclusiveOK(t, eachRow(f.st.db, `EXPLAIN QUERY PLAN SELECT `+teamColumns+` FROM team_buys b `+lateTeamsSQL, func(rows *sql.Rows) error {
-		var id, parent, unused int
-		var step string
-		err := rows.Scan(&id, &parent, &unused, &step)
-		plan = append(plan, step)
-		return err
-	}, f.unix(0)))
-	if text := strings.Join(plan, "\n"); strings.Contains(text, "SCAN m") || strings.Contains(text, "SCAN u") || strings.Contains(text, "SCAN p") || !strings.Contains(text, "idx_team_payments") || !strings.Contains(text, "idx_team_waiting") {
-		t.Fatal(text)
+	for _, q := range []string{lateTeamsSQL, stuckTeamsSQL} {
+		var plan []string
+		exclusiveOK(t, eachRow(f.st.db, `EXPLAIN QUERY PLAN SELECT `+teamColumns+` FROM team_buys b `+q, func(rows *sql.Rows) error {
+			var id, parent, unused int
+			var step string
+			err := rows.Scan(&id, &parent, &unused, &step)
+			plan = append(plan, step)
+			return err
+		}, f.unix(0)))
+		if text := strings.Join(plan, "\n"); strings.Contains(text, "SCAN m") || strings.Contains(text, "SCAN u") || strings.Contains(text, "SCAN p") || !strings.Contains(text, "idx_team_payments") || !strings.Contains(text, "idx_team_waiting") {
+			t.Fatal(text)
+		}
 	}
 	start := time.Now()
 	due, err := teamsWhere(f.st.db, lateTeamsSQL, f.unix(0))
@@ -1231,4 +1233,214 @@ func TestLateTeamsAmongManyPayments(t *testing.T) {
 		t.Fatal(len(due), err)
 	}
 	t.Log("50 teams among 20000 payments:", time.Since(start))
+	start = time.Now()
+	tx, err := f.st.db.Begin()
+	exclusiveOK(t, err)
+	defer tx.Rollback()
+	if first, err := earlierPaymentTx(tx, "team7", p.ID, ""); err != nil || first != "" {
+		t.Fatal(first, err)
+	}
+	t.Log("whose turn it is:", time.Since(start))
+}
+
+func (f *shopFixture) pauseShop(on bool) {
+	f.t.Helper()
+	set, err := f.st.ShopSettings()
+	exclusiveOK(f.t, err)
+	set.Paused = on
+	exclusiveOK(f.t, f.st.SaveShopSettings(set, "platform"))
+}
+
+// Money that came first gets the place, also if its order had to wait and somebody else
+// is quicker once it goes on.
+func TestEarlierMoneyGetsTheLastPlace(t *testing.T) {
+	waited := map[string]func(*shopFixture, Topup){
+		"maintenance": func(f *shopFixture, first Topup) {
+			f.pauseShop(true)
+			f.arrive(first)
+			f.now = f.now.Add(time.Minute)
+			f.pauseShop(false)
+		},
+		"a fault": func(f *shopFixture, first Topup) { f.arriveUnsettled(first) },
+	}
+	for name, wait := range waited {
+		for _, later := range []string{"payment", "payment within the second", "balance", "payment page"} {
+			t.Run(name+", then "+later, func(t *testing.T) {
+				f := newShop(t)
+				p := f.teams()
+				u := f.rich("alice", "bob", "rich")
+				one, two := f.quickUser("one"), f.quickUser("two")
+				v := f.team(u[0], p, "")
+				f.team(u[1], p, v.Code)
+				first := f.payTeam(one, p, 9000, v.Code)
+				second := f.payTeam(two, p, 9000, v.Code)
+				wait(f, first)
+				if later != "payment within the second" {
+					f.now = f.now.Add(time.Second)
+				}
+				switch later {
+				case "balance":
+					_, err := f.tryTeam(u[2], p, 9000, v.Code)
+					wantCode(t, err, "team_full")
+					f.wallet(u[2], 9000, 1000)
+				case "payment page":
+					c := f.teamBuy(p, 9000, v.Code)
+					c.Amount = 9000
+					_, err := f.request(Buyer{Tenant: f.quickUser("three")}, c)
+					wantCode(t, err, "team_full")
+				default:
+					f.arrive(second)
+					if q := f.purchase(second); q.Status != PurchaseFailed || q.Reason != "这个团已经满了" {
+						t.Fatalf("%+v", q)
+					}
+					f.wallet(two, 9000, 0)
+				}
+				exclusiveOK(t, f.st.SettlePurchases())
+				if q := f.purchase(first); q.Status != PurchasePlaced {
+					t.Fatalf("%+v", q)
+				}
+				f.orders(one, 1)
+				f.wallet(one, 0, 0)
+				f.teamIs(v.ID, TeamDone, 3)
+				f.teamBooks()
+			})
+		}
+	}
+}
+
+// The same for the last new team of a product.
+func TestEarlierMoneyStartsTheLastTeam(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	f.offer(p, TeamOfferInput{Active: true, Price: 9000, Need: 3, Hours: 24, Total: 3})
+	first, second := f.payTeam(f.quickUser("one"), p, 9000, ""), f.payTeam(f.quickUser("two"), p, 9000, "")
+	f.arriveUnsettled(first)
+	_, err := f.tryTeam(f.rich("rich")[0], p, 9000, "")
+	wantCode(t, err, "team_gone")
+	f.arrive(second)
+	if a, b := f.purchase(first), f.purchase(second); a.Status != PurchasePlaced || b.Status != PurchaseFailed {
+		t.Fatalf("%+v %+v", a, b)
+	}
+	f.teamBooks()
+}
+
+// One request does not work off any number of others.
+func TestManyEarlierPayments(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	u := f.rich("alice", "bob")
+	v := f.team(u[0], p, "")
+	var all []Topup
+	for i := range teamTurns + 3 {
+		id := f.quickUser(fmt.Sprint("gone", i))
+		all = append(all, f.payTeam(id, p, 9000, v.Code))
+	}
+	for i, top := range all {
+		f.arriveUnsettled(top)
+		f.setStatus(f.named(fmt.Sprint("gone", i)), "suspended") // so none of them takes a place
+	}
+	_, err := f.tryTeam(u[1], p, 9000, v.Code)
+	wantCode(t, err, "purchase_waiting")
+	f.wallet(u[1], 9000, 1000)
+	last := f.payTeam2(f.quickUser("late"), p, 9000, v.Code)
+	if DenialCode(last) != "purchase_waiting" {
+		t.Fatal(last)
+	}
+	exclusiveOK(t, f.st.SettlePurchases())
+	for _, top := range all {
+		if q := f.purchase(top); q.Status != PurchaseFailed {
+			t.Fatalf("%+v", q)
+		}
+	}
+	f.team(u[1], p, v.Code)
+	f.teamIs(v.ID, TeamWaiting, 2)
+	f.teamBooks()
+}
+
+func (f *shopFixture) payTeam2(user string, p Product, amount int64, code string) error {
+	c := f.teamBuy(p, 9000, code)
+	c.Amount = amount
+	_, err := f.request(Buyer{Tenant: user}, c)
+	return err
+}
+
+func (f *shopFixture) named(user string) (id string) {
+	f.t.Helper()
+	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT id FROM tenants WHERE username=?`, user).Scan(&id))
+	return id
+}
+
+// The order of somebody who has paid in time fails again and again. Nobody else gets the
+// place, nobody is paid back against their will, and the administrator hears of it once.
+func TestStuckTeamPayment(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	u := f.rich("alice", "bob")
+	one, two := f.quickUser("one"), f.quickUser("two")
+	v := f.team(u[0], p, "")
+	f.team(u[1], p, v.Code)
+	f.now = f.now.Add(24*time.Hour - time.Minute)
+	first, second := f.payTeam(one, p, 9000, v.Code), f.payTeam(two, p, 9000, v.Code)
+	exclusiveOK(t, f.exec(`CREATE TRIGGER broken BEFORE INSERT ON team_seats WHEN new.tenant_id='`+one+`' BEGIN SELECT RAISE(ABORT,'broken'); END`))
+	f.arrive(first)
+	f.now = f.now.Add(time.Second)
+	f.arrive(second)
+	alerts := func() (n int) {
+		t.Helper()
+		list, err := f.st.Alerts(100)
+		exclusiveOK(t, err)
+		for _, a := range list {
+			if a.Kind == "team_stuck" {
+				n += int(a.Count)
+				if a.Subject != v.ID || !strings.Contains(a.Detail, p.Name) {
+					t.Fatalf("%+v", a)
+				}
+			}
+		}
+		return n
+	}
+	tick := func() {
+		t.Helper()
+		if err := f.st.SettlePurchases(); err == nil {
+			t.Fatal("not broken")
+		}
+		exclusiveOK(t, f.st.SettleTeams())
+		exclusiveOK(t, f.st.ReportStuckTeams())
+	}
+	f.now = f.now.Add(9*time.Minute + 58*time.Second)
+	tick()
+	if alerts() != 0 {
+		t.Fatal("too early")
+	}
+	f.pauseShop(true)
+	f.now = f.now.Add(time.Hour)
+	exclusiveOK(t, f.st.ReportStuckTeams())
+	if alerts() != 0 {
+		t.Fatal("nothing is wrong while the shop is closed")
+	}
+	f.pauseShop(false)
+	for range 3 {
+		tick()
+		exclusiveOK(t, f.st.MarkAlertsSeen(1<<40)) // also after somebody has read it
+		f.now = f.now.Add(2 * time.Hour)
+	}
+	if n := alerts(); n != 1 {
+		t.Fatal(n, "alerts")
+	}
+	f.teamIs(v.ID, TeamWaiting, 2)
+	f.wallet(one, 9000, 0)
+	f.wallet(two, 9000, 0)
+	f.teamBooks()
+	// Alice does not want to wait.
+	exclusiveOK(t, f.leave(v.ID, u[0]))
+	f.wallet(u[0], 9000, 1000)
+	f.teamBooks()
+	exclusiveOK(t, f.exec(`DROP TRIGGER broken`))
+	exclusiveOK(t, f.st.SettlePurchases())
+	f.teamIs(v.ID, TeamDone, 3)
+	if list, _ := f.st.Teams(one); len(list) != 1 || list[0].Status != TeamDone {
+		t.Fatalf("%+v", list)
+	}
+	f.orders(two, 1)
+	f.teamBooks()
 }

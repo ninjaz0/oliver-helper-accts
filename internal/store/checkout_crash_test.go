@@ -566,6 +566,20 @@ func crashCases() []crashCase {
 			w.finish(1, 0, 0)
 			w.teamIs(v.ID, TeamDone, 3)
 		}},
+		{"money came first, somebody else is quicker", teamed(stocked(2000, 500)), func(w *crashWorld, p []Product) {
+			v := w.joined("bob", p[0], "")
+			w.joined("carol", p[0], v.Code)
+			mine := w.teamPayment(p[0], 6500, v.Code)
+			var other Topup
+			w.calm(func() {
+				other = w.payTeam(w.quickUser("dave"), p[0], 9000, v.Code)
+				w.arriveUnsettled(*mine)
+			})
+			w.pay(&other)
+			w.finish(1, 0, 0)
+			w.teamIs(v.ID, TeamDone, 3)
+			w.wallet(w.named("dave"), 9000, 0)
+		}},
 		{"team ended by the administrator", teamed(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
 			v := w.joined("", p[0], "")
 			w.joined("bob", p[0], v.Code)
@@ -856,7 +870,7 @@ func (w *crashWorld) calm(do func()) {
 
 func (w *crashWorld) named(user string) (id string) {
 	w.t.Helper()
-	w.calm(func() { exclusiveOK(w.t, w.st.db.QueryRow(`SELECT id FROM tenants WHERE username=?`, user).Scan(&id)) })
+	w.calm(func() { id = w.shopFixture.named(user) })
 	return id
 }
 

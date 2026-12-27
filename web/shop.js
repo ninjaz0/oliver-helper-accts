@@ -253,12 +253,15 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
   // invited, and the server is asked every few seconds what became of it, for as long
   // as it takes. A team on screen is asked about anyway while it fills up. All of this
   // is quiet, and whatever somebody does themselves comes first: see polls.
+  //
+  // Only the teams are asked about. The page is read once more when one of them is over.
   const polls = createLatestRequest();
   let ticking, turns = 0;
+  const listed = async task => (await api.teams(task)).teams;
   const pages = {
-    shop: { read: task => readShop(task), draw: (v, money) => drawShop(v, money), again: () => drawShop([shop, orders], false), teams: () => shop?.teams },
-    teams: { read: task => readTeams(task), draw: v => drawTeams(v), again: () => drawTeams([{ teams: mine }, { orders }]), teams: () => mine },
-    team: { read: task => readTeam(task), draw: (v, money) => drawTeam(v, money), again: () => drawTeam(shownTeam, false), teams: () => team ? [team] : [] },
+    shop: { look: listed, read: task => readShop(task), draw: (v, money) => drawShop(v, money), again: () => drawShop([shop, orders], false), teams: () => shop?.teams },
+    teams: { look: listed, read: task => readTeams(task), draw: v => drawTeams(v), again: () => drawTeams([{ teams: mine }, { orders }]), teams: () => mine },
+    team: { look: async task => [await api.lookTeam(teamCode, task)], read: task => readTeam(task), draw: (v, money) => drawTeam(v, money), again: () => drawTeam(shownTeam, false), teams: () => team ? [team] : [] },
   };
   function tick() {
     clearInterval(ticking);
@@ -272,12 +275,21 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
       else if ((view === 'team' || waits().some(t => ended(t, now()))) && ++turns % 8 === 0) poll(view);
     }, 1000);
   }
-  /** Reads a page once more. Without an answer it stays as it is until the next turn. */
+  /** Without an answer a page stays as it is until the next turn. */
   async function poll(name) {
-    const task = polls.next(name), mark = moneyMark();
+    const task = polls.next(name), mark = moneyMark(), page = pages[name];
+    const current = () => polls.isCurrent(task) && view === name && !root.inert && !modal?.instanceId;
     try {
-      const v = await pages[name].read(task);
-      if (polls.isCurrent(task) && view === name && !root.inert && !modal?.instanceId) pages[name].draw(v, mark === moneyMark());
+      const latest = await page.look(task);
+      if (!current()) return;
+      const waits = page.teams().filter(t => t.status === 'waiting'), as = t => latest.find(x => x.id === t.id);
+      if (waits.some(t => as(t)?.status !== t.status)) {
+        const v = await page.read(task);
+        if (current()) page.draw(v, mark === moneyMark());
+      } else if (name === 'team' && JSON.stringify(latest[0]) !== JSON.stringify(team)) {
+        const [, data, order] = shownTeam;
+        drawTeam([latest[0], data, order], false); // somebody has come or gone
+      }
     } catch { /* next time then */ }
   }
 

@@ -242,6 +242,19 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 			return CheckoutResult{}, err
 		}
 	}
+	if c.Buy != nil && c.Buy.Team != nil {
+		var t team
+		if c.Buy.Team.Code != "" {
+			if t, err = teamByCodeTx(tx, c.Buy.Team.Code); err != nil {
+				return CheckoutResult{}, err
+			}
+		}
+		if ready, err := s.teamTurnTx(tx, t.id, c.Buy.ProductID, ""); err != nil {
+			return CheckoutResult{}, err
+		} else if !ready {
+			return CheckoutResult{}, errTeamTurn
+		}
+	}
 	var v CheckoutResult
 	delivered := false
 	switch {

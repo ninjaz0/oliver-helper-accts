@@ -87,6 +87,7 @@ type Server struct {
 	trustProxy          bool
 	releasesDir         string
 	streamMu            sync.Mutex
+	guessing            sync.Mutex // see guessed
 	deviceLocks         [256]sync.Mutex
 	closing             bool
 	gone                context.Context // over once the streams of a closing server have to end

@@ -1,11 +1,15 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
@@ -180,4 +184,63 @@ func TestPayingForATeamOverHTTP(t *testing.T) {
 	if out := fmt.Sprint(f.user.do("POST", "/api/shop/orders", map[string]any{"productId": id, "price": 6100, "idem": "x", "team": map[string]any{}}, 400)); out == "" {
 		t.Fatal(out)
 	}
+}
+
+// Many people behind one address open a link at the same moment.
+func TestRightCodesAtOnce(t *testing.T) {
+	f := newShopServer(t)
+	id := f.plus(6800)
+	f.fund(100000)
+	f.openTeams(2)
+	f.openGifts(2)
+	f.teamOffer(id, nil, 200)
+	team := f.user.do("POST", "/api/shop/teams", teamBody(id, 6100, ""), 200)["code"]
+	gift := f.user.do("POST", "/api/shop/gifts", f.gift(id, 6800), 200)["code"]
+	guest := f.at(t, "198.51.100.40")
+	ask := func(path string, code any, n int) map[int]int {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		got := map[int]int{}
+		for range n {
+			wg.Go(func() {
+				status := guest.answer(path, map[string]any{"code": code})
+				mu.Lock()
+				got[status]++
+				mu.Unlock()
+			})
+		}
+		wg.Wait()
+		return got
+	}
+	for path, code := range map[string]any{"/api/team/look": team, "/api/gift/look": gift, "/api/gift/cover": gift} {
+		if got := ask(path, code, 40); got[200] != 40 {
+			t.Fatal(path, got)
+		}
+	}
+	// Nor does a right one hide wrong ones, or make room for more of them.
+	for path, code := range map[string]any{"/api/team/look": "AAAAAAAAAAAA"} {
+		if got := ask(path, code, 60); got[400] != inviteGuesses || got[429] != 60-inviteGuesses {
+			t.Fatal(path, got)
+		}
+	}
+	for path, code := range map[string]any{"/api/team/look": team, "/api/gift/look": gift} {
+		if got := ask(path, code, 5); got[429] != 5 {
+			t.Fatal(path, got)
+		}
+	}
+	guest = f.at(t, "198.51.100.41")
+	if got := ask("/api/gift/look", "AAAA-BBBB-CCCC-DDDD", 60); got[400] != inviteGuesses || got[429] != 60-inviteGuesses {
+		t.Fatal(got)
+	}
+}
+
+// answer may be used by several goroutines, other than do.
+func (b *browser) answer(path string, body any) int {
+	raw, _ := json.Marshal(body)
+	r := httptest.NewRequest("POST", "https://accts.test"+path, bytes.NewReader(raw))
+	r.Header.Set("Content-Type", "application/json")
+	r.RemoteAddr = b.ip + ":5000"
+	w := httptest.NewRecorder()
+	b.h.ServeHTTP(w, r)
+	return w.Code
 }
