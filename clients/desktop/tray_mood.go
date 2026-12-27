@@ -43,8 +43,12 @@ func readTray(s desktopSnapshot, now time.Time) trayReading {
 	if r.visual.face == brand.Attention {
 		return r
 	}
-	if s.Cached || s.Stale || s.Busy {
+	if s.Stale || s.Busy {
 		r.unavailable = true
+		return r
+	}
+	if s.Cached {
+		// On Mac the local status remains valid without a connected helper.
 		return r
 	}
 	if !s.Enrolled || s.ActiveAccount.Source != "cloud" {

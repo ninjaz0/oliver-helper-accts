@@ -365,11 +365,10 @@ func (s *Shell) deliver(ev pushEvent) {
 			s.observeTray(r)
 		}
 		return
-	case "tray_wake":
-		s.moods.schedule(time.Time{}, nil) // re-arm against wall time after sleep
-		s.refreshMood()
-		return
-	case "tray_refresh":
+	case "tray_wake", "tray_refresh":
+		// A one-shot timer may have fired before the wall-clock deadline.
+		// Forget it so the same deadline can be armed again.
+		s.moods.schedule(time.Time{}, nil)
 		s.refreshMood()
 		return
 	case "core_error", "background_state":

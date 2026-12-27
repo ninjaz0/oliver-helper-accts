@@ -190,6 +190,37 @@ func TestTrayExpiryAfterWake(t *testing.T) {
 	})
 }
 
+func TestTrayCachedIdle(t *testing.T) {
+	now := time.Now()
+	for _, previous := range []string{"托管中", "重连中", "启动时未托管"} {
+		t.Run(previous, func(t *testing.T) {
+			var m trayMoods
+			m.reading.visual = visualForTone(toneGray)
+			observe := func(s desktopSnapshot) {
+				m.observe(readTray(s, now), now, true, func() bool { return false })
+			}
+			if previous != "启动时未托管" {
+				s := moodSnapshot()
+				s.View.StatusText = previous
+				if previous == "重连中" {
+					s.ConnectionState = "reconnecting"
+					s.View.TrayTone = toneYellow
+				}
+				observe(s)
+			}
+			idle := desktopSnapshot{HostRevision: 2, Cached: true}
+			idle.Enrolled = true
+			idle.ConnectionState = "disconnected"
+			idle.View = agent.BuildSnapshotView(idle.LocalSnapshot, now)
+			observe(idle)
+			v, deadline := m.frame(now, true)
+			if v != visualForTone(toneGray) || m.reading.status != "未托管" || !deadline.IsZero() {
+				t.Fatalf("cached idle state: %v %q %v", v, m.reading.status, deadline)
+			}
+		})
+	}
+}
+
 func TestTrayFailedRead(t *testing.T) {
 	b, c, _ := newTestBridge(t)
 	var m trayMoods
