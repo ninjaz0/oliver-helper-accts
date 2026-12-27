@@ -239,7 +239,8 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 			Coupon    string          `json:"coupon"`
 			// Team is there for a place in a team, with a code if it is not a new one.
 			Team *struct {
-				Code string `json:"code"`
+				Code  string `json:"code"`
+				Offer int64  `json:"offer"`
 			} `json:"team"`
 		} `json:"buy"`
 	}
@@ -257,7 +258,7 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 	if b := in.Buy; b != nil {
 		c.Buy = &store.OrderRequest{ProductID: b.ProductID, ParentID: b.ParentID, Price: b.Price, Seen: b.Seen, Coupon: b.Coupon}
 		if b.Team != nil {
-			c.Buy.Team = &store.TeamClaim{Code: b.Team.Code}
+			c.Buy.Team = &store.TeamClaim{Code: b.Team.Code, Offer: b.Team.Offer}
 		}
 	}
 	if in.Amount <= 0 {

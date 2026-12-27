@@ -1,7 +1,8 @@
 -- Buying together: so many people pay a lower price, and each of them gets an order
--- of their own. An older server ignores these tables. It neither delivers nor pays
--- back what waits here, so nobody goes back to one while a team is waiting, see
--- docs/shop/group-buy.md.
+-- of their own. An older server ignores these tables: it neither delivers nor pays
+-- back what waits here, and it takes a payment for a team for one of a single product.
+-- So once there was a team or such a payment, nobody goes back to one that knows no
+-- teams. Rows are never deleted, see docs/shop/group-buy.md for the question to ask.
 
 -- What can be bought together. The administrator changes it, teams keep their terms.
 CREATE TABLE IF NOT EXISTS team_offers (
@@ -11,7 +12,9 @@ CREATE TABLE IF NOT EXISTS team_offers (
     need INTEGER NOT NULL CHECK(need BETWEEN 2 AND 10),
     hours INTEGER NOT NULL CHECK(hours BETWEEN 1 AND 72),
     -- How many may be sold like this altogether, 0 for any number.
-    total INTEGER NOT NULL DEFAULT 0 CHECK(total>=0)
+    total INTEGER NOT NULL DEFAULT 0 CHECK(total>=0),
+    -- Of what a buyer agrees to: price, need and hours.
+    version INTEGER NOT NULL DEFAULT 1
 );
 
 -- product_id is no foreign key: an older server could not delete the product.
@@ -67,11 +70,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_team_seat_product ON team_seats(tenant_id,
 
 -- A payment for a place in a team, or for a new one (team_id empty) at these terms.
 CREATE TABLE IF NOT EXISTS team_payments (
-    topup_no TEXT PRIMARY KEY REFERENCES topups(no),
+    -- Its counter tells for good that there was one.
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    topup_no TEXT NOT NULL UNIQUE REFERENCES topups(no),
     team_id TEXT NOT NULL DEFAULT '',
     price INTEGER NOT NULL,
     floor INTEGER NOT NULL,
     need INTEGER NOT NULL,
     hours INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_team_payments ON team_payments(team_id) WHERE team_id<>'';
+CREATE INDEX IF NOT EXISTS idx_team_payments ON team_payments(team_id);

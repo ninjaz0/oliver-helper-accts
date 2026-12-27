@@ -36,7 +36,12 @@ func (s *Server) teamGuess(w http.ResponseWriter, r *http.Request, tenant string
 		writeStoreErr(w, err)
 		return
 	}
-	s.guess(w, []string{"invite:" + s.loginSource(r)}, known, tenant, func() (any, error) { return s.store.LookTeam(tenant, in.Code) })
+	s.guess(w, []string{"invite:" + s.loginSource(r)}, known, tenant, func() (any, error) {
+		if tenant == "" {
+			return s.store.CoverOfTeam(in.Code)
+		}
+		return s.store.LookTeam(tenant, in.Code)
+	})
 }
 
 func (s *Server) handleTeamCover(w http.ResponseWriter, r *http.Request) { s.teamGuess(w, r, "") }
@@ -56,6 +61,7 @@ func (s *Server) handleTeamJoin(w http.ResponseWriter, r *http.Request, a authCt
 	var in struct {
 		ProductID string          `json:"productId"`
 		Code      string          `json:"code"`
+		Offer     int64           `json:"offer"`
 		Price     int64           `json:"price"`
 		Idem      string          `json:"idem"`
 		Seen      *store.SeenShop `json:"seen"`
@@ -66,7 +72,7 @@ func (s *Server) handleTeamJoin(w http.ResponseWriter, r *http.Request, a authCt
 	if !s.admit(w, "下单过于频繁，请稍后再试", usageQuota{"order:" + a.tenantID, 10, time.Minute}) {
 		return
 	}
-	buy := &store.OrderRequest{ProductID: in.ProductID, Price: in.Price, Seen: in.Seen, Team: &store.TeamClaim{Code: in.Code}}
+	buy := &store.OrderRequest{ProductID: in.ProductID, Price: in.Price, Seen: in.Seen, Team: &store.TeamClaim{Code: in.Code, Offer: in.Offer}}
 	v, err := s.checkout(r.Context(), store.Buyer{Tenant: a.tenantID}, store.Checkout{Idem: in.Idem, Buy: buy})
 	if err == nil && v.Team == nil {
 		err = errPaymentArrived
@@ -75,7 +81,13 @@ func (s *Server) handleTeamJoin(w http.ResponseWriter, r *http.Request, a authCt
 }
 
 func (s *Server) handleTeamLeave(w http.ResponseWriter, r *http.Request, a authCtx) {
-	reply(w, map[string]bool{"ok": true}, s.store.LeaveTeam(r.PathValue("id"), a.tenantID))
+	var in struct {
+		Seat string `json:"seat"`
+	}
+	if !decodeStrictJSON(w, r, &in, "请刷新页面") {
+		return
+	}
+	reply(w, map[string]bool{"ok": true}, s.store.LeaveTeam(r.PathValue("id"), in.Seat, a.tenantID))
 }
 
 // ---------- for the administrator ----------

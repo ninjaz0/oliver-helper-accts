@@ -28,7 +28,7 @@ func (f *shopServer) teamOffer(product string, more map[string]any, status int) 
 }
 
 func teamBody(product string, price int, code string) map[string]any {
-	return map[string]any{"productId": product, "price": price, "code": code, "idem": store.NewID("t"), "seen": map[string]any{"after": "", "version": 1}}
+	return map[string]any{"productId": product, "price": price, "code": code, "offer": 1, "idem": store.NewID("t"), "seen": map[string]any{"after": "", "version": 1}}
 }
 
 func TestTeamsOverHTTP(t *testing.T) {
@@ -64,7 +64,7 @@ func TestTeamsOverHTTP(t *testing.T) {
 	}
 	f.openTeams(2)
 	shop, _ = f.sees(t)
-	if deal := shop["products"].([]any)[0].(map[string]any)["team"].(map[string]any); deal["price"] != 6100.0 || deal["need"] != 2.0 || deal["hours"] != 24.0 || deal["base"] != 6800.0 || deal["baseName"] != "普通价" {
+	if deal := shop["products"].([]any)[0].(map[string]any)["team"].(map[string]any); deal["price"] != 6100.0 || deal["need"] != 2.0 || deal["hours"] != 24.0 || deal["offer"] != 1.0 || deal["base"] != 6800.0 || deal["baseName"] != "普通价" {
 		t.Fatal(deal)
 	}
 
@@ -81,7 +81,7 @@ func TestTeamsOverHTTP(t *testing.T) {
 	}
 	// What a stranger with the link gets to know: no names, no numbers.
 	cover := guest.do("POST", "/api/team/look", map[string]any{"code": strings.ToLower(code)}, 200)
-	if got := slices.Sorted(maps.Keys(cover)); !reflect.DeepEqual(got, []string{"code", "days", "endsAt", "id", "list", "name", "need", "people", "plan", "price", "productId", "status"}) || cover["id"] != "" || cover["list"] != 6800.0 {
+	if got := slices.Sorted(maps.Keys(cover)); !reflect.DeepEqual(got, []string{"code", "days", "endsAt", "list", "name", "need", "now", "people", "plan", "price", "status"}) || cover["list"] != 6800.0 {
 		t.Fatal(got, cover)
 	}
 	if p := cover["people"].([]any)[0].(map[string]any); len(p) != 1 || len([]rune(p["name"].(string))) != 1 {
@@ -116,13 +116,19 @@ func TestTeamsOverHTTP(t *testing.T) {
 	if len(rows) != 1 || rows[0].(map[string]any)["signups"] != 1.0 || rows[0].(map[string]any)["paid"] != 12200.0 {
 		t.Fatal(rows)
 	}
-	next := f.user.do("POST", "/api/shop/teams", map[string]any{"productId": id, "price": 6100, "code": "", "idem": "next", "seen": nil}, 200)
+	next := f.user.do("POST", "/api/shop/teams", map[string]any{"productId": id, "price": 6100, "code": "", "offer": 1, "idem": "next", "seen": nil}, 200)
 	f.boss.do("POST", teamPath+"/"+next["id"].(string)+"/end", map[string]any{}, 200)
 	f.cash(t, 93900)
-	last := f.user.do("POST", "/api/shop/teams", map[string]any{"productId": id, "price": 6100, "code": "", "idem": "last", "seen": nil}, 200)
-	f.user.do("POST", "/api/shop/teams/"+last["id"].(string)+"/leave", map[string]any{}, 200)
+	last := f.user.do("POST", "/api/shop/teams", map[string]any{"productId": id, "price": 6100, "code": "", "offer": 1, "idem": "last", "seen": nil}, 200)
+	f.user.do("POST", "/api/shop/teams/"+last["id"].(string)+"/leave", map[string]any{"seat": last["seat"]}, 200)
 	f.cash(t, 93900)
-	guest.do("POST", "/api/shop/teams/"+last["id"].(string)+"/leave", map[string]any{}, 404)
+	guest.do("POST", "/api/shop/teams/"+last["id"].(string)+"/leave", map[string]any{"seat": last["seat"]}, 404)
+	// After the product is gone a stranger still learns nothing more.
+	f.boss.do("DELETE", "/api/admin/shop/products/"+id, map[string]any{"version": 1}, 200)
+	bare := f.at(t, "198.51.100.30").do("POST", "/api/team/look", map[string]any{"code": code}, 200)
+	if got := slices.Sorted(maps.Keys(bare)); !reflect.DeepEqual(got, []string{"code", "days", "endsAt", "name", "need", "now", "people", "plan", "price", "status"}) {
+		t.Fatal(got)
+	}
 }
 
 // A code that is wrong counts, one that is right does not, and both sides share the
@@ -151,7 +157,11 @@ func TestPayingForATeamOverHTTP(t *testing.T) {
 	id := f.plus(6800)
 	f.openTeams(2)
 	f.teamOffer(id, nil, 200)
-	buy := map[string]any{"productId": id, "parentId": "", "price": 6100, "seen": nil, "team": map[string]any{"code": ""}}
+	buy := map[string]any{"productId": id, "parentId": "", "price": 6100, "seen": nil, "team": map[string]any{"code": "", "offer": 1}}
+	stale := map[string]any{"productId": id, "parentId": "", "price": 6100, "seen": nil, "team": map[string]any{"code": ""}}
+	if out := f.user.do("POST", "/api/wallet/topups", map[string]any{"amount": 6100, "idem": "stale", "buy": stale}, 409); out["code"] != "team_changed" {
+		t.Fatal(out)
+	}
 	out := f.user.do("POST", "/api/wallet/topups", map[string]any{"amount": 6100, "idem": "pay", "buy": buy}, 200)
 	top := out["topup"].(map[string]any)
 	if p := top["purchase"].(map[string]any); p["team"] != "new" || p["price"] != 6100.0 {

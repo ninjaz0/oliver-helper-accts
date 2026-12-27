@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -36,12 +37,45 @@ func (f *shopFixture) teams() Product {
 	return p
 }
 
-func teamBuy(p Product, price int64, code string) Checkout {
-	return Checkout{Buy: &OrderRequest{ProductID: p.ID, Price: price, Team: &TeamClaim{Code: code}}}
+// teamBuy is by somebody who has just seen the offer.
+func (f *shopFixture) teamBuy(p Product, price int64, code string) Checkout {
+	f.t.Helper()
+	claim := &TeamClaim{Code: code}
+	if code == "" {
+		claim.Offer = f.offerVersion(p)
+	}
+	return Checkout{Buy: &OrderRequest{ProductID: p.ID, Price: price, Team: claim}}
+}
+
+func (f *shopFixture) offerVersion(p Product) int64 {
+	f.t.Helper()
+	sale, err := teamSaleTx(f.st.db, p.ID)
+	if !errors.Is(err, errTeamGone) {
+		exclusiveOK(f.t, err)
+	}
+	return sale.version
+}
+
+// leave gives up the place that the user has now.
+func (f *shopFixture) leave(id, user string) error {
+	f.t.Helper()
+	return f.st.LeaveTeam(id, f.place(id, user), user)
+}
+
+func (f *shopFixture) place(id, user string) string {
+	f.t.Helper()
+	list, err := f.st.Teams(user)
+	exclusiveOK(f.t, err)
+	for _, v := range list {
+		if v.ID == id {
+			return v.Seat
+		}
+	}
+	return ""
 }
 
 func (f *shopFixture) tryTeam(user string, p Product, price int64, code string) (TeamView, error) {
-	v, err := f.request(Buyer{Tenant: user}, teamBuy(p, price, code))
+	v, err := f.request(Buyer{Tenant: user}, f.teamBuy(p, price, code))
 	if err != nil {
 		return TeamView{}, err
 	}
@@ -58,7 +92,7 @@ func (f *shopFixture) team(user string, p Product, code string) TeamView {
 
 func (f *shopFixture) payTeam(user string, p Product, amount int64, code string) Topup {
 	f.t.Helper()
-	c := teamBuy(p, 9000, code)
+	c := f.teamBuy(p, 9000, code)
 	c.Amount = amount
 	v, err := f.request(Buyer{Tenant: user}, c)
 	exclusiveOK(f.t, err)
@@ -86,11 +120,9 @@ func (f *shopFixture) teamIs(id, status string, people int) TeamRow {
 	return list[i]
 }
 
-// teamMoneySQL is in docs/shop/group-buy.md for release scripts. It only names tables
+// teamsEverSQL is in docs/shop/group-buy.md for release scripts. It only names a table
 // that every server has.
-const teamMoneySQL = `SELECT EXISTS(SELECT 1 FROM wallet_entries e WHERE e.kind='order' AND e.ref LIKE 'ord\_%' ESCAPE '\'
- AND NOT EXISTS(SELECT 1 FROM shop_orders o WHERE o.id=e.ref)
- AND NOT EXISTS(SELECT 1 FROM wallet_entries r WHERE r.tenant_id=e.tenant_id AND r.kind='order_refund' AND r.ref=e.ref))`
+const teamsEverSQL = `SELECT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name IN ('team_buys','team_payments') AND seq>0)`
 
 // teamBooks holds whatever has happened: places, money and orders belong together.
 func (f *shopFixture) teamBooks() {
@@ -115,11 +147,11 @@ func (f *shopFixture) teamBooks() {
 			f.t.Fatal(what, ids)
 		}
 	}
-	var asked, waits bool
-	exclusiveOK(f.t, f.st.db.QueryRow(teamMoneySQL).Scan(&asked))
-	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_seats WHERE status='waiting')`).Scan(&waits))
-	if asked != waits {
-		f.t.Fatal("the question of the release scripts", asked, waits)
+	var asked, ever bool
+	exclusiveOK(f.t, f.st.db.QueryRow(teamsEverSQL).Scan(&asked))
+	exclusiveOK(f.t, f.st.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_buys) OR EXISTS(SELECT 1 FROM team_payments)`).Scan(&ever))
+	if asked != ever {
+		f.t.Fatal("the question of the release scripts", asked, ever)
 	}
 	bad, err := f.st.WalletMismatches()
 	exclusiveOK(f.t, err)
@@ -140,7 +172,7 @@ func TestTeamFillsUp(t *testing.T) {
 
 	shop, err := f.st.Shop(alice)
 	exclusiveOK(t, err)
-	if d := shop.Products[0].Team; d == nil || *d != (TeamDeal{Price: 9000, Need: 3, Hours: 24, Base: 10000, BaseName: "普通价"}) || shop.Products[0].Price != 10000 {
+	if d := shop.Products[0].Team; d == nil || *d != (TeamDeal{Price: 9000, Need: 3, Hours: 24, Offer: 1, Base: 10000, BaseName: "普通价"}) || shop.Products[0].Price != 10000 {
 		t.Fatalf("%+v", d)
 	}
 	v := f.team(alice, p, "")
@@ -170,9 +202,9 @@ func TestTeamFillsUp(t *testing.T) {
 	if look.In || look.Own != 10000 || look.Deal == nil || look.Deal.Price != 9000 || look.People[0] != (TeamPerson{Name: "a"}) || look.Order != "" || look.At != "" {
 		t.Fatalf("%+v", look)
 	}
-	cover, err := f.st.LookTeam("", v.Code)
+	cover, err := f.st.CoverOfTeam(v.Code)
 	exclusiveOK(t, err)
-	if cover.ID != "" || cover.List != 10000 || cover.Own != 0 || cover.Deal != nil || cover.People[0].Name != "a" || cover.In {
+	if cover.List != 10000 || cover.People[0] != (TeamPerson{Name: "a"}) || cover.Status != TeamWaiting {
 		t.Fatalf("%+v", cover)
 	}
 
@@ -209,7 +241,7 @@ func TestTeamFillsUp(t *testing.T) {
 	f.wallet(others[1], 9000, 1000)
 	f.teamIs(v.ID, TeamDone, 3)
 	f.teamBooks()
-	wantCode(t, f.st.LeaveTeam(v.ID, alice), "team_done")
+	wantCode(t, f.leave(v.ID, alice), "team_done")
 	wantCode(t, f.st.EndTeam(v.ID, "platform"), "team_done")
 }
 
@@ -235,7 +267,7 @@ func TestTeamThatDoesNotFillUp(t *testing.T) {
 		f.orders(id, 0)
 	}
 	f.teamBooks()
-	exclusiveOK(t, f.st.LeaveTeam(v.ID, u[0]))
+	exclusiveOK(t, f.leave(v.ID, u[0]))
 	exclusiveOK(t, f.st.EndTeam(v.ID, "platform"))
 	f.wallet(u[0], 9000, 1000)
 	if list, _ := f.st.Teams(u[1]); len(list) != 1 || list[0].Status != TeamFailed || !list[0].In || list[0].Started {
@@ -254,11 +286,15 @@ func TestLeavingATeam(t *testing.T) {
 	u := f.rich("alice", "bob", "carol", "dave")
 	v := f.team(u[0], p, "")
 	f.team(u[1], p, v.Code)
-	if err := f.st.LeaveTeam(v.ID, u[2]); !errors.Is(err, ErrNotFound) {
+	first := f.place(v.ID, u[0])
+	if err := f.st.LeaveTeam(v.ID, first, u[2]); !errors.Is(err, ErrNotFound) { // the place of somebody else
+		t.Fatal(err)
+	}
+	if err := f.st.LeaveTeam(v.ID, "", u[0]); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		exclusiveOK(t, f.st.LeaveTeam(v.ID, u[0]))
+		exclusiveOK(t, f.leave(v.ID, u[0]))
 	}
 	f.wallet(u[0], 9000, 1000)
 	f.teamIs(v.ID, TeamWaiting, 1)
@@ -268,15 +304,20 @@ func TestLeavingATeam(t *testing.T) {
 	}
 	// They may come back. The others never lost their place.
 	f.team(u[0], p, v.Code)
+	// The old request comes once more, late. It was about the place that is gone.
+	exclusiveOK(t, f.st.LeaveTeam(v.ID, first, u[0]))
+	f.teamIs(v.ID, TeamWaiting, 2)
+	f.wallet(u[0], 1000, 0)
 	f.team(u[2], p, v.Code)
 	f.teamIs(v.ID, TeamDone, 3)
 	f.teamBooks()
+	wantCode(t, f.leave(v.ID, u[0]), "team_done")
 	if list, _ := f.st.Teams(u[0]); list[0].Status != TeamDone || !list[0].In || list[0].Order == "" {
 		t.Fatalf("%+v", list)
 	}
 
 	w := f.team(u[3], p, "")
-	exclusiveOK(t, f.st.LeaveTeam(w.ID, u[3]))
+	exclusiveOK(t, f.leave(w.ID, u[3]))
 	if r := f.teamIs(w.ID, TeamFailed, 0); r.Reason != teamLeft {
 		t.Fatalf("%+v", r)
 	}
@@ -376,7 +417,7 @@ func TestWhoCanStartATeam(t *testing.T) {
 	if a := f.teamAdmin(); a.Offers[0].Held != 3 || a.Offers[0].Sold != 0 || a.Waiting != 1 {
 		t.Fatalf("%+v", a)
 	}
-	exclusiveOK(t, f.st.LeaveTeam(v.ID, u[0]))
+	exclusiveOK(t, f.leave(v.ID, u[0]))
 	f.team(u[1], p, "") // the places are free again
 	f.teamBooks()
 
@@ -388,17 +429,17 @@ func TestWhoCanStartATeam(t *testing.T) {
 	wantCode(t, err, "team_no_use")
 	list, _ := f.st.Teams(u[1])
 	look, err := f.st.LookTeam(u[2], list[0].Code)
-	if err != nil || look.Deal != nil || look.Own != 8000 || look.List != 0 {
+	if err != nil || look.Deal != nil || look.Own != 8000 {
 		t.Fatalf("%+v %v", look, err)
 	}
 	_, err = f.tryTeam(u[2], p, 9000, list[0].Code)
 	wantCode(t, err, "team_no_use")
 	f.group("higher", map[string]int64{p.ID: 9500}, u[0])
-	if shop, _ := f.st.Shop(u[0]); *shop.Products[0].Team != (TeamDeal{Price: 9000, Need: 3, Hours: 24, Base: 9500, BaseName: "原价"}) {
+	if shop, _ := f.st.Shop(u[0]); *shop.Products[0].Team != (TeamDeal{Price: 9000, Need: 3, Hours: 24, Offer: 1, Base: 9500, BaseName: "原价"}) {
 		t.Fatalf("%+v", shop.Products[0].Team)
 	}
 	// Computers, coupons, renewals and gift codes have nothing to do with teams.
-	c := teamBuy(p, 9000, "")
+	c := f.teamBuy(p, 9000, "")
 	c.Buy.Coupon = "x"
 	_, err = f.request(Buyer{Tenant: u[0]}, c)
 	wantCode(t, err, "offer_conflict")
@@ -425,7 +466,7 @@ func TestTeamPrices(t *testing.T) {
 	}
 	// The group pays more than the normal price, and must not learn that.
 	f.group("dear", map[string]int64{p.ID: 12000}, u[1])
-	if shop, _ := f.st.Shop(u[1]); *shop.Products[0].Team != (TeamDeal{Price: 9000, Need: 3, Hours: 24}) {
+	if shop, _ := f.st.Shop(u[1]); *shop.Products[0].Team != (TeamDeal{Price: 9000, Need: 3, Hours: 24, Offer: 1}) {
 		t.Fatalf("%+v", shop.Products[0].Team)
 	}
 	for name, c := range map[string]struct {
@@ -493,11 +534,36 @@ func TestPayingForATeam(t *testing.T) {
 	f.teamBooks()
 }
 
+// arriveUnsettled books the money of a payment as if placing the order had failed.
+func (f *shopFixture) arriveUnsettled(t Topup) {
+	f.t.Helper()
+	ok, err := f.st.creditTopup(Payment{No: t.No, Provider: "zpay", ProviderNo: "Z" + t.No, Amount: t.Amount}, false)
+	if err != nil || !ok || f.purchase(t).Status != PurchaseWaiting {
+		f.t.Fatal(ok, err, f.purchase(t))
+	}
+}
+
+// Whether a payment is in time depends on when the money came, not on what runs first.
 func TestPaymentAroundTheEndOfATeam(t *testing.T) {
+	settle := func(f *shopFixture) { exclusiveOK(f.t, f.st.SettlePurchases()) }
+	end := func(f *shopFixture) { exclusiveOK(f.t, f.st.SettleTeams()) }
 	for name, c := range map[string]struct {
-		paid, settled time.Duration // after the end
-		in            bool
-	}{"in time": {5 * time.Minute, 0, true}, "too late": {11 * time.Minute, 11 * time.Minute, false}, "never": {0, 11 * time.Minute, false}} {
+		paid  time.Duration // after the end, 0 for never
+		later time.Duration // when it is worked off, if that did not happen at once
+		order []func(*shopFixture)
+		in    bool
+	}{
+		"in time":                              {5 * time.Minute, 0, []func(*shopFixture){end, settle}, true},
+		"the last second":                      {10*time.Minute - time.Second, 0, []func(*shopFixture){end}, true},
+		"too late, nobody has looked":          {10 * time.Minute, 0, []func(*shopFixture){settle, end}, false},
+		"well too late, nobody has looked":     {11 * time.Minute, 0, []func(*shopFixture){end, settle}, false},
+		"in time, interrupted, refunds first":  {5 * time.Minute, 11 * time.Minute, []func(*shopFixture){end, settle, end}, true},
+		"in time, interrupted, payments first": {5 * time.Minute, 11 * time.Minute, []func(*shopFixture){settle, end}, true},
+		"interrupted for very long":            {5 * time.Minute, 5 * time.Hour, []func(*shopFixture){end, end, settle, end}, true},
+		"too late, interrupted, refunds first": {11 * time.Minute, 12 * time.Minute, []func(*shopFixture){end, settle}, false},
+		"too late, interrupted, orders first":  {11 * time.Minute, 12 * time.Minute, []func(*shopFixture){settle, end}, false},
+		"never":                                {0, 10 * time.Minute, []func(*shopFixture){settle, end}, false},
+	} {
 		t.Run(name, func(t *testing.T) {
 			f := newShop(t)
 			p := f.teams()
@@ -505,31 +571,66 @@ func TestPaymentAroundTheEndOfATeam(t *testing.T) {
 			poor := f.quickUser("carol")
 			v := f.team(u[0], p, "")
 			f.team(u[1], p, v.Code)
-			end := f.now.Add(24 * time.Hour)
-			f.now = end.Add(-time.Second)
+			over := f.now.Add(24 * time.Hour)
+			f.now = over.Add(-time.Second)
 			top := f.payTeam(poor, p, 9000, v.Code)
-			f.now = end
+			f.now = over
 			exclusiveOK(t, f.st.SettleTeams())
 			f.teamIs(v.ID, TeamWaiting, 2) // for that payment
 			if list, _ := f.st.Teams(u[0]); !list[0].Closing {
 				t.Fatal("not closing")
 			}
-			_, err := f.request(Buyer{Tenant: f.rich("late")[0]}, teamBuy(p, 9000, v.Code))
+			_, err := f.request(Buyer{Tenant: f.rich("late")[0]}, f.teamBuy(p, 9000, v.Code))
 			wantCode(t, err, "team_over")
-			if c.settled > 0 {
-				f.now = end.Add(c.settled)
-				exclusiveOK(t, f.st.SettleTeams())
-				f.teamIs(v.ID, TeamFailed, 2)
-			}
 			if c.paid > 0 {
-				f.now = end.Add(c.paid)
-				f.arrive(top)
+				f.now = over.Add(c.paid)
+				if c.later > 0 {
+					f.arriveUnsettled(top)
+				} else {
+					f.arrive(top)
+				}
 			}
+			if c.later > 0 {
+				f.now = over.Add(c.later)
+			}
+			for _, do := range c.order {
+				do(f)
+			}
+			f.teamBooks()
 			if c.in {
 				f.teamIs(v.ID, TeamDone, 3)
 				f.wallet(poor, 0, 0)
-			} else if c.paid > 0 {
+				return
+			}
+			f.teamIs(v.ID, TeamFailed, 2)
+			f.wallet(u[0], 9000, 1000)
+			if c.paid > 0 {
 				f.wallet(poor, 9000, 0)
+				if q := f.purchase(top); q.Status != PurchaseFailed || q.Reason != "这个团已经结束" {
+					t.Fatalf("%+v", q)
+				}
+			}
+		})
+	}
+}
+
+// The same for a new team: a delay on our side costs nobody the deal.
+func TestLateTurnForANewTeam(t *testing.T) {
+	for name, c := range map[string]struct {
+		paid, turn time.Duration
+		status     string
+	}{"interrupted": {30 * time.Minute, 2 * time.Hour, PurchasePlaced}, "late": {41 * time.Minute, 42 * time.Minute, PurchaseFailed}} {
+		t.Run(name, func(t *testing.T) {
+			f := newShop(t)
+			p := f.teams()
+			start := f.now
+			top := f.payTeam(f.quickUser("alice"), p, 9000, "")
+			f.now = start.Add(c.paid)
+			f.arriveUnsettled(top)
+			f.now = start.Add(c.turn)
+			exclusiveOK(t, f.st.SettlePurchases())
+			if q := f.purchase(top); q.Status != c.status {
+				t.Fatalf("%+v", q)
 			}
 			f.teamBooks()
 		})
@@ -607,7 +708,7 @@ func TestTeamWhileTheShopIsClosed(t *testing.T) {
 	pause(true)
 	_, err := f.tryTeam(f.rich("dave")[0], p, 9000, v.Code)
 	wantCode(t, err, "shop_paused")
-	exclusiveOK(t, f.st.LeaveTeam(w.ID, u[1])) // the money can always go back
+	exclusiveOK(t, f.leave(w.ID, u[1])) // the money can always go back
 	f.now = f.now.Add(20 * time.Minute)
 	exclusiveOK(t, f.st.SettleTeams())
 	f.arrive(top)
@@ -674,42 +775,51 @@ func TestRegisteringWithATeam(t *testing.T) {
 	f := newShop(t)
 	p := f.teams()
 	f.openCoupons(FeatureOn)
-	alice := f.rich("alice")[0]
+	u := f.rich("alice", "zoe")
+	alice := u[0]
 	v := f.team(alice, p, "")
+	f.team(u[1], p, v.Code)
 	sign := func(name string) (string, error) {
 		id, _, err := f.st.Register(RegisterInput{Username: name, Password: "correct horse " + name, Team: v.Code})
 		return id, err
 	}
-	invited := func(id string) (by, code string) {
+	invited := func(id, by, code string) {
 		t.Helper()
-		exclusiveOK(t, f.st.db.QueryRow(`SELECT invited_by,invite_code FROM tenants WHERE id=?`, id).Scan(&by, &code))
-		return by, code
+		var gotBy, gotCode string
+		exclusiveOK(t, f.st.db.QueryRow(`SELECT invited_by,invite_code FROM tenants WHERE id=?`, id).Scan(&gotBy, &gotCode))
+		if gotBy != by || gotCode != code {
+			t.Fatalf("invited by %q with %q, want %q with %q", gotBy, gotCode, by, code)
+		}
 	}
+	// Alice has bought nothing yet, so she has no code and earns nothing from friends.
 	bob, err := sign("bob")
 	exclusiveOK(t, err)
-	if by, code := invited(bob); by != alice || code != "" {
-		t.Fatal(by, code)
-	}
+	invited(bob, "", "")
 	if list, _ := f.st.Teams(bob); len(list) != 0 {
 		t.Fatal("nobody joins without paying")
 	}
-	if c, err := couponsOf(f.st.db, bob); err != nil || len(c) == 0 && len(f.couponAdmin().Kinds) > 0 && slices.ContainsFunc(f.couponAdmin().Kinds, func(k CouponKind) bool { return k.Way == "signup" && k.Active }) {
-		t.Fatal("no coupon for a new user", err)
+	got, err := couponsOf(f.st.db, bob)
+	exclusiveOK(t, err)
+	if slices.ContainsFunc(f.couponAdmin().Kinds, func(k CouponKind) bool { return k.Way == "signup" && k.Active }) != (len(got) > 0) {
+		t.Fatal("not the coupons of a new user", got)
 	}
 	_, err = sign("bob")
 	wantCode(t, err, "username_taken")
-	// With a code of their own, it counts for that.
-	mine, err := f.st.CreateInvite(InviteInput{TenantID: alice, MaxUses: 1}, "platform")
+	// With a code of her own it counts for that, also after she has left.
+	mine, err := f.st.CreateInvite(InviteInput{TenantID: alice, MaxUses: 2}, "platform")
 	exclusiveOK(t, err)
 	carol, err := sign("carol")
 	exclusiveOK(t, err)
-	if by, code := invited(carol); by != alice || code != mine {
-		t.Fatal(by, code)
-	}
-	_, err = sign("dave")
+	invited(carol, alice, mine)
+	exclusiveOK(t, f.leave(v.ID, alice))
+	dave, err := sign("dave")
+	exclusiveOK(t, err)
+	invited(dave, alice, mine)
+	invited(bob, "", "") // as it was when he came
+	_, err = sign("erin")
 	wantCode(t, err, "team_no_signup")
 	exclusiveOK(t, f.st.UpdateInvite(mine, InviteInput{}, true, "platform"))
-	for i := range teamSignups - 2 {
+	for i := range teamSignups - 3 {
 		_, err = sign(fmt.Sprint("many", i))
 		exclusiveOK(t, err)
 	}
@@ -727,11 +837,11 @@ func TestRegisteringWithATeam(t *testing.T) {
 	}
 
 	// Whoever is stopped from inviting cannot do it like this either.
-	erin := f.rich("erin")[0]
-	theirs, err := f.st.CreateInvite(InviteInput{TenantID: erin}, "platform")
+	gina := f.rich("gina")[0]
+	theirs, err := f.st.CreateInvite(InviteInput{TenantID: gina}, "platform")
 	exclusiveOK(t, err)
 	exclusiveOK(t, f.st.UpdateInvite(theirs, InviteInput{}, false, "platform"))
-	v = f.team(erin, p, "")
+	v = f.team(gina, p, "")
 	_, err = sign("frank")
 	wantCode(t, err, "team_no_signup")
 }
@@ -812,7 +922,7 @@ func TestTeamEndsOnce(t *testing.T) {
 		var wg sync.WaitGroup
 		for _, do := range []func(){
 			func() { _, _ = f.tryTeam(u[2], p, 9000, v.Code) },
-			func() { _ = f.st.LeaveTeam(v.ID, u[1]) },
+			func() { _ = f.leave(v.ID, u[1]) },
 			func() { _ = f.st.SettleTeams() },
 			func() {
 				if round%3 == 0 {
@@ -836,7 +946,7 @@ func TestTeamAskedTwice(t *testing.T) {
 	f := newShop(t)
 	p := f.teams()
 	u := f.rich("alice", "bob")
-	c := teamBuy(p, 9000, "")
+	c := f.teamBuy(p, 9000, "")
 	c.Idem = newIdem()
 	var wg sync.WaitGroup
 	for range 20 {
@@ -853,7 +963,7 @@ func TestTeamAskedTwice(t *testing.T) {
 		t.Fatal(len(list))
 	}
 	// The same number for something else.
-	other := teamBuy(p, 9000, list[0].Code)
+	other := f.teamBuy(p, 9000, list[0].Code)
 	other.Idem = c.Idem
 	_, err := f.st.Checkout(Buyer{Tenant: u[0]}, "zpay", other)
 	wantCode(t, err, "order_reused")
@@ -887,4 +997,238 @@ func TestShopWithoutTeams(t *testing.T) {
 	exclusiveOK(t, f.st.SettleTeams())
 	f.buy(u, p, "")
 	f.teamBooks()
+}
+
+// The buyer agrees to a price, a number of people and a time. If one of them has changed
+// since, nothing is charged.
+func TestTeamConditionsAreConfirmed(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	u := f.rich("alice")[0]
+	poor := f.quickUser("bob")
+	shop, err := f.st.Shop(u)
+	exclusiveOK(t, err)
+	seen := shop.Products[0].Team
+	ask := func(user string, amount int64) error {
+		_, err := f.request(Buyer{Tenant: user}, Checkout{Amount: amount, Buy: &OrderRequest{ProductID: p.ID, Price: seen.Price, Team: &TeamClaim{Offer: seen.Offer}}})
+		return err
+	}
+	same := TeamOfferInput{Active: true, Price: 9000, Need: 3, Hours: 24}
+	for _, in := range []TeamOfferInput{{Active: true, Price: 9000, Need: 10, Hours: 24}, {Active: true, Price: 9000, Need: 3, Hours: 1}, same} {
+		f.offer(p, in)
+		wantCode(t, ask(u, 0), "team_changed")
+		wantCode(t, ask(poor, 9000), "team_changed")
+	}
+	f.wallet(u, 9000, 1000)
+	shop, _ = f.st.Shop(u)
+	seen = shop.Products[0].Team
+	// How many can be sold is nothing that the buyer agrees to.
+	same.Total = 30
+	f.offer(p, same)
+	exclusiveOK(t, ask(u, 0))
+	exclusiveOK(t, ask(poor, 9000))
+	f.teamBooks()
+}
+
+func TestTeamPlacesThatAreLeft(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	in := TeamOfferInput{Active: true, Price: 9000, Need: 3, Hours: 24}
+	u := f.rich("alice", "bob", "carol", "dave")
+	v := f.team(u[0], p, "")
+	f.team(u[1], p, v.Code)
+	f.team(u[2], p, v.Code)
+	f.team(u[3], p, "") // three sold, three held
+	save := func(total int64) error {
+		in.Total = total
+		return f.st.SaveTeamOffer(p.ID, in, f.teamAdmin().Version, "platform")
+	}
+	for _, total := range []int64{3, 5} {
+		if err := save(total); !errors.Is(err, ErrInvalid) {
+			t.Fatal(total, err)
+		}
+	}
+	in.Active = false
+	if err := save(3); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	in.Active = true
+	exclusiveOK(t, save(6))
+	exclusiveOK(t, save(9))
+	f.teamBooks()
+
+	// Three are left. A payment for three was opened, then teams get bigger.
+	top := f.payTeam(f.quickUser("erin"), p, 9000, "")
+	in.Need = 5
+	exclusiveOK(t, save(9))
+	if shop, _ := f.st.Shop(u[0]); shop.Products[0].Team != nil {
+		t.Fatal("offered for five")
+	}
+	f.arrive(top)
+	if q := f.purchase(top); q.Status != PurchasePlaced {
+		t.Fatalf("%+v", q)
+	}
+	f.teamBooks()
+	// And the other way round: smaller ones now, but this payment is for three.
+	exclusiveOK(t, save(12))
+	in.Need = 3
+	exclusiveOK(t, save(12))
+	top = f.payTeam(f.quickUser("frank"), p, 9000, "")
+	in.Need = 2
+	exclusiveOK(t, save(12))
+	f.team(f.rich("gina")[0], p, "")
+	f.arrive(top)
+	if q := f.purchase(top); q.Status != PurchaseFailed || q.Reason != "这件商品现在不能拼团" {
+		t.Fatalf("%+v", q)
+	}
+	f.teamBooks()
+}
+
+// A team delivers what it was started for, whatever became of the product.
+func TestTeamAfterItsProductChanged(t *testing.T) {
+	for name, change := range map[string]func(*Product){
+		"renewal":  func(p *Product) { p.Effect = EffectRenew },
+		"manual":   func(p *Product) { p.Effect, p.Plan, p.Days = EffectManual, "", 0 },
+		"pro":      func(p *Product) { p.Plan = "pro" },
+		"unlisted": func(p *Product) { p.Listed = false },
+		"cheaper":  func(p *Product) { p.Effect, p.Price = EffectRenew, 100 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newShop(t)
+			p := f.teams()
+			u := f.rich("alice", "bob")
+			poor := f.quickUser("carol")
+			v := f.team(u[0], p, "")
+			top := f.payTeam(poor, p, 9000, v.Code)
+			q := p
+			change(&q)
+			_, err := f.st.SaveProduct(q, false, "platform")
+			exclusiveOK(t, err)
+			look, err := f.st.LookTeam(u[1], v.Code)
+			if err != nil || look.Own != 0 || look.Deal == nil || look.Deal.Price != 9000 {
+				t.Fatalf("%+v %v", look, err)
+			}
+			if c, err := f.st.CoverOfTeam(v.Code); err != nil || c.List != 0 || c.Plan != "plus" {
+				t.Fatalf("%+v %v", c, err)
+			}
+			f.team(u[1], p, v.Code)
+			f.arrive(top)
+			f.teamIs(v.ID, TeamDone, 3)
+			f.teamBooks()
+			f.readyCard("one", "plus")
+			f.dispatch()
+			if o := f.orders(u[0], 1)[0]; o.Status != OrderActive || o.Effect != EffectExclusive || o.Plan != "plus" || o.Days != 28 {
+				t.Fatalf("%+v", o)
+			}
+		})
+	}
+}
+
+// Whoever has paid keeps the place, also if fewer are allowed for each user by then.
+func TestTeamAfterTheLimitChanged(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	u := f.rich("alice", "bob", "carol")
+	f.fund(u[0], 10000, 0)
+	f.buy(u[0], p, "")
+	v := f.team(u[0], p, "")
+	p.MaxPerUser = 1
+	_, err := f.st.SaveProduct(p, false, "platform")
+	exclusiveOK(t, err)
+	f.team(u[1], p, v.Code)
+	f.team(u[2], p, v.Code)
+	f.teamIs(v.ID, TeamDone, 3)
+	f.orders(u[0], 2)
+	f.teamBooks()
+}
+
+// The answer never goes back to no: neither by ending, leaving nor deleting.
+func TestThereWereTeams(t *testing.T) {
+	asked := func(f *shopFixture) (yes bool) {
+		f.t.Helper()
+		exclusiveOK(f.t, f.st.db.QueryRow(teamsEverSQL).Scan(&yes))
+		return yes
+	}
+	f := newShop(t)
+	p := f.teams()
+	u := f.rich("alice")[0]
+	if asked(f) {
+		t.Fatal("an offer is no team")
+	}
+	// A trial that is refused leaves no trace.
+	_, err := f.request(Buyer{Tenant: f.quickUser("bob")}, func() Checkout { c := f.teamBuy(p, 9000, ""); c.Amount = 1; return c }())
+	wantCode(t, err, "amount_changed")
+	if asked(f) {
+		t.Fatal("a refused request")
+	}
+	v := f.team(u, p, "")
+	exclusiveOK(t, f.leave(v.ID, u))
+	f.discontinue(p)
+	exclusiveOK(t, f.st.SettleTeams())
+	if !asked(f) || f.kept(p) {
+		t.Fatal(asked(f), f.kept(p))
+	}
+
+	f = newShop(t)
+	p = f.teams()
+	f.payTeam(f.quickUser("alice"), p, 9000, "") // nobody ever pays it
+	f.now = f.now.Add(48 * time.Hour)
+	f.discontinue(p)
+	if !asked(f) {
+		t.Fatal("a payment page is open for good")
+	}
+	// Before the tables are there.
+	exclusiveOK(t, f.exec(`DROP TABLE team_payments`))
+	exclusiveOK(t, f.exec(`DROP TABLE team_seats`))
+	exclusiveOK(t, f.exec(`DROP TABLE team_buys`))
+	if asked(f) {
+		t.Fatal("without tables")
+	}
+}
+
+func TestTeamsAreListedByWhenTheyWereJoined(t *testing.T) {
+	f := newShop(t)
+	p, q := f.teams(), f.product(Product{Effect: EffectExclusive, Plan: "pro", Price: 10000, AllowQueue: true})
+	f.offer(q, TeamOfferInput{Active: true, Price: 9000, Need: 3, Hours: 24})
+	u := f.rich("alice", "bob", "carol")
+	f.fund(u[2], 20000, 0)
+	old, young := f.team(u[0], p, ""), f.team(u[1], q, "")
+	f.team(u[2], q, young.Code)
+	f.team(u[2], p, old.Code)
+	list, err := f.st.Teams(u[2])
+	exclusiveOK(t, err)
+	if len(list) != 2 || list[0].ID != old.ID || list[1].ID != young.ID {
+		t.Fatalf("%+v", list)
+	}
+}
+
+// Every few seconds the server looks for teams whose time is up. That must not go
+// through everything anybody has ever paid.
+func TestLateTeamsAmongManyPayments(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	u := f.rich("alice")[0]
+	exclusiveOK(t, f.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+ INSERT INTO topups(no,tenant_id,provider,amount,status,created_at,next_check_at,idem) SELECT 'old'||i,?1,'zpay',100,'expired',?2,0,'old'||i FROM n`, u, f.unix(-time.Hour)))
+	exclusiveOK(t, f.exec(`INSERT INTO topup_purchases(topup_no,product_id,name,price) SELECT no,?1,'x',100 FROM topups`, p.ID))
+	exclusiveOK(t, f.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50)
+ INSERT INTO team_buys(id,code,product_id,name,plan,days,rebate_bp,list,price,floor,need,created_at,ends_at) SELECT 'team'||i,'c'||i,?1,'x','plus',28,0,10000,9000,1,3,?2,?3 FROM n`, p.ID, f.unix(-time.Hour), f.unix(-time.Minute)))
+	exclusiveOK(t, f.exec(`INSERT INTO team_payments(topup_no,team_id,price,floor,need,hours) SELECT no,'team'||(1+rowid%50),9000,1,3,24 FROM topups`))
+	var plan []string
+	exclusiveOK(t, eachRow(f.st.db, `EXPLAIN QUERY PLAN SELECT `+teamColumns+` FROM team_buys b `+lateTeamsSQL, func(rows *sql.Rows) error {
+		var id, parent, unused int
+		var step string
+		err := rows.Scan(&id, &parent, &unused, &step)
+		plan = append(plan, step)
+		return err
+	}, f.unix(0)))
+	if text := strings.Join(plan, "\n"); strings.Contains(text, "SCAN m") || strings.Contains(text, "SCAN u") || strings.Contains(text, "SCAN p") || !strings.Contains(text, "idx_team_payments") || !strings.Contains(text, "idx_team_waiting") {
+		t.Fatal(text)
+	}
+	start := time.Now()
+	due, err := teamsWhere(f.st.db, lateTeamsSQL, f.unix(0))
+	if err != nil || len(due) != 50 {
+		t.Fatal(len(due), err)
+	}
+	t.Log("50 teams among 20000 payments:", time.Since(start))
 }

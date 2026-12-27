@@ -206,10 +206,11 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 		o, delivered, err = s.placeOrderTx(tx, t.TenantID, in)
 	case p.ParentID != "":
 		err = conflict("terms_unknown", "商品在付款后有变动，没有自动续费")
-	case s.Now().Unix() > t.created+topupTTL+purchaseGrace:
+	// It counts when the money arrived, not when this got its turn.
+	case v.team != nil && t.paid > t.created+topupTTL+purchaseGrace, v.team == nil && s.Now().Unix() > t.created+topupTTL+purchaseGrace:
 		err = conflict("paid_late", "付款到账太晚，没有自动下单")
 	case v.team != nil:
-		in.paidFor, in.Team = &v, &TeamClaim{terms: v.team}
+		in.paidFor, in.paid, in.Team = &v, t.paid, &TeamClaim{terms: v.team}
 		var place seat
 		place, err = s.takeSeatTx(tx, t.TenantID, in)
 		o.ID = place.id // that of the order it becomes

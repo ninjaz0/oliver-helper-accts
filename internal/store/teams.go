@@ -51,6 +51,7 @@ var (
 	errTeamOver     = conflict("team_over", "这个团已经结束")
 	errTeamMine     = conflict("team_mine", "你已经在拼这件商品了")
 	errTeamsClosed  = conflict("teams_closed", "拼团还没有开放")
+	errTeamChanged  = conflict("team_changed", "拼团条件有变动，请重新确认")
 	errTeamGone     = conflict("team_gone", "这件商品现在不能拼团")
 	errTeamNoUse    = conflict("team_no_use", "你的价格更低，请直接购买")
 	errTeamNoSignup = conflict("team_no_signup", "这个链接不能注册新账号，请用已有账号登录")
@@ -60,6 +61,8 @@ var (
 // TeamClaim makes a purchase one of a team: the one with this code, or a new one.
 type TeamClaim struct {
 	Code string
+	// Offer is the version of the offer that the buyer has seen, for a new team.
+	Offer int64
 	// terms are those of a payment that has arrived.
 	terms *teamTerms
 }
@@ -127,15 +130,23 @@ func teamByCodeTx(q queryRower, raw string) (team, error) {
 	return t, err
 }
 
-// open says why nobody can join any more. at is when somebody went to pay.
-func (t team) open(at int64) error {
+// open says why nobody can join any more. at is when somebody went to pay, paid when
+// their money arrived. Somebody who went in time has a little longer for that. How long
+// it takes to get here does not matter, see SettleTeams.
+func (t team) open(at, paid int64) error {
 	switch {
 	case t.status == TeamDone:
 		return errTeamFull
-	case t.status != TeamWaiting || at >= t.ends:
+	case t.status != TeamWaiting || at >= t.ends || paid >= t.ends+purchaseGrace:
 		return errTeamOver
 	}
 	return nil
+}
+
+// sells reports whether a product as it is now is still what the team buys. If not,
+// there is nothing to compare with: the team goes on with what was agreed.
+func (t team) sells(p Product) bool {
+	return p.Effect == EffectExclusive && p.Plan == t.plan && p.Days == t.days
 }
 
 type seat struct {
@@ -164,15 +175,21 @@ func seatsWhere(q reader, where string, args ...any) (out []seat, err error) {
 // ---------- offers ----------
 
 type teamSale struct {
-	price, need, hours, total, used int64
+	price, need, hours, total, used, version int64
 }
 
-// teamSaleTx is what a product can be bought for in a new team, or errTeamGone.
+// room says whether a team of so many can be started. Those that wait keep their places.
+func (v teamSale) room(need int64) bool { return v.total == 0 || v.used+need <= v.total }
+
+// teamSaleTx is what a product can be bought for in a new team, or errTeamGone. used is
+// there in any case.
 func teamSaleTx(q queryRower, product string) (v teamSale, err error) {
-	err = q.QueryRow(`SELECT price,need,hours,total,(SELECT COALESCE(sum(b.need),0) FROM team_buys b WHERE b.product_id=o.product_id AND b.status IN ('waiting','done'))
- FROM team_offers o WHERE o.product_id=? AND o.active=1`, product).Scan(&v.price, &v.need, &v.hours, &v.total, &v.used)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && v.total > 0 && v.used+v.need > v.total {
-		return v, errTeamGone
+	var active bool
+	err = q.QueryRow(`SELECT COALESCE(o.active,0),COALESCE(o.price,0),COALESCE(o.need,0),COALESCE(o.hours,0),COALESCE(o.total,0),COALESCE(o.version,0),
+ (SELECT COALESCE(sum(b.need),0) FROM team_buys b WHERE b.product_id=?1 AND b.status IN ('waiting','done')) FROM (SELECT 1) LEFT JOIN team_offers o ON o.product_id=?1`, product).
+		Scan(&active, &v.price, &v.need, &v.hours, &v.total, &v.version, &v.used)
+	if err == nil && !active {
+		err = errTeamGone
 	}
 	return v, err
 }
@@ -184,6 +201,7 @@ type TeamDeal struct {
 	Price int64 `json:"price"`
 	Need  int64 `json:"need"`
 	Hours int64 `json:"hours,omitempty"` // only for a new team
+	Offer int64 `json:"offer,omitempty"` // its version, to send back, see TeamClaim
 	// What it is compared with, without a level. Not there for whoever must not
 	// learn about it, see pricing.bare.
 	Base     int64  `json:"base,omitempty"`
@@ -217,7 +235,7 @@ func (s *Store) addTeamsTx(q reader, tenant string, list []Product) error {
 			continue
 		}
 		sale, err := teamSaleTx(q, p.ID)
-		if errors.Is(err, errTeamGone) {
+		if errors.Is(err, errTeamGone) || err == nil && !sale.room(sale.need) {
 			continue
 		}
 		if err != nil {
@@ -239,7 +257,7 @@ func (s *Store) addTeamsTx(q reader, tenant string, list []Product) error {
 			return err
 		}
 		if d != nil {
-			d.Need, d.Hours = sale.need, sale.hours
+			d.Need, d.Hours, d.Offer = sale.need, sale.hours, sale.version
 			p.Team = d
 		}
 	}
@@ -286,8 +304,7 @@ func (s *Store) takeSeatTx(tx *sql.Tx, tenant string, in OrderRequest) (seat, er
 			t, err = teamByCodeTx(tx, in.Team.Code)
 		}
 		if err == nil {
-			// Whoever has paid before the end is in time, see SettleTeams.
-			err = t.open(cmp.Or(in.agreed, now))
+			err = t.open(cmp.Or(in.agreed, now), cmp.Or(in.paid, now))
 		}
 		if err != nil {
 			return seat{}, err
@@ -298,7 +315,7 @@ func (s *Store) takeSeatTx(tx *sql.Tx, tenant string, in OrderRequest) (seat, er
 	}
 	fresh := t.id == ""
 	p, err := scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1 AND p.deleted_at=0`, in.ProductID))
-	sold := err == nil
+	sold := err == nil && (fresh || t.sells(p))
 	if err != nil && (fresh || !errors.Is(err, ErrNotFound)) {
 		return seat{}, err
 	}
@@ -325,9 +342,13 @@ func (s *Store) takeSeatTx(tx *sql.Tx, tenant string, in OrderRequest) (seat, er
 		if err != nil {
 			return seat{}, err
 		}
+		if terms == nil && in.Team.Offer != sale.version {
+			return seat{}, errTeamChanged
+		}
 		if terms == nil {
 			terms = &teamTerms{price: sale.price, floor: prices.floor(p.ID), need: sale.need, hours: sale.hours}
-		} else if sale.total > 0 && sale.used+terms.need > sale.total {
+		}
+		if !sale.room(terms.need) {
 			return seat{}, errTeamGone
 		}
 		t = team{id: NewID("team"), product: p.ID, name: p.Name, plan: p.Plan, days: p.Days, rebateBP: p.RebateBP, list: p.Price, price: terms.price, floor: terms.floor, need: terms.need, status: TeamWaiting, created: now}
@@ -497,8 +518,9 @@ func (s *Store) failTeamTx(tx *sql.Tx, t team, reason, note, actor string, now i
 	return requireOne(tx.Exec(`UPDATE team_buys SET status='failed',reason=?,closed_at=? WHERE id=? AND status='waiting'`, reason, now, t.id))
 }
 
-// LeaveTeam pays one place back. The others stay. The last one ends the team.
-func (s *Store) LeaveTeam(id, tenant string) error {
+// LeaveTeam pays one place back. The others stay. The last one ends the team. It names
+// the place, so asking again after joining once more does not give up the new one.
+func (s *Store) LeaveTeam(id, place, tenant string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -508,7 +530,7 @@ func (s *Store) LeaveTeam(id, tenant string) error {
 	if err != nil {
 		return err
 	}
-	v, err := scanSeat(tx.QueryRow(`SELECT `+seatColumns+`WHERE s.team_id=? AND s.tenant_id=? ORDER BY s.seq DESC LIMIT 1`, id, tenant))
+	v, err := scanSeat(tx.QueryRow(`SELECT `+seatColumns+`WHERE s.id=? AND s.team_id=? AND s.tenant_id=?`, place, id, tenant))
 	if errors.Is(err, sql.ErrNoRows) {
 		return errNoTeam
 	}
@@ -565,13 +587,17 @@ func (s *Store) EndTeam(id, actor string) error {
 }
 
 // lateTeamsSQL are the teams whose time is up. One that somebody went to pay for
-// before the end waits for that payment a little longer. Parameter: now.
-var lateTeamsSQL = fmt.Sprintf(`WHERE b.status='waiting' AND b.ends_at<=?1 AND (b.ends_at+%d<=?1 OR NOT EXISTS(
- SELECT 1 FROM team_payments m JOIN topup_purchases p ON p.topup_no=m.topup_no JOIN topups u ON u.no=m.topup_no
- WHERE m.team_id=b.id AND p.status='waiting' AND u.status IN ('pending','expired','paid') AND u.created_at<b.ends_at AND u.created_at>?1-%d))`, purchaseGrace, topupTTL+purchaseGrace)
+// before the end waits a little longer for the money, and for as long as it takes for
+// money that has arrived in time and is not settled yet. CROSS JOIN starts from the few
+// payments of the team instead of all there ever were. Parameter: now.
+var lateTeamsSQL = fmt.Sprintf(`WHERE b.status='waiting' AND b.ends_at<=?1 AND NOT EXISTS(
+ SELECT 1 FROM team_payments m CROSS JOIN topup_purchases p ON p.topup_no=m.topup_no CROSS JOIN topups u ON u.no=m.topup_no
+ WHERE m.team_id=b.id AND p.status='waiting' AND u.created_at<b.ends_at AND (u.status='paid' AND u.paid_at<b.ends_at+%[1]d AND u.paid_at<=u.created_at+%[2]d
+ OR u.status IN ('pending','expired') AND ?1<b.ends_at+%[1]d AND ?1<=u.created_at+%[2]d))`, purchaseGrace, topupTTL+purchaseGrace)
 
-// SettleTeams pays back the teams that did not fill up in time. Nothing ends while
-// the shop is closed, as nobody can join then.
+// SettleTeams pays back the teams that did not fill up in time, after SettlePurchases
+// had its turn: a payment that has arrived in time holds its team until then. Nothing
+// ends while the shop is closed, as nobody can join then.
 func (s *Store) SettleTeams() error {
 	set, err := s.ShopSettings()
 	if err != nil || set.Paused {
@@ -626,18 +652,19 @@ func (s *Store) TeamsKnown() (yes bool, err error) {
 }
 
 // teamInviterTx: whoever registers with the link of a team was invited by the one who
-// has started it, or who is in it longest. Somebody whose code was stopped or used up
-// invites nobody, so the link is only good for those who have an account.
+// has started it, if that user has a code to invite with. Somebody who never had one
+// brings friends all the same, but earns nothing from them. Somebody whose code was
+// stopped or used up brings nobody: the link is only good for those with an account.
 func teamInviterTx(tx *sql.Tx, raw string, now int64) (t team, code, inviter string, err error) {
 	if t, err = teamByCodeTx(tx, raw); err != nil {
 		return t, "", "", err
 	}
-	if err = t.open(now); err != nil {
+	if err = t.open(now, now); err != nil {
 		return t, "", "", err
 	}
 	var active, has bool
-	err = tx.QueryRow(`SELECT s.tenant_id,t.status='active',COALESCE((SELECT c.code FROM invite_codes c WHERE c.tenant_id=t.id AND c.status='active'),''),
- EXISTS(SELECT 1 FROM invite_codes c WHERE c.tenant_id=t.id) FROM team_seats s JOIN tenants t ON t.id=s.tenant_id WHERE s.team_id=? AND s.status='waiting' ORDER BY s.seq LIMIT 1`, t.id).Scan(&inviter, &active, &code, &has)
+	err = tx.QueryRow(`SELECT t.status='active',COALESCE((SELECT c.code FROM invite_codes c WHERE c.tenant_id=t.id AND c.status='active'),''),
+ EXISTS(SELECT 1 FROM invite_codes c WHERE c.tenant_id=t.id) FROM team_seats s JOIN tenants t ON t.id=s.tenant_id WHERE s.team_id=? ORDER BY s.seq LIMIT 1`, t.id).Scan(&active, &code, &has)
 	if err != nil {
 		return t, "", "", err
 	}
@@ -645,7 +672,7 @@ func teamInviterTx(tx *sql.Tx, raw string, now int64) (t team, code, inviter str
 		return t, "", "", errTeamNoSignup
 	}
 	if code != "" {
-		if code, inviter, _, err = useInviteTx(tx, code, now); errors.Is(err, errInvite) {
+		if _, inviter, _, err = useInviteTx(tx, code, now); errors.Is(err, errInvite) {
 			return t, "", "", errTeamNoSignup
 		} else if err != nil {
 			return t, "", "", err
@@ -662,7 +689,7 @@ type TeamPerson struct {
 	Me   bool   `json:"me,omitempty"`
 }
 
-// TeamView is a team as a user sees it, or somebody with the link and no account.
+// TeamView is a team as a user sees it.
 type TeamView struct {
 	ID        string       `json:"id"`
 	Code      string       `json:"code"`
@@ -680,19 +707,35 @@ type TeamView struct {
 	// Ended: the administrator has ended it.
 	Ended bool `json:"ended,omitempty"`
 
-	// For whoever is or was in it. Order is the number of their order, once there is one.
+	// For whoever is or was in it. Seat is their place, to leave it. Order is the number
+	// of their order, once there is one.
 	In      bool   `json:"in,omitempty"`
 	Left    bool   `json:"left,omitempty"` // they may join again as long as it waits
 	Started bool   `json:"started,omitempty"`
 	At      string `json:"at,omitempty"`
+	Seat    string `json:"seat,omitempty"`
 	Order   string `json:"order,omitempty"`
 
 	// For everybody else, and after it has failed. Own is what they pay without a team,
 	// 0 if it is not for sale. Deal is not there if that is no more than the price of the team.
 	Own  int64     `json:"own,omitempty"`
 	Deal *TeamDeal `json:"deal,omitempty"`
-	// List is the normal price, for somebody without an account.
-	List int64 `json:"list,omitempty"`
+}
+
+// TeamCover is all that somebody with the link and no account gets to know.
+type TeamCover struct {
+	Code    string       `json:"code"`
+	Name    string       `json:"name"`
+	Plan    string       `json:"plan"`
+	Days    int64        `json:"days"`
+	Price   int64        `json:"price"`
+	List    int64        `json:"list,omitempty"` // the normal price, if it is more
+	Need    int64        `json:"need"`
+	People  []TeamPerson `json:"people"`
+	Status  string       `json:"status"`
+	EndsAt  string       `json:"endsAt"`
+	Now     string       `json:"now"` // for a page whose clock is wrong
+	Closing bool         `json:"closing,omitempty"`
 }
 
 func (s *Store) teamViewTx(q reader, t team, tenant string, now int64) (v TeamView, err error) {
@@ -703,9 +746,9 @@ func (s *Store) teamViewTx(q reader, t team, tenant string, now int64) (v TeamVi
 		return v, err
 	}
 	for i, p := range seats {
-		me := tenant != "" && p.tenant == tenant
+		me := p.tenant == tenant
 		if me {
-			v.In, v.At, v.Order = p.status != seatLeft, FormatTime(p.created), ""
+			v.In, v.At, v.Seat, v.Order = p.status != seatLeft, FormatTime(p.created), p.id, ""
 			v.Started = i == 0
 			if p.status == TeamDone {
 				v.Order = p.id
@@ -723,14 +766,14 @@ func (s *Store) teamViewTx(q reader, t team, tenant string, now int64) (v TeamVi
 	return v, nil
 }
 
-// Teams are those a user has paid for, the last one first.
+// Teams are those a user has paid for, the one they joined last first.
 func (s *Store) Teams(tenant string) ([]TeamView, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	return s.teamsTx(tx, tenant, `ORDER BY b.seq DESC LIMIT 100`)
+	return s.teamsTx(tx, tenant, `ORDER BY (SELECT max(s.seq) FROM team_seats s WHERE s.team_id=b.id AND s.tenant_id=?1) DESC LIMIT 100`)
 }
 
 func (s *Store) teamsTx(q reader, tenant, rest string) ([]TeamView, error) {
@@ -746,7 +789,42 @@ func (s *Store) teamsTx(q reader, tenant, rest string) ([]TeamView, error) {
 	return out, err
 }
 
-// LookTeam is what somebody with the link sees. tenant is empty without an account.
+// productOfTeam is what the team buys as it is sold now, or ErrNotFound.
+func productOfTeam(q queryRower, t team) (Product, error) {
+	p, err := scanProduct(q.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1 AND p.deleted_at=0`, t.product))
+	if err == nil && !t.sells(p) {
+		err = ErrNotFound
+	}
+	return p, err
+}
+
+// CoverOfTeam is what somebody with the link sees before signing in.
+func (s *Store) CoverOfTeam(code string) (c TeamCover, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return c, err
+	}
+	defer tx.Rollback()
+	t, err := teamByCodeTx(tx, code)
+	if err != nil {
+		return c, err
+	}
+	v, err := s.teamViewTx(tx, t, "", s.Now().Unix())
+	if err != nil {
+		return c, err
+	}
+	c = TeamCover{Code: v.Code, Name: v.Name, Plan: v.Plan, Days: v.Days, Price: v.Price, Need: v.Need, People: v.People, Status: v.Status, EndsAt: v.EndsAt, Now: FormatTime(s.Now().Unix()), Closing: v.Closing}
+	p, err := productOfTeam(tx, t)
+	if errors.Is(err, ErrNotFound) {
+		return c, nil
+	}
+	if p.Price > t.price {
+		c.List = p.Price
+	}
+	return c, err
+}
+
+// LookTeam is what a user with the link sees.
 func (s *Store) LookTeam(tenant, code string) (v TeamView, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -760,23 +838,14 @@ func (s *Store) LookTeam(tenant, code string) (v TeamView, err error) {
 	if v, err = s.teamViewTx(tx, t, tenant, s.Now().Unix()); err != nil || v.In && t.status != TeamFailed {
 		return v, err
 	}
-	p, err := scanProduct(tx.QueryRow(`SELECT `+productColumns+` FROM shop_products p WHERE p.id=? AND p.listed=1 AND p.deleted_at=0`, t.product))
+	p, err := productOfTeam(tx, t)
 	if errors.Is(err, ErrNotFound) {
 		// It goes on all the same, there is just nothing to compare it with.
-		if tenant != "" {
-			v.Deal = &TeamDeal{Price: t.price, Need: t.need}
-		}
+		v.Deal = &TeamDeal{Price: t.price, Need: t.need}
 		return v, nil
 	}
 	if err != nil {
 		return v, err
-	}
-	if tenant == "" {
-		v.ID = ""
-		if p.Price > t.price {
-			v.List = p.Price
-		}
-		return v, nil
 	}
 	prices, err := s.pricingTx(tx, tenant)
 	if err != nil {
@@ -970,8 +1039,15 @@ func (s *Store) SaveTeamOffer(product string, in TeamOfferInput, version int64, 
 		if low := max(floors[p.ID], 1); in.Price < low || in.Price >= p.Price {
 			return fmt.Errorf("%w: 拼团价须低于普通价 %s 元，不低于最低成交价 %s 元", ErrInvalid, Yuan(p.Price), Yuan(low))
 		}
+		// What was sold and what waits cannot be taken back.
+		if sale, err := teamSaleTx(tx, p.ID); err != nil && !errors.Is(err, errTeamGone) {
+			return err
+		} else if in.Total > 0 && in.Total < sale.used {
+			return fmt.Errorf("%w: 已卖和进行中的团一共占了 %d 份，最多卖几份不能比这少", ErrInvalid, sale.used)
+		}
 		if _, err = tx.Exec(`INSERT INTO team_offers(product_id,active,price,need,hours,total) VALUES(?,?,?,?,?,?)
- ON CONFLICT(product_id) DO UPDATE SET active=excluded.active,price=excluded.price,need=excluded.need,hours=excluded.hours,total=excluded.total`, p.ID, in.Active, in.Price, in.Need, in.Hours, in.Total); err != nil {
+ ON CONFLICT(product_id) DO UPDATE SET active=excluded.active,price=excluded.price,need=excluded.need,hours=excluded.hours,total=excluded.total,
+ version=version+(price<>excluded.price OR need<>excluded.need OR hours<>excluded.hours)`, p.ID, in.Active, in.Price, in.Need, in.Hours, in.Total); err != nil {
 			return err
 		}
 		state := "停用"

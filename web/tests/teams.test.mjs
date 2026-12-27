@@ -24,7 +24,7 @@ test('the clock counts down to the second and says when it is over', () => {
   assert.equal(tickTeams(root, now + 1000), false);
   assert.equal(el.textContent, '00:00:01');
   assert.equal(tickTeams(root, now + 2000), true);
-  assert.equal(tickTeams(root, now + 3000), false, 'only once');
+  assert.equal(tickTeams(root, now + 3000), true, 'until it is drawn anew');
 });
 
 test('there is a circle for each place, and others are only known by a letter', () => {
@@ -45,8 +45,14 @@ test('each state of a team says one thing and offers what can be done', () => {
   const cheaper = page({ ...guest, own: 6000, deal: undefined });
   assert.match(text(cheaper), /你的价格更低，不用拼团 购买 ¥60/);
   assert.doesNotMatch(cheaper, /data-team-join/);
-  assert.match(text(page({ ...team, closing: true })), /快好了 正在确认最后一笔付款/);
-  assert.doesNotMatch(page({ ...team, closing: true }), /data-ends|data-team-leave/);
+  // Nobody is invited any more once the time is up, whether or not the server knows it.
+  for (const late of [{ ...team, closing: true }, { ...team, endsAt: new Date(now).toISOString() }]) {
+    assert.match(text(page(late)), /时间到了 正在确认结果/);
+    for (const html of [page(late), page({ ...guest, ...late, in: undefined, deal: guest.deal }), teamList([late], now), teamLine(late, now), teamOffer({ id: 'p' }, [late], now), guestPage(late, { now })]) {
+      assert.match(html, /正在确认结果/);
+      assert.doesNotMatch(html, /data-ends|data-team-leave|data-team-share|data-team-join|data-guest="register"/);
+    }
+  }
 
   const done = { ...team, status: 'done', order: 'ord_1' };
   assert.match(text(page(done, { order: { status: 'active', cardEmail: 'a@example.com' } })), /拼成了 你的账号 a@example\.com 去使用/);

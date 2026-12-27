@@ -674,6 +674,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         if (!Number.isInteger(need) || need < 2 || need > 10) throw new Error('成团人数须为 2 至 10');
         if (!Number.isInteger(hours) || hours < 1 || hours > 72) throw new Error('时限须为 1 至 72 小时');
         if (!Number.isInteger(total) || total && total < need) throw new Error('最多卖几份不能少于一个团的人数');
+        if (total && total < o.sold + o.held) throw new Error(`已卖和进行中的团一共占了 ${o.sold + o.held} 份，最多卖几份不能比这少`);
         return { active: checked(form, 't-on'), price, need, hours, total, version };
       },
     });

@@ -155,7 +155,9 @@ func (c Checkout) what() string {
 			v += " coupon=" + c.Buy.Coupon
 		}
 		if c.Buy.Team != nil {
-			v += " team=" + cmp.Or(plainTeam(c.Buy.Team.Code), TeamNew)
+			if v += " team=" + cmp.Or(plainTeam(c.Buy.Team.Code), TeamNew); c.Buy.Team.Code == "" {
+				v += fmt.Sprintf(" offer=%d", c.Buy.Team.Offer)
+			}
 		}
 	}
 	if c.Way != "" {

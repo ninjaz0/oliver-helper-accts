@@ -27,15 +27,18 @@ export function clockText(ms) {
 }
 /** Counts down by itself, see tickTeams. */
 const left = (t, now, cls = '') => `<span class="num${cls && ' ' + cls}" data-ends="${esc(t.endsAt)}">${clockText(Date.parse(t.endsAt) - now)}</span>`;
-/** Returns true once one of them has reached 0. */
+/** Returns true as long as one of them has reached 0, until it is drawn anew. */
 export function tickTeams(root, now) {
   let over = false;
   for (const el of root.querySelectorAll('[data-ends]')) {
     const ms = Date.parse(el.dataset.ends) - now, text = clockText(ms);
-    if (el.textContent !== text) { el.textContent = text; over ||= ms <= 0; }
+    if (el.textContent !== text) el.textContent = text;
+    over ||= ms <= 0;
   }
   return over;
 }
+/** The time is up, but the server has not said yet what became of it. */
+export const ended = (t, now) => t.status === 'waiting' && (!!t.closing || Date.parse(t.endsAt) <= now);
 
 /** One circle for each place: who has paid, and what is still free. */
 export function seats(t, kind = '') {
@@ -52,14 +55,14 @@ const what = t => `${plans[t.plan] ? `${plans[t.plan]} 独享账号` : t.name}�
 export const teamsLink = `<button type="button" class="link-btn" data-go="teams"><span>我的拼团</span>${chevron}</button>`;
 
 /** On the card of a product: start a team, or go to the one that waits. */
-export function teamOffer(p, teams = []) {
+export function teamOffer(p, teams = [], now = 0) {
   const mine = teams.find(t => t.productId === p.id);
-  if (mine) return `<button type="button" class="offer" data-team="${esc(mine.code)}"><span>${mine.closing ? '拼团正在确认付款' : `拼团还差 ${missing(mine)} 人`}</span>${chevron}</button>`;
+  if (mine) return `<button type="button" class="offer" data-team="${esc(mine.code)}"><span>${ended(mine, now) ? '拼团正在确认结果' : `拼团还差 ${missing(mine)} 人`}</span>${chevron}</button>`;
   return p.team ? `<button type="button" class="offer" data-team-new="${esc(p.id)}"><span>${p.team.need} 人拼团</span><strong class="num">${yuanShort(p.team.price)}</strong>${chevron}</button>` : '';
 }
 
 /** The team that ends first, above the shop. */
-export const teamLine = (t, now) => t ? `<div class="renew-line team-line" data-key="team">${seats(t, 'small')}<strong>${esc(planOf(t))} 拼团${t.closing ? '正在确认付款' : `还差 ${missing(t)} 人`}</strong>${t.closing ? '' : `<span class="row-note">剩 ${left(t, now)}</span>
+export const teamLine = (t, now) => t ? `<div class="renew-line team-line" data-key="team">${seats(t, 'small')}<strong>${esc(planOf(t))} 拼团${ended(t, now) ? '正在确认结果' : `还差 ${missing(t)} 人`}</strong>${ended(t, now) ? '' : `<span class="row-note">剩 ${left(t, now)}</span>
     <button type="button" class="btn btn--primary" data-team-share="${esc(t.code)}">${shareWord()}</button>`}${teamsLink}</div>` : '';
 
 /** What makes up the price in a team, above the price itself. */
@@ -70,12 +73,12 @@ export const teamParts = d => d.base > d.price ? [[d.baseName, d.base], ['拼团
  * paid with Alipay for a place that was gone by then.
  */
 export function teamPage(t, { now, order, paid = 0 }) {
-  const wait = t.status === 'waiting' && !t.closing, gone = !t.in;
+  const closing = ended(t, now), wait = t.status === 'waiting' && !closing, gone = !t.in;
   const alone = t.own ? `<button type="button" class="btn btn--lg" data-team-alone="${esc(t.productId)}">单独买 ${yuanShort(t.own)}</button>` : '';
   const again = text => `<button type="button" class="btn btn--primary btn--lg" data-team-again="${esc(t.productId)}">${text}</button>`;
   const back = wait ? '' : paid ? `你付的 <strong>${yuanShort(paid)}</strong> 在余额里` : '';
   let title, note, act = '';
-  if (t.closing) { title = '快好了'; note = '正在确认最后一笔付款'; }
+  if (closing) { title = '时间到了'; note = '正在确认结果'; }
   else if (wait) {
     title = `还差 ${missing(t)} 人`;
     note = `剩 ${left(t, now, 'team__left')}，没凑够自动退回 ${yuanShort(t.price)}`;
@@ -108,12 +111,12 @@ export function teamPage(t, { now, order, paid = 0 }) {
 /** The page somebody with a link sees before signing in. inWeChat: Alipay cannot be
  * opened there, so it is better to change the browser before typing anything. */
 export function guestPage(t, { now, inWeChat = false }) {
-  const wait = t.status === 'waiting' && !t.closing;
+  const closing = ended(t, now), wait = t.status === 'waiting' && !closing;
   const signs = '<button type="button" class="btn btn--lg btn--block" data-guest="login">已有账号，登录</button>';
   return `<div class="guest__card"><div class="guest__from">朋友邀请你一起买</div>
     <h1 class="guest__plan">${esc(planOf(t))}</h1><p class="guest__what">你自己的独享账号，用 ${t.days} 天</p>
     <div class="guest__price"><strong class="num">${yuanShort(t.price)}</strong>${t.list ? `<s class="num"><span class="sr-only">普通价 </span>${yuanShort(t.list)}</s>` : ''}<span>${t.need} 人拼团价</span></div>${seats(t, 'plain')}
-    <div class="guest__state"><strong>${wait ? `还差 ${missing(t)} 人` : t.status === 'done' ? '这个团已经满了' : t.closing ? '这个团快结束了' : '这个团已经结束'}</strong>${wait ? `<span>剩 ${left(t, now)}</span>` : ''}</div>
+    <div class="guest__state"><strong>${wait ? `还差 ${missing(t)} 人` : t.status === 'done' ? '这个团已经满了' : closing ? '时间到了，正在确认结果' : '这个团已经结束'}</strong>${wait ? `<span>剩 ${left(t, now)}</span>` : ''}</div>
     ${!wait ? `<div class="guest__do">${signs}</div>` : inWeChat ? `<div class="banner banner--info"><div class="banner__body">微信里打不开支付宝，请点右上角「⋯」，选「在浏览器打开」</div></div>
       <div class="guest__do"><button type="button" class="btn btn--primary btn--lg btn--block" data-guest="copy">复制链接</button></div>`
       : `<div class="guest__do"><button type="button" class="btn btn--primary btn--lg btn--block" data-guest="register">注册并参团</button>${signs}</div>
@@ -126,11 +129,11 @@ export const joinCard = t => `<div class="join-what">${seats(t, 'small')}<div><s
 export function teamList(list, now, orders = []) {
   const row = (t) => {
     const wait = t.status === 'waiting' && !t.left, order = orders.find(o => o.id === t.order);
-    const state = wait ? t.closing ? '正在确认付款' : `还差 ${missing(t)} 人` : t.left ? '已退出' : t.status === 'done' ? order?.status === 'queued' ? '拼成了，等补货' : '拼成了' : t.ended ? '已结束' : '没拼成';
+    const state = wait ? ended(t, now) ? '正在确认结果' : `还差 ${missing(t)} 人` : t.left ? '已退出' : t.status === 'done' ? order?.status === 'queued' ? '拼成了，等补货' : '拼成了' : t.ended ? '已结束' : '没拼成';
     return `<article class="team-row" data-key="${esc(t.id)}">${seats(t, 'small')}<div class="team-row__name"><div class="row-title">${esc(what(t))}</div><div class="row-note">${esc(fmtDateTime(t.at))} ${t.started ? '开团' : '参团'}</div></div>
-      <div class="team-row__state${wait ? ' is-on' : ''}">${state}${wait && !t.closing ? `<div class="row-note">剩 ${left(t, now)}</div>` : !wait && (t.left || t.status !== 'done') ? '<div class="row-note">已退回余额</div>' : ''}</div>
+      <div class="team-row__state${wait ? ' is-on' : ''}">${state}${wait && !ended(t, now) ? `<div class="row-note">剩 ${left(t, now)}</div>` : !wait && (t.left || t.status !== 'done') ? '<div class="row-note">已退回余额</div>' : ''}</div>
       <strong class="team-row__sum num${wait || t.status === 'done' && !t.left ? '' : ' is-idle'}">${yuanShort(t.price)}</strong>
-      <div class="team-row__do">${wait && !t.closing ? `<button type="button" class="btn btn--sm btn--primary" data-team-share="${esc(t.code)}">${shareWord()}</button>` : ''}<button type="button" class="btn btn--sm" data-team="${esc(t.code)}">查看</button></div></article>`;
+      <div class="team-row__do">${wait && !ended(t, now) ? `<button type="button" class="btn btn--sm btn--primary" data-team-share="${esc(t.code)}">${shareWord()}</button>` : ''}<button type="button" class="btn btn--sm" data-team="${esc(t.code)}">查看</button></div></article>`;
   };
   return `<div class="wrap page"><button type="button" class="link-btn page__back" data-go="shop">${chevron}<span>商店</span></button><div class="page__head"><h1>我的拼团</h1></div>
     ${list.length ? `<div class="team-rows">${list.map(row).join('')}</div>` : '<div class="empty"><div class="empty__title">还没有拼团</div><button type="button" class="btn" data-go="shop">去商店</button></div>'}</div>`;

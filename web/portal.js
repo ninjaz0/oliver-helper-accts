@@ -4,7 +4,7 @@ import {
 } from './api.js';
 import { couponNews, untold } from './coupons.js';
 import { giftCode, giftFrom, giftWhat } from './gifts.js';
-import { guestPage, joinCard, teamFrom, teamLink, tickTeams } from './teams.js';
+import { ended, guestPage, joinCard, teamFrom, teamLink, tickTeams } from './teams.js';
 import { inviteNews } from './invites.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { levelTable, levelUp, moon, newsOf } from './levels.js';
@@ -87,7 +87,7 @@ function startPortal() {
     dialog: $('#portal-modal'), title: $('#pm-title'), body: $('#pm-body'),
     foot: $('#pm-foot'), close: $('#pm-close'),
   }, { fallbackFocus: () => $('#btn-portal-refresh') });
-  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance, onInvite: () => { invited = null; } });
+  shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance, moneyMark: () => balanceVersion, onInvite: () => { invited = null; } });
   $('#site-level').onclick = showLevels;
   $('#level-up').onclick = (e) => {
     if (e.target.closest('[data-levels]')) showLevels();
@@ -250,29 +250,48 @@ function openTeam() {
 }
 function dropTeam() {
   if (state.team && teamFrom(globalThis.location?.hash || '')) history.replaceState(null, '', location.pathname + location.search);
+  covers.abort();
+  clearInterval(state.guestClock);
   delete state.team;
   delete state.cover;
   aboutTeam();
 }
 /** Shows a friend what they were invited to. Signing in or up comes after that. */
+const covers = createLatestRequest();
 async function useTeam() {
-  const code = state.team, epoch = state.epoch;
+  const code = state.team, epoch = state.epoch, task = covers.next(code);
+  const mine = () => covers.isCurrent(task) && epoch === state.epoch && code === state.team && !$('#portal-guest').hidden;
   if (!code || !$('#auth-step').hidden) return;
   const body = $('#guest-body');
   body.innerHTML = '<div class="guest__card is-late" role="status">载入中…</div>';
   showView('guest');
-  try { state.cover = await api.teamCover(code); } catch (err) {
-    if (epoch !== state.epoch || code !== state.team || $('#portal-guest').hidden) return;
+  let cover;
+  try { cover = await api.teamCover(code, task); } catch (err) {
+    if (!mine()) return;
     body.innerHTML = `<div class="guest__card" role="alert"><p>${esc(err.message)}</p><div class="guest__do"><button type="button" class="btn btn--lg btn--block" data-guest="${err.status === 400 ? 'login' : 'again'}">${err.status === 400 ? '去登录' : '重试'}</button></div></div>`;
     return;
   }
-  if (epoch !== state.epoch || code !== state.team || $('#portal-guest').hidden) return;
-  const draw = () => { body.innerHTML = guestPage(state.cover, { now: Date.now(), inWeChat: /MicroMessenger/i.test(navigator.userAgent) }); };
+  if (!mine()) return;
+  state.cover = cover;
+  const time = () => Date.now() + skew;
+  const draw = () => {
+    skew = Date.parse(state.cover.now) - Date.now() || 0; // their clock may be wrong
+    body.innerHTML = guestPage(state.cover, { now: time(), inWeChat: /MicroMessenger/i.test(navigator.userAgent) });
+  };
+  let skew = 0, turns = 0;
   draw();
+  // Once the time is up, the server is asked until it knows what became of the team.
   clearInterval(state.guestClock);
-  state.guestClock = setInterval(() => {
-    if ($('#portal-guest').hidden || code !== state.team) { clearInterval(state.guestClock); return; }
-    if (tickTeams(body, Date.now())) useTeam();
+  state.guestClock = setInterval(async () => {
+    if ($('#portal-guest').hidden || code !== state.team || state.cover?.status !== 'waiting') { clearInterval(state.guestClock); return; }
+    const over = tickTeams(body, time());
+    if (over) body.innerHTML = guestPage(state.cover, { now: time() });
+    if (!over && !(ended(state.cover, time()) && ++turns % 8 === 0)) return;
+    const again = covers.next(code);
+    try {
+      const latest = await api.teamCover(code, again);
+      if (covers.isCurrent(again) && epoch === state.epoch && code === state.team && !$('#portal-guest').hidden) { state.cover = latest; draw(); }
+    } catch { /* next time then */ }
   }, 1000);
 }
 function guestClick(e) {

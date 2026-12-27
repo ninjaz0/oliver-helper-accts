@@ -499,7 +499,7 @@ func crashCases() []crashCase {
 		}},
 		{"team started, then left", teamed(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
 			v := w.joined("", p[0], "")
-			w.until(func() error { return w.st.LeaveTeam(v.ID, w.buyer.Tenant) })
+			w.until(func() error { return w.st.LeaveTeam(v.ID, v.Seat, w.buyer.Tenant) })
 			w.finish(0, 8000, 3000)
 		}},
 		{"team filled up", teamed(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
@@ -549,6 +549,22 @@ func crashCases() []crashCase {
 			w.finish(0, 8500, 500)
 			w.teamIs(v.ID, TeamFailed, 2)
 			w.wallet(w.named("bob"), 9000, 1000)
+		}},
+		{"money in time, the order late", teamed(stocked(2000, 500)), func(w *crashWorld, p []Product) {
+			v := w.joined("bob", p[0], "")
+			w.joined("carol", p[0], v.Code)
+			w.calm(func() { w.now = w.now.Add(24*time.Hour - time.Minute) })
+			t := w.teamPayment(p[0], 6500, v.Code)
+			w.calm(func() {
+				w.now = w.now.Add(5 * time.Minute)
+				w.arriveUnsettled(*t)
+				w.now = w.now.Add(time.Hour)
+			})
+			w.until(func() error { return w.st.SettleTeams() })
+			w.background()
+			w.until(func() error { return w.st.SettleTeams() })
+			w.finish(1, 0, 0)
+			w.teamIs(v.ID, TeamDone, 3)
 		}},
 		{"team ended by the administrator", teamed(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
 			v := w.joined("", p[0], "")
@@ -848,7 +864,8 @@ func (w *crashWorld) named(user string) (id string) {
 // with the same number again and again.
 func (w *crashWorld) joined(user string, p Product, code string) TeamView {
 	w.t.Helper()
-	c := teamBuy(p, 9000, code)
+	var c Checkout
+	w.calm(func() { c = w.teamBuy(p, 9000, code) })
 	if user == "" {
 		v, err := w.submit(c)
 		exclusiveOK(w.t, err)
@@ -863,7 +880,8 @@ func (w *crashWorld) joined(user string, p Product, code string) TeamView {
 
 func (w *crashWorld) teamPayment(p Product, amount int64, code string) *Topup {
 	w.t.Helper()
-	c := teamBuy(p, 9000, code)
+	var c Checkout
+	w.calm(func() { c = w.teamBuy(p, 9000, code) })
 	c.Amount = amount
 	v, err := w.submit(c)
 	exclusiveOK(w.t, err)

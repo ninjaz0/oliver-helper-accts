@@ -2264,8 +2264,8 @@ test('what rewards would pay is known before they can be saved, and only for wha
 // ---------- buying together ----------
 
 const together = `${forgetful}
-  const team = { id: 'team_1', code: 'K7QM3XRD9FWT', productId: 'x', name: 'Plus 独享账号', plan: 'plus', days: 28, price: 6100, need: 3, status: 'waiting', in: true, started: true, people: [{ name: '我', me: true }], endsAt: new Date(Date.now() + 8.64e7).toISOString(), at: new Date().toISOString() };
-  const deal = { price: 6100, need: 3, hours: 24, base: 6800, baseName: '普通价' }; let seen = team; accounts.team = deal;
+  const team = { id: 'team_1', code: 'K7QM3XRD9FWT', productId: 'x', name: 'Plus 独享账号', plan: 'plus', days: 28, price: 6100, need: 3, status: 'waiting', in: true, started: true, seat: 'ord_1', people: [{ name: '我', me: true }], endsAt: new Date(Date.now() + 8.64e7).toISOString(), at: new Date().toISOString() };
+  const deal = { price: 6100, need: 3, hours: 24, offer: 7, base: 6800, baseName: '普通价' }; let seen = team; accounts.team = deal;
   const looks = []; api.lookTeam = async code => { looks.push(code); return seen; }; api.teams = async () => ({ teams: [seen] });
   show('wallet'); await flush(); show('shop'); await flush(); await flush();
   const check = async () => { [...dialog.querySelectorAll('button')].find(b => /核对/.test(b.textContent))?.click(); for (let i = 0; i < 5; i++) await flush(); };`;
@@ -2280,7 +2280,7 @@ test('a team is started once although the answer got lost, and its page follows'
   assert.equal(out.idems.length, 2);
   assert.deepEqual(out.idems[0], out.idems[1]);
   const { idem, ...body } = out.idems[0][0];
-  assert.deepEqual(body, { productId: 'x', code: '', price: 6100, seen: { after: 'last', version: 4 } });
+  assert.deepEqual(body, { productId: 'x', code: '', offer: 7, price: 6100, seen: { after: 'last', version: 4 } });
   assert.deepEqual(out.went.at(-1), ['team', { code: 'K7QM3XRD9FWT' }]);
   assert.equal(out.open, false);
   assert.match(out.page, /还差 2 人/);
@@ -2301,9 +2301,10 @@ test('without enough money a team leads to the top-up, and back to the window', 
 test('leaving a team pays back once although the answer got lost', async () => {
   const out = await couponShop(10000, `${together}
     api.joinTeam = async () => team; press('[data-team-new]'); await flush(); await new Promise(r => setTimeout(r, 520)); press('[form="team-form"]'); await flush(); await flush(); await flush();
-    let left = 0; api.leaveTeam = async id => { left++; seen = { ...team, in: undefined, left: true, people: [], status: 'failed', own: 6800 }; throw Object.assign(new Error('断线'), { status: 0 }); };
+    let left = 0; const places = []; api.leaveTeam = async (id, seat) => { left++; places.push(seat); seen = { ...team, in: undefined, left: true, people: [], status: 'failed', own: 6800 }; throw Object.assign(new Error('断线'), { status: 0 }); };
     press('[data-team-leave]'); await flush(); const asks = text(); press('[form="leave-form"]'); await flush(); await flush(); await check();
-    return { asks, left, said, open: dialog.open, page: root.textContent };`);
+    return { asks, left, places, said, open: dialog.open, page: root.textContent };`);
+  assert.deepEqual(out.places, ['ord_1']);
   assert.match(out.asks, /退出拼团¥61\.00 退回余额。团里没有其他人，这个团就结束了/);
   assert.deepEqual([out.left, out.open, out.said.at(-1)], [1, false, '已退出，款项已退回余额']);
   assert.match(out.page, /这个团结束了/);
@@ -2346,4 +2347,139 @@ test('a friend sees the team first, registers without a code and lands in it', a
   await page.locator('[data-auth-mode=register]').click();
   assert.equal(await page.locator('#reg-invite').isVisible(), true);
   assert.equal(await page.locator('#auth-team').isVisible(), false);
+});
+
+// Seconds pass quickly on these pages.
+const quick = 'const real = window.setInterval; window.setInterval = (f, ms) => real(f, ms / 100);';
+
+test('changed conditions are shown again before anything is paid', async () => {
+  const out = await couponShop(10000, `${together}
+    let asked = 0; api.joinTeam = async () => { asked++; throw Object.assign(new Error('拼团条件有变动，请重新确认'), { status: 409, code: 'team_changed' }); };
+    press('[data-team-new]'); await flush(); await new Promise(r => setTimeout(r, 520));
+    accounts.team = { ...deal, need: 10, hours: 1, offer: 8 }; press('[form="team-form"]'); for (let i = 0; i < 4; i++) await flush();
+    const closed = !dialog.open; press('[data-team-new]'); await flush();
+    return { asked, closed, said, next: text() };`);
+  assert.deepEqual([out.asked, out.closed, out.said], [1, true, ['拼团条件有变动，请重新确认']]);
+  assert.match(out.next, /1 小时内凑够 10 人/);
+});
+
+for (const [name, open] of [['the page of a team', "press('[data-team]');"],
+  ['the list of teams', "press('[data-go=teams]');"], ['the shop', "show('wallet'); await flush(); show('shop');"]]) {
+  test(`${name} asks until it knows what became of a team, also after the connection was lost`, async () => {
+    const out = await couponShop(10000, `${quick}${together}
+      const ends = Date.now() + 1500; Object.assign(team, { endsAt: new Date(ends).toISOString() }); world.teams = [team]; world.hasTeams = true;
+      show('wallet'); await flush(); show('shop'); for (let i = 0; i < 4; i++) await flush();
+      ${open} for (let i = 0; i < 4; i++) await flush();
+      const shares = () => root.querySelectorAll('[data-team-share]').length, before = [shares(), root.textContent.includes('正在确认结果')];
+      let tries = 0; const offline = () => { tries++; throw Object.assign(new Error('断线'), { status: 0 }); }; const was = { ...api };
+      Object.assign(api, { shop: async () => offline(), lookTeam: async () => offline(), teams: async () => offline(), orders: async () => offline() });
+      await new Promise(r => setTimeout(r, ends - Date.now() + 400));
+      const during = [shares(), root.textContent.includes('正在确认结果'), tries > 3, root.querySelector('[data-ends]') === null];
+      seen = { ...team, status: 'failed', own: 6800 }; world.teams = undefined; Object.assign(api, was);
+      await new Promise(r => setTimeout(r, 400));
+      const after = root.textContent.replace(/\\s+/g, ' '); tries = 0; api.lookTeam = async () => { tries++; return seen; }; await new Promise(r => setTimeout(r, 300));
+      return { before, during, after, still: tries, said };`);
+    assert.equal(out.before[0] > 0, true);
+    assert.equal(out.before[1], false);
+    assert.deepEqual(out.during, [0, true, true, true]);
+    assert.doesNotMatch(out.after, /正在确认结果/);
+    if (name !== 'the shop') assert.match(out.after, /没拼成/);
+    assert.equal(out.still, 0, 'nothing is left to ask');
+    assert.doesNotMatch(out.said.join(), /断线/, 'nobody is told about it');
+  });
+}
+
+/** Two users one after the other in the same page. Answers can be held back. */
+async function twoUsers(hash, now) {
+  page.setDefaultTimeout(4000);
+  await page.addInitScript(quick);
+  const held = [], world = { now, hold: '' };
+  await page.route('https://motion.test/index.html', route => route.fulfill({ path: new URL('../index.html', import.meta.url).pathname }));
+  await page.route('https://motion.test/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname, json = world.now(path, route.request().postDataJSON());
+    if (world.hold === path) await new Promise(r => held.push(r));
+    await (json === null ? route.fulfill({ status: 401, json: {} }) : route.fulfill({ json })).catch(() => {});
+  });
+  await page.goto('https://motion.test/index.html' + hash);
+  return { world, held, async release() { world.hold = ''; for (const go of held.splice(0)) go(); await page.waitForTimeout(150); } };
+}
+const aTeam = (code, more) => ({ id: 'team_' + code[0], code, productId: 'x', name: 'Plus 独享账号', plan: 'plus', days: 28, price: 6100, need: 3, status: 'waiting', people: [{ name: '小' }], endsAt: new Date(Date.now() + 8.64e7).toISOString(), ...more });
+
+test('an answer for the user before never shows up for the next one', async () => {
+  let who = 'a';
+  const answer = path => ({ '/api/state': who && { ...customer(), tenantId: who, loginInstance: who, tenants: [{ id: who, name: who, userKind: 'exclusive' }], serverTime: new Date().toISOString() },
+    '/api/shop': { products: [], wallet: { cash: who === 'a' ? 55500 : 700, bonus: 0 }, topupMin: 100, topupMax: 200000, canTopup: true }, '/api/shop/orders': { orders: [] },
+    '/api/team/look': aTeam('AAAAAAAAAAAA', { now: new Date().toISOString() }),
+    '/api/shop/teams/look': aTeam('AAAAAAAAAAAA', who === 'a' ? { in: true, seat: 's', people: [{ name: 'a', me: true }] } : { own: 6800, deal: { price: 6100, need: 3 } }) })[path] ?? (path === '/api/state' ? null : {});
+  const s = await twoUsers('#group=AAAAAAAAAAAA', answer);
+  await page.locator('.team__title').waitFor();
+  assert.equal(await page.locator('#site-balance').textContent(), '¥555.00');
+  s.world.hold = '/api/shop/teams/look'; // of the quiet refresh
+  while (!s.held.length) await page.waitForTimeout(20);
+  s.world.hold = '';
+  who = '';
+  await page.locator('#btn-account').click();
+  await page.locator('#btn-portal-logout').click();
+  await page.locator('#portal-login').waitFor();
+  // The next one has the link of the same team.
+  await page.evaluate(() => { location.hash = 'group=AAAAAAAAAAAA'; });
+  await page.locator('[data-guest=login]').click();
+  who = 'b';
+  await page.locator('#portal-user').fill('b');
+  await page.locator('#portal-key').fill('correct horse');
+  await page.locator('#portal-login-submit').click();
+  await page.waitForFunction(() => document.querySelector('#site-balance').textContent === '¥7.00');
+  await page.locator('[data-team-join]').waitFor();
+  // The next refresh would put it right, so what counts is that it never was there.
+  await page.evaluate(() => {
+    window.shown = new Set();
+    new MutationObserver(() => shown.add(document.querySelector('#site-balance').textContent).add('a place ' + document.querySelectorAll('.seat--me').length)).observe(document.body, { subtree: true, childList: true, characterData: true });
+  });
+  await s.release();
+  assert.deepEqual((await page.evaluate(() => [...shown])).filter(x => x !== '¥7.00' && x !== 'a place 0'), []);
+  assert.equal(await page.locator('#site-balance').textContent(), '¥7.00');
+  assert.equal(await page.locator('[data-team-join]').count(), 1);
+  assert.equal(await page.locator('.seat--me').count(), 0);
+});
+
+test('of two links opened one after the other the last one counts, whichever answer is late', async () => {
+  const sent = [];
+  const s = await twoUsers('', (path, body) => {
+    if (path === '/api/auth/register') sent.push(body);
+    return path === '/api/state' ? null : path === '/api/team/look' ? aTeam(body.code, { price: body.code[0] === 'A' ? 6100 : 7200, now: new Date().toISOString() }) : {};
+  });
+  await page.locator('#portal-login').waitFor();
+  s.world.hold = '/api/team/look';
+  await page.evaluate(() => { location.hash = 'group=AAAAAAAAAAAA'; });
+  while (!s.held.length) await page.waitForTimeout(20);
+  s.world.hold = '';
+  await page.evaluate(() => { location.hash = 'group=BBBBBBBBBBBB'; });
+  await page.locator('.guest__price').waitFor();
+  await s.release();
+  assert.match(await page.locator('.guest__price').textContent(), /¥72/);
+  await page.locator('[data-guest=register]').click();
+  assert.match(await page.locator('#auth-team').textContent(), /¥72/);
+  await page.locator('#reg-user').fill('bob');
+  await page.locator('#reg-pass').fill('correct horse');
+  await page.locator('#reg-again').fill('correct horse');
+  await page.locator('#register-form [type=submit]').click();
+  await page.waitForTimeout(100);
+  assert.equal(sent[0].team, 'BBBBBBBBBBBB');
+});
+
+test('a guest whose clock is wrong sees the right time, and the end of a team', async () => {
+  let skew = 5 * 3600000, down = false, status = 'waiting';
+  const ends = Date.now() + 1200;
+  const s = await twoUsers('#group=AAAAAAAAAAAA', path => path === '/api/state' ? null : path === '/api/team/look' ? aTeam('AAAAAAAAAAAA', { status, endsAt: new Date(ends + skew).toISOString(), now: new Date(Date.now() + skew).toISOString() }) : {});
+  await page.route('https://motion.test/api/team/look', route => down ? route.abort() : route.fallback());
+  await page.locator('[data-guest=register]').waitFor();
+  assert.match(await page.locator('.guest__state').textContent(), /00:00:0[0-2]/);
+  down = true;
+  await page.getByText('正在确认结果').waitFor();
+  assert.equal(await page.locator('[data-guest=register]').count(), 0);
+  await page.waitForTimeout(300);
+  assert.equal(await page.getByText('正在确认结果').count(), 1, 'no error page');
+  down = false; status = 'done';
+  await page.getByText('这个团已经满了').waitFor();
+  assert.ok(s);
 });
