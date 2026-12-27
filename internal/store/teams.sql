@@ -41,8 +41,6 @@ CREATE TABLE IF NOT EXISTS team_buys (
     created_at INTEGER NOT NULL,
     ends_at INTEGER NOT NULL,
     closed_at INTEGER NOT NULL DEFAULT 0,
-    -- When the administrator was told that a payment for it is stuck.
-    reported_at INTEGER NOT NULL DEFAULT 0,
     CHECK((status='waiting')=(closed_at=0))
 );
 CREATE INDEX IF NOT EXISTS idx_team_waiting ON team_buys(ends_at) WHERE status='waiting';

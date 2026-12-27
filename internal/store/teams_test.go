@@ -1214,18 +1214,16 @@ func TestLateTeamsAmongManyPayments(t *testing.T) {
 	exclusiveOK(t, f.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50)
  INSERT INTO team_buys(id,code,product_id,name,plan,days,rebate_bp,list,price,floor,need,created_at,ends_at) SELECT 'team'||i,'c'||i,?1,'x','plus',28,0,10000,9000,1,3,?2,?3 FROM n`, p.ID, f.unix(-time.Hour), f.unix(-time.Minute)))
 	exclusiveOK(t, f.exec(`INSERT INTO team_payments(topup_no,team_id,price,floor,need,hours) SELECT no,'team'||(1+rowid%50),9000,1,3,24 FROM topups`))
-	for _, q := range []string{lateTeamsSQL, stuckTeamsSQL} {
-		var plan []string
-		exclusiveOK(t, eachRow(f.st.db, `EXPLAIN QUERY PLAN SELECT `+teamColumns+` FROM team_buys b `+q, func(rows *sql.Rows) error {
-			var id, parent, unused int
-			var step string
-			err := rows.Scan(&id, &parent, &unused, &step)
-			plan = append(plan, step)
-			return err
-		}, f.unix(0)))
-		if text := strings.Join(plan, "\n"); strings.Contains(text, "SCAN m") || strings.Contains(text, "SCAN u") || strings.Contains(text, "SCAN p") || !strings.Contains(text, "idx_team_payments") || !strings.Contains(text, "idx_team_waiting") {
-			t.Fatal(text)
-		}
+	var plan []string
+	exclusiveOK(t, eachRow(f.st.db, `EXPLAIN QUERY PLAN SELECT `+teamColumns+` FROM team_buys b `+lateTeamsSQL, func(rows *sql.Rows) error {
+		var id, parent, unused int
+		var step string
+		err := rows.Scan(&id, &parent, &unused, &step)
+		plan = append(plan, step)
+		return err
+	}, f.unix(0)))
+	if text := strings.Join(plan, "\n"); strings.Contains(text, "SCAN m") || strings.Contains(text, "SCAN u") || strings.Contains(text, "SCAN p") || !strings.Contains(text, "idx_team_payments") || !strings.Contains(text, "idx_team_waiting") {
+		t.Fatal(text)
 	}
 	start := time.Now()
 	due, err := teamsWhere(f.st.db, lateTeamsSQL, f.unix(0))
@@ -1237,10 +1235,14 @@ func TestLateTeamsAmongManyPayments(t *testing.T) {
 	tx, err := f.st.db.Begin()
 	exclusiveOK(t, err)
 	defer tx.Rollback()
-	if first, err := earlierPaymentTx(tx, "team7", p.ID, ""); err != nil || first != "" {
-		t.Fatal(first, err)
+	if behind, err := teamBehindTx(tx, "team7", p.ID, ""); err != nil || behind {
+		t.Fatal(behind, err)
 	}
 	t.Log("whose turn it is:", time.Since(start))
+	exclusiveOK(t, tx.Rollback())
+	start = time.Now()
+	exclusiveOK(t, f.st.SettlePurchases())
+	t.Log("a round with nothing to do:", time.Since(start))
 }
 
 func (f *shopFixture) pauseShop(on bool) {
@@ -1281,23 +1283,19 @@ func TestEarlierMoneyGetsTheLastPlace(t *testing.T) {
 				switch later {
 				case "balance":
 					_, err := f.tryTeam(u[2], p, 9000, v.Code)
-					wantCode(t, err, "team_full")
+					wantCode(t, err, "purchase_waiting")
 					f.wallet(u[2], 9000, 1000)
 				case "payment page":
-					c := f.teamBuy(p, 9000, v.Code)
-					c.Amount = 9000
-					_, err := f.request(Buyer{Tenant: f.quickUser("three")}, c)
-					wantCode(t, err, "team_full")
+					wantCode(t, f.tryPayTeam(f.quickUser("three"), p, 9000, v.Code), "purchase_waiting")
 				default:
 					f.arrive(second)
-					if q := f.purchase(second); q.Status != PurchaseFailed || q.Reason != "这个团已经满了" {
-						t.Fatalf("%+v", q)
-					}
-					f.wallet(two, 9000, 0)
+					f.purchaseIs(second, PurchaseWaiting, "")
 				}
 				exclusiveOK(t, f.st.SettlePurchases())
-				if q := f.purchase(first); q.Status != PurchasePlaced {
-					t.Fatalf("%+v", q)
+				f.purchaseIs(first, PurchasePlaced, "")
+				if strings.HasPrefix(later, "payment w") || later == "payment" {
+					f.purchaseIs(second, PurchaseFailed, "这个团已经满了")
+					f.wallet(two, 9000, 0)
 				}
 				f.orders(one, 1)
 				f.wallet(one, 0, 0)
@@ -1316,48 +1314,17 @@ func TestEarlierMoneyStartsTheLastTeam(t *testing.T) {
 	first, second := f.payTeam(f.quickUser("one"), p, 9000, ""), f.payTeam(f.quickUser("two"), p, 9000, "")
 	f.arriveUnsettled(first)
 	_, err := f.tryTeam(f.rich("rich")[0], p, 9000, "")
-	wantCode(t, err, "team_gone")
-	f.arrive(second)
-	if a, b := f.purchase(first), f.purchase(second); a.Status != PurchasePlaced || b.Status != PurchaseFailed {
-		t.Fatalf("%+v %+v", a, b)
-	}
-	f.teamBooks()
-}
-
-// One request does not work off any number of others.
-func TestManyEarlierPayments(t *testing.T) {
-	f := newShop(t)
-	p := f.teams()
-	u := f.rich("alice", "bob")
-	v := f.team(u[0], p, "")
-	var all []Topup
-	for i := range teamTurns + 3 {
-		id := f.quickUser(fmt.Sprint("gone", i))
-		all = append(all, f.payTeam(id, p, 9000, v.Code))
-	}
-	for i, top := range all {
-		f.arriveUnsettled(top)
-		f.setStatus(f.named(fmt.Sprint("gone", i)), "suspended") // so none of them takes a place
-	}
-	_, err := f.tryTeam(u[1], p, 9000, v.Code)
 	wantCode(t, err, "purchase_waiting")
-	f.wallet(u[1], 9000, 1000)
-	last := f.payTeam2(f.quickUser("late"), p, 9000, v.Code)
-	if DenialCode(last) != "purchase_waiting" {
-		t.Fatal(last)
-	}
+	f.arrive(second)
 	exclusiveOK(t, f.st.SettlePurchases())
-	for _, top := range all {
-		if q := f.purchase(top); q.Status != PurchaseFailed {
-			t.Fatalf("%+v", q)
-		}
+	f.purchaseIs(first, PurchasePlaced, "")
+	if q := f.purchase(second); q.Status != PurchaseFailed {
+		t.Fatalf("%+v", q)
 	}
-	f.team(u[1], p, v.Code)
-	f.teamIs(v.ID, TeamWaiting, 2)
 	f.teamBooks()
 }
 
-func (f *shopFixture) payTeam2(user string, p Product, amount int64, code string) error {
+func (f *shopFixture) tryPayTeam(user string, p Product, amount int64, code string) error {
 	c := f.teamBuy(p, 9000, code)
 	c.Amount = amount
 	_, err := f.request(Buyer{Tenant: user}, c)
@@ -1370,77 +1337,323 @@ func (f *shopFixture) named(user string) (id string) {
 	return id
 }
 
-// The order of somebody who has paid in time fails again and again. Nobody else gets the
-// place, nobody is paid back against their will, and the administrator hears of it once.
-func TestStuckTeamPayment(t *testing.T) {
+// breakSeats lets every order for a place of these users fail until it is mended.
+func (f *shopFixture) breakSeats(users ...string) (mend func() error) {
+	f.t.Helper()
+	exclusiveOK(f.t, f.exec(`CREATE TRIGGER broken BEFORE INSERT ON team_seats WHEN new.tenant_id IN ('`+strings.Join(users, "','")+`') BEGIN SELECT RAISE(ABORT,'broken'); END`))
+	return func() error { return f.exec(`DROP TRIGGER broken`) }
+}
+
+func (f *shopFixture) settleBroken() {
+	f.t.Helper()
+	if err := f.st.SettlePurchases(); err == nil || !strings.Contains(err.Error(), "broken") {
+		f.t.Fatal(err)
+	}
+}
+
+// givenUp counts what the administrator was told about these payments.
+func (f *shopFixture) givenUp(tops ...Topup) (n int) {
+	f.t.Helper()
+	list, err := f.st.Alerts(1000)
+	exclusiveOK(f.t, err)
+	for _, a := range list {
+		if a.Kind != "team_payment" {
+			continue
+		}
+		n += int(a.Count)
+		if !slices.ContainsFunc(tops, func(top Topup) bool { return top.No == a.Subject }) {
+			f.t.Fatalf("%+v", a)
+		}
+	}
+	return n
+}
+
+func (f *shopFixture) purchaseIs(top Topup, status, reason string) {
+	f.t.Helper()
+	if q := f.purchase(top); q.Status != status || q.Reason != reason {
+		f.t.Fatalf("%+v, want %s %s", q, status, reason)
+	}
+}
+
+const gaveUp = "下单没有成功"
+
+// An order that fails for ten minutes is given up: the money stays, the next one has the
+// place, and the administrator hears of it once.
+func TestTeamPaymentIsGivenUp(t *testing.T) {
 	f := newShop(t)
 	p := f.teams()
-	u := f.rich("alice", "bob")
+	u := f.rich("alice", "bob", "rich")
 	one, two := f.quickUser("one"), f.quickUser("two")
 	v := f.team(u[0], p, "")
 	f.team(u[1], p, v.Code)
 	f.now = f.now.Add(24*time.Hour - time.Minute)
 	first, second := f.payTeam(one, p, 9000, v.Code), f.payTeam(two, p, 9000, v.Code)
-	exclusiveOK(t, f.exec(`CREATE TRIGGER broken BEFORE INSERT ON team_seats WHEN new.tenant_id='`+one+`' BEGIN SELECT RAISE(ABORT,'broken'); END`))
+	mend := f.breakSeats(one)
 	f.arrive(first)
 	f.now = f.now.Add(time.Second)
 	f.arrive(second)
-	alerts := func() (n int) {
-		t.Helper()
-		list, err := f.st.Alerts(100)
-		exclusiveOK(t, err)
-		for _, a := range list {
-			if a.Kind == "team_stuck" {
-				n += int(a.Count)
-				if a.Subject != v.ID || !strings.Contains(a.Detail, p.Name) {
-					t.Fatalf("%+v", a)
-				}
-			}
-		}
-		return n
-	}
-	tick := func() {
-		t.Helper()
-		if err := f.st.SettlePurchases(); err == nil {
-			t.Fatal("not broken")
-		}
-		exclusiveOK(t, f.st.SettleTeams())
-		exclusiveOK(t, f.st.ReportStuckTeams())
-	}
-	f.now = f.now.Add(9*time.Minute + 58*time.Second)
-	tick()
-	if alerts() != 0 {
+	f.settleBroken()
+	_, err := f.tryTeam(u[2], p, 9000, v.Code)
+	wantCode(t, err, "purchase_waiting")
+	f.wallet(u[2], 9000, 1000)
+	f.now = f.now.Add(10*time.Minute - time.Second)
+	f.settleBroken()
+	exclusiveOK(t, f.st.SettleTeams())
+	f.purchaseIs(first, PurchaseWaiting, "")
+	f.purchaseIs(second, PurchaseWaiting, "")
+	f.teamIs(v.ID, TeamWaiting, 2)
+	if f.givenUp() != 0 {
 		t.Fatal("too early")
 	}
-	f.pauseShop(true)
+	f.now = f.now.Add(time.Second)
+	f.settleBroken()
+	f.purchaseIs(first, PurchaseFailed, gaveUp)
+	f.purchaseIs(second, PurchasePlaced, "")
+	f.teamIs(v.ID, TeamDone, 3)
+	exclusiveOK(t, mend())
+	exclusiveOK(t, f.st.MarkAlertsSeen(1<<40))
 	f.now = f.now.Add(time.Hour)
-	exclusiveOK(t, f.st.ReportStuckTeams())
-	if alerts() != 0 {
-		t.Fatal("nothing is wrong while the shop is closed")
-	}
-	f.pauseShop(false)
-	for range 3 {
-		tick()
-		exclusiveOK(t, f.st.MarkAlertsSeen(1<<40)) // also after somebody has read it
-		f.now = f.now.Add(2 * time.Hour)
-	}
-	if n := alerts(); n != 1 {
+	exclusiveOK(t, f.st.SettlePurchases())
+	if n := f.givenUp(first); n != 1 {
 		t.Fatal(n, "alerts")
 	}
-	f.teamIs(v.ID, TeamWaiting, 2)
 	f.wallet(one, 9000, 0)
-	f.wallet(two, 9000, 0)
-	f.teamBooks()
-	// Alice does not want to wait.
-	exclusiveOK(t, f.leave(v.ID, u[0]))
-	f.wallet(u[0], 9000, 1000)
-	f.teamBooks()
-	exclusiveOK(t, f.exec(`DROP TRIGGER broken`))
-	exclusiveOK(t, f.st.SettlePurchases())
-	f.teamIs(v.ID, TeamDone, 3)
-	if list, _ := f.st.Teams(one); len(list) != 1 || list[0].Status != TeamDone {
-		t.Fatalf("%+v", list)
-	}
+	f.orders(one, 0)
+	f.wallet(two, 0, 0)
 	f.orders(two, 1)
+	f.teamBooks()
+	// Nothing holds it: it can be spent.
+	f.team(one, p, "")
+	f.wallet(one, 0, 0)
+	f.teamBooks()
+}
+
+// Whoever was behind for all that time is not given up for a single fault.
+func TestNextPaymentGetsASecondTry(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	v := f.team(f.rich("alice")[0], p, "")
+	one, two := f.quickUser("one"), f.quickUser("two")
+	first, second := f.payTeam(one, p, 9000, v.Code), f.payTeam(two, p, 9000, v.Code)
+	mend := f.breakSeats(one, two)
+	f.arrive(first)
+	f.arrive(second)
+	f.settleBroken()
+	f.now = f.now.Add(10 * time.Minute)
+	f.settleBroken()
+	f.purchaseIs(first, PurchaseFailed, gaveUp)
+	f.purchaseIs(second, PurchaseWaiting, "")
+	exclusiveOK(t, mend())
+	exclusiveOK(t, f.st.SettlePurchases())
+	f.purchaseIs(second, PurchasePlaced, "")
+	f.teamBooks()
+}
+
+// Without anybody else the team ends and pays back as always.
+func TestTeamEndsAfterAPaymentWasGivenUp(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	u := f.rich("alice", "bob")
+	one := f.quickUser("one")
+	v := f.team(u[0], p, "")
+	f.team(u[1], p, v.Code)
+	f.now = f.now.Add(24*time.Hour - time.Minute)
+	top := f.payTeam(one, p, 9000, v.Code)
+	f.breakSeats(one)
+	f.arrive(top)
+	f.settleBroken()
+	f.now = f.now.Add(10 * time.Minute)
+	exclusiveOK(t, f.st.SettleTeams())
+	f.teamIs(v.ID, TeamWaiting, 2)
+	f.settleBroken()
+	exclusiveOK(t, f.st.SettleTeams())
+	f.teamIs(v.ID, TeamFailed, 2)
+	f.wallet(u[0], 9000, 1000)
+	f.wallet(u[1], 9000, 1000)
+	f.wallet(one, 9000, 0)
+	f.teamBooks()
+}
+
+// Two pay for the last team of a product and the first order fails: no team exists that
+// could be ended or left.
+func TestLastTeamAfterAPaymentWasGivenUp(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	f.offer(p, TeamOfferInput{Active: true, Price: 9000, Need: 3, Hours: 24, Total: 3})
+	one, two, rich := f.quickUser("one"), f.quickUser("two"), f.rich("rich")[0]
+	first, second := f.payTeam(one, p, 9000, ""), f.payTeam(two, p, 9000, "")
+	f.breakSeats(one)
+	f.arrive(first)
+	f.arrive(second)
+	f.settleBroken()
+	f.purchaseIs(second, PurchaseWaiting, "")
+	_, err := f.tryTeam(rich, p, 9000, "")
+	wantCode(t, err, "purchase_waiting")
+	wantCode(t, f.tryPayTeam(f.quickUser("three"), p, 9000, ""), "purchase_waiting")
+	f.wallet(rich, 9000, 1000)
+	f.now = f.now.Add(10 * time.Minute)
+	f.settleBroken()
+	f.purchaseIs(first, PurchaseFailed, gaveUp)
+	f.purchaseIs(second, PurchasePlaced, "")
+	f.wallet(one, 9000, 0)
+	if f.givenUp(first) != 1 {
+		t.Fatal("no alert")
+	}
+	_, err = f.tryTeam(rich, p, 9000, "")
+	wantCode(t, err, "team_gone")
+	f.teamBooks()
+}
+
+// Maintenance is no time in which an order could be placed.
+func TestMaintenanceDoesNotCount(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	v := f.team(f.rich("alice")[0], p, "")
+	one := f.quickUser("one")
+	top := f.payTeam(one, p, 9000, v.Code)
+	mend := f.breakSeats(one)
+	f.arrive(top)
+	f.settleBroken()
+	f.now = f.now.Add(9 * time.Minute)
+	f.settleBroken()
+	f.pauseShop(true)
+	for range 3 {
+		exclusiveOK(t, f.st.SettlePurchases())
+		f.now = f.now.Add(time.Hour)
+	}
+	f.purchaseIs(top, PurchaseWaiting, "")
+	f.pauseShop(false)
+	f.settleBroken()
+	f.now = f.now.Add(10*time.Minute - time.Second)
+	f.settleBroken()
+	f.purchaseIs(top, PurchaseWaiting, "")
+	if f.givenUp() != 0 {
+		t.Fatal("too early")
+	}
+	exclusiveOK(t, mend())
+	exclusiveOK(t, f.st.SettlePurchases())
+	f.purchaseIs(top, PurchasePlaced, "")
+	f.teamIs(v.ID, TeamWaiting, 2)
+	f.teamBooks()
+}
+
+// Giving up and an order that works in the end: one of them counts.
+func TestGivingUpAgainstTheOrder(t *testing.T) {
+	seen := map[string]int{}
+	for i := range 20 {
+		f := newShop(t)
+		p := f.teams()
+		v := f.team(f.rich("alice")[0], p, "")
+		one := f.quickUser("one")
+		top := f.payTeam(one, p, 9000, v.Code)
+		mend := f.breakSeats(one)
+		f.arrive(top)
+		f.settleBroken()
+		f.now = f.now.Add(10 * time.Minute)
+		if i%2 == 0 {
+			raceShop(mend, f.st.SettlePurchases, f.st.SettlePurchases)
+		} else {
+			exclusiveOK(t, mend())
+			raceShop(f.st.SettlePurchases, func() error {
+				f.st.exclusiveMu.Lock()
+				defer f.st.exclusiveMu.Unlock()
+				return f.st.giveUpTeamPayment(top.No)
+			})
+		}
+		exclusiveOK(t, f.st.SettlePurchases())
+		q := f.purchase(top)
+		seen[q.Status]++
+		if q.Status == PurchasePlaced {
+			f.wallet(one, 0, 0)
+			f.teamIs(v.ID, TeamWaiting, 2)
+			if f.givenUp() != 0 {
+				t.Fatal("told about nothing")
+			}
+		} else {
+			f.purchaseIs(top, PurchaseFailed, gaveUp)
+			f.wallet(one, 9000, 0)
+			f.teamIs(v.ID, TeamWaiting, 1)
+			if f.givenUp(top) != 1 {
+				t.Fatal("not told")
+			}
+		}
+		f.teamBooks()
+	}
+	t.Log(seen)
+}
+
+// The payments of one team that fail take no turn from anybody else.
+func TestFaultsOfOneTeamHoldUpNobodyElse(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	q := f.product(Product{Effect: EffectExclusive, Plan: "pro", Price: 10000, AllowQueue: true})
+	u := f.rich("alice", "bob")
+	stuck, other := f.team(u[0], p, ""), f.team(u[1], p, "")
+	var crowd []Topup
+	for i := range 50 {
+		crowd = append(crowd, f.payTeam(f.quickUser(fmt.Sprint("crowd", i)), p, 9000, stuck.Code))
+	}
+	f.breakSeats(f.named("crowd0"))
+	for _, top := range crowd {
+		f.arriveUnsettled(top)
+	}
+	friend, buyer := f.quickUser("friend"), f.quickUser("buyer")
+	joins := f.payTeam(friend, p, 9000, other.Code)
+	alone, err := f.payFor(buyer, q, "", 10000)
+	exclusiveOK(t, err)
+	f.arriveUnsettled(joins)
+	f.arriveUnsettled(alone)
+	f.settleBroken()
+	f.purchaseIs(joins, PurchasePlaced, "")
+	f.purchaseIs(alone, PurchasePlaced, "")
+	f.purchaseIs(crowd[1], PurchaseWaiting, "") // behind the first one
+	f.now = f.now.Add(10 * time.Minute)
+	f.settleBroken()
+	f.purchaseIs(crowd[0], PurchaseFailed, gaveUp)
+	f.purchaseIs(crowd[1], PurchasePlaced, "")
+	f.purchaseIs(crowd[2], PurchasePlaced, "")
+	f.teamIs(stuck.ID, TeamDone, 3)
+	f.purchaseIs(crowd[10], PurchaseWaiting, "") // so many in one round
+	for range 4 {
+		exclusiveOK(t, f.st.SettlePurchases())
+	}
+	for _, top := range crowd[3:] {
+		f.purchaseIs(top, PurchaseFailed, "这个团已经满了")
+	}
+	f.teamBooks()
+}
+
+// Nor do more faults than fit into one round.
+func TestFaultsGoToTheBack(t *testing.T) {
+	f := newShop(t)
+	p := f.teams()
+	var users []string
+	var tops []Topup
+	for i := range purchaseRound + 5 {
+		users = append(users, f.quickUser(fmt.Sprint("new", i)))
+		tops = append(tops, f.payTeam(users[i], p, 9000, ""))
+	}
+	last := len(tops) - 1
+	f.breakSeats(users[:last]...)
+	for _, top := range tops {
+		f.arriveUnsettled(top)
+	}
+	f.settleBroken()
+	f.purchaseIs(tops[last], PurchaseWaiting, "") // its turn has not come
+	f.settleBroken()
+	f.purchaseIs(tops[last], PurchasePlaced, "")
+	f.now = f.now.Add(10 * time.Minute)
+	f.settleBroken()
+	f.settleBroken()
+	for _, top := range tops[:last] {
+		f.purchaseIs(top, PurchaseFailed, gaveUp)
+	}
+	if n := f.givenUp(tops...); n != last {
+		t.Fatal(n, "alerts")
+	}
+	exclusiveOK(t, f.st.SettlePurchases())
+	if len(f.st.purchaseFaults)+len(f.st.purchaseWaits) != 0 {
+		t.Fatal("remembers faults for ever")
+	}
 	f.teamBooks()
 }

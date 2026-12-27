@@ -249,9 +249,9 @@ func (s *Store) Checkout(b Buyer, provider string, c Checkout) (CheckoutResult, 
 				return CheckoutResult{}, err
 			}
 		}
-		if ready, err := s.teamTurnTx(tx, t.id, c.Buy.ProductID, ""); err != nil {
+		if behind, err := teamBehindTx(tx, t.id, c.Buy.ProductID, ""); err != nil {
 			return CheckoutResult{}, err
-		} else if !ready {
+		} else if behind {
 			return CheckoutResult{}, errTeamTurn
 		}
 	}

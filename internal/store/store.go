@@ -221,6 +221,12 @@ type Store struct {
 	failedMu          sync.Mutex
 	failed            map[string]failedChecks // by card
 	couponEvents      atomic.Int64            // the last event of an order that catchUpCoupons has seen
+
+	// Of SettlePurchases, under exclusiveMu: how long each payment waits, and which line
+	// has failed when.
+	purchaseWaits  map[string]purchaseWait
+	purchaseFaults map[string]int64
+	purchaseTurn   int64
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.

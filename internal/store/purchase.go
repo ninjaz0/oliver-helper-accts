@@ -1,9 +1,12 @@
 package store
 
 import (
+	"cmp"
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -115,43 +118,127 @@ func (s *Store) tryPurchaseTx(tx *sql.Tx, tenant string, amount int64, in OrderR
 	return v, err
 }
 
+// purchaseRound is how many payments SettlePurchases tries at most, and teamRound how
+// many of them for one team.
+const (
+	purchaseRound = 50
+	teamRound     = 10
+)
+
 // SettlePurchases places the orders whose payment has arrived. Everything is
 // in the database, so a restart in between loses nothing.
+//
+// Payments for the same team have an order among themselves. All others stand for
+// themselves. Each of these lines has a turn before any has a second one, and one that
+// has failed goes to the back in the next round, so nobody waits for the faults of others.
 func (s *Store) SettlePurchases() error {
-	rows, err := s.db.Query(`SELECT b.topup_no FROM topup_purchases b JOIN topups u ON u.no=b.topup_no WHERE b.status='waiting' AND u.status='paid' ORDER BY u.paid_at,u.no LIMIT 50`)
+	lines, err := s.purchaseLines()
 	if err != nil {
 		return err
 	}
-	var due []string
-	for rows.Next() {
-		var no string
-		if err = rows.Scan(&no); err != nil {
-			rows.Close()
-			return err
-		}
-		due = append(due, no)
-	}
-	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
 	var failed error
-	for _, no := range due {
-		if err := s.settlePurchase(no); err != nil {
-			failed = errors.Join(failed, fmt.Errorf("%s: %w", no, err))
+	for turn, tried := 0, 0; turn < teamRound && len(lines) > 0; turn++ {
+		var more []purchaseLine
+		for _, l := range lines {
+			if tried++; tried > purchaseRound {
+				return failed
+			}
+			waits, err := s.settlePurchase(l.key, l.nos[turn])
+			if err != nil {
+				failed = errors.Join(failed, fmt.Errorf("%s: %w", l.nos[turn], err))
+			}
+			if !waits && turn+1 < len(l.nos) {
+				more = append(more, l)
+			}
 		}
+		lines = more
 	}
 	return failed
 }
 
-func (s *Store) settlePurchase(no string) error {
+// purchaseWait is since when a payment could have had its order, and whether that was tried.
+type purchaseWait struct {
+	since  int64
+	failed bool
+}
+
+type purchaseLine struct {
+	key string
+	nos []string
+}
+
+// purchaseLines are the payments that wait for their order, in the order in which the
+// money came. The entries in the ledger have it, also within a second.
+func (s *Store) purchaseLines() (lines []purchaseLine, err error) {
 	s.exclusiveMu.Lock()
 	defer s.exclusiveMu.Unlock()
+	set, err := s.ShopSettings()
+	if err != nil {
+		return nil, err
+	}
+	at, waits, now := map[string]int{}, map[string]purchaseWait{}, s.Now().Unix()
+	err = eachRow(s.db, `SELECT p.topup_no,CASE WHEN m.team_id<>'' THEN m.team_id WHEN o.total>0 THEN 'new:'||p.product_id ELSE p.topup_no END
+ FROM topup_purchases p CROSS JOIN topups u ON u.no=p.topup_no CROSS JOIN wallet_entries e ON e.tenant_id=u.tenant_id AND e.kind='topup' AND e.ref=u.no
+ LEFT JOIN team_payments m ON m.topup_no=p.topup_no LEFT JOIN team_offers o ON m.team_id='' AND o.product_id=p.product_id
+ WHERE p.status='waiting' AND u.status='paid' ORDER BY e.id`, func(rows *sql.Rows) error {
+		var no, key string
+		if err := rows.Scan(&no, &key); err != nil {
+			return err
+		}
+		i, ok := at[key]
+		if !ok {
+			i, at[key] = len(lines), len(lines)
+			lines = append(lines, purchaseLine{key: key})
+		}
+		lines[i].nos = append(lines[i].nos, no)
+		if !set.Paused { // maintenance does not count
+			waits[no] = purchaseWait{since: now}
+			if before, ok := s.purchaseWaits[no]; ok {
+				waits[no] = before
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.purchaseWaits = waits
+	maps.DeleteFunc(s.purchaseFaults, func(key string, _ int64) bool { _, ok := at[key]; return !ok })
+	slices.SortStableFunc(lines, func(a, b purchaseLine) int { return cmp.Compare(s.purchaseFaults[a.key], s.purchaseFaults[b.key]) })
+	return lines, nil
+}
+
+// settlePurchase tries one payment. waits is true if it still has no order and may have
+// one later.
+func (s *Store) settlePurchase(line, no string) (waits bool, err error) {
+	s.exclusiveMu.Lock()
+	defer s.exclusiveMu.Unlock()
+	if err = s.placePurchase(no); err != nil {
+		s.purchaseTurn++
+		if s.purchaseFaults == nil {
+			s.purchaseFaults = map[string]int64{}
+		}
+		s.purchaseFaults[line] = s.purchaseTurn
+		if w, ok := s.purchaseWaits[no]; ok && w.failed && s.Now().Unix()-w.since >= purchaseGrace {
+			err = errors.Join(err, s.giveUpTeamPayment(no))
+		} else if ok {
+			w.failed = true // once is not enough: it may have been behind others until now
+			s.purchaseWaits[no] = w
+		}
+	}
+	if e := s.db.QueryRow(`SELECT status='waiting' FROM topup_purchases WHERE topup_no=?`, no).Scan(&waits); e != nil {
+		return true, errors.Join(err, e)
+	}
+	return waits, err
+}
+
+func (s *Store) placePurchase(no string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer s.rollbackTx(tx)
-	t, err := scanTopup(tx.QueryRow(`SELECT `+topupColumns+` FROM topups u WHERE u.no=?`, no))
+	t, err := topupTx(tx, no)
 	if err != nil {
 		return err
 	}
@@ -187,8 +274,8 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 		return false, requireOne(tx.Exec(`UPDATE topup_purchases SET status='failed',reason='付款期间已购买过这件商品' WHERE topup_no=? AND status='waiting'`, t.No))
 	}
 	if v.team != nil {
-		// Whoever paid before goes first. If that does not work now, this waits as well.
-		if ready, err := s.teamTurnTx(tx, v.team.id, p.ProductID, t.No); err != nil || !ready {
+		// Whoever paid before goes first, see SettlePurchases.
+		if behind, err := teamBehindTx(tx, v.team.id, p.ProductID, t.No); err != nil || behind {
 			return false, err
 		}
 	}

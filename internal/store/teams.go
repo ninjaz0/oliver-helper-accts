@@ -269,58 +269,49 @@ func (s *Store) addTeamsTx(q reader, tenant string, list []Product) error {
 // inTimeSQL is true for a payment (u) of the team (b) whose money has arrived in time.
 var inTimeSQL = fmt.Sprintf(`(u.status='paid' AND u.created_at<b.ends_at AND u.paid_at<b.ends_at+%d AND u.paid_at<=u.created_at+%d)`, purchaseGrace, topupTTL+purchaseGrace)
 
-// teamTurns is how many payments of others one request settles at most.
-const teamTurns = 10
-
 var errTeamTurn = conflict("purchase_waiting", "前面的付款还在处理，请稍候再试")
 
-// teamTurnTx lets everybody go first whose money has arrived before for the same thing:
-// a place in this team, or without one, a new team for a product of which only so many
-// can be sold. Their order may have had to wait, for maintenance or a fault. no is the
-// payment that wants something now, or empty for a purchase from the balance.
-//
-// If ready is false, it is not yet the turn of whoever asks. The caller holds
-// exclusiveMu. What was settled here stays if the caller commits, and is done later by
-// SettlePurchases if not.
-func (s *Store) teamTurnTx(tx *sql.Tx, team, product, no string) (ready bool, err error) {
-	for turn := 0; ; turn++ {
-		first, err := earlierPaymentTx(tx, team, product, no)
-		if err != nil || first == "" {
-			return err == nil, err
-		}
-		if turn == teamTurns {
-			return false, nil
-		}
-		p, err := topupTx(tx, first)
-		if err != nil {
-			return false, err
-		}
-		if _, err = s.settleTx(tx, p); err != nil {
-			return false, err
-		}
-		if p, err = topupTx(tx, first); err != nil || p.Purchase.Status == PurchaseWaiting {
-			return false, err
-		}
-	}
-}
-
-// earlierPaymentTx is the first payment that waits for its order and arrived before no.
-// The entries in the ledger have the order in which money came, also within a second.
-// It is empty once the team is full, or as long as any number of teams can be started.
-func earlierPaymentTx(tx *sql.Tx, team, product, no string) (first string, err error) {
+// teamBehindTx reports whether money of somebody else has arrived before and still waits
+// for the same thing: a place in this team, or without one, a new team for a product of
+// which only so many can be sold. Its order may have had to wait, for maintenance or a
+// fault. SettlePurchases works them off one after the other. no is the payment that
+// wants something now, or empty for a purchase from the balance.
+func teamBehindTx(tx *sql.Tx, team, product, no string) (behind bool, err error) {
+	const before = ` AND u.no<>?2 AND (?2='' OR e.id<(SELECT x.id FROM topups y CROSS JOIN wallet_entries x ON x.tenant_id=y.tenant_id AND x.kind='topup' AND x.ref=y.no WHERE y.no=?2)))`
 	const entry = `CROSS JOIN wallet_entries e ON e.tenant_id=u.tenant_id AND e.kind='topup' AND e.ref=u.no`
-	const before = ` AND u.no<>?2 AND (?2='' OR e.id<(SELECT x.id FROM topups y CROSS JOIN wallet_entries x ON x.tenant_id=y.tenant_id AND x.kind='topup' AND x.ref=y.no WHERE y.no=?2)) ORDER BY e.id LIMIT 1`
-	q, id := `SELECT u.no FROM team_buys b CROSS JOIN team_payments m ON m.team_id=b.id CROSS JOIN topup_purchases p ON p.topup_no=m.topup_no CROSS JOIN topups u ON u.no=m.topup_no `+entry+`
+	q, id := `SELECT EXISTS(SELECT 1 FROM team_buys b CROSS JOIN team_payments m ON m.team_id=b.id CROSS JOIN topup_purchases p ON p.topup_no=m.topup_no CROSS JOIN topups u ON u.no=m.topup_no `+entry+`
  WHERE b.id=?1 AND b.status='waiting' AND p.status='waiting' AND `+inTimeSQL+before, team
 	if team == "" {
-		q, id = `SELECT u.no FROM team_offers o CROSS JOIN topup_purchases p ON p.status='waiting' AND p.product_id=o.product_id CROSS JOIN topups u ON u.no=p.topup_no
+		q, id = `SELECT EXISTS(SELECT 1 FROM team_offers o CROSS JOIN topup_purchases p ON p.status='waiting' AND p.product_id=o.product_id CROSS JOIN topups u ON u.no=p.topup_no
  CROSS JOIN team_payments m ON m.topup_no=u.no AND m.team_id='' `+entry+`
  WHERE o.product_id=?1 AND o.total>0 AND u.status='paid' AND u.paid_at<=u.created_at+`+fmt.Sprint(topupTTL+purchaseGrace)+before, product
 	}
-	if err = tx.QueryRow(q, id, no).Scan(&first); errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	err = tx.QueryRow(q, id, no).Scan(&behind)
+	return behind, err
+}
+
+// giveUpTeamPayment ends a payment whose order still fails after ten minutes in which it
+// could have been placed: neither maintenance nor a server that was off counts. The money
+// stays in the balance, and whoever comes next has the place. The caller holds exclusiveMu.
+func (s *Store) giveUpTeamPayment(no string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
 	}
-	return first, err
+	defer tx.Rollback()
+	var name string
+	err = tx.QueryRow(`UPDATE topup_purchases SET status='failed',reason='下单没有成功' WHERE topup_no=?1 AND status='waiting'
+ AND EXISTS(SELECT 1 FROM team_payments WHERE topup_no=?1) RETURNING name`, no).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = alertTx(tx, "team_payment", no, fmt.Sprintf("「%s」的一笔拼团付款 10 分钟没能下单，不再重试", name), s.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ---------- joining ----------
@@ -646,8 +637,8 @@ func (s *Store) EndTeam(id, actor string) error {
 }
 
 // lateTeamsSQL are the teams whose time is up. One that somebody went to pay for
-// before the end waits a little longer for the money, and for as long as it takes for
-// money that has arrived in time and is not settled yet. CROSS JOIN starts from the few
+// before the end waits a little longer for the money, and for money that has arrived in
+// time until it has a place or giveUpTeamPayment ends that. CROSS JOIN starts from the few
 // payments of the team instead of all there ever were. Parameter: now.
 var lateTeamsSQL = `WHERE b.status='waiting' AND b.ends_at<=?1 AND NOT EXISTS(
  SELECT 1 FROM team_payments m CROSS JOIN topup_purchases p ON p.topup_no=m.topup_no CROSS JOIN topups u ON u.no=m.topup_no
@@ -691,48 +682,6 @@ func (s *Store) settleTeam(id string) error {
 		return err
 	}
 	if err = s.failTeamTx(tx, due[0], teamLate, "没拼成，已退款", "system", now); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// ReportStuckTeams tells the administrator, once for each team, about money that came in
-// time and still has no place after ten minutes. SettlePurchases goes on trying, and
-// the team waits for it: nobody is paid back who has done everything right. Whoever
-// does not want to wait can leave.
-func (s *Store) ReportStuckTeams() error {
-	set, err := s.ShopSettings()
-	if err != nil || set.Paused {
-		return err
-	}
-	now := s.Now().Unix()
-	stuck, err := teamsWhere(s.db, stuckTeamsSQL, now-purchaseGrace)
-	for _, t := range stuck {
-		if err = s.reportStuckTeam(t, now); err != nil {
-			return err
-		}
-	}
-	return err
-}
-
-var stuckTeamsSQL = `WHERE b.status='waiting' AND b.reported_at=0 AND EXISTS(
- SELECT 1 FROM team_payments m CROSS JOIN topup_purchases p ON p.topup_no=m.topup_no CROSS JOIN topups u ON u.no=m.topup_no
- WHERE m.team_id=b.id AND p.status='waiting' AND ` + inTimeSQL + ` AND u.paid_at<=?1)`
-
-func (s *Store) reportStuckTeam(t team, now int64) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE team_buys SET reported_at=? WHERE id=? AND reported_at=0`, now, t.id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil
-	}
-	if err = alertTx(tx, "team_stuck", t.id, fmt.Sprintf("「%s」的一个团有付款按时到账，超过 10 分钟还没有下单，会继续重试。这个团在处理完之前不会到期退款，可以在「优惠 → 拼团」里结束并退款", t.name), now); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -579,6 +580,40 @@ func crashCases() []crashCase {
 			w.finish(1, 0, 0)
 			w.teamIs(v.ID, TeamDone, 3)
 			w.wallet(w.named("dave"), 9000, 0)
+		}},
+		{"money in time, the order never works", teamed(stocked(2000, 500)), func(w *crashWorld, p []Product) {
+			v := w.joined("bob", p[0], "")
+			w.joined("carol", p[0], v.Code)
+			mine := w.teamPayment(p[0], 6500, v.Code)
+			var next Topup
+			w.calm(func() {
+				next = w.payTeam(w.quickUser("dave"), p[0], 9000, v.Code)
+				w.breakSeats(w.buyer.Tenant)
+				w.arriveUnsettled(*mine)
+				w.arriveUnsettled(next)
+			})
+			settle := func() {
+				err := w.st.SettlePurchases()
+				if err == nil || w.faults.dead || !strings.Contains(err.Error(), "broken") {
+					w.after(err)
+				}
+			}
+			waits := func() (yes bool) {
+				w.calm(func() { yes = w.purchase(*mine).Status == PurchaseWaiting })
+				return yes
+			}
+			for i := 0; i < 5 && waits(); i++ { // a server that starts again counts anew
+				settle()
+				w.calm(func() { w.now = w.now.Add(10 * time.Minute) })
+				settle()
+			}
+			w.finish(0, 8500, 500)
+			w.purchaseIs(*mine, PurchaseFailed, gaveUp)
+			w.teamIs(v.ID, TeamDone, 3)
+			w.wallet(w.named("dave"), 0, 0)
+			if w.givenUp(*mine) != 1 {
+				w.t.Fatal("not told once")
+			}
 		}},
 		{"team ended by the administrator", teamed(stocked(8000, 3000)), func(w *crashWorld, p []Product) {
 			v := w.joined("", p[0], "")
