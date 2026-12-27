@@ -493,6 +493,7 @@ button.ip-step:hover { background: var(--state-hover); }
 
 /* ---------- rewards for inviting ---------- */
 .goal-rows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; }
+.goal-unknown:not([hidden]) { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 
 /* ---------- coupons ---------- */
 #shop-body .kpi-grid + .coupon-tools { margin-top: 28px; }

@@ -55,7 +55,7 @@ func TestInviteGoalOverHTTP(t *testing.T) {
 
 	// Not a word of it while it is closed.
 	f.boss.do("PUT", path, change(0, 0, body{"people": 0, "amount": 0}), 200)
-	f.user.do("POST", "/api/invite/seen", body{"kind": "got", "need": 1}, 200)
+	f.user.do("POST", "/api/invite/seen", body{"kind": "got", "steps": []int{1}}, 200)
 	if a, b := keys(f.user.do("GET", "/api/shop", nil, 200)), keys(f.user.do("GET", "/api/invite", nil, 200)); !slices.Equal(a, shopKeys) || slices.Contains(b, "goal") || len(b) != len(inviteKeys)+2 { // its code and status
 		t.Fatal(a, b)
 	}
@@ -84,8 +84,8 @@ func TestInviteGoalOverHTTP(t *testing.T) {
 		t.Fatal(news)
 	}
 	f.user.do("POST", "/api/invite/seen", body{"kind": "got"}, 400)
-	f.user.do("POST", "/api/invite/seen", body{"kind": "?", "need": 1}, 400)
-	f.user.do("POST", "/api/invite/seen", body{"kind": "got", "need": 1}, 200)
+	f.user.do("POST", "/api/invite/seen", body{"kind": "?", "steps": []int{1}}, 400)
+	f.user.do("POST", "/api/invite/seen", body{"kind": "got", "steps": []int{1}}, 200)
 	if f.user.do("GET", "/api/shop", nil, 200)["invite"] != nil || f.user.do("GET", "/api/invite", nil, 200)["goal"].(body)["fresh"] != nil {
 		t.Fatal("said twice")
 	}

@@ -268,9 +268,9 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
       ${actions(button(`data-copy="${esc(v.code)}"`, '复制') + (v.status === 'replaced' ? '' : button(`data-invite="${esc(v.code)}"`, '编辑')))}</tr>`), '还没有邀请码，新用户现在无法注册');
   const inviters = ({ sum, users }) => {
     const kpi = (label, value, sub = '') => `<div class="kpi-card"><div class="kpi-card__label">${label}</div><div class="kpi-card__value">${value}</div><div class="kpi-card__sub">${sub}</div></div>`;
-    return (users.length ? `<div class="kpi-grid kpi-grid--shop" data-key="sum">${kpi('已计入的好友', sum.counted, `注册 ${sum.joined}${sum.waiting ? `，待计入 ${sum.waiting}` : ''}`)}${kpi('已发奖励', yuan(sum.rewards), sum.paid ? `${sum.paid} 人拿到` : '')}${kpi('已发返利', yuan(sum.rebates))}${kpi('好友实付', yuan(sum.spent))}</div>` : '') +
+    return (users.length || sum.rebates || sum.rewards ? `<div class="kpi-grid kpi-grid--shop" data-key="sum">${kpi('已计入的好友', sum.counted, `注册 ${sum.joined}${sum.waiting ? `，待计入 ${sum.waiting}` : ''}`)}${kpi('已发奖励', yuan(sum.rewards), sum.paid ? `${sum.paid} 人拿到` : '')}${kpi('已发返利', yuan(sum.rebates))}${kpi('好友实付', yuan(sum.spent))}</div>` : '') +
       table(['用户', '注册', '已计入', '下一档', '奖励', '返利', '好友实付'], users.map(u => `<tr data-key="${esc(u.id)}"><td class="cell-main">${esc(u.name)}</td><td class="num">${u.joined}</td><td class="num">${u.counted}${u.waiting ? `<div class="cell-sub">待计入 ${u.waiting}</div>` : ''}</td>
-      <td>${u.next ? `满 ${u.next.need} 位，还差 ${u.next.need - u.counted} 位` : '—'}</td><td class="num">${yuan(u.rewards)}</td><td class="num">${yuan(u.rebates)}</td><td class="num">${yuan(u.spent)}</td></tr>`), '还没有人邀请到好友');
+      <td>${u.next ? `满 ${u.next.need} 位，还差 ${u.next.need - u.counted} 位` : '—'}</td><td class="num">${yuan(u.rewards)}</td><td class="num">${yuan(u.rebates)}</td><td class="num">${yuan(u.spent)}</td></tr>`), '还没有人邀请到好友') + (users.length >= 200 ? '<p class="cell-sub">只列出前 200 人</p>' : '');
   };
   const giftRow = g => `<tr data-key="${esc(g.id)}"><td><div class="cell-main">${esc(g.buyer)}</div><div class="cell-sub">${esc(fmtDateTime(g.at))}</div></td><td>${esc(g.name)}<div class="cell-sub">尾号 <span class="mono">${esc(g.tail)}</span></div></td>
     <td>${esc(giftStates[g.status] || '待核对')}${g.user ? `<div class="cell-sub">${esc(g.user)}</div>` : ''}</td><td class="num">${yuan(g.price)}${g.refunded ? `<div class="cell-sub">已退回余额 ${yuan(g.refunded)}</div>` : ''}</td>${actions(g.status === 'open' ? button(`data-gift-return="${esc(g.id)}"`, '退回余额') : '')}</tr>`;
@@ -782,7 +782,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     const read = form => {
       const least = parseYuan(value(form, 'goal-min'));
       const list = readSteps(steps.map((_, i) => [value(form, 'goal-need-' + i), value(form, 'goal-amount-' + i)]), parseYuan);
-      if (!value(form, 'goal-min').trim() || !(least >= 0)) throw new Error('请填写好友首单至少实付，最多两位小数');
+      if (!value(form, 'goal-min').trim() || !(least >= 0)) throw new Error('请填写好友单笔最低实付，最多两位小数');
       const to = Number(value(form, 'goal-open'));
       if (to && !list.some(s => s.need)) throw new Error('请至少填写一档');
       return { open: to, min: least, steps: list, version };
@@ -790,15 +790,16 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
     edit('奖励设置', `${field('goal-open', '开放给', `<select class="select" id="goal-open">${scopes.map((name, i) => `<option value="${i}" ${i === open ? 'selected' : ''}>${name}</option>`).join('')}</select>`)}
       <div class="goal-rows"><span class="field__label">邀请满（位）</span><span class="field__label">一次性奖励（元）</span>${steps.map((s, i) =>
         input('goal-need-' + i, s.need || '', `inputmode="numeric" aria-label="第 ${i + 1} 档，邀请满几位"`) + input('goal-amount-' + i, s.amount ? plain(s.amount) : '', `inputmode="decimal" aria-label="第 ${i + 1} 档，奖励多少元"`)).join('')}</div>
-      ${field('goal-min', '好友首单至少实付（元）', input('goal-min', plain(min), 'inputmode="decimal"'))}
-      <div class="banner banner--warn" id="goal-due" role="status" hidden><div class="banner__body"></div></div>`, {
+      ${field('goal-min', '好友单笔最低实付（元）', input('goal-min', plain(min), 'inputmode="decimal"'))}
+      <div class="banner banner--warn" id="goal-due" role="status" hidden><div class="banner__body"></div></div>
+      <div class="form-error goal-unknown" id="goal-unknown" role="alert" hidden><span></span> <button type="button" class="btn btn--sm">重试</button></div>`, {
       message: '已保存', build: form => ({ ...read(form), due }),
       send: body => api.shopChange('PUT', '/goal', body).catch((err) => { other = err.code === 'goal_due'; throw err; }),
       refused() { if (other) look(); other = false; },
       // What this pays at once is worked out by the server. Until it has said so for
       // what is in the form now, nothing can be saved.
       ready(form) {
-        const reads = createLatestRequest(), act = d('[form="shop-edit"][type="submit"]'), line = form.querySelector('#goal-due');
+        const reads = createLatestRequest(), act = d('[form="shop-edit"][type="submit"]'), line = form.querySelector('#goal-due'), unknown = form.querySelector('#goal-unknown');
         let timer;
         const show = (v) => {
           due = v;
@@ -811,17 +812,26 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
           clearTimeout(timer);
           reads.abort();
           form.querySelector('[data-error]').hidden = true; // it was about what is gone now
+          unknown.hidden = true;
           let body;
           try { body = read(form); } catch { show(none); return; } // saving says what is wrong
+          show(none);
           act.disabled = true;
           timer = setTimeout(async () => {
             const task = reads.next('due');
-            let v = none; // then the server refuses if there is something to pay
-            try { v = await api.shopChange('POST', '/goal/try', body); } catch { /* saving says why */ }
-            if (reads.isCurrent(task) && form.isConnected) show(v);
+            const current = () => reads.isCurrent(task) && form.isConnected;
+            try {
+              const v = await api.shopChange('POST', '/goal/try', body);
+              if (current()) show(v);
+            } catch (err) {
+              if (!current() || err.status === 401) return;
+              unknown.firstElementChild.textContent = err.message;
+              unknown.hidden = false;
+            }
           }, 250);
         };
         form.addEventListener('input', look);
+        unknown.lastElementChild.onclick = look;
         look();
       },
     });

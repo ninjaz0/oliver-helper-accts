@@ -228,7 +228,7 @@ export const api = {
   topup: (no, opts) => request('GET', `/api/wallet/topups/${encodeURIComponent(no)}`, undefined, opts),
   checkTopup: (no) => request('POST', `/api/wallet/topups/${encodeURIComponent(no)}/check`, {}),
   invite: (opts) => request('GET', '/api/invite', undefined, opts),
-  inviteSeen: (kind, need) => request('POST', '/api/invite/seen', { kind, need }),
+  inviteSeen: (kind, steps) => request('POST', '/api/invite/seen', { kind, steps }),
   // Shop administration, path relative to /api/admin/shop.
   shopAdmin: (path = '', opts) => request('GET', '/api/admin/shop' + path, undefined, opts),
   shopChange: (method, path, body = {}) => request(method, '/api/admin/shop' + path, body),

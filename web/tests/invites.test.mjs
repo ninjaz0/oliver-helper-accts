@@ -14,13 +14,13 @@ const title = html => html.match(/<h1>(.*?)<\/h1>/)[1];
 test('the title is the next thing to reach', () => {
   for (const [g, want] of [
     [goal(0, 0), '邀请 1 位好友，多返 5 元'],
-    [goal(0, 0, [at(12, 31)]), '5 元预计 12 月 31 日到账'],
+    [goal(0, 0, [at(12, 31)]), '5 元预计 12 月 31 日发放'],
     [goal(1, 1), '再邀请 2 位，多返 10 元'],
     [goal(2, 1), '再邀请 1 位，多返 10 元'],
     [goal(1, 1, [at(12, 31)]), '再邀请 1 位，多返 10 元'],
-    [goal(1, 1, [at(12, 31), at(1, 2), at(1, 5)]), '10 元预计 1 月 2 日到账'],
-    [goal(2, 1, [at(12, 25)]), '10 元马上到账'],
-    [goal(3, 1), '10 元马上到账'], // counted, and the reward comes with the next work of the server
+    [goal(1, 1, [at(12, 31), at(1, 2), at(1, 5)]), '10 元预计 1 月 2 日发放'],
+    [goal(2, 1, [at(12, 25)]), '10 元马上发放'],
+    [goal(3, 1), '10 元马上发放'], // counted, and the reward comes with the next work of the server
     [goal(3, 2), '再邀请 2 位，多返 20.50 元'],
     [goal(12, 4), '85.50 元奖励已全部拿到'],
     [{ ...goal(3, 0), steps: [] }, '邀请好友'],
@@ -45,8 +45,8 @@ test('what is copied opens the registration with the code', () => {
   const copied = html.match(/btn--primary btn--lg" data-copy="([^"]*)"/)[1].replaceAll('&amp;', '&');
   assert.equal(copied, inviteText('https://accts.test/#invite=ABC'));
   assert.equal(inviteFrom(copied.slice(copied.indexOf('#'))), 'ABC');
-  assert.match(html, /好友首单交付 7 天后计入，每次下单另返 10%。</);
-  assert.match(page(goal(2, 1), { rebateDays: 0, maxUses: 5, used: 2 }), /好友首单交付后计入，每次下单另返 10%。可邀请 5 人，已用 2 人。/);
+  assert.match(html, /好友下单交付 7 天后计入，每次下单另返 10%。</);
+  assert.match(page(goal(2, 1), { rebateDays: 0, maxUses: 5, used: 2 }), /好友下单交付后计入，每次下单另返 10%。可邀请 5 人，已用 2 人。/);
   assert.match(page(goal(10, 4)), /好友下单返 10%，交付 7 天后到账。/);
 });
 
@@ -58,7 +58,7 @@ test('without a code that works nothing can be copied, and it says why', () => {
     [none, { status: 'disabled' }, '邀请码已停用', /请联系管理员。/],
     [none, { maxUses: 3, used: 3 }, '邀请名额已用完', /请联系管理员。/],
     [none, {}, '邀请码已过期', /请联系管理员。/],
-    [{ ...none, fresh: { need: 1, amount: 500 } }, { status: 'disabled' }, '邀请满 1 位，5 元已到账', /邀请码已停用，请联系管理员。/],
+    [{ ...none, fresh: { need: 1, amount: 500 } }, { status: 'disabled' }, '邀请满 1 位，获得 5 元奖励', /邀请码已停用，请联系管理员。/],
   ]) {
     const html = page(goal(1, 1, [], more), v);
     assert.equal(title(html), want);
@@ -79,9 +79,9 @@ test('friends are listed with what is known of them, names escaped', () => {
 
 test('a reward that has just come is said first, with the next one below', () => {
   const html = page(goal(3, 2, [], { fresh: { need: 3, amount: 1500 } }));
-  assert.equal(title(html), '邀请满 3 位，15 元已到账');
+  assert.equal(title(html), '邀请满 3 位，获得 15 元奖励');
   assert.match(html, /再邀请 2 位，多返 20.50 元/);
-  assert.match(inviteNews({ kind: 'got', need: 3, amount: 1500 }), /邀请满 3 位，15 元已到账.*看看/s);
+  assert.match(inviteNews({ kind: 'got', need: 3, amount: 1500 }), /邀请满 3 位，获得 15 元奖励.*看看/s);
   assert.match(inviteNews({ kind: 'near', need: 5, amount: 2000 }), /再邀请 1 位，多返 20 元.*去邀请/s);
   for (const n of [undefined, null, {}, { kind: 'else' }]) assert.equal(inviteNews(n), '');
 });

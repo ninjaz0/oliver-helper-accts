@@ -360,7 +360,7 @@ export function createShop({ root, open, modal, toast, refresh, now = Date.now, 
         const html = goal => goalPage({ ...v, goal }, { now: now(), link: inviteLink, yuan, panel }), { fresh, ...rest } = v.goal;
         paint(html(v.goal), html(rest));
         // Said here, it need not be said on the first page. If this gets lost, it is once more.
-        if (fresh) { onInvite(); api.inviteSeen('got', fresh.need).catch(() => {}); }
+        if (fresh) { onInvite(); api.inviteSeen('got', fresh.steps).catch(() => {}); }
         return;
       }
       const ready = v.code && v.status === 'active';

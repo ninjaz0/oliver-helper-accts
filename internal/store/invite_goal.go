@@ -2,6 +2,7 @@ package store
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -22,6 +23,7 @@ const (
 	goalMinKey     = "invite_goal_min"
 
 	goalMinDefault = 5000
+	goalMaxNeed    = 1000
 )
 
 // InviteStep is a reward, paid once, for so many friends. Both are 0 if it is not used.
@@ -80,94 +82,141 @@ const (
 
 var friendStates = []string{FriendCounted, FriendSoon, FriendSmall, FriendOther, FriendQueued, FriendRefunded, FriendGift, FriendNone}
 
-type friend struct {
-	id, name, inviter    string
-	state                string
-	due                  int64  // of the first rebate that is to come, for FriendSoon
-	order                string // makes the friend count now, not yet noted
-	pending, paid, spent int64  // rebates to come and paid, and what the friend has paid
+// giftOrderSQL says that an order (o) was redeemed from a gift code. Those never count,
+// neither for who paid nor for who got it, even if the least payment is 0.
+const giftOrderSQL = `EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id)`
+
+// countsSQL is the only place that knows which orders (o) make their buyer a friend who
+// counts, once the rebate for them is paid: delivered, neither cancelled nor refunded,
+// and enough was paid in. Later the friend counts for good.
+func (set goalSettings) countsSQL() string {
+	return fmt.Sprintf(`(o.status IN ('active','aftersale','ended') AND o.cash-o.refunded_cash>=%d AND NOT %s)`, set.min, giftOrderSQL)
 }
 
-// friendsOf looks at everybody whom a user has invited, or whom anybody has, the
-// last to sign up first. It is the only place that knows which orders count: one
-// that brought its inviter a rebate, that was not cancelled or refunded, and for
-// which at least min was paid in. Later the friend counts for good.
-//
-// Gift codes never count, neither for who paid nor for who got it, even if min is 0.
-// Their orders are listed with the buyer, who has paid for them and whose inviter
-// gets the rebate, and not at all with whoever got the code.
-func friendsOf(q reader, inviter string, min int64) (out []friend, err error) {
-	err = eachRow(q, `SELECT t.id,t.name,t.invited_by,c.friend_id IS NOT NULL,COALESCE(o.id,''),COALESCE(o.status,''),COALESCE(o.cash-o.refunded_cash,0),
- COALESCE(r.status,''),COALESCE(r.amount,0),COALESCE(r.due_at,0),COALESCE(o.gift,0)
- FROM tenants t LEFT JOIN invite_counts c ON c.friend_id=t.id LEFT JOIN (SELECT p.tenant_id,p.id,p.status,p.cash,p.refunded_cash,p.seq,0 AS gift FROM shop_orders p WHERE NOT `+fromGiftSQL("p")+`
- UNION ALL SELECT g.buyer_id,COALESCE(p.id,''),COALESCE(p.status,'gift'),g.cash,g.refunded_cash,COALESCE(p.seq,0),1 FROM gift_codes g LEFT JOIN shop_orders p ON p.id=g.order_id WHERE g.buyer_id IS NOT NULL AND g.status<>'returned') o ON o.tenant_id=t.id
- LEFT JOIN rebates r ON r.order_id=o.id AND r.tenant_id=t.invited_by
- WHERE t.invited_by<>'' AND (?1='' OR t.invited_by=?1) ORDER BY t.created_at DESC,t.id,o.seq`, func(rows *sql.Rows) error {
-		var id, name, by, order, status, rebate string
-		var counted, gift bool
-		var cash, amount, due int64
-		if err := rows.Scan(&id, &name, &by, &counted, &order, &status, &cash, &rebate, &amount, &due, &gift); err != nil {
+// fitsSQL goes through the orders of a friend (t) that make them count. CROSS JOIN and +
+// keep SQLite from going through all rebates of the inviter instead, for each friend.
+func (set goalSettings) fitsSQL() string {
+	return `FROM shop_orders o CROSS JOIN rebates r ON r.order_id=o.id WHERE o.tenant_id=t.id AND +r.tenant_id=t.invited_by AND ` + set.countsSQL()
+}
+
+// notCountedSQL is true for a friend (t) who does not count yet.
+const notCountedSQL = `NOT EXISTS(SELECT 1 FROM invite_counts c WHERE c.friend_id=t.id)`
+
+type friend struct {
+	id, name      string
+	state         string
+	due           int64 // of the first rebate that is to come, for FriendSoon
+	pending, paid int64 // rebates to come and paid
+}
+
+// pageSQL are those whom ?1 has invited, the last to sign up first, and no more than ?2.
+const pageSQL = `(SELECT id,name,invited_by,created_at FROM tenants WHERE invited_by=?1 AND invited_by<>'' ORDER BY created_at DESC,id LIMIT ?2)`
+
+// friendsOf looks at those of pageSQL. An order from a gift code is not what whoever
+// got it has bought, so addGifts lists it with the buyer.
+func friendsOf(q reader, inviter string, set goalSettings, limit int) (out []friend, err error) {
+	err = eachRow(q, `SELECT t.id,t.name,c.friend_id IS NOT NULL,COALESCE(o.status,''),COALESCE(`+set.countsSQL()+`,0),
+ COALESCE(r.status,''),COALESCE(r.amount,0),COALESCE(r.due_at,0),`+giftOrderSQL+`
+ FROM `+pageSQL+` t
+ LEFT JOIN invite_counts c ON c.friend_id=t.id LEFT JOIN shop_orders o ON o.tenant_id=t.id LEFT JOIN rebates r ON r.order_id=o.id AND r.tenant_id=t.invited_by
+ ORDER BY t.created_at DESC,t.id,o.seq`, func(rows *sql.Rows) error {
+		var id, name, status, rebate string
+		var counted, counts, gift bool
+		var amount, due int64
+		if err := rows.Scan(&id, &name, &counted, &status, &counts, &rebate, &amount, &due, &gift); err != nil {
 			return err
 		}
 		if len(out) == 0 || out[len(out)-1].id != id {
-			out = append(out, friend{id: id, name: name, inviter: by, state: FriendNone})
+			out = append(out, friend{id: id, name: name, state: FriendNone})
 		}
 		f := &out[len(out)-1]
-		is := func(state string) {
-			if slices.Index(friendStates, state) < slices.Index(friendStates, f.state) {
-				f.state = state
-			}
-		}
 		if counted {
-			is(FriendCounted)
-		}
-		switch rebate {
-		case "pending":
-			f.pending += amount
-		case "paid":
-			f.paid += amount
+			f.is(FriendCounted)
 		}
 		if gift {
-			switch status {
-			case OrderCancelled, OrderRefunded:
-			case OrderQueued, "gift": // paid, and not delivered or not even redeemed
-				is(FriendGift)
-				return nil
-			default:
-				is(FriendGift)
-			}
-			if status != OrderCancelled {
-				f.spent += cash
-			}
 			return nil
 		}
-		switch status {
-		case "", OrderCancelled:
-			return nil
-		case OrderQueued:
-			is(FriendQueued)
-			return nil
-		}
-		f.spent += cash
+		f.earned(rebate, amount)
 		switch {
+		case status == "" || status == OrderCancelled:
+		case status == OrderQueued:
+			f.is(FriendQueued)
 		case status == OrderRefunded:
-			is(FriendRefunded)
+			f.is(FriendRefunded)
 		case rebate != "pending" && rebate != "paid":
-			is(FriendOther)
-		case cash < min:
-			is(FriendSmall)
-		default:
-			is(FriendSoon)
+			f.is(FriendOther)
+		case counts:
+			f.is(FriendSoon)
 			if f.due == 0 || due < f.due {
 				f.due = due
 			}
-			if rebate == "paid" && !counted && f.order == "" {
-				f.order = order
-			}
+		default:
+			f.is(FriendSmall)
 		}
 		return nil
+	}, inviter, limit)
+	if err != nil {
+		return nil, err
+	}
+	return out, addGifts(q, inviter, limit, out)
+}
+
+// addGifts adds the gift codes that the friends have bought, and their rebates. It
+// starts from the friends, so it costs next to nothing if none of them has bought any.
+func addGifts(q reader, inviter string, limit int, friends []friend) error {
+	at := map[string]*friend{}
+	for i := range friends {
+		at[friends[i].id] = &friends[i]
+	}
+	return eachRow(q, `SELECT g.buyer_id,COALESCE(o.status,''),COALESCE(r.status,''),COALESCE(r.amount,0)
+ FROM `+pageSQL+` t CROSS JOIN gift_codes g ON g.buyer_id=t.id LEFT JOIN shop_orders o ON o.id=g.order_id LEFT JOIN rebates r ON r.order_id=g.order_id AND r.tenant_id=?1
+ WHERE g.status<>'returned'`, func(rows *sql.Rows) error {
+		var id, status, rebate string
+		var amount int64
+		if err := rows.Scan(&id, &status, &rebate, &amount); err != nil {
+			return err
+		}
+		f := at[id]
+		f.earned(rebate, amount)
+		if status != OrderCancelled && status != OrderRefunded {
+			f.is(FriendGift)
+		}
+		return nil
+	}, inviter, limit)
+}
+
+func (f *friend) is(state string) {
+	if slices.Index(friendStates, state) < slices.Index(friendStates, f.state) {
+		f.state = state
+	}
+}
+
+func (f *friend) earned(rebate string, amount int64) {
+	switch rebate {
+	case "pending":
+		f.pending += amount
+	case "paid":
+		f.paid += amount
+	}
+}
+
+// tally is how many friends count, and when the next ones are expected to. Those whose
+// rebate is paid already are among them until payInvites has noted them, as in the list
+// of friends.
+func tally(q reader, inviter string, set goalSettings) (counted int64, soon []int64, err error) {
+	if err = q.QueryRow(`SELECT count(*) FROM invite_counts WHERE tenant_id=?`, inviter).Scan(&counted); err != nil {
+		return 0, nil, err
+	}
+	err = eachRow(q, `SELECT (SELECT min(r.due_at) `+set.fitsSQL()+` AND r.status IN ('pending','paid')) FROM tenants t WHERE t.invited_by=? AND t.invited_by<>'' AND `+notCountedSQL, func(rows *sql.Rows) error {
+		var due sql.NullInt64
+		err := rows.Scan(&due)
+		if due.Valid {
+			soon = append(soon, due.Int64)
+		}
+		return err
 	}, inviter)
-	return out, err
+	slices.Sort(soon)
+	return counted, soon[:min(len(soon), goalMaxNeed)], err
 }
 
 // ---------- paying ----------
@@ -178,9 +227,10 @@ type InviteDue struct {
 	Amount int64 `json:"amount"`
 }
 
-// payInvites counts the friends who have come and pays what was reached. Everything
-// follows from what is stored, so it does not matter how often it runs or what an
-// older server has done meanwhile.
+// payInvites counts the friends who have come and pays what was reached. It always
+// looks at everybody who does not count yet: too many things can make a friend count
+// (a rebate, a delivery, an inviter who may get rewards again, an older server) to
+// follow each of them. Those who count are skipped, so it is quick.
 func (s *Store) payInvites() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -198,24 +248,24 @@ func (s *Store) payInvites() error {
 }
 
 func payInvitesTx(tx *sql.Tx, set goalSettings, now int64) (due InviteDue, err error) {
-	open := map[string]bool{}
-	if err = eachRow(tx, `SELECT id FROM tenants WHERE is_admin=0 AND status='active' AND (?1=2 OR ?1=1 AND insider=1)`, func(rows *sql.Rows) error {
-		var id string
-		err := rows.Scan(&id)
-		open[id] = true
+	// Who gets rewards: b is the inviter.
+	open := fmt.Sprintf(`b.is_admin=0 AND b.status='active' AND (%d=2 OR %[1]d=1 AND b.insider=1)`, set.open)
+	type come struct{ friend, inviter, order string }
+	var friends []come
+	if err = eachRow(tx, `SELECT t.id,t.invited_by,(SELECT o.id `+set.fitsSQL()+` AND r.status='paid' ORDER BY o.seq LIMIT 1)
+ FROM tenants t JOIN tenants b ON b.id=t.invited_by WHERE t.invited_by<>'' AND `+notCountedSQL+` AND `+open, func(rows *sql.Rows) error {
+		var v come
+		var order sql.NullString
+		err := rows.Scan(&v.friend, &v.inviter, &order)
+		if v.order = order.String; order.Valid {
+			friends = append(friends, v)
+		}
 		return err
-	}, set.open); err != nil {
-		return due, err
-	}
-	friends, err := friendsOf(tx, "", set.min)
-	if err != nil {
+	}); err != nil {
 		return due, err
 	}
 	for _, f := range friends {
-		if f.order == "" || !open[f.inviter] {
-			continue
-		}
-		if _, err = tx.Exec(`INSERT INTO invite_counts(friend_id,tenant_id,order_id,at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, f.id, f.inviter, f.order, now); err != nil {
+		if _, err = tx.Exec(`INSERT INTO invite_counts(friend_id,tenant_id,order_id,at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, f.friend, f.inviter, f.order, now); err != nil {
 			return due, err
 		}
 	}
@@ -225,19 +275,16 @@ func payInvitesTx(tx *sql.Tx, set goalSettings, now int64) (due InviteDue, err e
 	}
 	var reached []reward
 	if err = eachRow(tx, `SELECT c.tenant_id,s.step FROM (SELECT tenant_id,count(*) AS n FROM invite_counts GROUP BY tenant_id) c JOIN invite_steps s ON s.need>0 AND s.need<=c.n
- WHERE NOT EXISTS(SELECT 1 FROM invite_rewards r WHERE r.tenant_id=c.tenant_id AND r.step=s.step) ORDER BY c.tenant_id,s.need`, func(rows *sql.Rows) error {
-		var r reward
-		err := rows.Scan(&r.tenant, &r.step)
-		reached = append(reached, r)
+ JOIN tenants b ON b.id=c.tenant_id WHERE NOT EXISTS(SELECT 1 FROM invite_rewards r WHERE r.tenant_id=c.tenant_id AND r.step=s.step) AND `+open+` ORDER BY c.tenant_id,s.need`, func(rows *sql.Rows) error {
+		var v reward
+		err := rows.Scan(&v.tenant, &v.step)
+		reached = append(reached, v)
 		return err
 	}); err != nil {
 		return due, err
 	}
 	last := ""
 	for _, r := range reached {
-		if !open[r.tenant] {
-			continue
-		}
 		step := set.steps[r.step-1]
 		// The key of this row and that of the entry both keep it from being paid twice.
 		if _, err = tx.Exec(`INSERT INTO invite_rewards(tenant_id,step,need,amount,at) VALUES(?,?,?,?,?)`, r.tenant, r.step, step.Need, step.Amount, now); err != nil {
@@ -264,8 +311,8 @@ type InviteGoal struct {
 	Soon    []string     `json:"soon"` // when the next friends are expected to count
 	Rewards int64        `json:"rewards"`
 	Min     int64        `json:"min"`
-	// Fresh is there until the user has seen that a step was reached.
-	Fresh   *InviteStep    `json:"fresh,omitempty"`
+	// Fresh is there until the user has seen that steps were reached.
+	Fresh   *InviteFresh   `json:"fresh,omitempty"`
 	Friends []InviteFriend `json:"friends"`
 	// Code is only there while somebody can sign up with it.
 	Code string `json:"code,omitempty"`
@@ -290,12 +337,18 @@ type InviteFriend struct {
 	Paid    int64  `json:"paid"`
 }
 
-// InviteNews is said once on the first page: that a step was reached, or that one
-// friend is missing to it.
-type InviteNews struct {
+// InviteFresh are steps by their numbers, with the most friends that one of them needs
+// and what they pay together.
+type InviteFresh struct {
 	InviteStep
+	Steps []int `json:"steps"`
+}
+
+// InviteNews is said once on the first page: that steps were reached, or that one
+// friend is missing to the next.
+type InviteNews struct {
+	InviteFresh
 	Kind string `json:"kind"`
-	Step int    `json:"step"`
 }
 
 const (
@@ -304,7 +357,7 @@ const (
 )
 
 // marksOf lists the steps of a user. A step that was paid is shown as it was then.
-func marksOf(q reader, tenant string, set goalSettings) (marks []InviteMark, fresh *InviteNews, err error) {
+func marksOf(q reader, tenant string, set goalSettings) (marks []InviteMark, fresh *InviteFresh, err error) {
 	got := map[int]InviteStep{}
 	if err = eachRow(q, `SELECT step,need,amount,told FROM invite_rewards WHERE tenant_id=? ORDER BY need,step`, func(rows *sql.Rows) error {
 		var step int
@@ -314,11 +367,10 @@ func marksOf(q reader, tenant string, set goalSettings) (marks []InviteMark, fre
 			return err
 		}
 		if got[step] = r; !told {
-			sum := r.Amount
-			if fresh != nil {
-				sum += fresh.Amount
+			if fresh == nil {
+				fresh = &InviteFresh{}
 			}
-			fresh = &InviteNews{InviteStep{r.Need, sum}, InviteGot, step}
+			fresh.Need, fresh.Amount, fresh.Steps = r.Need, fresh.Amount+r.Amount, append(fresh.Steps, step)
 		}
 		return nil
 	}, tenant); err != nil {
@@ -333,19 +385,6 @@ func marksOf(q reader, tenant string, set goalSettings) (marks []InviteMark, fre
 	}
 	slices.SortStableFunc(marks, func(a, b InviteMark) int { return cmp.Compare(a.Need, b.Need) })
 	return marks, fresh, nil
-}
-
-func tally(friends []friend) (counted int64, soon []int64) {
-	for _, f := range friends {
-		switch f.state {
-		case FriendCounted:
-			counted++
-		case FriendSoon:
-			soon = append(soon, f.due)
-		}
-	}
-	slices.Sort(soon)
-	return counted, soon
 }
 
 // shareCodeTx is the code of a user as long as somebody can sign up with it.
@@ -376,26 +415,25 @@ func (s *Store) inviteGoal(tenant string) (*InviteGoal, error) {
 	if err != nil {
 		return nil, err
 	}
-	friends, err := friendsOf(tx, tenant, set.min)
+	friends, err := friendsOf(tx, tenant, set, friendPage)
 	if err != nil {
 		return nil, err
 	}
 	now := s.Now().Unix()
-	v := &InviteGoal{Steps: append([]InviteMark{}, marks...), Soon: []string{}, Min: set.min, Friends: []InviteFriend{}}
-	if fresh != nil {
-		v.Fresh = &fresh.InviteStep
-	}
+	v := &InviteGoal{Steps: append([]InviteMark{}, marks...), Soon: []string{}, Min: set.min, Friends: []InviteFriend{}, Fresh: fresh}
 	for _, m := range marks {
 		if m.Got {
 			v.Rewards += m.Amount
 		}
 	}
 	var soon []int64
-	v.Counted, soon = tally(friends)
+	if v.Counted, soon, err = tally(tx, tenant, set); err != nil {
+		return nil, err
+	}
 	for _, at := range soon {
 		v.Soon = append(v.Soon, FormatTime(at))
 	}
-	for _, f := range friends[:min(len(friends), friendPage)] {
+	for _, f := range friends {
 		o := InviteFriend{Name: maskName(f.name), State: f.state, Pending: f.pending, Paid: f.paid}
 		if f.state == FriendSoon {
 			o.At = FormatTime(f.due)
@@ -434,20 +472,19 @@ func inviteNews(q reader, tenant string, now int64) (*InviteNews, error) {
 		return nil, err
 	}
 	marks, fresh, err := marksOf(q, tenant, set)
-	if err != nil || fresh != nil {
-		return fresh, err
+	if err != nil {
+		return nil, err
+	}
+	if fresh != nil {
+		return &InviteNews{*fresh, InviteGot}, nil
 	}
 	i := slices.IndexFunc(marks, func(m InviteMark) bool { return !m.Got })
 	if i < 0 {
 		return nil, nil
 	}
-	friends, err := friendsOf(q, tenant, set.min)
-	if err != nil {
-		return nil, err
-	}
 	next := marks[i]
-	if counted, soon := tally(friends); counted == 0 || next.Need-counted-int64(len(soon)) != 1 {
-		return nil, nil
+	if counted, soon, err := tally(q, tenant, set); err != nil || counted == 0 || next.Need-counted-int64(len(soon)) != 1 {
+		return nil, err
 	}
 	if code, err := shareCodeTx(q, tenant, now); err != nil || code == "" {
 		return nil, err
@@ -456,26 +493,34 @@ func inviteNews(q reader, tenant string, now int64) (*InviteNews, error) {
 	if err = q.QueryRow(`SELECT EXISTS(SELECT 1 FROM invite_quiet WHERE tenant_id=? AND step=?)`, tenant, next.step).Scan(&quiet); err != nil || quiet {
 		return nil, err
 	}
-	return &InviteNews{next.InviteStep, InviteNear, next.step}, nil
+	return &InviteNews{InviteFresh{next.InviteStep, []int{next.step}}, InviteNear}, nil
 }
 
-// SeenInvite remembers that the user knows it. For a step that was reached, need is
-// how many friends the page spoke of: what was reached since then is still news.
-func (s *Store) SeenInvite(tenant, kind string, need int64) error {
-	open, err := goalOpen(s.db, tenant)
-	if err != nil || !open {
+// SeenInvite remembers that the user knows about these steps, and about no others:
+// what was reached since the page was made is still news.
+func (s *Store) SeenInvite(tenant, kind string, steps []int) error {
+	query := map[string]string{
+		InviteGot: `UPDATE invite_rewards SET told=1 WHERE tenant_id=? AND step=?`,
+		InviteNear: `INSERT INTO invite_quiet(tenant_id,step) SELECT ?1,step FROM invite_steps WHERE step=?2 AND need>0
+ AND NOT EXISTS(SELECT 1 FROM invite_rewards r WHERE r.tenant_id=?1 AND r.step=?2) ON CONFLICT DO NOTHING`,
+	}[kind]
+	if query == "" || len(steps) == 0 || len(steps) > goalSteps {
+		return fmt.Errorf("%w: 请刷新页面", ErrInvalid)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	switch kind {
-	case InviteGot:
-		_, err = s.db.Exec(`UPDATE invite_rewards SET told=1 WHERE tenant_id=? AND need<=? AND told=0`, tenant, need)
-	case InviteNear:
-		_, err = s.db.Exec(`INSERT INTO invite_quiet(tenant_id,step) SELECT ?1,step FROM invite_steps WHERE need=?2 AND need>0
- AND NOT EXISTS(SELECT 1 FROM invite_rewards r WHERE r.tenant_id=?1 AND r.step=invite_steps.step) ON CONFLICT DO NOTHING`, tenant, need)
-	default:
-		err = fmt.Errorf("%w: 请刷新页面", ErrInvalid)
+	defer tx.Rollback()
+	if open, err := goalOpen(tx, tenant); err != nil || !open {
+		return err
 	}
-	return err
+	for _, step := range steps {
+		if _, err = tx.Exec(query, tenant, step); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ---------- for the administrator ----------
@@ -487,10 +532,11 @@ type InviteAdmin struct {
 	Steps   [goalSteps]InviteStep `json:"steps"`
 	Min     int64                 `json:"min"`
 	Sum     InviteStats           `json:"sum"`
-	Users   []Inviter             `json:"users"`
+	Users   []Inviter             `json:"users"` // the first inviterPage of them
 }
 
-// InviteStats are about the friends of one user, or of all.
+// InviteStats are about the friends of one user, or of all. What was paid is added up
+// from the rewards and rebates themselves, whoever got them and whatever they are now.
 type InviteStats struct {
 	Joined  int64 `json:"joined"`
 	Counted int64 `json:"counted"` // also those who will be once rewards are open
@@ -508,9 +554,13 @@ type Inviter struct {
 	Next *InviteStep `json:"next,omitempty"`
 }
 
-// InviteGoals lists who has invited somebody, the most friends first.
+// The console lists so many inviters. The sums are those of all.
+const inviterPage = 200
+
+// InviteGoals lists who has invited somebody, the most friends first. All of it is from
+// the same moment. Nobody else can use the database meanwhile, so it has to be quick.
 func (s *Store) InviteGoals() (v InviteAdmin, err error) {
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return v, err
 	}
@@ -520,53 +570,88 @@ func (s *Store) InviteGoals() (v InviteAdmin, err error) {
 		return v, err
 	}
 	v = InviteAdmin{Open: set.open, Version: set.version, Steps: set.steps, Min: set.min, Users: []Inviter{}}
-	users := map[string]*Inviter{}
-	if err = eachRow(tx, `SELECT t.id,t.name,COALESCE((SELECT sum(amount) FROM rebates r WHERE r.tenant_id=t.id AND r.status='paid'),0),COALESCE((SELECT sum(amount) FROM invite_rewards w WHERE w.tenant_id=t.id),0)
- FROM tenants t WHERE t.is_admin=0 AND EXISTS(SELECT 1 FROM tenants f WHERE f.invited_by=t.id)`, func(rows *sql.Rows) error {
-		u := &Inviter{}
-		err := rows.Scan(&u.ID, &u.Name, &u.Rebates, &u.Rewards)
-		if u.Rewards > 0 {
-			u.Paid = 1
-		}
-		users[u.ID] = u
+	users, admins := map[string]*Inviter{}, map[string]bool{}
+	if err = eachRow(tx, `SELECT t.id,t.name,t.is_admin FROM tenants t WHERE EXISTS(SELECT 1 FROM tenants f WHERE f.invited_by=t.id AND f.invited_by<>'')`, func(rows *sql.Rows) error {
+		u, admin := &Inviter{}, false
+		err := rows.Scan(&u.ID, &u.Name, &admin)
+		users[u.ID], admins[u.ID] = u, admin
 		return err
 	}); err != nil {
 		return v, err
 	}
-	friends, err := friendsOf(tx, "", set.min)
-	if err != nil {
+	// The first order that fits is enough for each friend.
+	fits := `EXISTS(SELECT 1 ` + set.fitsSQL() + ` AND r.status=`
+	if err = eachRow(tx, `SELECT by_id,count(*),sum(state=3),sum(state=2),sum(state=1) FROM (SELECT t.invited_by AS by_id,CASE WHEN NOT `+notCountedSQL+` THEN 3
+ WHEN `+fits+`'paid') THEN 2 WHEN `+fits+`'pending') THEN 1 ELSE 0 END AS state FROM tenants t WHERE t.invited_by<>'') GROUP BY by_id`, func(rows *sql.Rows) error {
+		var id string
+		var joined, counted, ready, waiting int64
+		if err := rows.Scan(&id, &joined, &counted, &ready, &waiting); err != nil {
+			return err
+		}
+		if u := users[id]; u != nil {
+			if u.Joined, u.Counted, u.Waiting = joined, counted, waiting; !admins[id] {
+				u.Counted += ready
+			}
+		}
+		return nil
+	}); err != nil {
 		return v, err
 	}
-	for _, f := range friends {
-		u := users[f.inviter]
-		if u == nil {
-			continue
-		}
-		u.Joined++
-		u.Spent += f.spent
-		switch {
-		case f.state == FriendCounted || f.order != "":
-			u.Counted++
-		case f.state == FriendSoon:
-			u.Waiting++
-		}
+	// Everything is added up, so going through a table once and sorting (that is what the
+	// + is for) takes a third of the time of looking every row up by an index.
+	sums := func(query string, add func(u *InviteStats, n int64)) error {
+		return eachRow(tx, query, func(rows *sql.Rows) error {
+			var id string
+			var n int64
+			if err := rows.Scan(&id, &n); err != nil {
+				return err
+			}
+			add(&v.Sum, n)
+			if u := users[id]; u != nil {
+				add(&u.InviteStats, n)
+			}
+			return nil
+		})
 	}
-	for _, u := range users {
-		marks, _, err := marksOf(tx, u.ID, set)
-		if err != nil {
-			return v, err
-		}
-		if i := slices.IndexFunc(marks, func(m InviteMark) bool { return !m.Got && m.Need > u.Counted }); i >= 0 {
-			u.Next = &marks[i].InviteStep
+	if err = sums(`SELECT t.invited_by,sum(b.spent) FROM (SELECT tenant_id,sum(cash-refunded_cash) AS spent FROM shop_orders WHERE status NOT IN ('queued','cancelled') GROUP BY +tenant_id) b
+ CROSS JOIN tenants t ON t.id=b.tenant_id WHERE t.invited_by<>'' GROUP BY t.invited_by`,
+		func(u *InviteStats, n int64) { u.Spent += n }); err != nil {
+		return v, err
+	}
+	// A gift says 0 there: its price stands beside its code, for the buyer. See spentSQL.
+	if err = sums(`SELECT t.invited_by,sum(g.cash-g.refunded_cash) FROM gift_codes g CROSS JOIN shop_orders o ON o.id=g.order_id CROSS JOIN tenants t ON t.id=g.buyer_id
+ WHERE o.status NOT IN ('queued','cancelled') AND t.invited_by<>'' GROUP BY t.invited_by`, func(u *InviteStats, n int64) { u.Spent += n }); err != nil {
+		return v, err
+	}
+	if err = sums(`SELECT tenant_id,sum(amount) FROM rebates WHERE status='paid' GROUP BY +tenant_id`, func(u *InviteStats, n int64) { u.Rebates += n }); err != nil {
+		return v, err
+	}
+	if err = sums(`SELECT tenant_id,sum(amount) FROM invite_rewards GROUP BY tenant_id`, func(u *InviteStats, n int64) { u.Rewards, u.Paid = u.Rewards+n, u.Paid+1 }); err != nil {
+		return v, err
+	}
+	got := map[string]bool{} // user and step
+	if err = eachRow(tx, `SELECT tenant_id||step FROM invite_rewards`, func(rows *sql.Rows) error {
+		var key string
+		err := rows.Scan(&key)
+		got[key] = true
+		return err
+	}); err != nil {
+		return v, err
+	}
+	for id, u := range users {
+		v.Sum.Joined, v.Sum.Counted, v.Sum.Waiting = v.Sum.Joined+u.Joined, v.Sum.Counted+u.Counted, v.Sum.Waiting+u.Waiting
+		for i, step := range set.steps {
+			if step.Need > u.Counted && !got[fmt.Sprint(id, i+1)] && !admins[id] {
+				u.Next = &step
+				break
+			}
 		}
 		v.Users = append(v.Users, *u)
-		for to, n := range map[*int64]int64{&v.Sum.Joined: u.Joined, &v.Sum.Counted: u.Counted, &v.Sum.Waiting: u.Waiting, &v.Sum.Rewards: u.Rewards, &v.Sum.Rebates: u.Rebates, &v.Sum.Spent: u.Spent, &v.Sum.Paid: u.Paid} {
-			*to += n
-		}
 	}
 	slices.SortFunc(v.Users, func(a, b Inviter) int {
 		return cmp.Or(cmp.Compare(b.Counted, a.Counted), cmp.Compare(b.Waiting, a.Waiting), cmp.Compare(b.Joined, a.Joined), cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
 	})
+	v.Users = v.Users[:min(len(v.Users), inviterPage)]
 	return v, nil
 }
 
@@ -583,14 +668,14 @@ func (in InviteGoalInput) check() error {
 		return bad("请选择对谁开放")
 	}
 	if in.Min < 0 || in.Min > 10_000_000 {
-		return bad("请检查好友首单至少实付")
+		return bad("请检查好友单笔最低实付")
 	}
 	last := InviteStep{}
 	for _, s := range in.Steps {
 		switch {
 		case s == InviteStep{}:
 			continue
-		case s.Need < 1 || s.Need > 1000:
+		case s.Need < 1 || s.Need > goalMaxNeed:
 			return bad("邀请人数须为 1-1000")
 		case s.Amount < 1 || s.Amount > 100_000:
 			return bad("奖励须为 0.01-1000 元")

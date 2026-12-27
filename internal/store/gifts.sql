@@ -59,3 +59,5 @@ CREATE TABLE IF NOT EXISTS gift_codes (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_gift_idem ON gift_codes(buyer_id, idem) WHERE buyer_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_gift_batch ON gift_codes(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_gift_product ON gift_codes(product_id);
+-- Every visit to the shop asks whether there is any.
+CREATE INDEX IF NOT EXISTS idx_gift_open ON gift_codes(status) WHERE status='open';
