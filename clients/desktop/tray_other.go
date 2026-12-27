@@ -9,7 +9,6 @@ import "unsafe"
 const (
 	trayWindowOffset     = 6
 	trayRightClickMenu   = true
-	trayTemplateCapable  = false
 	popoverAnchorsToTray = false
 )
 

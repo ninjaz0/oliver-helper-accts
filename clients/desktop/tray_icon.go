@@ -61,41 +61,41 @@ func toneBadge(tone string) color.NRGBA {
 	return color.NRGBA{}
 }
 
-// renderTrayIcons builds the icon set for a tone on a platform ("mac", "windows",
-// anything else). darkMenuBar only matters for non-template macOS badges.
-func renderTrayIcons(tone, platform string, darkMenuBar bool) trayIconSet {
-	tone = normalizeTone(tone)
-	badge := toneBadge(tone)
-	opacity := 0.0
-	if tone == toneGray {
-		opacity = 0.55
-	}
-	if platform == "mac" {
-		if badge == (color.NRGBA{}) {
-			return trayIconSet{
-				Template: true,
-				Icon: brand.PNG(brand.TrayIcon(brand.TrayOptions{
-					Size: macTrayPixels, Padding: 2, Ink: inkBlack, Opacity: opacity,
-				})),
-			}
-		}
-		ink := inkBlack
-		if darkMenuBar {
-			ink = inkWhite
-		}
-		return trayIconSet{
-			Icon: brand.PNG(brand.TrayIcon(brand.TrayOptions{
-				Size: macTrayPixels, Padding: 2, Ink: ink, Badge: badge,
-			})),
-		}
-	}
+type trayVisual struct {
+	tone string
+	face brand.Face
+}
 
+func (v trayVisual) draw(size int, mac bool, ink, dot color.NRGBA) image.Image {
+	if v.face != brand.Plain {
+		inset := 0
+		if mac {
+			inset = 4
+			dot = ink
+		} else if v.face == brand.Attention {
+			dot = toneBadge(v.tone)
+		}
+		return brand.FaceIcon(size, inset, v.face, ink, dot)
+	}
+	opts := brand.TrayOptions{Size: size, Ink: ink, Dot: dot}
+	if mac {
+		opts.Padding = 2
+		opts.Dot = ink
+	}
+	if v.tone == toneGray {
+		opts.Opacity = .55
+	}
+	return brand.TrayIcon(opts)
+}
+
+func (v trayVisual) render(platform string) trayIconSet {
+	if platform == "mac" {
+		return trayIconSet{Template: true, Icon: brand.PNG(v.draw(macTrayPixels, true, inkBlack, inkBlack))}
+	}
 	render := func(ink, dot color.NRGBA) []byte {
 		imgs := make([]image.Image, 0, len(windowsTraySizes))
 		for _, s := range windowsTraySizes {
-			imgs = append(imgs, brand.TrayIcon(brand.TrayOptions{
-				Size: s, Ink: ink, Dot: dot, Opacity: opacity, Badge: badge,
-			}))
+			imgs = append(imgs, v.draw(s, false, ink, dot))
 		}
 		if platform != "windows" {
 			return brand.PNG(imgs[3]) // 32 px PNG for generic trays
@@ -107,7 +107,7 @@ func renderTrayIcons(tone, platform string, darkMenuBar bool) trayIconSet {
 		return ico
 	}
 	var dotLight, dotDark color.NRGBA
-	switch tone {
+	switch v.tone {
 	case toneBlue:
 		dotLight, dotDark = brand.DotCobalt, brand.DotCobalt
 	case toneGreen:

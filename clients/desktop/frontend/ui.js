@@ -1319,6 +1319,7 @@ export function createSession(render) {
         if (receive(snap, health)) return s.snap;
       } catch (e) {
         if (seq !== requestSeq || epoch !== sessionEpoch || rev !== hostRevision) return;
+        markOffline(s.view);
         s.readError = (s.snap ? '刷新失败，显示上次状态。' : '加载失败。') + e.message;
         retryLater();
         render();
@@ -1330,6 +1331,7 @@ export function createSession(render) {
         const d = await call('get_desktop_state');
         if (seq !== desktopSeq) return;
         if (bg !== bgSeq) d.background = s.desktop?.background;
+        takeTrayMood(d.trayMood);
         s.desktop = d;
         applyEnv(d);
         if (d.update && update === updateSeq) s.update = d.update;
@@ -1382,6 +1384,13 @@ export function createSession(render) {
   onWindow('ui:hidden', () => { s.visible = false; invalidate(); });
   onWindow('ui:reset', invalidate);
   onWindow('ui:shown', () => { s.visible = true; watchAddress(); });
+  // A desktop read can arrive after a newer blink, timeout or switch.
+  function takeTrayMood(next) {
+    if (!Number.isSafeInteger(next?.serial) || next.serial <= (s.trayMood?.serial || 0)) return;
+    s.trayMood = next;
+    s.onTrayMood?.(next);
+  }
+  if (WINDOW !== 'login') on('ui:tray-mood', takeTrayMood);
   const clipboardWarning = () => s.onWarning?.('剪贴板被占用，请稍后手动清空');
   on('core:push', msg => {
     switch (msg?.event) {
@@ -1390,7 +1399,7 @@ export function createSession(render) {
       case 'card_signin': signinSeq++; s.signin = msg.data; render(); break;
       case 'install_state': installSeq++; s.install = msg.data; render(); break;
       case 'codex_state': codexSeq++; s.codex = msg.data; render(); break;
-      case 'core_error': healthSeq++; s.coreError = msg.data?.message || '本地服务启动失败'; render(); break;
+      case 'core_error': markOffline(s.view); healthSeq++; s.coreError = msg.data?.message || '本地服务启动失败'; render(); break;
       case 'background_state': s.takeBackground(msg.data); break;
       case 'quit_requested': s.onQuitRequested?.(msg.data || {}); break;
       case 'report_sent': case 'report_failed': s.onReport?.(); break;
@@ -1523,8 +1532,15 @@ export function reportButton(title, category, loginSite) {
 // pauses while the computer sleeps, and never runs a deadline backwards.
 const viewClock = new WeakMap();
 export function stampSnapshot(snap) {
-  if (snap && typeof snap.view === 'object' && snap.view) viewClock.set(snap.view, [performance.now(), Date.now()]);
+  if (snap && typeof snap.view === 'object' && snap.view) viewClock.set(snap.view, [performance.now(), Date.now(),
+    snap.connectionState === 'online' && !snap.stale && !snap.busy && !snap.cached]);
   return snap;
+}
+
+export const liveSnapshot = view => viewClock.get(view)?.[2] === true;
+function markOffline(view) {
+  const clock = viewClock.get(view);
+  if (clock) clock[2] = false;
 }
 
 /** The server clock for a view, or the local clock for an older agent. */

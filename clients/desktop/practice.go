@@ -203,6 +203,7 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 		Log: func(s string) { fmt.Println("    日志:", s) }}
 	ended := make(chan error, 1)
 	go func() { ended <- g.Run(ctx) }()
+	refused := 0
 	for {
 		select {
 		case <-arrived:
@@ -211,6 +212,9 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 			time.Sleep(500 * time.Millisecond)
 			if keys.Load() {
 				return errors.New("盖着的时候，键盘会打进网页")
+			}
+			if err := practiceAsked(scene, w, refused); err != nil {
+				return err
 			}
 			if keep {
 				for event := range w.events() {
@@ -225,7 +229,10 @@ func practiceOnce(site *practice.Site, scene, shots string, round int, keep bool
 			return err
 		case event := <-w.events():
 			fmt.Println("  窗口:", event)
-			if event == signinClosed {
+			switch event {
+			case practiceRefused:
+				refused++
+			case signinClosed:
 				return errors.New("窗口关闭了")
 			}
 		}

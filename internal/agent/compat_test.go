@@ -73,7 +73,7 @@ func TestReadOnlyCoreRejectsMutations(t *testing.T) {
 					if err == nil || err.Error() != "参数格式无效" {
 						t.Fatal(m, err)
 					}
-				case "export_diagnostics", "get_snapshot":
+				case "export_diagnostics", "get_snapshot", "checkup_state":
 					if err != nil {
 						t.Fatal(m, err)
 					}

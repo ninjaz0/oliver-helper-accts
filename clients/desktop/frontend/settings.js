@@ -7,8 +7,11 @@ import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitDialog, viewNow,
 } from './ui.js';
 import { createAutoSwitch, createExclusiveCard } from './exclusive.js';
+import { createBulletins } from './bulletins.js';
 import { createInstaller } from './install.js';
+import { createCheckup } from './checkup.js';
 import { createShop, emptyShop } from './shop.js';
+import { quotaPreference } from './quota.js';
 
 const TABS = [
   { id: 'accounts', icon: 'user', label: '账号' },
@@ -34,6 +37,7 @@ const S = {
 let settingsVisible = true;
 const session = createSession(render);
 const notices = new NoticeQueue(render);
+const bulletins = createBulletins(session, text => notices.error(text));
 session.onWarning = text => notices.error(text);
 session.onLogout = exit => notices.info(exitText(exit, true), { action: 'logout', tone: 'info', ttl: 15000 });
 const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
@@ -93,6 +97,7 @@ function placeTabs() {
 }
 
 function setTab(tab, section) {
+  checkup.close();
   if (!pages[tab]) tab = 'accounts';
   const changed = tab !== S.tab, order = (id) => TABS.findIndex((t) => t.id === id);
   const side = Math.sign(order(tab) - order(S.tab));
@@ -111,7 +116,9 @@ function setTab(tab, section) {
     scroll.scrollTop = 0;
   }
   render();
+  bulletins.navigate(tab === 'accounts' ? section : undefined);
   if (tab === 'shop') shop.open(section);
+  if (tab === 'env' && section === 'checkup-error') checkup.fromTray();
   // The page comes from the side its entry in the rail is on.
   if (changed) enter(pages[tab], { y: 10 * side });
   const target = { update: updateSection, maintenance: maintSection }[section];
@@ -176,7 +183,7 @@ const cloudChipSlot = h('span');
 const cloudSection = section('云端账号', cloudChipSlot, cloudCard);
 const localSection = section('本机账号', null, localCard);
 const lifePanel = h('div', { class: 'life-panel', hidden: true });
-pages.accounts.append(slots.accounts, lifePanel, cloudSection, localSection);
+pages.accounts.append(bulletins.root, slots.accounts, lifePanel, cloudSection, localSection);
 
 const lifeHandlers = {
   recheck: () => op('life:recheck', () => call('resolve_conflict', { action: 'recheck' })),
@@ -282,7 +289,6 @@ function renderAccounts(snap, v) {
     disabled: !!S.busy || accountsLocked(v),
     onClick: () => (S.swapOpen ? closeSwap() : openSwap()),
   }) : null;
-  preserveFocus(cloudChipSlot, () => fill(cloudChipSlot, ...(chip ? [chip] : [])));
   if (S.swapOpen && (!chip || accountsLocked(v) || v.swapControl?.state !== 'available')) closeSwap(true);
 
   const exclusive = snap?.enrolled && v.userKind === 'exclusive';
@@ -312,6 +318,7 @@ function renderAccounts(snap, v) {
   } else {
     cloudNodes.push(...cloud.map((it) => settingsRow(it, v)));
   }
+  preserveFocus(cloudChipSlot, () => fill(cloudChipSlot, checkup.entry(true), chip));
   preserveFocus(cloudCard, () => reconcile(cloudCard, cloudNodes));
 
   const localNodes = local.length
@@ -329,6 +336,7 @@ function renderHeader(snap, v) {
   if (S.tab !== 'accounts') {
     fill(pillSlot);
     if (S.tab === 'shop') shop.header();
+    else if (S.tab === 'env') preserveFocus(actionsEl, () => fill(actionsEl, checkup.entry()));
     else fill(actionsEl);
     return;
   }
@@ -341,7 +349,7 @@ function renderHeader(snap, v) {
     busy: S.busy === a.id, busyLabel: actionBusyLabel(a), fkey: 'act:' + a.id,
     onClick: () => runAction(a),
   }));
-  preserveFocus(actionsEl, () => fill(actionsEl, ...nodes));
+  preserveFocus(actionsEl, () => fill(actionsEl, bulletins.history, ...nodes));
 }
 
 async function runAction(a) {
@@ -574,6 +582,7 @@ function toggleRow(titleText, id, desc, control, ...extra) {
   return row;
 }
 
+const quotaPref = quotaPreference(toggleRow, session, notices, render);
 const launchRow = toggleRow('开机自启', 'pref-launch', launchDesc, launchToggle);
 const launchTitle = launchRow.querySelector('.setting-row__title');
 const bgRow = toggleRow('登录 Mac 后在后台保持托管', 'pref-bg', bgDesc, bgToggle, bgApprove);
@@ -648,6 +657,19 @@ const crashRow = settingRow({ title: '待处理的崩溃报告',
   end: btn({ label: '查看…', variant: 'secondary', size: 'sm', onClick: () => feedbackDialog({ kind: 'crash' }) }) });
 // Neither is worth a line while it is empty.
 outboxSection.hidden = crashRow.hidden = true;
+const moodToggle = toggle({ checked: true, disabled: true, labelledby: 'pref-mood', fkey: 'pref:mood',
+  onChange: async (enabled, revert) => {
+    toggleBusy(moodToggle, true);
+    try { await call('set_tray_mood', { enabled }); }
+    catch (e) { revert(); notices.error(e.message); }
+    finally { toggleBusy(moodToggle, false); }
+  } });
+const moodRow = toggleRow(isMac() ? '菜单栏显示额度表情' : '任务栏显示额度表情', 'pref-mood', null, moodToggle);
+session.onTrayMood = ({ enabled }) => {
+  moodToggle.disabled = false;
+  if (!moodToggle.hasAttribute('aria-disabled')) moodToggle.setAttribute('aria-checked', String(enabled));
+};
+
 const themeHint = h('div', { class: 'setting-row__desc' });
 const maintSection = section('维护', null, h('div', { class: 'card' }, feedbackRow, crashRow, exportRow), outboxSection);
 
@@ -661,13 +683,13 @@ const privacySection = section('用量统计与隐私', null, h('div', { class: 
     desc: '登录期间记录公网 IP，并向 CleanIP 查询评分，保留 180 天' })));
 
 pages.general.append(slots.general,
-  section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', desc: themeHint, end: themeSeg }))),
+  section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', desc: themeHint, end: themeSeg }), moodRow)),
   section('偏好', null, h('div', { class: 'card' },
     launchRow,
     bgRow,
     autoRow,
     toggleRow('自动发送崩溃报告', 'pref-crash', null, crashToggle),
-    toggleRow('系统通知', 'pref-expiry', expiryDesc, expiryToggle))),
+    toggleRow('系统通知', 'pref-expiry', expiryDesc, expiryToggle), quotaPref.row)),
   privacySection,
   updateSection,
   maintSection,
@@ -896,6 +918,7 @@ function renderGeneral(snap, v) {
   if (!crashToggle.hasAttribute('aria-disabled')) crashToggle.setAttribute('aria-checked', String(!!snap?.config?.autoSendCrashReports));
   crashToggle.disabled = expiryToggle.disabled = prefLocked;
   toggleBusy(expiryToggle, S.expiryBusy);
+  quotaPref.render(snap, prefLocked || S.expiryBusy);
   const blocked = { denied: '已拒绝，请在系统设置中允许后回到应用', not_authorized: '尚未授权，请在系统设置中允许',
     unsupported: '系统不支持', disabled: '系统已关闭通知，请检查通知设置或系统策略',
     unavailable: '通知渠道不可用，请检查安装', delivery_failed: '通知投递失败，请检查系统设置' }[d.notificationStatus];
@@ -1081,7 +1104,9 @@ async function previewDiagnostics() {
 }
 
 function render() {
+  bulletins.render();
   const snap = session.snap;
+  checkup.validate();
   if (pressing(render)) {
     exclusiveCard.checkAccess(S.tab === 'accounts' && snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
     return;
@@ -1136,6 +1161,10 @@ function render() {
 
 // ---------- quit (contract §4: the settings window confirms in a modal) ----------
 
+const checkup = createCheckup({ session, notices, navigate: setTab, inventory: () => localInventory, exclusive: exclusiveCard,
+  busy: () => !!S.busy || quitLocked() || !!S.bgBusy,
+  actions: { ...lifeHandlers, login: openLogin, settings: openLoginItems, notice: noticeHandlers.action } });
+
 const quit = createQuitFlow(onQuitChange, session, () => !!S.busy || !!S.bgBusy);
 let quitModal = null;
 
@@ -1160,6 +1189,7 @@ function onQuitChange(reason) {
 // window only takes a quit_requested that is addressed to it.
 session.onQuitRequested = (p) => {
   if (p.window !== 'settings') return;
+  bulletins.close();
   if (modalOpen()) return showModalHint('请先完成或取消当前操作，再退出。');
   closeSwap(true);
   quit.start();
@@ -1169,7 +1199,7 @@ session.onQuitRequested = (p) => {
 
 installGuards({
   onEscape() {
-    if (exclusiveCard.escape()) return;
+    if (checkup.close() || exclusiveCard.escape()) return;
     if (S.swapOpen) return closeSwap();
     call('close_window', { window: 'settings' }).catch(() => {});
   },
@@ -1186,6 +1216,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 onWindow('ui:navigate', (p) => {
+  bulletins.close();
   if (modalOpen() || quitLocked()) return showModalHint('请先完成当前操作，再重新打开所需页面。');
   if (p && p.window === 'settings') {
     setTab(p.tab || S.tab, p.section);
@@ -1213,6 +1244,7 @@ onWindow('ui:shown', () => {
   session.refreshDesktop();
 });
 onWindow('ui:reset', () => {
+  checkup.close();
   confirmation?.cancel();
   closeSwap(true);
   exclusiveCard.hide();
@@ -1221,6 +1253,7 @@ onWindow('ui:reset', () => {
 // A notice that is not seen does not use up its time.
 document.addEventListener('visibilitychange', () => document.hidden ? notices.shown('') : render());
 onWindow('ui:hidden', () => {
+  checkup.close();
   S.homeDraft = null;
   settingsVisible = false;
   notices.shown('');

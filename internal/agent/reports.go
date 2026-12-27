@@ -23,6 +23,7 @@ import (
 )
 
 type ReportParams struct {
+	Checkup     bool             `json:"checkup,omitempty"`
 	LoginSite   *string          `json:"loginSite,omitempty"`
 	Confirmed   bool             `json:"confirmed,omitempty"`
 	PreviewID   string           `json:"previewId,omitempty"`
@@ -316,6 +317,9 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 			return nil, err
 		}
 	}
+	if p.Checkup && (p.Kind != "manual" || p.Category != "other" || p.IncludeLogs || p.Contact != "" || len(p.CrashIDs) != 0 || m == "submit_report" && p.PreviewID == "") {
+		return nil, errors.New("请重新预览体检结果")
+	}
 	target := targetKey(cfg, !enrolled)
 	// Changing logs between preview and submit must not silently add data.
 	fields := p
@@ -324,6 +328,10 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	fields.UIErrors = nil
 	raw, _ := json.Marshal(fields)
 	key := store.HashSHA256(target + string(raw))
+	if p.Checkup {
+		// Re-enrollment may reuse a device ID. A preview belongs to one login.
+		key = store.HashSHA256(key + "|" + cfg.BindingID)
+	}
 	q := r.preview
 	if m == "submit_report" && p.PreviewID != "" && (p.PreviewID != q.Request.ClientReportID || r.previewKey != key) {
 		return nil, errors.New("预览已失效，请重新查看将发送的内容")
@@ -338,6 +346,18 @@ func (r *Reporter) Call(ctx context.Context, m string, p ReportParams) (any, err
 	if m == "preview_report" {
 		r.previewKey = key
 		r.preview = q
+		if p.Checkup {
+			// Local preview metadata. Only q.Request is queued or transmitted.
+			destination := cfg.ServerURL
+			if !enrolled && cfg.ReportServerURL != "" {
+				destination = cfg.ReportServerURL
+			}
+			return struct {
+				report.Request
+				Anonymous   bool   `json:"anonymous"`
+				Destination string `json:"destination"`
+			}{q.Request, !enrolled, destination}, nil
+		}
 		return q.Request, nil
 	}
 	var id string

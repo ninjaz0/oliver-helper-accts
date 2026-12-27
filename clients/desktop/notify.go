@@ -66,7 +66,7 @@ func (n *backendNotifier) setStatus(v string) {
 		n.b.Changed(v)
 	}
 }
-func (n *backendNotifier) ready(prompt bool) bool {
+func (n *backendNotifier) start() bool {
 	if !n.started {
 		n.started = true
 		if n.b.Start != nil && n.b.Start() != nil {
@@ -74,7 +74,11 @@ func (n *backendNotifier) ready(prompt bool) bool {
 			return false
 		}
 	}
-	if n.status() == "unavailable" {
+	return n.status() != "unavailable"
+}
+
+func (n *backendNotifier) ready(prompt bool) bool {
+	if !n.start() {
 		return false
 	}
 	if !n.needsConsent {

@@ -91,14 +91,18 @@ async function page(name, respond = () => undefined) {
   const shared = await import(ui);
   let app;
   if (name) {
-    const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
+    const withUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
+    const checkup = moduleURL(withUI(source('checkup.js')).replace("'./checkup-model.js'", JSON.stringify(moduleURL(source('checkup-model.js')))));
+    const replaceUI = s => withUI(s).replace("'./checkup.js'", JSON.stringify(checkup));
     const exports = { login: 'doLogin, session', settings: 'session, switchTo, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
     const cards = JSON.stringify(moduleURL(replaceUI(source('exclusive.js'))));
     const shop = moduleURL(replaceUI(source('shop.js')).replace("'./exclusive.js'", cards)
       .replace("'./qr.js'", JSON.stringify(new URL('../../../web/qr.js', import.meta.url).href)));
     app = await import(moduleURL(replaceUI(source(name + '.js')).replace("'./install.js'", JSON.stringify(moduleURL(replaceUI(source('install.js')))))
+      .replace("'./bulletins.js'", JSON.stringify(moduleURL(replaceUI(source('bulletins.js')))))
       .replace("'./exclusive.js'", cards).replace("'./shop.js'", JSON.stringify(shop))
+      .replace("'./quota.js'", JSON.stringify(moduleURL(replaceUI(source('quota.js')))))
       .replace('setInterval(() => {', 'void (() => {') + '\nexport { ' + exports + ' };'));
   }
   await flush();
@@ -113,6 +117,67 @@ test('window events require exact routing, broadcasts still reach the session', 
     for (const target of [undefined, 'settings', 'popover', 'login']) emit(event, { window: target });
   }
   assert.deepEqual(hits, ['ui:shown', 'ui:hidden', 'ui:reset', 'ui:navigate']);
+});
+
+async function checkupWindow(respond) {
+  const p = await page('settings', respond);
+  p.body.className = 'settings';
+  const content = new Element('div');
+  content.className = 'content';
+  p.body.append(content);
+  p.app.setTab('env');
+  p.calls.length = 0;
+  const entry = p.ids['page-actions'].querySelector('[data-fkey="checkup"]');
+  entry.emit('click');
+  entry.emit('click');
+  assert.deepEqual(p.calls.map(c => c[0]), ['checkup']);
+  await flush();
+  return p;
+}
+
+test('checkup cancels on navigation, network or identity change and discards late responses', async () => {
+  for (const stop of [p => p.app.setTab('general'), p => p.emit('ui:hidden', { window: 'settings' }),
+    p => p.emit('core:push', { event:'snapshot', data:snap(2, { config:{ deviceId:'other' } }) }),
+    () => window.emit('offline')]) {
+    let resolve;
+    const p = await checkupWindow(m => m === 'checkup' ? new Promise(done => { resolve = done; }) : undefined);
+    const exam = p.body.querySelector('.exam');
+    assert.ok(exam.textContent.includes('正在检查'));
+    assert.equal(exam.querySelector('progress').getAttribute('aria-label'), '体检进度');
+    stop(p);
+    resolve({ site: 'ok', cloud: { result: 'revoked' } });
+    await flush();
+    assert.equal(p.calls.filter(c => c[0] === 'cancel_checkup').length, 1);
+    assert.ok(exam.removed);
+    assert.ok(!exam.textContent.includes('登录已失效'));
+  }
+});
+
+test('checkup previews static content, confirms anonymous destination and distinguishes queued from delivered', async () => {
+  const p = await checkupWindow((m, args) => {
+    if (m === 'checkup') return { site: 'ok', cloud: { result: 'rejected', error: 'PRIVATE' } };
+    if (m === 'preview_report') return { clientReportId:'preview', anonymous:true, destination:'https://example.test',
+      title:args.title, description:args.description, os:'windows', arch:'amd64', appVersion:'0.7.5' };
+    if (m === 'submit_report') return { status:'queued' };
+  });
+  const exam = p.body.querySelector('.exam');
+  exam.querySelector('.exam-primary').emit('click');
+  await flush();
+  const modal = p.body.querySelector('.exam-preview');
+  assert.match(modal.textContent, /example.test/);
+  assert.doesNotMatch(modal.textContent, /PRIVATE/);
+  const send = modal.all().find(el => el.tagName === 'BUTTON' && el.textContent === '发送');
+  assert.ok(send.disabled);
+  assert.deepEqual(p.calls.map(c => c[0]), ['checkup','preview_report']);
+  const checkbox = modal.querySelector('input');
+  checkbox.checked = true;
+  checkbox.emit('change');
+  send.emit('click');
+  await flush();
+  assert.equal(p.calls[2][1].previewId, 'preview');
+  assert.equal(p.calls[2][1].includeLogs, false);
+  assert.match(exam.textContent, /已排队/);
+  assert.doesNotMatch(exam.textContent, /已发送/);
 });
 
 test('late reads, older pushes, stale caches and previous sessions cannot win', async () => {
@@ -659,6 +724,31 @@ test('dedicated directory conflict keeps the selected path and the original vers
   assert.match(app.homesCard.textContent, /重新核对/);
 });
 
+test('exclusive quota preference defaults on and remembers the local choice under the master switch', async () => {
+  const state = (version, config, userKind = 'exclusive') => snap(version, { enrolled: true, connectionState: 'online',
+    config: { notifyExpiry: true, ...config }, view: { userKind, lifecycle: {}, exclusiveAccounts: [] } });
+  const { app, body, calls, emit } = await page('settings', (method, params) => {
+    if (method === 'get_snapshot') return state(1);
+    if (method === 'get_desktop_state') return { preferencesWritable: true };
+    if (method === 'update_preferences') return state(2, params);
+  });
+  app.setTab('general');
+  const control = body.all().find(n => n.dataset.fkey === 'pref:quota');
+  const row = body.all().find(n => n.names.has('setting-row') && n.contains(control));
+  assert.equal(row.hidden, false);
+  assert.equal(control.getAttribute('aria-checked'), 'true');
+  assert.equal(control.disabled, false);
+  control.emit('click', { stopPropagation() {} });
+  await flush();
+  assert.deepEqual(calls.filter(([m]) => m === 'update_preferences'), [['update_preferences', { quotaRemindersOff: true }]]);
+  assert.equal(control.getAttribute('aria-checked'), 'false');
+  emit('core:push', { event: 'snapshot', data: state(3, { notifyExpiry: false, quotaRemindersOff: true }) });
+  assert.equal(control.disabled, true);
+  assert.equal(control.getAttribute('aria-checked'), 'false');
+  emit('core:push', { event: 'snapshot', data: state(4, {}, 'pool') });
+  assert.equal(row.hidden, true);
+});
+
 test('settings distinguish notification states and show global versus removable queue counts', async () => {
   const { app } = await page('settings', m => {
     if (m === 'get_report_outbox') return { used: 20, queued: [], recent: [{ clientReportId: 'item', status: 'rejected', at: 1 }], recoverable: ['item'] };
@@ -989,4 +1079,232 @@ test('the environment page installs the Codex command line, and only there', asy
   pop.emit('core:push', { event: 'snapshot', data: exclusiveUser() });
   pop.emit('core:push', { event: 'codex_state', data: { wanted: true, percent: 0 } });
   assert.doesNotMatch(text(pop), /Codex/, 'nobody is asked in the panel');
+});
+
+function withAnnouncement(revision) {
+  const now = Date.now();
+  return snap(revision, { enrolled: true, config: { deviceId: 'dev' }, bulletins: {
+    sentAt: now, until: now + 30000, serverTime: new Date(now).toISOString(),
+    hasAnnouncements: true, announcementsVersion: 'v1',
+    banners: [{ kind: 'announcement', id: 'ann_' + 'a'.repeat(24), revision: 3, level: 'normal', text: '维护',
+      action: 'detail', dismissible: true, expiresAt: new Date(now + 60000).toISOString() }],
+  } });
+}
+
+test('a detail arriving after switching users is never displayed or acknowledged', async () => {
+  let resolve;
+  const { emit, calls, body, shared } = await page('settings', m => {
+    if (m === 'get_snapshot') return withAnnouncement(1);
+    if (m === 'announcements') return new Promise(done => { resolve = done; });
+  });
+  const button = body.querySelector('.announcement');
+  button.emit('click');
+  assert.ok(shared.modalOpen());
+  emit('core:push', { event: 'snapshot', data: snap(2, { enrolled: true, config: { deviceId: 'other' } }) });
+  resolve({ items: [{ id: 'ann_' + 'a'.repeat(24), title: 'old content', revision: 3 }] });
+  await flush();
+  assert.equal(shared.modalOpen(), false);
+  assert.ok(!body.textContent.includes('old content'));
+  assert.equal(calls.some(([m]) => m === 'announcement_read'), false);
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+});
+
+test('the tray navigates to details without marking read, dismiss sends just one receipt', async () => {
+  const { emit, calls, body } = await page('popover', m => m === 'get_snapshot' ? withAnnouncement(1) : undefined);
+  body.querySelector('.announcement').emit('click');
+  assert.equal(calls.find(([m]) => m === 'open_window')[1].section, 'announcement:ann_' + 'a'.repeat(24));
+  assert.equal(calls.some(([m]) => m === 'announcement_read'), false);
+  const dismiss = body.querySelector('.bulletin-dismiss');
+  dismiss.emit('click');
+  dismiss.emit('click');
+  assert.deepEqual(calls.filter(([m]) => m === 'announcement_read'), [
+    ['announcement_read', { deviceId: 'dev', version: 'v1', id: 'ann_' + 'a'.repeat(24), revision: 3 }],
+  ]);
+  window.emit('offline');
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+  emit('ui:hidden', { window: 'popover' });
+});
+
+test('a tray link into a new settings window waits for reveal before reading', async () => {
+  const notice = withAnnouncement(1);
+  const id = notice.bulletins.banners[0].id;
+  const { emit, calls, body, app } = await page('settings', m => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'announcements') return { items: [{ id, revision: 3, title: '维护', body: '今晚', link: 'http://localhost', startsAt: notice.bulletins.serverTime }] };
+  });
+  app.setTab('accounts', 'announcement:' + id);
+  await flush();
+  assert.equal(calls.some(([m]) => m === 'announcements'), false);
+  emit('ui:shown', { window: 'settings' });
+  await flush();
+  assert.equal(body.querySelector('.bulletin-body').textContent, '今晚');
+  assert.equal(body.querySelector('.bulletin-link'), undefined);
+  assert.equal(calls.filter(([m]) => m === 'announcement_read').length, 1);
+  emit('ui:hidden', { window: 'settings' });
+});
+
+test('a temporary lapse hides the bar, but only confirmed withdrawal closes the page', async () => {
+  const notice = withAnnouncement(1);
+  const id = notice.bulletins.banners[0].id;
+  let withdrawn = false;
+  const { emit, calls, body, shared } = await page('settings', m => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'announcements') return withdrawn ? { changed: true } : { items: [{ id, revision: 3, body: '照常阅读' }] };
+  });
+  const push = data => emit('core:push', { event: 'snapshot', data });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  const expired = withAnnouncement(2);
+  expired.bulletins.until = Date.now() - 1;
+  push(expired);
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+  push({ ...withAnnouncement(3), bulletins: undefined });
+  assert.ok(shared.modalOpen());
+  const edited = withAnnouncement(4);
+  edited.bulletins.announcementsVersion = 'v2';
+  push(edited);
+  await flush();
+  assert.equal(body.querySelector('.bulletin-body').textContent, '照常阅读');
+  assert.equal(calls.filter(([m]) => m === 'announcement_read').length, 1);
+  withdrawn = true;
+  push(withAnnouncement(5));
+  await flush();
+  assert.equal(shared.modalOpen(), false);
+  push(snap(6));
+});
+
+test('a tray link and quit replace a reading dialog', async () => {
+  let notice = withAnnouncement(1);
+  const { emit, body, shared, calls } = await page('settings', (m, p) => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'get_quit_options') return new Promise(() => {});
+    if (m === 'announcements') return { items: [{ id: p.id, revision: 3, title: p.id }] };
+  });
+  emit('ui:shown', { window: 'settings' });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  const other = withAnnouncement(2);
+  const id = other.bulletins.banners[0].id = 'ann_' + 'b'.repeat(24);
+  notice = other; // the tray got it before the settings window did
+  emit('ui:navigate', { window: 'settings', tab: 'accounts', section: 'announcement:' + id });
+  await flush();
+  assert.equal(calls.filter(([m]) => m === 'announcements').at(-1)[1].id, id);
+  emit('quit_requested', { window: 'settings' });
+  assert.equal(shared.modalOpen(), false);
+  assert.equal(calls.filter(([m]) => m === 'get_quit_options').length, 1);
+  emit('core:push', { event: 'snapshot', data: snap(3) });
+});
+
+test('a tray keeps its valid layout while hidden and exposes the remaining count', async () => {
+  const notice = withAnnouncement(1);
+  notice.bulletins.moreAnnouncements = 2;
+  const { emit, body } = await page('popover', m => m === 'get_snapshot' ? notice : undefined);
+  const root = body.querySelector('.bulletins');
+  const row = root.querySelector('.announcement');
+  assert.match(root.querySelector('.bulletin-more').getAttribute('aria-label'), /2 条/);
+  emit('ui:hidden', { window: 'popover' });
+  assert.equal(root.hidden, false);
+  emit('ui:shown', { window: 'popover' });
+  await flush();
+  assert.equal(root.querySelector('.announcement'), row);
+  emit('core:push', { event: 'snapshot', data: snap(2) });
+  assert.equal(root.hidden, true);
+});
+
+test('a confirmation still blocks tray navigation and quit', async () => {
+  const { emit, shared, calls } = await page('settings');
+  const modal = shared.openModal({ role: 'dialog', labelledby: 'confirm', onCancel: () => assert.fail('discarded confirmation') });
+  emit('ui:navigate', { window: 'settings', tab: 'accounts', section: 'announcements' });
+  emit('quit_requested', { window: 'settings' });
+  assert.ok(shared.modalOpen());
+  assert.ok(!calls.some(([m]) => m === 'get_quit_options' || m === 'announcements'));
+  modal.close();
+});
+
+test('a withdrawn item reports a change on initial open', async () => {
+  const { body, emit } = await page('settings', m => {
+    if (m === 'get_snapshot') return withAnnouncement(1);
+    if (m === 'announcements') return { changed: true };
+  });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  assert.match(body.querySelector('.bulletin-scroll').textContent, /公告已变化/);
+  emit('core:push', { event: 'snapshot', data: snap(2) });
+});
+
+test('checkup keeps a result across connectivity, address and status changes, closes on account change', async () => {
+  const p = await checkupWindow(m => m === 'checkup' ? { site: 'ok', cloud: { result: 'rejected' } } : undefined);
+  const exam = p.body.querySelector('.exam');
+  const push = data => p.emit('core:push', { event: 'snapshot', data });
+  push(snap(2, { address: { place: 'A' } }));
+  push(snap(3, { address: {}, grant: { generation: 3 }, view: { lifecycle: { desktopPhase: 'waiting_install' } } }));
+  push(snap(4, { address: { place: 'B' } }));
+  window.emit('offline');
+  assert.ok(!exam.removed);
+  push(snap(5, { activeAccount: { source: 'cloud', id: 'b' } }));
+  await flush();
+  assert.ok(exam.removed);
+  assert.match(p.body.textContent, /账号已变化/);
+});
+
+test('checkup follows the account across grant renewal and a transient install', async () => {
+  const snapshot = (revision, accountId, activeAccount) => snap(revision, {
+    grant: { accountId, generation: revision, grantId: 'grant-' + revision }, activeAccount,
+  });
+  const p = await checkupWindow(m => {
+    if (m === 'get_snapshot') return snapshot(1, 'a', { source: 'cloud', id: 'grant-1' });
+    if (m === 'checkup') return { site: 'ok', cloud: { result: 'rejected' } };
+  });
+  const exam = p.body.querySelector('.exam');
+  const push = data => p.emit('core:push', { event: 'snapshot', data });
+  push(snapshot(2, 'a', { source: 'none' }));
+  push(snapshot(3, 'a', { source: 'cloud', id: 'grant-3' }));
+  assert.ok(!exam.removed);
+  push(snapshot(4, 'b', { source: 'cloud', id: 'grant-4' }));
+  await flush();
+  assert.ok(exam.removed);
+});
+
+test('checkup ignores a temporarily empty address during a probe', async () => {
+  let resolve;
+  const p = await checkupWindow(m => m === 'checkup' ? new Promise(done => { resolve = done; }) : undefined);
+  const exam = p.body.querySelector('.exam');
+  for (const [i, place] of ['A', '', 'A'].entries()) p.emit('core:push', { event:'snapshot', data:snap(i + 2, { address: { place } }) });
+  assert.ok(!exam.removed);
+  p.emit('core:push', { event:'snapshot', data:snap(5, { address: { place: 'B' } }) });
+  assert.ok(exam.removed);
+  resolve({});
+  await flush();
+});
+
+test('checkup opens the built-in official status page, never an address from the server', async () => {
+  const openaiStatus = { source: 'official', scope: 'codex', components: ['desktop'], level: 'outage',
+    url: 'https://example.test/', expiresAt: new Date(Date.now() + 60000).toISOString() };
+  const p = await checkupWindow(m => m === 'checkup' ? { site: 'ok', cloud: { result: 'ok', serverTime: new Date().toISOString(), openaiStatus } } : undefined);
+  const button = p.body.querySelector('.exam-primary');
+  assert.match(button.textContent, /看官方页面/);
+  button.emit('click');
+  assert.deepEqual(p.calls.filter(([m]) => m === 'open_external'), [['open_external', { target: 'openai_status' }]]);
+});
+
+test('failed checkup preview can retry with either report button', async () => {
+  for (const primary of [true, false]) {
+    let attempts = 0;
+    const p = await checkupWindow((m, args) => {
+      if (m === 'checkup') return { site: 'ok', cloud: { result: primary ? 'rejected' : 'revoked' } };
+      if (m === 'preview_report') {
+        if (!attempts++) throw new Error('PRIVATE');
+        return { clientReportId:'preview', anonymous:false, destination:'https://example.test', title:args.title, description:args.description };
+      }
+    });
+    const exam = p.body.querySelector('.exam');
+    for (let i = 0; i < 2; i++) {
+      exam.querySelector(primary ? '.exam-primary' : '.exam-report').emit('click');
+      await flush();
+      if (!i) assert.match(exam.textContent, /无法预览/);
+    }
+    assert.ok(p.body.querySelector('.exam-preview'));
+    assert.doesNotMatch(exam.textContent, /无法预览/);
+    assert.equal(attempts, 2);
+  }
 });

@@ -250,14 +250,14 @@
 
 ### 首页共用提示条与 OpenAI 故障
 
-`GET /api/state` 和 `GET /agent/v1/state` 按当前身份返回相同的可选字段。使用服务器已有结果，不等待外部请求。公告只在首次下发时批量补记送达，后续状态刷新不重复写入。送达记录写入失败不影响提示条显示，后续刷新会再次尝试。网页按登录者本人取，管理员代看不代收。无提醒时省略字段，旧客户端忽略新增字段。桌面显示和体检留给后续版本。
+`GET /api/state` 和 `GET /agent/v1/state` 按当前身份返回相同的可选字段。使用服务器已有结果，不等待外部请求。公告只在首次下发时批量补记送达，后续状态刷新不重复写入。送达记录写入失败不影响提示条显示，后续刷新会再次尝试。网页按登录者本人取，管理员代看不代收。无提醒时省略字段，旧客户端忽略新增字段。桌面 0.7.5 起显示，体检单独交付。
 
 | 字段 | 约定 |
 | --- | --- |
 | `banners[]` | 每条含字符串 `id`、整数 `revision`、`kind`、`level`、纯文本 `text` 和窄屏 `compactText`、`action`、布尔 `dismissible`、RFC3339 `expiresAt`。身份、种类、编号和版本共同确定一次操作。 |
 | `hasAnnouncements` | 当前用户有有效公告或可查历史时为 true。省略时隐藏历史入口。 |
 | `moreAnnouncements` | 除当前公告以外仍有效的未读公告数，省略时为 0。 |
-| `announcementsVersion` | 当前用户可查公告的内容版本字符串。变化时重新获取已打开的详情或历史。已读操作不改内容版本。 |
+| `announcementsVersion` | 当前用户可查公告的内容版本字符串。变化时网页和桌面重新获取已打开的详情或历史。已读操作不改内容版本。 |
 | `openaiStatus` | 和故障条同一条记录，含 `id, scope, components, source, level, text, compactText, updatedAt, expiresAt`。范围 `chatgpt_login` 或 `codex`。官方来源 `official` 的组件为 `["chatgpt_login"]` 或 `web / desktop / api / cli / vscode` 中的一项或多项。标题明确提到 Codex 且未限定端时，多端异常合并为一条「Codex」，按组件名升序列出匹配项。仅全部不可用才标为 `outage`。手动来源 `manual` 的组件为空数组，不提供官方确认。 |
 
 - 最多两条，不轮播。第一条是故障（若有），第二条是公告（若有）。本机错误单独保留。用服务器时间判过期，离线、换用户、状态读取失败时先清空提示条。网页仅因刷新失败不关闭已打开的公告弹窗。切回标签页保留有效提醒并立即复核，过期即清空。缺失或过期不代表官方正常。
@@ -269,6 +269,8 @@
 
 网页使用本人会话。设备使用原设备身份和版本头。服务端从身份确定用户，每次都核对用户是否启用、当前收件范围、开始和撤回时间，忽略客户端指定的用户身份。网页和设备沿用状态刷新，不增加轮询。
 
+桌面本机快照的可选 `bulletins` 包含上表字段、`serverTime` 和本机毫秒时间 `sentAt`、`until`。重新显示快照不会延长时限。没有有效快照时暂时隐藏提示条，保留已打开的详情。有效快照确认没有公告时关闭详情。桌面只保留一条故障和一条公告，故障文字最多 160 字。历史最多 100 条，标题和正文分别最多 40、300 字，超过 2048 字节的链接丢弃。窗口仅在用户操作时调用 `announcements`（可传 `id`）或 `announcement_read`（传 `id`、`revision`），两者都带 `deviceId` 和公告内容版本 `version` 供本机核对。没有常驻后台的 Mac 通过一次性的 `inspect-announcements` 处理同一请求。设备端只向配置中的服务器发送下表指定的参数。
+
 | 网页 | 设备 | 用法 |
 | --- | --- | --- |
 | `GET /api/announcements` | `GET /agent/v1/announcements` | 返回 `{items,serverTime}`。加 `?id=…` 只查一条，不存在或不可见返回 404。 |
@@ -276,7 +278,7 @@
 
 每条含 `id, revision, title, body, link, level, startsAt, expiresAt, read`。时间用 RFC3339，正文和链接可为空字符串。标题和正文按纯文本显示，保留正文换行。链接只允许完整 HTTPS 网址，禁止带登录信息。展示实际网址，由用户主动打开。客户拿不到名单、筛选条件或已读人数。
 
-有效期含开始、不含截止。当前有效的公告可查，按有效、未读、重要、发布时间较新优先排序。自然到期仅保留发布后 30 天内且在有效期内送达过的公告。撤回、用户停用或不再符合范围时，历史一并隐藏。仅打开列表、收到状态或弹出系统通知不算已读。按用户和公告去重，修改文案保留已读。
+有效期含开始、不含截止。当前有效的公告可查，按有效、未读、重要、发布时间较新优先排序。自然到期仅保留发布后 30 天内且在有效期内送达过的公告。撤回、用户停用或不再符合范围时，历史一并隐藏。仅打开列表或收到状态不算已读。按用户和公告去重，修改文案保留已读。
 
 ### `GET /api/admin/announcements` 和 `POST /api/admin/announcements`
 
@@ -312,6 +314,8 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 ### 独享当前账号与自动换号
 
 `GET /api/state` 和 `GET /agent/v1/state` 可在 `exclusiveAccounts[]` 中返回 `quotaForecast`。它只用于显示最早可能用完的额度，包含 `seconds`（18000 或 604800）、`emptyAt`（预计用完时间）和 `validUntil`（最迟显示到何时）。时间均为 RFC3339，按服务器时钟判断，按查看者时区显示。仅在本次快照和对应读数有效时使用，过期或字段缺失就撤下，不能据此判断是否够用、自动切换或主动查额。见[额度预测](quota-forecast.md)。
+
+本机桌面端的 `update_preferences` 可单独写入 `quotaRemindersOff`，缺省为 `false`。关闭 `notifyExpiry` 会同时静音，不改变这个选择。本机快照的 `quotaSessionAt` 是本轮连续在线同步独享卡片的起点（服务器 Unix 毫秒），缺失或变化时不补发提醒。两个字段只在本机使用。
 
 `GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭，用户有第二个有效账号时自动开启，改过的保持不变）。每台电脑使用的卡在 `devices[].exclusiveCurrentId`。这张卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，`devices[].exclusiveCurrentId` 省略（`GET /agent/v1/state` 则返回空字符串），用户可手动选择其他有效卡。自动换号开启且某台电脑的卡确认耗尽、暂无可信目标时返回 `devices[].exclusiveAllExhausted: true`，其他情况省略。候选卡都已用完或查询失败时才算没有，正在查的不算。`devices[].exclusiveNeedsLogin` 列出这台电脑还没有登录、因此暂时不能选用的卡，`devices[].signsIn` 表示它的客户端支持登录。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。
 

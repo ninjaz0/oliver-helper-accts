@@ -22,16 +22,22 @@ const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 
 // servedFiles is the complete list of static files the WebView may load. Everything
 // else (other paths, directory listings, traversal attempts) is a 404.
 var servedFiles = map[string]string{
+	"checkup.js":       "text/javascript; charset=utf-8",
+	"checkup-model.js": "text/javascript; charset=utf-8",
+	"checkup.css":      "text/css; charset=utf-8",
+
 	"popover.html":  "text/html; charset=utf-8",
 	"settings.html": "text/html; charset=utf-8",
 	"login.html":    "text/html; charset=utf-8",
 	"boot.js":       "text/javascript; charset=utf-8",
+	"bulletins.js":  "text/javascript; charset=utf-8",
 	"notices.js":    "text/javascript; charset=utf-8",
 	"ui.js":         "text/javascript; charset=utf-8",
 	"exclusive.js":  "text/javascript; charset=utf-8",
 	"popover.js":    "text/javascript; charset=utf-8",
 	"settings.js":   "text/javascript; charset=utf-8",
 	"shop.js":       "text/javascript; charset=utf-8",
+	"quota.js":      "text/javascript; charset=utf-8",
 	"install.js":    "text/javascript; charset=utf-8",
 	"login.js":      "text/javascript; charset=utf-8",
 	"app.css":       "text/css; charset=utf-8",

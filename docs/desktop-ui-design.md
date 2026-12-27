@@ -371,7 +371,7 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 
 - macOS 上设为 template image，由系统自动着色。
 - Windows 上提供浅色和深色两套 `.ico`，并按任务栏主题切换。
-- 异常时在右下角叠加一个 4px 的圆点：warn 用 `#F59E0B`，danger 用 `#EF4444`。叠加圆点的图需要关闭 template 模式。
+- 从 0.7.5 起，托盘和主面板采用[额度小表情](tray-mood.md)。异常时显示镂空感叹号，Mac 始终使用单色模板，Windows 另用黄点或红点区分。
 
 ---
 
