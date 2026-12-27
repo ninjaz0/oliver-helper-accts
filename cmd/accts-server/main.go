@@ -266,7 +266,7 @@ func quotaSampleFrom(accountID string, sampledAt int64, q store.QuotaSnapshot) u
 
 // cardReading does the same for a card, which counts what is left.
 func cardReading(r store.QuotaReading) usagestore.QuotaReading {
-	out := usagestore.QuotaReading{AccountID: r.CardID, TenantID: r.TenantID, At: r.At}
+	out := usagestore.QuotaReading{AccountID: r.CardID, TenantID: r.TenantID, At: r.At, StartedAt: r.StartedAt}
 	for _, w := range r.Windows {
 		var reset int64
 		if t, err := time.Parse(time.RFC3339, w.ResetAt); err == nil {
@@ -564,25 +564,20 @@ func run() error {
 	}
 
 	var unused unusedConns
-	webServer := &http.Server{
-		Addr:              *listenAddr,
-		Handler:           srv.Handler(),
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       90 * time.Second,
-		ConnState:         unused.watch,
-	}
+	webServer := newWebServer(*listenAddr, srv.Handler(), cert)
+	webServer.ConnState = unused.watch
 
 	var coordWG sync.WaitGroup
+	coordWG.Go(func() { srv.RunBadges(ctx) })
 	coordWG.Go(func() { srv.RunBudgets(ctx) })
 	coordWG.Go(func() { srv.RunBudgetRadar(ctx) })
 	coordWG.Go(func() { srv.RunEgress(ctx) })
 	coordWG.Go(func() { srv.RunIPWatch(ctx) })
 	coordWG.Go(func() { srv.RunIPRelease(ctx) })
 	coordWG.Go(func() { srv.RunShop(ctx) })
+	coordWG.Go(func() { srv.RunVisits(ctx) })
 	coordWG.Go(func() { srv.RunClientUpdates(ctx) })
+	coordWG.Go(func() { srv.RunOpenAIStatus(ctx) })
 	coordWG.Go(func() { coord.Run(ctx) })
 	errCh := make(chan error, 1)
 	go func() {
@@ -638,4 +633,18 @@ func run() error {
 		}
 	}
 	return listenerErr
+}
+
+func newWebServer(addr string, h http.Handler, cert tls.Certificate) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		// Far more than the clients and browsers send.
+		MaxHeaderBytes: 32 << 10,
+	}
 }

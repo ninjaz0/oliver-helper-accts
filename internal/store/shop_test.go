@@ -388,6 +388,34 @@ func TestShopRefundSplitsRenewalsAndRebates(t *testing.T) {
 	f.wallet(host, 0, 2800-1440)
 }
 
+func TestInviteShareCode(t *testing.T) {
+	f := newShop(t)
+	owner := f.user("owner", "")
+	check := func(code, share string) {
+		t.Helper()
+		v, err := f.st.Invite(owner)
+		exclusiveOK(t, err)
+		if v.Code != code || v.ShareCode != share {
+			t.Fatalf("code %q, share %q, want %q and %q", v.Code, v.ShareCode, code, share)
+		}
+	}
+	check("", "")
+	code, err := f.st.CreateInvite(InviteInput{TenantID: owner, MaxUses: 1}, "platform")
+	exclusiveOK(t, err)
+	check(code, code)
+	f.user("friend", code)
+	check(code, "")
+	exclusiveOK(t, f.st.UpdateInvite(code, InviteInput{}, false, "platform"))
+	check(code, "")
+	exclusiveOK(t, f.st.UpdateInvite(code, InviteInput{ExpiresAt: f.unix(day)}, true, "platform"))
+	check(code, code)
+	f.now = f.now.Add(day)
+	check(code, "")
+	replacement, err := f.st.CreateInvite(InviteInput{TenantID: owner}, "platform")
+	exclusiveOK(t, err)
+	check(replacement, replacement)
+}
+
 func TestShopInviteRules(t *testing.T) {
 	f := newShop(t)
 	code, err := f.st.CreateInvite(InviteInput{MaxUses: 1, ExpiresAt: f.unix(day)}, "platform")

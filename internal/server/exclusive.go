@@ -27,6 +27,7 @@ func (s *Server) registerExclusiveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/mail-codes", s.requireAuth(true, s.handleMailWaits))
 	mux.HandleFunc("POST /api/admin/mail-codes/{flow}", s.requireAuth(true, s.handleMailEnter))
 	mux.HandleFunc("PATCH /api/admin/exclusive/{id}/profile", s.requireAuth(true, s.handleExclusiveEdit))
+	mux.HandleFunc("POST /api/admin/exclusive/{id}/mail-check", s.requireAuth(true, s.handleMailCheck))
 	mux.HandleFunc("POST /api/admin/exclusive/{id}/logins/{login}/renew", s.requireAuth(true, s.handleOwnLogin))
 	mux.HandleFunc("DELETE /api/admin/exclusive/{id}/logins/{login}", s.requireAuth(true, s.handleOwnLogin))
 	mux.HandleFunc("GET /api/admin/client-login", s.requireAuth(true, s.handleClientLogin))

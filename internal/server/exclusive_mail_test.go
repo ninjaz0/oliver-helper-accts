@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
+	"github.com/ninjaz0/oliver-helper-accts/internal/mailsite"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
@@ -460,7 +462,8 @@ func TestWebsiteForTheCodes(t *testing.T) {
 // only as much as the website asks for.
 func TestMailVisit(t *testing.T) {
 	f := newMailFixture(t, false)
-	const settings, site = "/api/admin/client-login", `{"url":"https://codes.example.test/","email":"#e","password":"#p","submit":"#s","code":"#c"}`
+	site := inbox.Website{ID: "second", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://codes.example.test/", Email: "#e", Password: "#p", Submit: "#s", Code: "#c"}}
+	useWebsites(t, site)
 	visit := func(want int) string {
 		t.Helper()
 		v, _ := f.agentCallRaw("exclusive/secret", map[string]any{"id": f.id, "field": "visit", "flow": f.flow}, want)["value"].(string)
@@ -471,22 +474,12 @@ func TestMailVisit(t *testing.T) {
 		f.ask(append([]any{"waits", true, "visit", "able"}, more...)...)
 		return strings.Contains(f.reply, `"visit":true`)
 	}
-	// An account of another channel, and no website yet.
+	// An account of another channel.
 	if wants() {
 		t.Fatal("not for this account")
 	}
 	visit(409)
-	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "visit"}, 200)
-	f.start()
-	if wants() {
-		t.Fatal("there is no website")
-	}
-	for _, bad := range []string{"{}", strings.Replace(site, "https", "http", 1)} {
-		exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": bad}, 400)
-	}
-	if set := exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": site}, 200); set["mailSite"] != site {
-		t.Fatal(set)
-	}
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "second"}, 200)
 	f.at(0)
 	f.start()
 	visit(409) // OpenAI's page does not wait for a code yet
@@ -501,7 +494,8 @@ func TestMailVisit(t *testing.T) {
 		t.Fatal("not what the website asks for")
 	}
 	// Another website wants the key as well.
-	exclusiveRequest(t, f.gatewayFixture, "PUT", settings, "admin-session", map[string]any{"mailSite": strings.Replace(site, `"password"`, `"secret":"#k","password"`, 1)}, 200)
+	site.Rules.Secret = "#k"
+	inbox.Websites = []inbox.Website{site}
 	if v = visit(200); !strings.Contains(v, "JBSWY3DPEHPK3PXP") {
 		t.Fatal("no key")
 	}
@@ -515,7 +509,7 @@ func TestMailVisit(t *testing.T) {
 		t.Fatal(f.reply)
 	}
 	f.ask("waits", true, "visit", "failed")
-	if list, _ := f.waits(""); len(list) != 1 || list[0].Site != "https://codes.example.test/" {
+	if list, _ := f.waits(""); len(list) != 1 || list[0].Site != "https://codes.example.test/" || list[0].SiteName != "样例二站" || strings.Contains(f.reply, "样例二站") {
 		t.Fatalf("%+v", list)
 	}
 	// So it is when a computer takes too long, and for clients that cannot do it.
@@ -543,8 +537,8 @@ func TestMailVisit(t *testing.T) {
 // asking, and is at work with the code.
 func TestCodeFromTheWebsiteIsAtWork(t *testing.T) {
 	f := newMailFixture(t, false)
-	exclusiveRequest(t, f.gatewayFixture, "PUT", "/api/admin/client-login", "admin-session", map[string]any{"mailSite": `{"url":"https://codes.example.test/","email":"#e","submit":"#s","code":"#c"}`}, 200)
-	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "visit"}, 200)
+	useWebsites(t, inbox.Website{ID: "second", Name: "样例二站", Method: inbox.Visit, Rules: mailsite.Site{URL: "https://codes.example.test/", Email: "#e", Submit: "#s", Code: "#c"}})
+	exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "second"}, 200)
 	f.start()
 	missed := func() int {
 		t.Helper()

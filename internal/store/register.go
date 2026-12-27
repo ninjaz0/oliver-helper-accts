@@ -51,6 +51,19 @@ func (s *Store) Register(in RegisterInput) (id string, keyVersion int64, err err
 	return id, 1, err
 }
 
+// admitSignupTx uses up an invitation for a name that is free. The invitation
+// comes first: without one nobody learns which names exist.
+func (s *Store) admitSignupTx(tx *sql.Tx, invite, username string) (code, inviter, group string, err error) {
+	if code, inviter, group, err = useInviteTx(tx, invite, s.Now().Unix()); err != nil {
+		return
+	}
+	var taken bool
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE username=?)`, username).Scan(&taken); err == nil && taken {
+		err = coded(ErrConflict, "username_taken", "登录账号已被占用")
+	}
+	return
+}
+
 // register runs also in the same transaction, once the user exists.
 func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) error) error {
 	username, err := validateUsername(in.Username)
@@ -63,6 +76,17 @@ func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) 
 	if err = CheckNewPassword(username, in.Password); err != nil {
 		return err
 	}
+	// Look before the password is hashed, which takes a while, and again when the
+	// user is created.
+	first, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	_, _, _, err = s.admitSignupTx(first, in.Invite, username)
+	first.Rollback()
+	if err != nil {
+		return err
+	}
 	hash, err := HashPassword(in.Password)
 	if err != nil {
 		return err
@@ -73,18 +97,11 @@ func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) 
 	}
 	defer tx.Rollback()
 	now := s.Now().Unix()
-	// Check the invitation first. Without one nobody learns which names exist.
-	code, inviter, group, err := useInviteTx(tx, in.Invite, now)
+	code, inviter, group, err := s.admitSignupTx(tx, in.Invite, username)
 	if err != nil {
 		return err
 	}
 	var taken bool
-	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE username=?)`, username).Scan(&taken); err != nil {
-		return err
-	}
-	if taken {
-		return coded(ErrConflict, "username_taken", "登录账号已被占用")
-	}
 	id := NewID("ten")
 	name := username
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE name=?)`, name).Scan(&taken); err != nil {

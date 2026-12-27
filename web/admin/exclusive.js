@@ -5,7 +5,7 @@ import { exclusivePlan } from '../exclusive.js';
 import { parseLine } from './paste-line.js';
 import { cleanNote, createCardLogins, daysError, daysField, enteredDays, fullDays, noteError, noteField } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
-import { bindSource, createAddresses, sourceError, sourceOptions } from './mail-sources.js';
+import { bindSource, createAddresses, keepSource, lastSource, mailTrouble, proofSite, sourceError, sourceOptions, takesAddress } from './mail-sources.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -33,10 +33,13 @@ const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidd
 export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModal, toast, refreshState,
   openLogin, setModalLocked, showList, redraw }) {
   const checks = new Map();
-  const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked });
+  let session = new AbortController(); // of the administrator who is signed in
+  const logins = createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked, session: () => session.signal });
   const addresses = createAddresses();
   function reset() {
     addresses.forget();
+    session.abort();
+    session = new AbortController();
     for (const check of checks.values()) check.abort();
     checks.clear();
   }
@@ -55,6 +58,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     }
     // Cards whose owner signs in need no authorization before they are sold.
     const direct = !!snapshot().clientLogin && snapshot().clientLogin !== 'off';
+    const sites = snapshot().mailWebsites || [];
     openModal('添加独享账号', `<form class="form-stack" id="exclusive-form" autocomplete="off">
       <div class="segmented" role="group" aria-label="资料录入方式">
         <button type="button" class="segmented__item is-active" aria-pressed="true" data-entry="line">单行粘贴</button>
@@ -62,7 +66,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       </div>
       <div id="exclusive-fields"></div>
       <div class="field"><label class="field__label" for="exclusive-source">取码渠道</label>
-        <select class="select" id="exclusive-source">${sourceOptions('manual')}</select></div>
+        <select class="select" id="exclusive-source">${sourceOptions(lastSource(sites), sites)}</select></div>
       <div class="field" id="exclusive-source-field"><label class="field__label" for="exclusive-inbox"></label>
         <input class="input" id="exclusive-inbox" type="password" placeholder="https://…" autocomplete="new-password" spellcheck="false" autocapitalize="off"></div>
       ${direct ? `<div class="field"><span class="field__label">登录方式</span>
@@ -77,6 +81,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       ${noteField('exclusive-note')}
       <div data-signin-part="server">${methodPicker()}</div>
       <div class="field__hint" role="status" id="exclusive-saved" hidden></div>
+      <div class="banner banner--warn" role="status" id="exclusive-unmatched" hidden><div class="banner__body"></div></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
     const form = $('#exclusive-form');
     const fields = $('#exclusive-fields', form);
@@ -84,7 +89,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const submit = $('#exclusive-submit');
     const plan = $('#exclusive-plan', form);
     const days = $('#exclusive-days', form), note = $('#exclusive-note', form);
-    const saved = $('#exclusive-saved', form);
+    const saved = $('#exclusive-saved', form), unmatched = $('#exclusive-unmatched', form);
     let method, methodAction, byUser = direct;
     const showSignin = () => {
       submit.textContent = byUser ? '保存入库' : '保存并' + methodAction;
@@ -129,10 +134,11 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     };
     const preview = $('#exclusive-preview', form);
     addresses.open();
+    inbox.value = addresses.chosen(source.value, '');
     const takeAddress = () => {
       const address = parseLine(line.value)?.inboxUrl || '';
+      if (!chosen) setSource(address ? 'link' : lastSource(sites));
       inbox.value = addresses.pasted(address, inbox.value, source.value);
-      if (!chosen) setSource(address ? 'link' : 'manual');
     };
     const updatePreview = () => { preview.textContent = line.value ? intakePreview(line.value) : format; };
     let edited, current;
@@ -182,11 +188,13 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       const entry = line.disabled
         ? { email: email.value.trim(), password: password.value, totpSecret: seed.value }
         : parseLine(line.value);
-      const address = source.value === 'manual' ? '' : inbox.value.trim(), validDays = enteredDays(days.value);
-      const problem = entryError(entry && { ...entry, inboxUrl: '' }) || sourceError(source.value, address) || (validDays ? '' : daysError) || noteError(note.value);
+      const address = takesAddress(source.value) ? inbox.value.trim() : '', validDays = enteredDays(days.value);
+      const proof = proofSite(source.value, sites);
+      const noKey = proof && entry && !entry.totpSecret.trim() ? `「${proof.name}」要用 2FA 密钥取码，请先填写密钥。` : '';
+      const problem = noKey || entryError(entry && { ...entry, inboxUrl: '' }) || sourceError(source.value, address) || (validDays ? '' : daysError) || noteError(note.value);
       if (problem) { showError(err, problem); return; }
       const data = { email: entry.email, password: entry.password, totpSecret: entry.totpSecret, mailSource: source.value, ...(address && { inboxUrl: address }), validDays, ...(cleanNote(note.value) && { note: cleanNote(note.value) }) };
-      const targetEmail = entry.email;
+      const targetEmail = entry.email, { signal } = session;
       if (byUser) data.plan = plan.value;
       setBusy(submit, true, '正在保存…');
       setModalLocked(true);
@@ -202,6 +210,15 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       try {
         const { id } = await api.addExclusive(data);
         if (!id) throw new Error('未收到独享账号编号');
+        if (chosen) keepSource(source.value);
+        if (proof) mailTrouble(api.checkMailbox, id, targetEmail, proof.name, signal).then(text => {
+          if (!text) return;
+          if (!form.isConnected) { toast(text, 'error'); return; }
+          const row = document.createElement('div');
+          row.textContent = text;
+          unmatched.firstElementChild.append(row);
+          unmatched.hidden = false;
+        });
         if (byUser) {
           if (form.isConnected) {
             for (const el of [line, email, password, seed, note]) el.value = '';

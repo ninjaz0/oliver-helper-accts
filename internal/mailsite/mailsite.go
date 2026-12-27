@@ -25,9 +25,9 @@ import (
 //go:embed page.js
 var pageScript string
 
-// Site says where the website is and how to use it, as CSS selectors. An
-// administrator enters it, so that it is in no program. What it does not name
-// never gets to the website, nor to a computer.
+// Site says where the website is and how to use it, as CSS selectors. Which ones
+// there are is in inbox.Websites. What it does not name never gets to the
+// website, nor to a computer.
 type Site struct {
 	URL      string `json:"url"`
 	Email    string `json:"email,omitempty"`
@@ -59,7 +59,7 @@ type Job struct {
 func (Job) String() string   { return "[REDACTED Job]" }
 func (Job) GoString() string { return "[REDACTED Job]" }
 
-// ParseSite checks what an administrator has entered.
+// ParseSite checks rules. Tests do so for each website.
 func ParseSite(raw []byte) (s Site, err error) {
 	if len(raw) > 8<<10 {
 		return s, errors.New("取件网站的设置不能超过 8 KB")

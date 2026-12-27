@@ -1,6 +1,6 @@
 // Exclusive cards that are signed in to on their owner's computer: who takes
 // part, what the administrator entered, and the logins of the computers.
-import { bindSource, sourceError, sourceOptions } from './mail-sources.js';
+import { bindSource, mailTrouble, proofSite, sourceError, sourceOptions, takesAddress } from './mail-sources.js';
 import { api } from '../api.js';
 import { esc, fmtDateTime, setBusy, sure } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
@@ -17,7 +17,7 @@ function loginRow(l, now) {
   const lapsed = l.state === 'active' && Date.parse(l.atExpiresAt) <= now;
   const facts = l.state === 'active' || l.state === 'broken'
     ? [`${fmtDateTime(l.createdAt)} 登录`, l.usedAt ? `最近使用 ${fmtDateTime(l.usedAt)}` : '', l.version > 1 ? `续签 ${l.version - 1} 次` : '',
-      l.state === 'active' ? `${lapsed ? '已于' : '有效到'} ${fmtDateTime(l.atExpiresAt)}${lapsed ? ' 过期' : ''}` : '']
+      l.state === 'active' ? `${lapsed ? '已于' : '有效到'} ${fmtDateTime(l.atExpiresAt)}${lapsed ? ' 过期' : ''}` : '', l.unchecked ? '待核实' : '']
     : [`${fmtDateTime(l.endedAt || l.createdAt)} 结束`, l.endReason, revoked[l.revokeStatus]];
   const actions = l.state === 'active' || l.state === 'broken' ? `
     ${lapsed ? `<button type="button" class="btn btn--sm" data-login-act="renew" data-login="${esc(l.id)}">代为续签</button>` : ''}
@@ -45,6 +45,9 @@ export const noteError = text => ([...cleanNote(text)].length > 64 ? '备注最�
 export const noteField = (id, value = '') => `<div class="field"><label class="field__label" for="${id}">备注</label>
   <input class="input" id="${id}" autocomplete="off" value="${esc(value)}"></div>`;
 
+// Empty if the website that it had is not there anymore.
+const sourceOf = card => card.mailGone ? '' : card.mailSource || (card.hasInbox ? 'link' : 'manual');
+
 /** What changed in the form, or why it cannot be saved. */
 export function editPayload(card, values) {
   const body = {};
@@ -53,7 +56,7 @@ export function editPayload(card, values) {
     if (!validTOTPSeed(values.seed)) return { problem: '请输入完整的 Base32 验证器密钥，不能使用当期验证码。' };
     body.totpSecret = values.seed;
   }
-  const had = card.mailSource || (card.hasInbox ? 'link' : 'manual'), address = values.source === 'manual' ? '' : values.inbox.trim();
+  const had = sourceOf(card), address = takesAddress(values.source) ? values.inbox.trim() : '';
   if (values.source !== had || address) {
     const problem = sourceError(values.source, address, values.source === had);
     if (problem) return { problem };
@@ -72,17 +75,14 @@ export function editPayload(card, values) {
   return !Object.keys(body).length && card.status !== 'fault' ? { problem: '没有要保存的修改。' } : { body };
 }
 
-// Only what is named here gets to the website.
-const siteExample = JSON.stringify({ url: 'https://…', email: '#email', password: '#password', secret: '#secret', submit: '#submit', refresh: '#refresh', code: '#mail', time: '#time' }, null, 2);
-
 export const loginModeNote = (set, mode) => (mode === 'test' && !set.insiders ? '还没有内测用户，请先在用户管理里打开。' : '改回服务器登录后，没登录过的账号要重新授权。');
 
-export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked }) {
+export function createCardLogins({ snapshot, openModal, closeModal, toast, refreshState, setModalLocked, session }) {
   const find = (id) => snapshot()?.exclusiveAccounts?.find((a) => a.id === id);
 
   function manage(card) {
     const planFixed = !!card.verifiedAt && card.fault !== 'plan';
-    const source = card.mailSource || (card.hasInbox ? 'link' : 'manual');
+    const source = sourceOf(card), sites = snapshot()?.mailWebsites || [];
     openModal('资料与登录', `<div class="form-stack">
       <div class="cell-note"><strong>${esc(card.email)}</strong> · ${esc(exclusivePlan(card))}
         ${card.loginNote ? `<div class="${card.status === 'fault' ? 'cell-error' : 'cell-sub'}">${esc(card.loginNote)}${card.faultAt ? ` · ${esc(fmtDateTime(card.faultAt))}` : ''}</div>` : ''}</div>
@@ -94,7 +94,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
         <div class="field"><label class="field__label" for="card-seed">2FA 验证器密钥</label>
           <input class="input" id="card-seed" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不改"></div>
         <div class="field"><label class="field__label" for="card-source">取码渠道</label>
-          <select class="select" id="card-source">${sourceOptions(source)}</select></div>
+          <select class="select" id="card-source">${sourceOptions(source, sites, !source)}</select></div>
         <div class="field" id="card-source-field"><label class="field__label" for="card-inbox"></label>
           <input class="input" id="card-inbox" type="password" autocomplete="new-password" spellcheck="false"></div>
         <div class="field"><label class="field__label" for="card-plan">套餐</label>
@@ -131,7 +131,9 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       setBusy(save, true, '保存中…');
       setModalLocked(true);
       try {
+        const proof = (body.mailSource || body.totpSecret) && proofSite(choice.value, sites), signal = session();
         await api.editExclusive(card.id, body);
+        if (proof) mailTrouble(api.checkMailbox, card.id, card.email, proof.name, signal).then(text => { if (text) toast(text, 'error'); });
         if (!form.isConnected) return;
         setModalLocked(false);
         closeModal();
@@ -174,12 +176,10 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       <details class="tenant-advanced"><summary>登录页识别规则</summary>
         <textarea class="textarea mono" id="client-login-rules" rows="10" spellcheck="false" aria-label="登录页识别规则">${esc(set.rules || set.builtinRules)}</textarea>
         <button type="button" class="btn btn--sm" id="client-login-default">恢复默认规则</button></details>
-      <details class="tenant-advanced"><summary>取件网站</summary>
-        <textarea class="textarea mono" id="client-login-site" rows="10" spellcheck="false" aria-label="取件网站的设置" placeholder="${esc(siteExample)}">${esc(set.mailSite || '')}</textarea></details>
       <div class="form-error" role="alert" id="client-login-error" hidden></div></form>`,
     '<button type="button" class="btn" id="client-login-cancel">取消</button><button type="submit" form="client-login-form" class="btn btn--primary" id="client-login-save">保存</button>');
     const form = $('#client-login-form'), save = $('#client-login-save'), err = $('#client-login-error');
-    const rules = $('#client-login-rules'), site = $('#client-login-site');
+    const rules = $('#client-login-rules');
     const mode = () => form.querySelector('[name=client-login]:checked')?.value;
     const sync = () => { $('#client-login-note').textContent = loginModeNote(set, mode()); err.hidden = true; };
     sync();
@@ -192,7 +192,6 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
       const body = { mode: mode() };
       const text = rules.value.trim() === set.builtinRules.trim() ? '' : rules.value;
       if (text.trim() !== (set.rules || '').trim()) body.rules = text;
-      if (site.value.trim() !== (set.mailSite || '').trim()) body.mailSite = site.value.trim();
       setBusy(save, true, '保存中…');
       setModalLocked(true);
       try {

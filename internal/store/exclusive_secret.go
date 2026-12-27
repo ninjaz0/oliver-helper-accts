@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/inbox"
 )
 
 const (
@@ -93,12 +95,14 @@ func (s *Store) ExclusiveSecret(tenant, device, id, field string) (ExclusiveSecr
 	return out, nil
 }
 
-// MailSource is where a code sent to a card's address can come from: a channel,
+// MailSource is where a code sent to a card's address can come from: a method,
 // see internal/inbox, and otherwise somebody who is told who needs it. It must
 // not reach a device.
 type MailSource struct {
 	Card, Address    string
 	Kind, URL        string
+	Proof            string        // see inbox.ProofOf
+	Website          inbox.Website // empty if the channel is none
 	Tenant, Customer string
 	Order            string // the order that could get another card
 }
@@ -126,8 +130,33 @@ func (s *Store) ExclusiveInbox(tenant, device, id string) (out MailSource, err e
 		return out, err
 	}
 	profile, err := s.vault.OpenExclusiveProfile(id, a.Email, sealed)
-	out.Kind, out.URL = mailSource(profile)
-	return out, err
+	if err != nil {
+		return out, err
+	}
+	return out, out.fillTx(tx, profile)
+}
+
+// ExclusiveMailbox is the same for the administrator, who asks whether the
+// website has the mailbox.
+func (s *Store) ExclusiveMailbox(id string) (out MailSource, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+	var sealed []byte
+	out.Card = id
+	if err = tx.QueryRow(`SELECT email,enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&out.Address, &sealed); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrNotFound
+		}
+		return out, err
+	}
+	profile, err := s.vault.OpenExclusiveProfile(id, out.Address, sealed)
+	if err != nil {
+		return out, err
+	}
+	return out, out.fillTx(tx, profile)
 }
 
 // ExclusiveRefreshable authorizes a device's request to read the quota again.

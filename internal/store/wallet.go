@@ -333,16 +333,17 @@ func (s *Store) UpdateInvite(code string, in InviteInput, enabled bool, actor st
 }
 
 type InviteView struct {
-	Code     string        `json:"code,omitempty"`
-	Status   string        `json:"status,omitempty"`
-	MaxUses  int64         `json:"maxUses"`
-	Used     int64         `json:"used"`
-	Invited  int64         `json:"invited"`
-	Pending  int64         `json:"pending"`
-	Earned   int64         `json:"earned"`
-	RebateBP int64         `json:"rebateBp"` // products may have their own
-	Days     int64         `json:"rebateDays"`
-	Rebates  []RebateEntry `json:"rebates"`
+	ShareCode string        `json:"shareCode,omitempty"`
+	Code      string        `json:"code,omitempty"`
+	Status    string        `json:"status,omitempty"`
+	MaxUses   int64         `json:"maxUses"`
+	Used      int64         `json:"used"`
+	Invited   int64         `json:"invited"`
+	Pending   int64         `json:"pending"`
+	Earned    int64         `json:"earned"`
+	RebateBP  int64         `json:"rebateBp"` // products may have their own
+	Days      int64         `json:"rebateDays"`
+	Rebates   []RebateEntry `json:"rebates"`
 }
 
 // RebateEntry tells an inviter what was earned, not what was bought.
@@ -363,12 +364,19 @@ func maskName(name string) string {
 
 func (s *Store) Invite(tenant string) (InviteView, error) {
 	v := InviteView{Rebates: []RebateEntry{}}
-	codes, err := s.scanInvites(`WHERE c.tenant_id=? AND c.status<>'replaced'`, tenant)
-	if err != nil {
+	// Preserve the code and status for the invite page, even after the last
+	// use. Only offer a code for sharing if registration can still accept it.
+	var expires int64
+	var active bool
+	err := s.db.QueryRow(`SELECT c.code,c.status,c.max_uses,c.used,c.expires_at,t.status='active'
+ FROM invite_codes c JOIN tenants t ON t.id=c.tenant_id
+ WHERE c.tenant_id=? AND c.status<>'replaced' ORDER BY c.created_at DESC,c.rowid DESC LIMIT 1`, tenant).
+		Scan(&v.Code, &v.Status, &v.MaxUses, &v.Used, &expires, &active)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return v, err
 	}
-	if len(codes) > 0 {
-		v.Code, v.Status, v.MaxUses, v.Used = codes[0].Code, codes[0].Status, codes[0].MaxUses, codes[0].Used
+	if active && v.Status == "active" && (v.MaxUses == 0 || v.Used < v.MaxUses) && (expires == 0 || expires > s.Now().Unix()) {
+		v.ShareCode = v.Code
 	}
 	set, err := s.ShopSettings()
 	if err != nil {

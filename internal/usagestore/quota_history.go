@@ -24,6 +24,7 @@ type QuotaReading struct {
 	AccountID string
 	TenantID  string // who had the account to himself, empty for one of a pool
 	At        int64  // unix seconds
+	StartedAt int64  // start of this assignment, zero for a pool
 	Windows   []QuotaWindow
 }
 
@@ -111,7 +112,11 @@ func (s *Store) RecordQuotaReading(r QuotaReading) error {
 			return errors.New("usagestore: invalid quota window")
 		}
 	}
-	return s.writeHistory(context.Background(), func(tx *sql.Tx) error { return s.recordReadingTx(tx, r) })
+	if err := s.writeHistory(context.Background(), func(tx *sql.Tx) error { return s.recordReadingTx(tx, r) }); err != nil {
+		return err
+	}
+	s.updateForecast(r)
+	return nil
 }
 
 func (s *Store) recordReadingTx(tx *sql.Tx, r QuotaReading) error {
@@ -127,8 +132,10 @@ func (s *Store) recordReadingTx(tx *sql.Tx, r QuotaReading) error {
 			return nil
 		}
 	}
+	separateThrough := max(erased/1000, r.StartedAt-1)
 	for _, w := range r.Windows {
-		if err := recordQuotaRow(tx, quotaRow{account: r.AccountID, tenant: r.TenantID, seconds: w.Seconds, from: at, to: at, remaining: w.Remaining, reset: w.ResetAt}, now, erased/1000); err != nil {
+		row := quotaRow{account: r.AccountID, tenant: r.TenantID, seconds: w.Seconds, from: at, to: at, remaining: w.Remaining, reset: w.ResetAt}
+		if err := recordQuotaRow(tx, row, now, separateThrough); err != nil {
 			return err
 		}
 	}
@@ -159,7 +166,7 @@ func (s *Store) writeHistory(ctx context.Context, fn func(*sql.Tx) error) error 
 	return tx.Commit()
 }
 
-func recordQuotaRow(tx *sql.Tx, next quotaRow, now, erasedThrough int64) error {
+func recordQuotaRow(tx *sql.Tx, next quotaRow, now, separateThrough int64) error {
 	last := quotaRow{account: next.account, seconds: next.seconds}
 	latest := func() error {
 		return tx.QueryRow(`SELECT from_at,to_at,remaining,reset_at,tenant_id FROM quota_history
@@ -178,21 +185,21 @@ func recordQuotaRow(tx *sql.Tx, next quotaRow, now, erasedThrough int64) error {
 		}
 		err = latest()
 	}
-	return mergeQuotaRow(tx, last, next, erasedThrough, err)
+	return mergeQuotaRow(tx, last, next, separateThrough, err)
 }
 
 // mergeQuotaRow adds a reading after the row before it. err says whether there
 // is such a row.
-func mergeQuotaRow(tx *sql.Tx, last, next quotaRow, erasedThrough int64, err error) error {
+func mergeQuotaRow(tx *sql.Tx, last, next quotaRow, separateThrough int64, err error) error {
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
 		return err
 	case next.from <= last.to:
 		return nil // the same reading again, or an older one that came late
-	// A pending erasure (or one finished by an older server) will delete
-	// every row starting before its cutoff. Keep new readings separate.
-	case last.from > erasedThrough && last.extend(next):
+	// Never extend a row subject to erasure or from an earlier assignment,
+	// even if the same person got the same card back with unchanged quota.
+	case last.from > separateThrough && last.extend(next):
 		_, err := tx.Exec(`UPDATE quota_history SET to_at=?,reset_at=? WHERE account_id=? AND window_seconds=? AND from_at=?`,
 			last.to, last.reset, last.account, last.seconds, last.from)
 		return err

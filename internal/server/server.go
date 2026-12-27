@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -73,6 +74,9 @@ func (c Config) releaseKeys() []update.ReleaseKey {
 
 // Server ties together Store, OAuth Client, Coordinator, Hub, and embedded Web UI.
 type Server struct {
+	incidents           *incidentMonitor
+	lastReceiptLog      atomic.Int64
+	visits              visitCache
 	errors              *ErrorRecorder
 	reportSlots         chan struct{}
 	anonymousSlots      chan struct{}
@@ -99,6 +103,9 @@ type Server struct {
 	usageProbe          chan struct{}
 	usageLimits         *usageLimiter
 	budgetMu            sync.Mutex
+	badgeWake           chan struct{}
+	badgePriority       chan string
+	badgeWaiting        sync.Map
 	budgetWake          chan struct{}
 	radarClient         *http.Client
 	radarMu             sync.Mutex
@@ -130,6 +137,7 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		gone:           gone,
 		hangUp:         hangUp,
 		errors:         rec,
+		incidents:      newIncidentMonitor(st, rec),
 		reportSlots:    make(chan struct{}, 8),
 		anonymousSlots: make(chan struct{}, 4),
 		store:          st,
@@ -147,6 +155,8 @@ func New(st *store.Store, oa *oauth.Client, coord *scheduler.Coordinator, h *hub
 		usageFailed:    cfg.UsageFailed,
 		usageProbe:     make(chan struct{}, 1),
 		usageLimits:    newUsageLimiter(),
+		badgeWake:      make(chan struct{}, 1),
+		badgePriority:  make(chan string, 128),
 		budgetWake:     make(chan struct{}, 1),
 		egress:         newEgressServer(cfg.Egress),
 		ip:             newIPServer(cfg.IP),
@@ -299,6 +309,12 @@ func (s *Server) Handler() http.Handler {
 	s.registerAuthRoutes(mux)
 	s.registerShopRoutes(mux)
 
+	mux.HandleFunc("GET /api/admin/announcements", s.requireAuth(true, s.handleAdminAnnouncements))
+	mux.HandleFunc("POST /api/admin/announcements", s.requireAuth(true, s.handleAdminAnnouncements))
+	mux.HandleFunc("GET /api/announcements", s.requireAuth(false, s.handleAnnouncements))
+	mux.HandleFunc("POST /api/announcements/read", s.requireAuth(false, s.handleAnnouncements))
+	mux.HandleFunc("GET /api/admin/openai-status", s.requireAuth(true, s.handleOpenAIStatus))
+	mux.HandleFunc("POST /api/admin/openai-status", s.requireAuth(true, s.handleOpenAIStatus))
 	// Snapshot
 	mux.HandleFunc("GET /api/state", s.requireAuth(false, s.handleState))
 
@@ -342,6 +358,9 @@ func (s *Server) Handler() http.Handler {
 
 	// Observed token usage (independent of /api/state polling).
 	s.registerUsageRoutes(mux)
+	mux.HandleFunc("GET /api/admin/churn", s.requireAuth(true, s.handleVisits))
+	mux.HandleFunc("POST /api/admin/churn/{id}", s.requireAuth(true, s.handleVisit))
+	s.registerBadgeRoutes(mux)
 	mux.HandleFunc("GET /api/budgets", s.requireAuth(false, s.handleBudgets))
 	mux.HandleFunc("GET /api/budgets/eligibility", s.requireAuth(false, s.handleBudgetEligibility))
 	mux.HandleFunc("POST /api/admin/budgets", s.requireAuth(true, s.handleBudgetChange))
@@ -521,7 +540,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeCode(w, http.StatusUnauthorized, "totp_required", "请输入两步验证码")
 			return
 		default:
-			if err := s.store.CheckTOTP(tid, body.Code); err != nil {
+			wait, err := s.store.CheckTOTP(tid, body.Code)
+			if wait > 0 {
+				tooMany(w, wait)
+				return
+			}
+			if err != nil {
 				_ = s.store.RecordAuth(body.Username, "web", false, src, r.UserAgent())
 				writeStoreErr(w, err)
 				return
@@ -532,7 +556,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if temporary {
 		restricted = store.RestrictPassword
 	}
-	if err := s.store.LoginSucceeded(body.Username, src); err != nil {
+	if err := s.store.LoginSucceeded(body.Username, src, true); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
@@ -580,6 +604,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	}
 	// Platform snapshots stay unscoped; tenantId only names the admin's own account.
 	snap.TenantID, snap.TenantName = a.identity()
+	s.addQuotaForecasts(snap.ExclusiveAccounts, "", snap.Tenants)
 	snap.AccountLoginFlows = a.role == "platform"
 	var paused map[string]ipPauseView
 	var quality map[string]ipQuality
@@ -602,6 +627,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 	}
 	writeJSON(w, http.StatusOK, struct {
 		store.DashboardSnapshot
+		bannerState
 		SelfTenantID  string `json:"selfTenantId"`
 		Actor         string `json:"actor"`
 		LoginInstance string `json:"loginInstance"`
@@ -613,7 +639,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) 
 		IPAttention int `json:"ipAttention,omitempty"`
 		// MailMissed are the accounts that nobody got a code for in time.
 		MailMissed []store.MailMissed `json:"mailMissed,omitempty"`
-	}{snap, snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused, quality, attention, missed})
+	}{snap, s.bannersFor(a.tenantID), snap.TenantID, a.actor(), store.HashSHA256("portal-budget-warnings:v1:" + a.session)[:32], paused, quality, attention, missed})
 }
 
 // --- Account Onboarding ---
@@ -948,11 +974,20 @@ func (s *Server) handleAccountsCheckUsageBatch(w http.ResponseWriter, r *http.Re
 		}
 	}
 	minAge := 30 * time.Second
-	if body.Force {
-		minAge = 0
-	}
 	var checked, failed, skipped int
-	if err == nil {
+	often := false
+	if a.role == "platform" {
+		if body.Force {
+			minAge = 0
+		}
+	} else {
+		// The page shows the latest reading. Many clicks do not make it newer.
+		ok, _ := s.usageLimits.allow(usageQuota{"check-usage:" + tenant, 4, time.Minute})
+		often = !ok
+	}
+	if often {
+		skipped = len(allowIDs)
+	} else if err == nil {
 		checked, failed, skipped, err = s.coord.RefreshUsageBatchResult(r.Context(), allowIDs, minAge)
 	}
 	out := map[string]any{"ok": err == nil && (checked > 0 || failed == 0), "checked": checked, "failed": failed, "skipped": skipped, "scope": scope, "candidateError": ""}

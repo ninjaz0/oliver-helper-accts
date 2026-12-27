@@ -742,3 +742,56 @@ func (s *Server) handleAdminTenantUsageErase(w http.ResponseWriter, r *http.Requ
 func (s *Server) usageAvailable() bool {
 	return s.usageStore != nil || !s.usageOn && !s.usageFailed
 }
+
+// Device state already excludes suspended owners and omits tenant IDs.
+// On the web use the same snapshot as the cards, including for administrators.
+func (s *Server) addQuotaForecasts(cards []store.ExclusiveCard, owner string, tenants []store.TenantSnapshot) {
+	if s.usageStore == nil || len(cards) == 0 {
+		return
+	}
+	var active map[string]bool
+	if owner == "" {
+		active = make(map[string]bool, len(tenants))
+		for _, t := range tenants {
+			active[t.ID] = t.Status == "active"
+		}
+	}
+	now := s.store.Now().Unix()
+	for i := range cards {
+		a := &cards[i]
+		if !a.AutoCandidate || a.Status != "assigned" || a.QuotaError != "" || a.SigninLost || a.ServiceStartedAt() <= 0 {
+			continue
+		}
+		tenant := a.TenantID
+		if owner != "" {
+			tenant = owner
+		} else if !active[tenant] {
+			continue
+		}
+		p := s.usageStore.QuotaForecast(a.ID, tenant)
+		if p.At > now || p.At+usagestore.ForecastTTL <= now || p.EmptyAt <= now ||
+			p.From < a.ServiceStartedAt() || a.QuotaUpdatedAt != store.FormatTime(p.At) {
+			continue
+		}
+		ends, _ := time.Parse(time.RFC3339, a.EndsAt)
+		valid, _ := time.Parse(time.RFC3339, a.QuotaValidUntil)
+		until := min(valid.Unix(), p.At+usagestore.ForecastTTL, p.EmptyAt)
+		if until <= now || p.EmptyAt >= ends.Unix() {
+			continue
+		}
+		match := false
+		for _, w := range a.Quota {
+			reset, err := time.Parse(time.RFC3339, w.ResetAt)
+			if err != nil || reset.Unix() <= now {
+				match = false
+				break
+			}
+			if w.Seconds == p.Seconds && reset.Unix() == p.ResetAt && w.Remaining == p.Remaining {
+				match = true
+			}
+		}
+		if match {
+			a.QuotaForecast = &store.QuotaForecast{Seconds: p.Seconds, EmptyAt: store.FormatTime(p.EmptyAt), ValidUntil: store.FormatTime(until)}
+		}
+	}
+}

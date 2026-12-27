@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -151,14 +152,20 @@ func (s *Store) AdmitLogin(username, source string, solved bool) (LoginVerdict, 
 	return LoginVerdict{}, tx.Commit()
 }
 
-func (s *Store) LoginSucceeded(username, source string) error {
+// Without forget it takes back this one attempt only.
+func (s *Store) LoginSucceeded(username, source string, forget bool) error {
 	now, k := s.Now().Unix(), newLoginKeys(username, source)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`DELETE FROM auth_limits WHERE key=?`, k.pair); err != nil {
+	if forget {
+		_, err = tx.Exec(`DELETE FROM auth_limits WHERE key=?`, k.pair)
+	} else {
+		_, err = tx.Exec(`UPDATE auth_limits SET n=max(n-1,0),until=CASE WHEN n<=? THEN 0 ELSE until END WHERE key=?`, loginPairRule.max, k.pair)
+	}
+	if err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE auth_limits SET n=max(n-1,0),until=CASE WHEN n<=? THEN 0 ELSE until END WHERE key IN (?,?)`, loginSourceRule.max, k.source, k.user); err != nil {
@@ -270,7 +277,9 @@ func (s *Store) ChangePassword(tenant, session, old, next string) error {
 	if _, err = tx.Exec(`DELETE FROM sessions WHERE tenant_id=? AND token_hash<>?`, tenant, session); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE sessions SET restricted='' WHERE token_hash=? AND restricted='password'`, session); err != nil {
+	// An administrator without two-step codes sets them up next.
+	if _, err = tx.Exec(`UPDATE sessions SET restricted=CASE WHEN EXISTS(SELECT 1 FROM tenants WHERE id=? AND is_admin=1 AND totp_ready=0) THEN 'totp' ELSE '' END
+ WHERE token_hash=? AND restricted='password'`, tenant, session); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, "tenant:"+tenant, "修改密码", "tenant", tenant, "", s.Now().Unix()); err != nil {
@@ -507,17 +516,53 @@ func (s *Store) StartTOTP(tenant string) (string, error) {
 	return seed, requireOneRow(s.db.Exec(`UPDATE tenants SET enc_totp=?,totp_last=0 WHERE id=? AND is_admin=1 AND totp_ready=0`, sealed, tenant))
 }
 
-// CheckTOTP accepts each code once, one period early or late.
-func (s *Store) CheckTOTP(tenant, code string) error {
+// Wrong two-step codes of one administrator within totpWindow seconds, from
+// wherever they come. Then no code counts until the window is over.
+const (
+	totpMax    = 20
+	totpWindow = 86400
+)
+
+func totpKey(tenant string) string { return "totp:" + tenant }
+
+// CheckTOTP accepts each code once, one period early or late. After too many
+// wrong ones it returns how long to wait.
+func (s *Store) CheckTOTP(tenant, code string) (wait int64, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
-	if err = s.checkTOTPTx(tx, tenant, code); err != nil {
-		return err
+	now, key := s.Now().Unix(), totpKey(tenant)
+	var n, since int64
+	if err = tx.QueryRow(`SELECT n,since FROM auth_limits WHERE key=?`, key).Scan(&n, &since); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
 	}
-	return tx.Commit()
+	if now-since >= totpWindow || since > now {
+		n, since = 0, now
+	}
+	if n >= totpMax {
+		return since + totpWindow - now, nil
+	}
+	wrong := s.checkTOTPTx(tx, tenant, code)
+	switch {
+	case wrong == nil:
+		_, err = tx.Exec(`DELETE FROM auth_limits WHERE key=?`, key)
+	case !errors.Is(wrong, errTOTP):
+		return 0, wrong
+	default:
+		_, err = tx.Exec(`INSERT INTO auth_limits(key,n,since) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET n=excluded.n,since=excluded.since,until=0`, key, n+1, since)
+		if err == nil && n+1 == totpMax {
+			var name string
+			if err = tx.QueryRow(`SELECT name FROM tenants WHERE id=?`, tenant).Scan(&name); err == nil {
+				err = alertTx(tx, "totp_guessing", clip(name, 100), fmt.Sprintf("24 小时内输错 %d 次，已暂停验证", totpMax), now)
+			}
+		}
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	return 0, cmp.Or(err, wrong)
 }
 
 func (s *Store) checkTOTPTx(tx *sql.Tx, tenant, code string) error {
@@ -584,6 +629,9 @@ func (s *Store) ResetTOTP(tenant, actor string) error {
 		return err
 	}
 	if _, err = tx.Exec(`DELETE FROM sessions WHERE tenant_id=?`, tenant); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM auth_limits WHERE key=?`, totpKey(tenant)); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, actor, "重置两步验证", "tenant", tenant, "", s.Now().Unix()); err != nil {
@@ -654,7 +702,7 @@ func (s *Store) MarkAlertsSeen(upTo int64) error {
 	return err
 }
 
-// PruneAuth drops old limits, sign-ins and settled alerts.
+// PruneAuth drops old limits, sign-ins, settled alerts and ended requests.
 func (s *Store) PruneAuth() error {
 	now := s.Now().Unix()
 	for _, q := range []struct {
@@ -664,6 +712,7 @@ func (s *Store) PruneAuth() error {
 		{`DELETE FROM auth_limits WHERE max(since,until)<?`, now - 2*86400},
 		{`DELETE FROM auth_events WHERE at<?`, now - 90*86400},
 		{`DELETE FROM security_alerts WHERE seen=1 AND last_at<?`, now - 90*86400},
+		{`DELETE FROM client_requests WHERE ` + endedRequest + ` AND created_at<?`, now - closedKept},
 	} {
 		if _, err := s.db.Exec(q.sql, q.at); err != nil {
 			return err

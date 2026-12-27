@@ -3,7 +3,7 @@
 // where somebody points. A row is [from, to, left, reset] in seconds: that much
 // was left at every reading in between.
 import { esc } from '../format.js';
-import { fmtDay, whole } from '../home.js';
+import { fmtDay, forecastHTML, whole } from '../home.js';
 
 const DAY = 86400;
 const GAP = 45 * 60; // without a reading for longer than this nothing is known, as on the server
@@ -120,7 +120,7 @@ export function quotaChart({ windows, now, range = 'day', failed = false }) {
     `<button type="button" class="segmented__item${key === range ? ' is-active' : ''}" aria-pressed="${key === range}" data-quota-range="${key}">${name}</button>`).join('')}</div>
     <div class="qc__area" tabindex="0" role="slider" aria-label="额度变化" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="${esc(currentText(windows))}">${windows.map(w => `<section class="qc__panel" data-key="${esc(w.name)}">
       <header class="qc__head"><span>${esc(w.name)}${daily(w, range) ? '<small>每天最低</small>' : ''}</span><span class="qc__now${w.old ? ' is-old' : ''}">${head(w, now)}</span><span class="qc__then" hidden></span></header>
-      ${plot(w, { range, from, to, now, grid })}</section>`).join('')}
+      ${plot(w, { range, from, to, now, grid })}${forecastHTML(w)}</section>`).join('')}
       <div class="qc__axis" aria-hidden="true">${grid.filter(([t]) => place(t) >= 3 && place(t) <= 95).map(([t, text]) => `<span style="left:${pct(place(t))}%">${text}</span>`).join('')}<b class="qc__time" hidden></b></div>
       <i class="qc__cross" hidden></i></div>
     ${failed ? '<p class="qc__failed">图表读取失败<button type="button" class="link-btn" data-quota-retry>重试</button></p>' : ''}</div>`;

@@ -1,0 +1,15 @@
+[
+  {"key": "chatgpt_login", "title": "ChatGPT login is unavailable", "level": "outage", "text": "OpenAI 官方故障，ChatGPT 登录暂时用不了，请稍后再试", "compactText": "OpenAI 官方故障，ChatGPT 登录暂时用不了"},
+  {"key": "chatgpt_login", "title": "ChatGPT login errors", "level": "degraded", "text": "OpenAI 官方故障，ChatGPT 登录可能失败", "compactText": "OpenAI 官方故障，ChatGPT 登录可能失败"},
+  {"key": "web", "title": "Codex on web is unavailable", "level": "outage", "text": "OpenAI 官方故障，网页版 Codex 暂时用不了，请稍后再试", "compactText": "OpenAI 官方故障，网页版 Codex 暂时用不了"},
+  {"key": "web", "title": "Codex on web errors", "level": "degraded", "text": "OpenAI 官方故障，网页版 Codex 部分请求可能失败", "compactText": "OpenAI 官方故障，网页版 Codex 可能出错"},
+  {"key": "desktop", "title": "Codex desktop is unavailable", "level": "outage", "text": "OpenAI 官方故障，桌面版 Codex 暂时用不了，请稍后再试", "compactText": "OpenAI 官方故障，桌面版 Codex 暂时用不了"},
+  {"key": "desktop", "title": "Codex desktop errors", "level": "degraded", "text": "OpenAI 官方故障，桌面版 Codex 部分请求可能失败", "compactText": "OpenAI 官方故障，桌面版 Codex 可能出错"},
+  {"key": "api", "title": "Codex API is unavailable", "level": "outage", "text": "OpenAI 官方故障，Codex API 暂时用不了，请稍后再试", "compactText": "OpenAI 官方故障，Codex API 暂时用不了"},
+  {"key": "api", "title": "Codex API errors", "level": "degraded", "text": "OpenAI 官方故障，Codex API 部分请求可能失败", "compactText": "OpenAI 官方故障，Codex API 可能出错"},
+  {"key": "cli", "title": "Codex CLI is unavailable", "level": "outage", "text": "OpenAI 官方故障，Codex 命令行暂时用不了，请稍后再试", "compactText": "OpenAI 官方故障，Codex 命令行暂时用不了"},
+  {"key": "cli", "title": "Codex CLI errors", "level": "degraded", "text": "OpenAI 官方故障，Codex 命令行部分请求可能失败", "compactText": "OpenAI 官方故障，Codex 命令行可能出错"},
+  {"key": "vscode", "title": "Codex VS Code extension is unavailable", "level": "outage", "text": "OpenAI 官方故障，Codex 编辑器扩展暂时用不了，请稍后再试", "compactText": "OpenAI 官方故障，Codex 编辑器扩展暂时用不了"},
+  {"key": "vscode", "title": "Codex VS Code extension errors", "level": "degraded", "text": "OpenAI 官方故障，Codex 编辑器扩展部分请求可能失败", "compactText": "OpenAI 官方故障，Codex 编辑器扩展可能出错"},
+  {"key": "chatgpt_login", "title": "Delayed sign-in verification in ChatGPT", "level": "degraded", "text": "OpenAI 官方故障，ChatGPT 登录可能变慢", "compactText": "OpenAI 官方故障，ChatGPT 登录可能变慢"}
+]

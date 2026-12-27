@@ -27,12 +27,19 @@ const noReleaseMsg = "暂无可下载的客户端版本"
 // public manifest and release artifacts (installers, archives, gzipped bundle
 // files, binary deltas) served read-only from ReleasesDir.
 func (s *Server) registerReleaseRoutes(mux *http.ServeMux) {
-	host := &releaseHost{Server: s, verified: make(map[string]verifiedObject)}
+	host := &releaseHost{Server: s, verified: make(map[string]*verifiedObject)}
 	mux.HandleFunc("GET /api/releases/latest", host.handleReleaseLatest)
 	mux.HandleFunc("GET /downloads/{subpath...}", host.handleDownload)
 }
 
+// releaseTrust is how long the digest of a file that looks unchanged is used. A
+// file can also be damaged on the disk.
+const releaseTrust = time.Hour
+
+// verifiedObject is what is known about one file. mu is held while it is being
+// hashed, so that everybody else waits for that result.
 type verifiedObject struct {
+	mu      sync.Mutex
 	info    os.FileInfo
 	sum     string
 	checked time.Time
@@ -41,7 +48,7 @@ type verifiedObject struct {
 type releaseHost struct {
 	*Server
 	mu       sync.Mutex
-	verified map[string]verifiedObject
+	verified map[string]*verifiedObject
 }
 
 func releaseError(w http.ResponseWriter, err error) {
@@ -106,17 +113,26 @@ func loadRelease(root *os.Root) (update.ReleaseManifest, error) {
 	return m, nil
 }
 
-// Check the open descriptor, not a second lookup by pathname. Polls may
-// reuse a recent digest while the inode, size and modification time match.
-// Timestamps are coarse on Linux, so a file changed just before it was hashed
-// could change again without a visible difference. Hash it again instead.
+// Check the open descriptor, not a second lookup by pathname. The digest of a
+// file is reused while the inode, size and times match, for releaseTrust at
+// most. Timestamps are coarse on Linux, so a file changed just before it was
+// hashed could change again without a visible difference. Hash it again instead.
 func (s *releaseHost) digest(f *os.File, fi os.FileInfo) (string, error) {
 	s.mu.Lock()
-	old, ok := s.verified[f.Name()]
+	known := s.verified[f.Name()]
+	if known == nil {
+		if len(s.verified) >= 16384 {
+			clear(s.verified)
+		}
+		known = &verifiedObject{}
+		s.verified[f.Name()] = known
+	}
 	s.mu.Unlock()
-	if ok && os.SameFile(fi, old.info) && fi.Size() == old.info.Size() && fi.ModTime() == old.info.ModTime() &&
-		old.checked.Sub(fi.ModTime()) > time.Second && time.Since(old.checked) < time.Minute {
-		return old.sum, nil
+	known.mu.Lock()
+	defer known.mu.Unlock()
+	if known.info != nil && os.SameFile(fi, known.info) && fi.Size() == known.info.Size() && fi.ModTime().Equal(known.info.ModTime()) &&
+		changedAt(fi).Equal(changedAt(known.info)) && known.checked.Sub(changedAt(fi)) > time.Second && time.Since(known.checked) < releaseTrust {
+		return known.sum, nil
 	}
 	started := time.Now()
 	h := sha256.New()
@@ -131,12 +147,7 @@ func (s *releaseHost) digest(f *os.File, fi os.FileInfo) (string, error) {
 		return "", err
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
-	s.mu.Lock()
-	if len(s.verified) >= 16384 {
-		clear(s.verified)
-	}
-	s.verified[f.Name()] = verifiedObject{fi, sum, started}
-	s.mu.Unlock()
+	known.info, known.sum, known.checked = fi, sum, started
 	return sum, nil
 }
 

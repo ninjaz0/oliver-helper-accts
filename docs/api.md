@@ -248,7 +248,70 @@
 
 ---
 
+### 首页共用提示条与 OpenAI 故障
+
+`GET /api/state` 和 `GET /agent/v1/state` 按当前身份返回相同的可选字段。使用服务器已有结果，不等待外部请求。公告只在首次下发时批量补记送达，后续状态刷新不重复写入。送达记录写入失败不影响提示条显示，后续刷新会再次尝试。网页按登录者本人取，管理员代看不代收。无提醒时省略字段，旧客户端忽略新增字段。桌面显示和体检留给后续版本。
+
+| 字段 | 约定 |
+| --- | --- |
+| `banners[]` | 每条含字符串 `id`、整数 `revision`、`kind`、`level`、纯文本 `text` 和窄屏 `compactText`、`action`、布尔 `dismissible`、RFC3339 `expiresAt`。身份、种类、编号和版本共同确定一次操作。 |
+| `hasAnnouncements` | 当前用户有有效公告或可查历史时为 true。省略时隐藏历史入口。 |
+| `moreAnnouncements` | 除当前公告以外仍有效的未读公告数，省略时为 0。 |
+| `announcementsVersion` | 当前用户可查公告的内容版本字符串。变化时重新获取已打开的详情或历史。已读操作不改内容版本。 |
+| `openaiStatus` | 和故障条同一条记录，含 `id, scope, components, source, level, text, compactText, updatedAt, expiresAt`。范围 `chatgpt_login` 或 `codex`。官方来源 `official` 的组件为 `["chatgpt_login"]` 或 `web / desktop / api / cli / vscode` 中的一项或多项。标题明确提到 Codex 且未限定端时，多端异常合并为一条「Codex」，按组件名升序列出匹配项。仅全部不可用才标为 `outage`。手动来源 `manual` 的组件为空数组，不提供官方确认。 |
+
+- 最多两条，不轮播。第一条是故障（若有），第二条是公告（若有）。本机错误单独保留。用服务器时间判过期，离线、换用户、状态读取失败时先清空提示条。网页仅因刷新失败不关闭已打开的公告弹窗。切回标签页保留有效提醒并立即复核，过期即清空。缺失或过期不代表官方正常。
+- 故障 `incident` 只有 `degraded`（部分受影响）和 `outage`（不可用）。管理员手动提醒优先，自动故障按不可用优先、更新时间倒序、编号升序取一条。`revision` 为事件更新时间的 Unix 毫秒，复查延长有效期不改版本。`dismissible=false`，不能由用户关闭。动作 `openai_status` 只打开固定的 [官方状态页](https://status.openai.com/)。不接收网址，不转发英文正文。
+- 公告 `announcement` 取未读里 `important` 优先、再按发布时间从新到旧的一条。点 `detail` 打开详情，`dismissible=true` 才显示关闭键。看详情和主动关闭都按公告编号与版本确认已读，跨端去重，不影响故障。条内只传标题，不含正文和链接。网页把其余未读数传给条目的 `more`，`createBanners(root, onAnnouncement)` 回调传 `detail`、`dismiss` 或 `more` 和条目。
+- 体检只对匹配的功能、组件显示对应结论。仅当官方明确不可用且账号各项检查正常，体检才可排除账号问题。普通提示条不作这个判断。
+
+### 公告详情、历史和已读
+
+网页使用本人会话。设备使用原设备身份和版本头。服务端从身份确定用户，每次都核对用户是否启用、当前收件范围、开始和撤回时间，忽略客户端指定的用户身份。网页和设备沿用状态刷新，不增加轮询。
+
+| 网页 | 设备 | 用法 |
+| --- | --- | --- |
+| `GET /api/announcements` | `GET /agent/v1/announcements` | 返回 `{items,serverTime}`。加 `?id=…` 只查一条，不存在或不可见返回 404。 |
+| `POST /api/announcements/read` | `POST /agent/v1/announcements/read` | 正文 `{id,revision}`。打开详情或主动关闭时提交。成功和重复提交均返回 `{"ok":true}`。不可见返回 404，版本过旧返回 409，重新获取状态。 |
+
+每条含 `id, revision, title, body, link, level, startsAt, expiresAt, read`。时间用 RFC3339，正文和链接可为空字符串。标题和正文按纯文本显示，保留正文换行。链接只允许完整 HTTPS 网址，禁止带登录信息。展示实际网址，由用户主动打开。客户拿不到名单、筛选条件或已读人数。
+
+有效期含开始、不含截止。当前有效的公告可查，按有效、未读、重要、发布时间较新优先排序。自然到期仅保留发布后 30 天内且在有效期内送达过的公告。撤回、用户停用或不再符合范围时，历史一并隐藏。仅打开列表、收到状态或弹出系统通知不算已读。按用户和公告去重，修改文案保留已读。
+
+### `GET /api/admin/announcements` 和 `POST /api/admin/announcements`
+
+仅平台管理员。GET 可带非负 `offset`，返回 `{items, more, serverTime}`，按进行中、定时、已撤下分组，每页最多 50 条。每条含上述内容字段，去掉 `read`，增加 `audience, reads` 以及可选 `recipients, withdrawnAt`。自然到期用 `expiresAt` 判断。只返回去重后的已读总人数。
+
+POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交。操作记录包含标题，修改时可查看前后的标题、正文和链接。链接中的敏感参数按现有规则遮盖。发布和修改要求最近 10 分钟内验证过身份，否则返回 403 和 `verify_required`。撤回无需再次验证。参数错误返回 400，版本冲突、已过期或已撤回返回 409。
+
+| action | 参数与效果 |
+| --- | --- |
+| `create` | 提交下述内容字段和一次生成的 `requestId`（16–100 字节）。同一请求重试只创建一条，复用编号更改内容返回 409。初始 `revision=1`。 |
+| `edit` | 带 `id, revision` 和完整内容。定时发布前可改全部内容。发布后仅允许修改标题、正文和链接，其余字段保持原值。 |
+| `withdraw` | 带 `id, revision`。取消定时或立即撤回，在线端下次状态刷新移除。 |
+
+- `title` 单行 1–40 字，`body` 选填，最多 300 字，制表符替换为单个空格，`link` 选填，最多 2048 字节。`level` 为 `normal` 或 `important`。
+- `audience` 为 `all`、`insiders`、`plus`、`pro`、`paid`（Plus 或 Pro）或 `selected`。仅最后一种带 `recipients`，为 1–100 个启用的用户编号。内测按当前内测标记，套餐按购买或续费订单判断，包括未到期的 `active` 和售后暂停的 `aftersale`。等待换号期间仍属于原套餐，原到期日不影响接收和查阅历史。已退款或已结束的订单不计入。公告没有总开关。
+- `startsAt` 省略表示立即发布，`expiresAt` 必填且须晚于发布。后台输入按北京时间换算，传 RFC3339，服务器按秒判定。默认普通、所有人、立即发布，约 24 小时后撤下。
+
+### `GET /api/admin/openai-status` 和 `POST /api/admin/openai-status`
+
+仅平台管理员。返回 `revision, audience, checkedAt, nextAt` 与可选的 `official, hidden, manual, problem`。未检查时为零时间。`official` 是当前优先展示的自动故障，全部已隐藏时返回优先级最高的隐藏项和 `hidden=true`，可恢复。手动提醒含 `id, scope, level, text, updatedAt, expiresAt`，文字不含固定的「管理员提醒」前缀。读取失败只在管理端显示原因。管理页刷新只读本地结果。
+
+每次 POST 带上一次读到的整数 `revision` 和下列 `action`。成功返回最新视图，版本递增并记录操作。无权限返回 403，参数不合法返回 400，设置版本或目标已变化返回 409，需重新读取。
+
+| action | 参数和效果 |
+| --- | --- |
+| `audience` | `audience` 为 `off`（默认）、`insiders`（已有内测标记）或 `all`。关闭停止轮询、清除缓存并结束手动提醒。 |
+| `publish` | 发布和修改都检查近期身份验证，需验证时返回 403 和 `verify_required`。传 `scope, level, text, minutes`，一行纯文本，最多 40 字。新建时长 15、30、60（界面默认）、120 或 240 分钟。修改时带当前手动提醒 `id`，默认 `minutes=0` 或省略，保留原结束时间。选择新时长则从此次保存开始计算。 |
+| `end` | 传当前手动提醒 `id`。无需重新验证身份。结束或到期后恢复自动判断。 |
+| `hide / restore` | 传当前自动事件 `id`。只隐藏或恢复这次事件。事件更新或暂时消失不解除隐藏，其他事件仍可显示。官方明确解决后自动取消隐藏，设置版本也会递增。 |
+
+全站开启后每轮结束至少等 60 秒，只在关注的组件异常时追加事件查询。两次合计限 5 秒。失败立即停用自动提示并记录，连续同一问题只报一次。失败间隔按 1、2、4、8、15 分钟退避，429 按更长的 Retry-After 等待，上限 24 小时。关闭后再开启立即重新读取。自动结果最长有效 3 分钟。同一组件优先采用唯一一条明确点名且未过期的事件，笼统事件仍可覆盖其他组件。仍有冲突或已满 2 小时未更新时跳过该组件。未解决却带有解决时间的事件单独跳过。手动提醒独立到期。详见[故障判断规则](openai-status.md)。
+
 ### 独享当前账号与自动换号
+
+`GET /api/state` 和 `GET /agent/v1/state` 可在 `exclusiveAccounts[]` 中返回 `quotaForecast`。它只用于显示最早可能用完的额度，包含 `seconds`（18000 或 604800）、`emptyAt`（预计用完时间）和 `validUntil`（最迟显示到何时）。时间均为 RFC3339，按服务器时钟判断，按查看者时区显示。仅在本次快照和对应读数有效时使用，过期或字段缺失就撤下，不能据此判断是否够用、自动切换或主动查额。见[额度预测](quota-forecast.md)。
 
 `GET /api/state` 的 `tenants[]` 在管理员和本人门户视图中均包含 `userKind`（`exclusive` 或 `pool`）、`exclusiveAutoSwitch`（布尔，默认关闭，用户有第二个有效账号时自动开启，改过的保持不变）。每台电脑使用的卡在 `devices[].exclusiveCurrentId`。这张卡须属于该用户、未到期且状态为 `assigned`。首次未指定时按 `endsAt`、`id` 升序选第一张有效卡。关闭自动换号时，已选卡失效会停止下发，`devices[].exclusiveCurrentId` 省略（`GET /agent/v1/state` 则返回空字符串），用户可手动选择其他有效卡。自动换号开启且某台电脑的卡确认耗尽、暂无可信目标时返回 `devices[].exclusiveAllExhausted: true`，其他情况省略。候选卡都已用完或查询失败时才算没有，正在查的不算。`devices[].exclusiveNeedsLogin` 列出这台电脑还没有登录、因此暂时不能选用的卡，`devices[].signsIn` 表示它的客户端支持登录。切换规则见[管理员说明](exclusive/admin.md#当前账号与自动换号)。
 
@@ -267,7 +330,7 @@
 
 | 方法和路径 | 请求与成功响应 |
 | --- | --- |
-| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。用户被停用时 `exclusiveAccounts` 为 `[]`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。所有设备另收到毫秒精度的 `serverTime`，客户端据此计算到期和重置时间。独享用户不返回号池额度规则，`budgets` 为空。支持在本机登录的客户端每次读取都要带请求头 `X-ACCTS-Features: client-login`，相关字段见[下一节](#在电脑上登录独享账号)。 |
+| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。用户被停用时 `exclusiveAccounts` 为 `[]`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`quotaForecast`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。所有设备另收到毫秒精度的 `serverTime`，客户端据此计算到期和重置时间。独享用户不返回号池额度规则，`budgets` 为空。支持在本机登录的客户端每次读取都要带请求头 `X-ACCTS-Features: client-login`，相关字段见[下一节](#在电脑上登录独享账号)。 |
 | `POST /agent/v1/exclusive/current` | 提交 `{"id":"exc_xxx"}`，只更改本设备使用的卡，成功返回 `{"ok":true}`。 |
 | `POST /agent/v1/exclusive/secret` | 提交 `{"id":"exc_xxx","field":"password"}` 或 `"field":"code"`，返回 `{"value":"…"}`。两步码另含 `expiresInMs`，即本周期剩余毫秒数。卡不存在或属于其他用户返回 404，状态不是 `assigned` 返回 409。读取密码写入审计 `exclusive.password_view`。每台设备每分钟最多读取 10 次密码、60 次两步码，超出返回 429。 |
 | `POST /agent/v1/exclusive/refresh` | 提交 `{"id":"exc_xxx"}`，立即核验这张卡的额度。15 秒内重复提交不会再次查询。 |
@@ -289,7 +352,7 @@
 | 路径 | 请求与成功响应 |
 | --- | --- |
 | `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次，因为 IP 被拒绝的不计，连同这些最多 60 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）、`mailbox`（服务器能自动取码）和可选的 `rules`（页面规则）。 |
-| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
+| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接、取码网站或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
 | `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。同时带 `passwordRefused` 时按 `password` 处理。套餐不符时，成功的登录也按 `plan` 处理。登录成功的结果 30 天内都收，电脑可能一直没有网络；期间同一台电脑重新登录、管理员修改资料或撤销登录，就不再收。拒绝登录结果时一定带 `code`，不带的是网关或代理的回答。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
@@ -309,6 +372,8 @@
 独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。独享设备的 `exclusiveLastSwitchReason` 和 `exclusiveLastSwitchAt` 给出最近一次换卡的原因和时间，从未更换时省略。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
 独享录入 `POST /api/admin/exclusive` 的 `validDays` 是分配后的有效天数，1 到 28 的整数，省略或 `null` 时为 28，超出范围返回 400。分配前可用 `PATCH /api/admin/exclusive/{id}/profile` 的 `validDays` 修改，分配后返回 409 `days_fixed`。到期时间从分配时算起。天数少于 28 的账号只能手动分配，商店接口的 `stock` 不计入，自动交付、补发和续费换新也不使用。
+
+取码渠道 `mailSource` 可以是一个取码网站的编号，可选的在管理员 `GET /api/state` 的 `mailWebsites` 里。`POST /api/admin/exclusive/{id}/mail-check` 查一个账号在它的网站上有没有取件记录，见[取码网站](exclusive/admin.md#取码网站)。`GET /api/admin/mail-codes` 的条目带 `auto: true` 时，服务器还在自动取码，这时也可以填写。`siteName` 是网站的名字。用户的网页收不到渠道、名字和网址，设备只在客户要点验证时收到那个网址，收不到名字。`PUT /api/admin/client-login` 忽略旧页面还会提交的 `mailSite`。
 
 独享账号的备注是可选字段 `note`：录入时提交，用上面的 `PATCH` 修改，空字符串表示删除，超过 64 个字返回 400。只出现在管理员的 `GET /api/state` 里（`exclusiveAccounts[].note`），用户的 `/api/state` 和 `/agent/v1` 的所有接口都不返回。
 
@@ -453,7 +518,7 @@
 
 ### 3.5 批量查额（平台和租户）
 
-`POST /api/portal/check-usage` 和 `POST /api/accounts/check-usage` 接受空请求或 `{"force":true}`。默认跳过 30 秒内已查的账号，强制查询仅取消时间限制。租户只能查本人可见账号，查询参数 `tenantId` 指向他人返回 403。平台调用门户路径须指定 `tenantId`，调用账号路径时省略该参数查全平台，显式传空返回 400。
+`POST /api/portal/check-usage` 和 `POST /api/accounts/check-usage` 接受空请求或 `{"force":true}`。默认跳过 30 秒内已查的账号，强制查询仅取消时间限制，只对平台有效。租户每分钟最多查 4 次，超过的全部计入 `skipped`。租户只能查本人可见账号，查询参数 `tenantId` 指向他人返回 403。平台调用门户路径须指定 `tenantId`，调用账号路径时省略该参数查全平台，显式传空返回 400。
 
 返回 `{ok, checked, failed, skipped, scope, candidateError}`。成功数、失败数和跳过数分开统计。`scope=tenant` 以可见账号为基数，`platform` 以筛过时效的候选为基数。部分失败或全部跳过仍为 200 和 `ok:true`。有失败且无成功时为 200 和 `ok:false`。候选列表读取失败返回 503，附 `error` 和 `candidateError`。
 
@@ -496,6 +561,16 @@
 - 修改号池时，把预演的 `version` 和 `impactDigest` 分别作为 `expectedVersion` 和 `expectedDigest` 随相同成员列表提交。缺少任一项返回 400。版本冲突返回 409 `pool_version`。
 - 删除时用查询参数提交 `expectedDigest`。有执行中规则时返回 409 `pool_enforced`。缺少匹配摘要时返回 409 `pool_impact_confirm_required`。
 - 写入时复核摘要不符返回 409 `pool_impact_conflict`。上述号池冲突都附最新 `impact`，须重新核对后确认。
+
+### 待回访
+
+仅平台管理员可用，客户门户和 `/api/state` 不返回回访数据。[筛选规则](churn.md)在服务端固定。
+
+- `GET /api/admin/churn?view=summary` 从内存取最多 3 人。`view=all` 取全部待回访，`view=contacted` 取仍在 14 天内的已联系人。后两者按 `offset` 分页，每次最多 30 人，越界回第一页。首次计算中返回 202 和 `{"loading":true}`，计算失败返回 503。
+- 成功返回 `{items,total,offset,expired,renewed,now}`。人数按客户去重，`expired` 和 `renewed` 为北京时间本月已到期及其中已续的人数。所有时间为 Unix 秒。
+- 每项含 `id,name,kind,version`。待回访类别是 `first`、`idle`、`expired`，按需带 `plan,start,end,seen,last,days,frequency,errors,renewals`，分别为套餐、交付、到期、最近在线、最后使用小时的末秒、使用天数、相邻使用日的中位间隔天数、登录报错次数和连续续费次数。`contacted` 项带 `contacted,until`。
+- `POST /api/admin/churn/{id}` 提交 `{action,version}`，原样传回列表项的版本。服务端复核当前状态，过期操作返回 409，刷新名单后重试。`detail` 与 `copy` 返回当前项。`mark` 暂停提醒 14 天，返回 `{mark,until}`，可立即用该 `mark` 作为 `version` 提交 `undo`。撤销成功返回空标记和 0，重新判断是否应列入名单。
+- 复制请求、标记、撤销分别记录平台审计 `churn.copy`、`churn.mark`、`churn.undo`。话术只在后台网页生成，点击时网页立即发起剪贴板写入，再提交复制请求。服务端对存在的客户记录该请求，即使随后复核返回 409 也保留审计。剪贴板写入结果由浏览器提示。服务端不发送消息。
 
 ---
 
@@ -573,6 +648,19 @@
   - 分配授权默认「跟随号池到期」，也可切换为自定义时长；生效授权中 `endsAt` 为空显示「永久」
   - 本租户所有设备（含在线状态、检测到的 Codex CLI / 新版 ChatGPT 桌面端版本、当前绑定的授权）
   - 按访问模式分配授权、发起归还或申请换号，查看本租户换号记录及吊销设备
+
+### 成就徽章
+
+客户接口只允许租户本人使用。管理员代看或携带 `tenantId` 返回 403。网页在「用量」、徽章页和战报里读取，首页不查。点亮条件和时间范围见[成就徽章](badges.md)。
+
+| 接口 | 请求与返回 |
+| --- | --- |
+| `GET /api/badges` | 返回 `{enabled, ready, notify, renewable, remaining, pending, awards, tokens, days, streak, last}`。未开放时 `enabled=false`。首次补算中 `ready=false`，将本人加入优先队列，重复请求合并。尚无结果且用量库不可用返回 503。 |
+| `POST /api/badges/claim` | 无请求体。一次领取本人所有待提醒徽章，返回 `{ids}`。多窗口同时领取只有一个能拿到同一批。北京时间 23 点至次日 2 点保留待提醒记录。 |
+| `PUT /api/badges/notifications` | 请求 `{"notify":false}` 或 `{"notify":true}`，保存偏好并清除积压提醒，返回 `{"ids":null}`。未开放时两个写接口都返回 403。 |
+| `GET /api/admin/badges`、`PUT /api/admin/badges` | 仅平台。读取或提交并返回 `{mode}`，取值为 `off`（默认）、`test`（内测用户）、`all`（全部）。PUT 需近期身份验证，过期返回 403 和 `verify_required`，保持原设置。GET 无需再次验证。修改写入审计记录。 |
+
+`awards` 为 `[{id,date}]`，日期按北京时间写作 `YYYY-MM-DD`，无法确认首次上号日时为空字符串。无徽章或无提醒时对应列表为 `null`。`renewable` 决定是否展示尚未获得的续费章。已支付、等待生效的续费单也会保留这枚章，生效后才点亮。已获得的始终保留。`notify` 是本人提醒偏好，`pending` 表示当前可领取。`tokens`、`days`、`streak`、`last` 分别是累计正式用量、使用天数、仍可延续的连续天数和末次使用日期。`remaining` 为距注册满 28 天的剩余天数。
 
 ### 用量报表
 
@@ -849,13 +937,16 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/auth/verify` | 管理员重新验证，`code` 或 `key`，10 分钟有效 |
 | `POST /api/auth/totp/start`、`/confirm` | 设置两步验证 |
 | `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
-| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
+| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。会员对这位用户开放时，商品接口另有 `level`（`rank`、`name`、`next`、没看过的升级 `up`、三级的门槛和价格），按会员价卖的商品另有 `listPrice`（没有会员时这个人的价）、它的叫法 `listName`（普通价，有组价的人是原价，组价高于普通价的人两个都没有）和等级名 `priceName`，见[会员等级](shop/levels.md)。没开放时没有这些字段。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
+| `POST /api/shop/level/seen` | 看过升级提示，带 `rank`。没开放、没到这一级的忽略 |
 | `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
-| `GET /api/invite` | 自己的邀请码和返利 |
+| `GET /api/invite` | 自己的邀请码和返利。本人和邀请码均启用、码未过期且有剩余名额时，额外返回 `shareCode`，值同 `code`。字段缺失时战报不附邀请码。 |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
-| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
+| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `price` 是成交时的报价（普通价 `list`、没有会员时的价 `base`、`own`、`pay`、`kind`、`kindName`），以前的订单没有。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
 | `DELETE /api/admin/shop/products/{id}` | 删除商品，带读到的 `version`，商品已改过返回 `product_changed`。已经删除的（包括重复删除、旧页面再保存）返回 404 `product_deleted`。之后它不在任何商品列表里，购买返回 404，和下架相同 |
+| `GET /api/admin/shop/levels` | 会员：`open`（0 不开放，1 只给内测用户，2 所有人）、`version`、`levels`（`rank`、`name`、`spent`）、`products`（`version`、普通价 `price`、三级的 `prices`、最低成交价 `floor`，0 表示没有）、`users`（`spent`、`atLeast`、`rank`）、`cheaper`（开放给内测用户 `insiders`、所有人 `all` 时，多少人的价格比没开放时低） |
+| `PUT /api/admin/shop/levels`、`/levels/open`、`/levels/products/{id}`、`/levels/users/{id}` | 改等级（三级 `levels`、`version`，`keep` 让现有用户保留等级）、开放范围（`open`、`version`）、一件商品的会员价（商品的 `version`、恰好三级的 `prices`、`floor`，`levels` 是读到的会员 `version`）、手动定级（`atLeast`，0 为按累计消费，`version`）。字段都必填，缺失、`null`、多给或个数不对返回 400，清空要明确传 0。期间有人改过返回 409 `levels_changed` 或 `product_changed` |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
 
 ### 桌面客户端的商店
@@ -871,7 +962,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /agent/v1/shop/orders` | 用余额购买：`productId`、`price`、`parentId`、`seen`、`idem`、`proof`。返回 `order` |
 | `POST /agent/v1/shop/topups` | 充值：`amount`、`idem`。返回 `payment`，已有同样金额、未付款、剩余 5 分钟以上的就返回那一张。`codes` 为真时可以带 `way: "code"`，`payment` 里就有 `byCode`、`code`（二维码内容）和 `codeSeconds`（还能显示几秒），没有 `path`；拿不到二维码时和不带一样返回 `path`。`instead` 是二维码已过期的那张单号，已经付了就返回它，状态 `paid`。旧单查不清返回 409 `payment_unclear`。最多等 25 秒。电脑不能直接付款购买，多出的字段一律拒绝 |
 | `GET /agent/v1/shop/topups/{no}`、`POST …/check` | 一张付款单。停用后仍可查询 |
-| `POST /agent/v1/shop/requests/{idem}/close` | 回复丢失后问结果：返回 `order` 或 `payment`，都没有就作废这个编号，返回 `ended: true`。停用后仍可使用 |
+| `POST /agent/v1/shop/requests/{idem}/close` | 回复丢失后问结果：返回 `order` 或 `payment`，都没有就作废这个编号，返回 `ended: true`。停用后仍可使用。每台电脑 10 分钟最多作废 30 个编号，超过返回 409 `too_many_requests`，重复问同一个不算。作废的编号保留 90 天 |
 
 - `payment` 在充值单之外另有 `path`（付款页，拼在服务器地址后面，不需要网页登录）。不能再付时没有。
 - `seen` 是用户点购买时看到的：`after`（打开确认窗口时的 `lastOrder`）和 `version`（商品的 `version`）。那之后买过同一商品返回 `already_bought`，商品被改过返回 `product_changed`，价格不同先返回 `price_changed`。
