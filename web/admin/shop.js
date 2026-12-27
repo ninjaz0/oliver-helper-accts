@@ -707,7 +707,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
         input('goal-need-' + i, s.need || '', `inputmode="numeric" aria-label="第 ${i + 1} 档，邀请满几位"`) + input('goal-amount-' + i, s.amount ? plain(s.amount) : '', `inputmode="decimal" aria-label="第 ${i + 1} 档，奖励多少元"`)).join('')}</div>
       ${field('goal-min', '好友单笔最低实付（元）', input('goal-min', plain(min), 'inputmode="decimal"'))}
       <div class="banner banner--warn" id="goal-due" role="status" hidden><div class="banner__body"></div></div>
-      <div class="form-error" id="goal-unknown" role="alert" hidden><span></span> <button type="button" class="btn btn--sm">重试</button></div>`, {
+      <div class="form-error goal-unknown" id="goal-unknown" role="alert" hidden><span></span> <button type="button" class="btn btn--sm">重试</button></div>`, {
       message: '已保存', build: form => ({ ...read(form), due }),
       send: body => api.shopChange('PUT', '/goal', body).catch((err) => { other = err.code === 'goal_due'; throw err; }),
       refused() { if (other) look(); other = false; },
