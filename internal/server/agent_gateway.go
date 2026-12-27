@@ -130,7 +130,12 @@ func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	if err := s.store.LoginSucceeded(body.Username, src); err != nil {
+	// The attempts of an administrator on the website are counted on their own.
+	admin, err := s.store.IsAdmin(dev.TenantID)
+	if err == nil {
+		err = s.store.LoginSucceeded(body.Username, src, !admin)
+	}
+	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}

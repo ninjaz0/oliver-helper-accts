@@ -352,7 +352,7 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 | 路径 | 请求与成功响应 |
 | --- | --- |
 | `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次，因为 IP 被拒绝的不计，连同这些最多 60 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）、`mailbox`（服务器能自动取码）和可选的 `rules`（页面规则）。 |
-| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
+| `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接、取码网站或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
 | `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。同时带 `passwordRefused` 时按 `password` 处理。套餐不符时，成功的登录也按 `plan` 处理。登录成功的结果 30 天内都收，电脑可能一直没有网络；期间同一台电脑重新登录、管理员修改资料或撤销登录，就不再收。拒绝登录结果时一定带 `code`，不带的是网关或代理的回答。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
@@ -372,6 +372,8 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 独享账号使用单独的 [录入、授权、查额和分配接口](exclusive/admin.md#接口约定)。`GET /api/state` 可额外返回 `exclusiveAccounts` 和 `tenants[].hasExclusiveHistory`。快照的 `serverTime` 保留到毫秒，客户端应按 RFC3339 解析可选的小数秒。独享设备的 `exclusiveLastSwitchReason` 和 `exclusiveLastSwitchAt` 给出最近一次换卡的原因和时间，从未更换时省略。这些账号不计入旧 `accounts`、号池或旧授权。管理员快照含 `accountLoginFlows: true`，供控制台确认新接口可用。新旧授权入口均绑定发起管理员的当前浏览器会话。
 
 独享录入 `POST /api/admin/exclusive` 的 `validDays` 是分配后的有效天数，1 到 28 的整数，省略或 `null` 时为 28，超出范围返回 400。分配前可用 `PATCH /api/admin/exclusive/{id}/profile` 的 `validDays` 修改，分配后返回 409 `days_fixed`。到期时间从分配时算起。天数少于 28 的账号只能手动分配，商店接口的 `stock` 不计入，自动交付、补发和续费换新也不使用。
+
+取码渠道 `mailSource` 可以是一个取码网站的编号，可选的在管理员 `GET /api/state` 的 `mailWebsites` 里。`POST /api/admin/exclusive/{id}/mail-check` 查一个账号在它的网站上有没有取件记录，见[取码网站](exclusive/admin.md#取码网站)。`GET /api/admin/mail-codes` 的条目带 `auto: true` 时，服务器还在自动取码，这时也可以填写。`siteName` 是网站的名字。用户的网页收不到渠道、名字和网址，设备只在客户要点验证时收到那个网址，收不到名字。`PUT /api/admin/client-login` 忽略旧页面还会提交的 `mailSite`。
 
 独享账号的备注是可选字段 `note`：录入时提交，用上面的 `PATCH` 修改，空字符串表示删除，超过 64 个字返回 400。只出现在管理员的 `GET /api/state` 里（`exclusiveAccounts[].note`），用户的 `/api/state` 和 `/agent/v1` 的所有接口都不返回。
 
@@ -516,7 +518,7 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 
 ### 3.5 批量查额（平台和租户）
 
-`POST /api/portal/check-usage` 和 `POST /api/accounts/check-usage` 接受空请求或 `{"force":true}`。默认跳过 30 秒内已查的账号，强制查询仅取消时间限制。租户只能查本人可见账号，查询参数 `tenantId` 指向他人返回 403。平台调用门户路径须指定 `tenantId`，调用账号路径时省略该参数查全平台，显式传空返回 400。
+`POST /api/portal/check-usage` 和 `POST /api/accounts/check-usage` 接受空请求或 `{"force":true}`。默认跳过 30 秒内已查的账号，强制查询仅取消时间限制，只对平台有效。租户每分钟最多查 4 次，超过的全部计入 `skipped`。租户只能查本人可见账号，查询参数 `tenantId` 指向他人返回 403。平台调用门户路径须指定 `tenantId`，调用账号路径时省略该参数查全平台，显式传空返回 400。
 
 返回 `{ok, checked, failed, skipped, scope, candidateError}`。成功数、失败数和跳过数分开统计。`scope=tenant` 以可见账号为基数，`platform` 以筛过时效的候选为基数。部分失败或全部跳过仍为 200 和 `ok:true`。有失败且无成功时为 200 和 `ok:false`。候选列表读取失败返回 503，附 `error` 和 `candidateError`。
 
@@ -935,13 +937,16 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /api/auth/verify` | 管理员重新验证，`code` 或 `key`，10 分钟有效 |
 | `POST /api/auth/totp/start`、`/confirm` | 设置两步验证 |
 | `POST /api/tenants/{id}/reset-password`、`/reset-totp` | 人工重置，临时密码只返回一次 |
-| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
+| `GET /api/shop`、`GET/POST /api/shop/orders`、`POST /api/shop/orders/{id}/cancel｜help` | 商品（本人价格）、订单（可用 `status` 筛选）、下单（`productId`、`price`、`idem`，续费另需 `parentId`，可选 `seen`，含义见[桌面客户端的商店](#桌面客户端的商店)）。商品接口另返回 `lastOrder`、取消、申请售后（`text`）。会员对这位用户开放时，商品接口另有 `level`（`rank`、`name`、`next`、没看过的升级 `up`、三级的门槛和价格），按会员价卖的商品另有 `listPrice`（没有会员时这个人的价）、它的叫法 `listName`（普通价，有组价的人是原价，组价高于普通价的人两个都没有）和等级名 `priceName`，见[会员等级](shop/levels.md)。没开放时没有这些字段。订单的 `pending` 表示续费待生效，`renewsAt` 是预计换号的时间，原订单暂停计时期间为空，`renewalId` 是原订单对应的续费单 |
+| `POST /api/shop/level/seen` | 看过升级提示，带 `rank`。没开放、没到这一级的忽略 |
 | `GET /api/wallet`、`POST /api/wallet/topups`、`GET /api/wallet/topups/{no}`、`POST …/check` | 余额与流水、充值、查询、主动核对。创建时带 `buy`（`productId`、`parentId`、`price`，可选 `seen`）表示到账后自动下单，结果见充值单的 `purchase`。同一商品已有未付款的付款单时，返回原来的，或作废它再新建。刚查到已经付了就返回那一张，`status` 为 `paid` |
 | `GET /api/invite` | 自己的邀请码和返利。本人和邀请码均启用、码未过期且有剩余名额时，额外返回 `shareCode`，值同 `code`。字段缺失时战报不附邀请码。 |
 | `GET /pay/{no}`、`GET /pay/result` | 支付跳转页和返回页 |
 | `/api/payments/zpay/notify` | ZPAY 通知，成功入账后返回 `success` |
-| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
+| `/api/admin/shop/…` | `settings`、`products`（`keepOldPrice`）、`orders/{id}/answer｜complete｜reissue｜cancel｜refund`、`wallets/{id}/adjust`、`entries`、`topups/{no}/refund｜refund-result`、`invites`、`groups`、`groups/{id}/members`。`reissue` 必须带要换掉的 `cardId`，重复提交不会再换一次。带 `"unused":true` 时，客户已经登录成功返回 `signed_in`，验证码刚填好返回 `code_given`，都不换。`settings` 另有 `autoReissue`、`autoReissueDaily`。订单详情的 `price` 是成交时的报价（普通价 `list`、没有会员时的价 `base`、`own`、`pay`、`kind`、`kindName`），以前的订单没有。订单详情的 `refund.parts` 中 `cancelled` 是一起取消的续费 |
 | `DELETE /api/admin/shop/products/{id}` | 删除商品，带读到的 `version`，商品已改过返回 `product_changed`。已经删除的（包括重复删除、旧页面再保存）返回 404 `product_deleted`。之后它不在任何商品列表里，购买返回 404，和下架相同 |
+| `GET /api/admin/shop/levels` | 会员：`open`（0 不开放，1 只给内测用户，2 所有人）、`version`、`levels`（`rank`、`name`、`spent`）、`products`（`version`、普通价 `price`、三级的 `prices`、最低成交价 `floor`，0 表示没有）、`users`（`spent`、`atLeast`、`rank`）、`cheaper`（开放给内测用户 `insiders`、所有人 `all` 时，多少人的价格比没开放时低） |
+| `PUT /api/admin/shop/levels`、`/levels/open`、`/levels/products/{id}`、`/levels/users/{id}` | 改等级（三级 `levels`、`version`，`keep` 让现有用户保留等级）、开放范围（`open`、`version`）、一件商品的会员价（商品的 `version`、恰好三级的 `prices`、`floor`，`levels` 是读到的会员 `version`）、手动定级（`atLeast`，0 为按累计消费，`version`）。字段都必填，缺失、`null`、多给或个数不对返回 400，清空要明确传 0。期间有人改过返回 409 `levels_changed` 或 `product_changed` |
 | `GET /api/admin/alerts`、`POST /api/admin/alerts/seen` | 安全和资金告警 |
 
 ### 桌面客户端的商店
@@ -957,7 +962,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | `POST /agent/v1/shop/orders` | 用余额购买：`productId`、`price`、`parentId`、`seen`、`idem`、`proof`。返回 `order` |
 | `POST /agent/v1/shop/topups` | 充值：`amount`、`idem`。返回 `payment`，已有同样金额、未付款、剩余 5 分钟以上的就返回那一张。`codes` 为真时可以带 `way: "code"`，`payment` 里就有 `byCode`、`code`（二维码内容）和 `codeSeconds`（还能显示几秒），没有 `path`；拿不到二维码时和不带一样返回 `path`。`instead` 是二维码已过期的那张单号，已经付了就返回它，状态 `paid`。旧单查不清返回 409 `payment_unclear`。最多等 25 秒。电脑不能直接付款购买，多出的字段一律拒绝 |
 | `GET /agent/v1/shop/topups/{no}`、`POST …/check` | 一张付款单。停用后仍可查询 |
-| `POST /agent/v1/shop/requests/{idem}/close` | 回复丢失后问结果：返回 `order` 或 `payment`，都没有就作废这个编号，返回 `ended: true`。停用后仍可使用 |
+| `POST /agent/v1/shop/requests/{idem}/close` | 回复丢失后问结果：返回 `order` 或 `payment`，都没有就作废这个编号，返回 `ended: true`。停用后仍可使用。每台电脑 10 分钟最多作废 30 个编号，超过返回 409 `too_many_requests`，重复问同一个不算。作废的编号保留 90 天 |
 
 - `payment` 在充值单之外另有 `path`（付款页，拼在服务器地址后面，不需要网页登录）。不能再付时没有。
 - `seen` 是用户点购买时看到的：`after`（打开确认窗口时的 `lastOrder`）和 `version`（商品的 `version`）。那之后买过同一商品返回 `already_bought`，商品被改过返回 `product_changed`，价格不同先返回 `price_changed`。

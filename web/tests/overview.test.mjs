@@ -122,6 +122,16 @@ test('a website for the codes opens without anything about the account', () => {
   for (const bad of ['', undefined, 'javascript:alert(1)', 'http://codes.example.test']) assert.doesNotMatch(page(bad), /打开取件网站/);
 });
 
+test('a code that the server still looks for can be entered, and asks nobody yet', () => {
+  const wait = { flow: 'sgn_1', cardId: 'e', customer: '小林', email: 'a@example.test', until: now + 105000 };
+  const page = more => overviewHTML(snap, { codes: [{ ...wait, ...more }], loaded: true }, clock);
+  const site = { site: 'https://codes.example.test/', siteName: '<b>样例站' };
+  assert.match(page({ auto: true, ...site }), /正在从「&lt;b&gt;样例站」自动取码[^]*name="code"/);
+  assert.doesNotMatch(page({ auto: true, ...site }), /codes\.example/);
+  assert.match(page(site), />打开「&lt;b&gt;样例站」</);
+  assert.doesNotMatch(page(site), /自动取码/);
+});
+
 test('another account is only for somebody who still cannot sign in', async () => {
   const m = { flow: 'sgn_1', cardId: 'e', orderId: 'ord/1' }, sent = [];
   const ask = (ok, still) => swapAccount(m, 'sgn_1', { refresh: async () => ({ ok }), waits: key => still.includes(key), change: async (...a) => { sent.push(a); } });

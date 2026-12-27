@@ -181,7 +181,9 @@ func TestFailures(t *testing.T) {
 func TestBrokenConnection(t *testing.T) {
 	o := newOrigin(t, 5_000_000)
 	d := newDesk(t, "darwin", o)
-	d.image.most = 10_000_000
+	// Only the server breaks off here. Silence is for other tests, and a busy
+	// machine must not look like it.
+	d.image.most, d.image.stall = 10_000_000, time.Minute
 	o.breaks = []int{2_300_000, 0, 0, 0, 0, 0, 0, 0, 0}
 	if err := d.Start(); err != nil {
 		t.Fatal(err)
@@ -192,7 +194,7 @@ func TestBrokenConnection(t *testing.T) {
 
 	// The next program offers to go on, but does not do so unasked.
 	next := newDesk(t, "darwin", o)
-	next.image.dir, next.image.most = d.image.dir, 10_000_000
+	next.image.dir, next.image.most, next.image.stall = d.image.dir, 10_000_000, time.Minute
 	swept := false
 	next.sweep = func() { swept = true }
 	o.ranges = nil

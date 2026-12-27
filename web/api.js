@@ -215,6 +215,7 @@ export const api = {
 
   // Shop. All amounts are whole cents.
   shop: (opts) => request('GET', '/api/shop', undefined, opts),
+  levelSeen: (rank) => request('POST', '/api/shop/level/seen', { rank }),
   orders: (params, opts) => request('GET', `/api/shop/orders${query(params)}`, undefined, opts),
   placeOrder: (body) => request('POST', '/api/shop/orders', body),
   cancelOrder: (id) => request('POST', `/api/shop/orders/${encodeURIComponent(id)}/cancel`, {}),
@@ -252,6 +253,7 @@ export const api = {
   checkExclusive: (id, { signal } = {}) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/check`, {}, { signal, timeoutMs: 75000 }),
   mailCodes: (known, opts) => request('GET', `/api/admin/mail-codes${query({ known })}`, undefined, opts),
   enterMailCode: (flow, code) => request('POST', `/api/admin/mail-codes/${encodeURIComponent(flow)}`, { code }),
+  checkMailbox: (id, opts) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/mail-check`, {}, opts),
   editExclusive: (id, body) => request('PATCH', `/api/admin/exclusive/${encodeURIComponent(id)}/profile`, body),
   renewExclusiveLogin: (id, login) => request('POST', `/api/admin/exclusive/${encodeURIComponent(id)}/logins/${encodeURIComponent(login)}/renew`, {}, { timeoutMs: 45000 }),
   revokeExclusiveLogin: (id, login) => request('DELETE', `/api/admin/exclusive/${encodeURIComponent(id)}/logins/${encodeURIComponent(login)}`),

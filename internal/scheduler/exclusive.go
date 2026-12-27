@@ -141,7 +141,20 @@ func (c *Coordinator) readOwnQuota(ctx context.Context, l store.OwnLogin) error 
 				return err
 			}
 		}
+		if wait := askedToWait(err, c.store.Now()); wait > 0 {
+			if err := c.store.LoginChecked(l, false, wait); err != nil {
+				return err
+			}
+		}
 		return c.store.SaveOwnQuota(l, res.Quota, "额度暂时读取失败，请稍后重试")
+	}
+	switch {
+	case namesAccount(res, l.Email):
+		if err := c.store.LoginChecked(l, true, 0); err != nil {
+			return err
+		}
+	case res.Email != "":
+		return c.store.SaveOwnQuota(l, res.Quota, "额度与登录的账号不匹配，请重新登录")
 	}
 	if res.PlanType != "" && store.ExclusivePlan(res.PlanType) != l.Plan {
 		if stands, err := c.store.ConfirmFault(l, "plan"); err != nil || !stands {
@@ -192,8 +205,12 @@ func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor stri
 		defer cancel()
 		res, err := c.oauth.Refresh(exchange, l.Bundle.RefreshToken, "")
 		if blocked(err) {
-			if _, err := c.store.ConfirmFault(l, "blocked"); err != nil {
+			stands, err := c.store.ConfirmRenewalFault(l, "blocked")
+			if err != nil {
 				return err
+			}
+			if !stands {
+				return fmt.Errorf("%w: 登录或账号资料已更新，请刷新列表", store.ErrConflict)
 			}
 			return fmt.Errorf("%w: %s", store.ErrConflict, store.NoteBlocked)
 		}
@@ -207,13 +224,23 @@ func (c *Coordinator) RenewOwnLogin(ctx context.Context, card, login, actor stri
 			return fmt.Errorf("%w: 暂时无法续签，请稍后重试", store.ErrConflict)
 		}
 		in := OwnLoginInput(res)
+		named := strings.EqualFold(in.Email, l.Email)
 		in.Email = cmp.Or(in.Email, l.Email)
 		in.AccountID, in.UserID = cmp.Or(in.AccountID, l.AccountID), cmp.Or(in.UserID, l.UserID)
 		in.Bundle.IDToken = cmp.Or(in.Bundle.IDToken, l.Bundle.IDToken)
 		in.Bundle.ChatGPTAccountID = cmp.Or(in.Bundle.ChatGPTAccountID, l.AccountID)
 		// The new login counts in any case. The old one is used up.
-		if err = c.store.RenewOwnLogin(l, in, actor); err != nil || in.PlanType == "" || store.ExclusivePlan(in.PlanType) == l.Plan {
+		if err = c.store.RenewOwnLogin(l, in, actor); err != nil {
 			return err
+		}
+		if l.Version++; named {
+			// These tokens come from OpenAI itself.
+			if err = c.store.LoginChecked(l, true, 0); err != nil {
+				return err
+			}
+		}
+		if in.PlanType == "" || store.ExclusivePlan(in.PlanType) == l.Plan {
+			return nil
 		}
 		_, err = c.store.ConfirmFault(l, "plan")
 		return err

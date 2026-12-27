@@ -234,10 +234,11 @@ func followCardTx(tx *sql.Tx, tenant, from, to, reason string, now int64) error 
 // ---------- replacement without an administrator ----------
 
 // loseOrderTx stops the clock of the order behind a card that cannot be used.
-// lost says that the account itself is gone. Then the switch can give the
-// order another card at once, up to its limits. Everything else waits for the
-// administrator, who is not bound by them.
-func (s *Store) loseOrderTx(tx *sql.Tx, card, note string, lost bool, now int64) (FaultOutcome, error) {
+// lost says that the account itself is gone, and proven that the server has
+// found that out itself. With both, the switch can give the order another card at
+// once, up to its limits. Everything else waits for the administrator, who is not
+// bound by them.
+func (s *Store) loseOrderTx(tx *sql.Tx, card, note string, lost, proven bool, now int64) (FaultOutcome, error) {
 	out := FaultOutcome{Outcome: FaultManual}
 	if lost && note == NoteBlocked {
 		if excluded, err := excludeOrderTx(tx, card, now); err != nil || excluded {
@@ -247,7 +248,7 @@ func (s *Store) loseOrderTx(tx *sql.Tx, card, note string, lost bool, now int64)
 	// An order that waited before is in somebody's hands, whether or not the
 	// switch has been turned on since.
 	id, err := pauseOrderTx(tx, card, note, now)
-	if err != nil || id == "" || !lost {
+	if err != nil || id == "" || !lost || !proven {
 		return out, err
 	}
 	set, err := shopSettings(tx)

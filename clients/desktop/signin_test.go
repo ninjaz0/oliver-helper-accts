@@ -1148,9 +1148,17 @@ func TestSigninKnowsASpareCard(t *testing.T) {
 		t.Fatal("the chosen card is none")
 	}
 	f.core.phase(agent.SigninDone)
-	refused := func() {
+	refused := func(times int) {
 		t.Helper()
-		f.eventually("not the other card", func() bool { return f.current().ID == "other" })
+		// The core has to have begun with it, or that comes after the refusal.
+		f.eventually("not the other card", func() bool {
+			f.core.mu.Lock()
+			defer f.core.mu.Unlock()
+			return f.core.called2("exclusive_login_start other", times)
+		})
+		if id := f.current().ID; id != "other" {
+			t.Fatal(id)
+		}
 		f.core.mu.Lock()
 		f.core.now.Phase, f.core.now.Error = agent.SigninFailed, "当前 IP 评分 41，低于 60。换 IP 后再上号。"
 		f.core.mu.Unlock()
@@ -1158,12 +1166,12 @@ func TestSigninKnowsASpareCard(t *testing.T) {
 			t.Fatalf("%+v", s)
 		}
 	}
-	refused()
+	refused(1)
 	// This is how the page goes on.
 	if err := f.start(""); err != nil {
 		t.Fatal(err)
 	}
-	refused()
+	refused(2)
 	f.core.mu.Lock()
 	defer f.core.mu.Unlock()
 	if f.core.called2("set_exclusive_current other", 1) || !f.core.called2("set_exclusive_current card", 1) {

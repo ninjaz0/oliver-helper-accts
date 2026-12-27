@@ -41,6 +41,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 		})
 	}
 	mux.HandleFunc("GET /api/shop", user(s.handleShop))
+	mux.HandleFunc("POST /api/shop/level/seen", user(s.handleLevelSeen))
 	mux.HandleFunc("GET /api/shop/orders", user(s.handleOrders))
 	mux.HandleFunc("POST /api/shop/orders", user(s.handleOrderPlace))
 	mux.HandleFunc("POST /api/shop/orders/{id}/cancel", user(s.handleOrderCancel))
@@ -81,6 +82,11 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/admin/shop/groups/{id}", s.requireFresh(s.handleGroupDelete))
 	mux.HandleFunc("POST /api/admin/shop/groups/{id}/members", s.requireFresh(s.handleGroupMembers))
 	mux.HandleFunc("POST /api/admin/shop/groups/{id}/members/remove", s.requireFresh(s.handleGroupMembers))
+	mux.HandleFunc("GET /api/admin/shop/levels", s.requireAuth(true, s.handleLevels))
+	mux.HandleFunc("PUT /api/admin/shop/levels", s.requireFresh(s.handleLevelsSave))
+	mux.HandleFunc("PUT /api/admin/shop/levels/open", s.requireFresh(s.handleLevelsOpen))
+	mux.HandleFunc("PUT /api/admin/shop/levels/products/{id}", s.requireFresh(s.handleLevelPrices))
+	mux.HandleFunc("PUT /api/admin/shop/levels/users/{id}", s.requireFresh(s.handleUserLevel))
 }
 
 func (s *Server) wakeShop() {
@@ -113,8 +119,12 @@ func pageArgs(r *http.Request) (before int64, limit int) {
 func (s *Server) handleShop(w http.ResponseWriter, r *http.Request, a authCtx) {
 	v, err := s.store.Shop(a.tenantID)
 	v.Wallet.Owed = 0
-	reply(w, map[string]any{"products": v.Products, "wallet": v.Wallet, "lastOrder": v.LastOrder, "paused": v.Settings.Paused,
-		"canTopup": s.pay != nil, "topupMin": v.Settings.TopupMin, "topupMax": v.Settings.TopupMax}, err)
+	out := map[string]any{"products": v.Products, "wallet": v.Wallet, "lastOrder": v.LastOrder, "paused": v.Settings.Paused,
+		"canTopup": s.pay != nil, "topupMin": v.Settings.TopupMin, "topupMax": v.Settings.TopupMax}
+	if v.Level != nil {
+		out["level"] = v.Level
+	}
+	reply(w, out, err)
 }
 
 func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -597,6 +607,12 @@ func (s *Server) handleAdminOrder(w http.ResponseWriter, r *http.Request, _ auth
 		return
 	} else if x != nil {
 		out["exclusion"] = x
+	}
+	if quote, err := s.store.OrderQuote(id); err != nil {
+		writeStoreErr(w, err)
+		return
+	} else if quote != nil {
+		out["price"] = quote
 	}
 	if quote, err := s.store.RefundQuote(id); err == nil {
 		out["refund"] = quote

@@ -4,6 +4,7 @@ import {
 } from './api.js';
 import { createAnnouncements } from './announcements.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
+import { levelTable, levelUp, moon, newsOf } from './levels.js';
 import { createShop, inviteFrom, yuan } from './shop.js';
 import { createModalController } from './modal.js';
 import { resolveDownloadTargets } from './download.js';
@@ -96,6 +97,11 @@ function startPortal() {
   banners = createAnnouncements({ root: $('#portal-banners'), menu: $('#menu-announcements'), fallbackFocus: $('#btn-account'), openModal, modal, toast,
     refresh: () => poller?.refresh(true), epoch: () => state.epoch });
   shop = createShop({ root: $('#portal-shop'), open: openModal, modal, toast, now: () => clock.now(), go: setPage, refresh: () => { poller?.refresh(true); loadMarket(); }, onMoney: showBalance });
+  $('#site-level').onclick = showLevels;
+  $('#level-up').onclick = (e) => {
+    if (e.target.closest('[data-levels]')) showLevels();
+    else if (e.target.closest('[data-level-close]')) { reached = null; drawReached(); }
+  };
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
   takeInvite();
   window.addEventListener?.('hashchange', () => { if (takeInvite() && !$('#portal-login').hidden) useInvite(); });
@@ -181,6 +187,7 @@ function setPage(page, purchase) {
   for (const id of ['#portal-service', '#portal-usage', '#portal-badges', '#portal-shop']) $(id).hidden = id !== shown;
   $('#site-money').classList.toggle('is-here', name === 'wallet');
   if (shown !== '#portal-shop') shop.hide(); else shop.show(page, purchase);
+  drawReached();
   if (!other) return;
   visitBadges(name);
   window.scrollTo?.(0, 0);
@@ -633,13 +640,43 @@ async function loadMarket() {
   const market = await shop.market(task);
   if (!marketReads.isCurrent(task) || !market) return;
   state.market = market;
-  if (balanceVersion === previousBalance) showBalance(market.shop.wallet);
+  if (balanceVersion === previousBalance) showBalance(market.shop.wallet, market.shop);
   if (state.scope) drawContent(state.scope);
 }
-function showBalance(wallet) {
+// shop has the level, if there is one.
+function showBalance(wallet, shop) {
   balanceVersion++;
+  showLevel(shop);
   $('#site-money').hidden = !wallet;
   $('#site-balance').textContent = wallet ? yuan(wallet.cash + wallet.bonus) : '';
+}
+// The level beside the balance, and the news about it. That stays where it is
+// until it is closed or its page is left, and the server is told that it was seen.
+let levelled = null, reached = null;
+const showLevels = () => { if (levelled) openModal('会员等级', levelTable(levelled)); };
+function showLevel(shop) {
+  levelled = shop?.level ? shop : null;
+  const level = levelled?.level, button = $('#site-level');
+  button.hidden = !level?.rank;
+  if (level?.rank) {
+    button.innerHTML = `${moon(level.rank)}<span></span>`;
+    button.lastElementChild.textContent = level.name;
+    button.setAttribute('aria-label', `会员等级：${level.name}`);
+  }
+  reached = newsOf(reached, levelled);
+  drawReached();
+}
+function drawReached() {
+  const slot = $('#level-up');
+  if (reached?.seen && view !== 'service') reached = null;
+  const html = reached ? levelUp(reached.shop) : '';
+  slot.hidden = !html;
+  if (!html) { slot.innerHTML = ''; return; }
+  if (reached.seen || view !== 'service') return;
+  slot.innerHTML = html;
+  reached.seen = true;
+  // If this gets lost, it is said once more next time.
+  api.levelSeen(reached.shop.level.rank).catch(() => {});
 }
 function render(snapshot = false) {
   const source = state.snap;

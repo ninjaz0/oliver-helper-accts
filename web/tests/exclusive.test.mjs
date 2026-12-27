@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { cleanNote, editPayload, loginList, loginModeNote, noteError, noteField, openLogins } from '../admin/card-logins.js';
 import { accountDetail, accountItems, accountList, chooseAccounts } from '../admin/accounts.js';
 import { createExclusiveAdmin, eligibleUsers, intakePreview } from '../admin/exclusive.js';
+import { keepSource, lastSource, mailTrouble, proofSite, sourceError, sourceOptions } from '../admin/mail-sources.js';
 import { api, APIError, watchSessionChanges } from '../api.js';
 import { cardsInService, exclusiveExhausted, exclusiveForUser, exclusiveQuota, exclusiveSelect, exclusiveWithChange } from '../exclusive.js';
 
@@ -381,6 +382,8 @@ test('a card that its owner signs in to shows its computers, and what went wrong
     'data-login-act="revoke" data-login="l1"', 'data-login-act="renew" data-login="l2"', 'data-login-act="revoke" data-login="l2"',
     'data-login-act="revoke" data-login="l3"']);
   assert.match(list, /服务到期 · 已撤销/);
+  assert.doesNotMatch(list, /待核实/);
+  assert.match(loginList({ logins: [{ ...login, unchecked: true }] }, now), /待核实/);
   assert.match(loginList({}), /还没有电脑登录过/);
   assert.equal(openLogins({ logins: [login, { ...login, state: 'ending' }] }).length, 1);
 });
@@ -399,6 +402,104 @@ test('editing a card sends only what was typed', () => {
   assert.match(editPayload(card, { ...values, days: '28' }).problem, /没有要保存的修改/);
   assert.deepEqual(editPayload(card, { ...values, days: ' 20 ' }).body, { validDays: 20 });
   for (const days of ['', '0', '29', '1.5', '-3', '1e1', '二十']) assert.match(editPayload(card, { ...values, days }).problem, /1 到 28/, days);
+});
+
+const sites = [{ id: 'one', name: '<b>样例站', method: 'proof' }, { id: 'visit', name: '样例二站', method: 'visit' }];
+test('each website is a channel of its own', () => {
+  assert.deepEqual(sourceOptions('one', sites).match(/value="[^"]*" selected|value="[^"]*"/g), ['value="link"', 'value="one" selected', 'value="visit"', 'value="site"', 'value="manual"']);
+  assert.match(sourceOptions('one', sites), />&lt;b&gt;样例站</);
+  assert.equal(sourceError('one', ''), '');
+  assert.equal(proofSite('one', sites).name, '<b>样例站');
+  for (const id of ['visit', 'manual', '']) assert.equal(proofSite(id, sites), undefined);
+  const values = { password: '', seed: '', inbox: ' https://left.example.test ', source: 'one', plan: 'plus' };
+  assert.deepEqual(editPayload(card, values).body, { mailSource: 'one' }, 'an address that the page does not show stays there');
+  assert.match(editPayload({ ...card, mailSource: 'one' }, values).problem, /没有要保存的修改/);
+  // Its website is gone: nothing is lost by saving something else, until another is chosen.
+  const gone = { ...card, mailSource: 'manual', mailGone: true };
+  assert.match(sourceOptions('', sites, true), /^<option value="" selected>已停用的网站</);
+  assert.deepEqual(editPayload(gone, { ...values, source: '', password: 'x' }).body, { password: 'x' });
+  assert.deepEqual(editPayload(gone, { ...values, source: 'manual' }).body, { mailSource: 'manual' });
+  assert.match(renderExclusiveAdmin({ tenants: [user], exclusiveAccounts: [gone] }), /取码网站已停用[^]*取码网站已停用/);
+  assert.doesNotMatch(renderExclusiveAdmin({ tenants: [user], exclusiveAccounts: [card] }), /取码/);
+});
+
+test('the next account starts with the channel of the last, unless that came with a link', (t) => {
+  const kept = new Map();
+  globalThis.localStorage = { getItem: k => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) };
+  t.after(() => { delete globalThis.localStorage; });
+  assert.equal(lastSource(sites), 'manual');
+  keepSource('one');
+  assert.equal(lastSource(sites), 'one');
+  assert.equal(lastSource([]), 'manual', 'the website is gone');
+  keepSource('visit');
+  assert.equal(lastSource(sites), 'visit');
+  keepSource('one');
+  keepSource('link');
+  assert.equal(lastSource(sites), 'one');
+  kept.set('accts-mail-source', 'pigeon');
+  assert.equal(lastSource(sites), 'manual');
+});
+
+test('saving says what the website knows about the mailbox', async () => {
+  const ask = answer => mailTrouble(async id => { assert.equal(id, 'e'); return answer(); }, 'e', email, '样例站');
+  assert.equal(await ask(() => ({ matched: true })), '');
+  assert.match(await ask(() => ({ matched: false })), /「样例站」没有取件记录/);
+  assert.match(await ask(() => ({ matched: null })), /连不上/);
+  assert.match(await ask(() => { throw new Error('x'); }), /连不上/);
+});
+
+test('what the website says after the session has ended is not shown to anybody', async (t) => {
+  // Every element that the dialogs look for is there, and does nothing.
+  const page = () => {
+    const found = new Map();
+    const element = () => Object.assign(new EventTarget(), { value: '', dataset: {}, style: {}, isConnected: true, classList: { add() {}, remove() {}, toggle() {} },
+      querySelector: sel => find(sel), querySelectorAll: () => [], setAttribute() {}, removeAttribute() {}, append() {}, replaceChildren() {}, focus() {} });
+    const find = sel => { if (!found.has(sel)) found.set(sel, element()); return found.get(sel); };
+    find('#exclusive-unmatched').firstElementChild = element();
+    return { find, element };
+  };
+  globalThis.window = { isSecureContext: true, location: { protocol: 'https:' } };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  t.mock.method(api, 'addExclusive', async () => ({ id: 'e' }));
+  t.mock.method(api, 'editExclusive', async () => ({}));
+  const account = { ...card, id: 'e', mailSource: 'manual' }, snap = { accountLoginFlows: true, clientLogin: 'on', mailWebsites: sites, exclusiveAccounts: [account], role: 'platform', tenants: [] };
+  const tick = () => new Promise(done => setImmediate(done));
+  async function save(kind, during) {
+    const { find, element } = page(), told = [], asked = [];
+    globalThis.document = { querySelector: find, createElement: element };
+    find('#exclusive-unmatched').firstElementChild.append = row => told.push(row.textContent);
+    let answer;
+    t.mock.method(api, 'checkMailbox', (id, { signal }) => { asked.push(signal); return new Promise(done => { answer = done; }); });
+    const workspace = new EventTarget(), view = createExclusiveAdmin({ workspace, snapshot: () => snap, openModal() {}, closeModal() {}, toast: text => told.push(text), refreshState: async () => {}, setModalLocked() {}, showList() {}, redraw() {} });
+    if (kind === 'add') {
+      view.add();
+      find('#exclusive-line').value = `${email}----test-pass----JBSWY3DPEHPK3PXP`;
+      find('#exclusive-days').value = '28';
+      find('#exclusive-source').value = 'one';
+    } else {
+      const click = new Event('click');
+      Object.defineProperty(click, 'target', { value: { closest: () => ({ dataset: { exclusive: 'manage', id: 'e' } }) } });
+      workspace.dispatchEvent(click);
+      find('#card-source').value = 'one';
+      find('#card-days').value = '28';
+      find('#card-plan').value = 'plus';
+    }
+    const saving = find(kind === 'add' ? '#exclusive-form' : '#card-edit').onsubmit({ preventDefault() {} });
+    if (during === 'saving') view.reset();
+    await saving;
+    await tick();
+    if (during === 'asking') view.reset();
+    answer?.({ matched: false });
+    await tick();
+    return { told: told.filter(text => text.includes('没有取件记录')), asked };
+  }
+  for (const kind of ['add', 'edit']) {
+    assert.equal((await save(kind)).told.length, 1, kind);
+    const late = await save(kind, 'asking');
+    assert.deepEqual([late.told.length, late.asked.length, late.asked[0].aborted], [0, 1, true], kind);
+    const over = await save(kind, 'saving');
+    assert.deepEqual([over.told.length, over.asked.length], [0, 0], `${kind}: the next session must not ask`);
+  }
 });
 
 test('a note is one line, and alone it changes nothing else', () => {

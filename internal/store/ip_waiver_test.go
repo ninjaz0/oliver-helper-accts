@@ -267,7 +267,7 @@ func TestOtherFaultsStayCovered(t *testing.T) {
 		f.use(u, d, o.CardID, -5*time.Minute, 0)
 		tx, err := f.st.db.Begin()
 		exclusiveOK(t, err)
-		_, err = f.st.loseOrderTx(tx, o.CardID, note, true, f.unix(0))
+		_, err = f.st.loseOrderTx(tx, o.CardID, note, true, true, f.unix(0))
 		exclusiveOK(t, err)
 		exclusiveOK(t, tx.Commit())
 		if got := f.order(o.ID); got.Status != OrderAftersale || got.Excluded {
