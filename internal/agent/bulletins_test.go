@@ -5,9 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/openaistatus"
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
 func TestBulletinsStateAndReceipt(t *testing.T) {
@@ -69,15 +74,18 @@ func TestBulletinsStateAndReceipt(t *testing.T) {
 	if err != nil || result.(announcementReply).Items[0].Title != "notice" || reads.Load() != 0 {
 		t.Fatalf("detail: %v", err)
 	}
+	c.stateRefreshSeq++ // next state already in flight
 	if _, err = c.announcementRequest(t.Context(), "announcement_read", p); err != nil {
 		t.Fatal(err)
 	}
 	if after := c.Snapshot().Bulletins; len(after.Banners) != 1 || after.Banners[0].Kind != "incident" || len(before.Banners) != 2 || reads.Load() != 1 || state.Load() != 1 {
 		t.Fatal("receipt must only remove the announcement and never poll")
 	}
-	c.hearBulletinsLocked(RemoteDeviceState{}, c.stateRefreshSeq, c.clock())
-	if c.Snapshot().Bulletins == nil {
-		t.Fatal("late state overtook receipt")
+	late := RemoteDeviceState{ServerTime: before.ServerTime.Add(time.Second).Format(time.RFC3339), bulletins: before.bulletinFields}
+	late.bulletins.Banners = []banner{before.Banners[0], {Kind: "incident", ID: "new"}}
+	c.hearBulletinsLocked(late, c.stateRefreshSeq, c.clock())
+	if after := c.Snapshot().Bulletins; after == nil || len(after.Banners) != 1 || after.Banners[0].ID != "new" || !after.ServerTime.After(before.ServerTime) {
+		t.Fatal("late state must update the incident and clock without reviving the read notice")
 	}
 	refresh(false, false)
 	refresh(true, false)
@@ -111,6 +119,10 @@ func TestIdleAnnouncementsCheckDeviceAndServer(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
+		if r.URL.Query().Get("id") == "withdrawn" {
+			w.WriteHeader(404)
+			return
+		}
 		if r.URL.Path != "/agent/v1/announcements" || r.Method != "GET" || r.URL.RawQuery != "" {
 			t.Error("unexpected request")
 		}
@@ -128,12 +140,16 @@ func TestIdleAnnouncementsCheckDeviceAndServer(t *testing.T) {
 	if _, err := InspectAnnouncements(t.Context(), c.stateDir, p); err != nil {
 		t.Fatal(err)
 	}
+	p.ID = "withdrawn"
+	if result, err := InspectAnnouncements(t.Context(), c.stateDir, p); err != nil || !result.(announcementReply).Changed {
+		t.Fatal("withdrawal not forwarded", err)
+	}
 	p.DeviceID = "different"
 	if _, err := InspectAnnouncements(t.Context(), c.stateDir, p); err == nil {
 		t.Fatal("accepted a stale device")
 	}
 	p.ServerURL, p.DeviceID = "https://example.invalid", "dev"
-	if _, err := InspectAnnouncements(t.Context(), c.stateDir, p); err == nil || hits.Load() != 1 {
+	if _, err := InspectAnnouncements(t.Context(), c.stateDir, p); err == nil || hits.Load() != 2 {
 		t.Fatal("accepted wrong server or requested extra state")
 	}
 }
@@ -171,5 +187,46 @@ func TestAnnouncementReplyCannotCrossLogins(t *testing.T) {
 	close(release)
 	if err := <-done; err != errBulletinsChanged {
 		t.Fatalf("previous user's reply accepted: %v", err)
+	}
+}
+
+func TestBulletinIPCSize(t *testing.T) {
+	long := strings.Repeat("中<&", 1024)
+	f := bulletinFields{OpenAIStatus: &openaistatus.Incident{Text: long, Compact: long}}
+	for i := 0; i < 500; i++ {
+		f.Banners = append(f.Banners, banner{Kind: "announcement", Text: long, Compact: long, ID: "id"})
+	}
+	f.Banners = append(f.Banners, banner{Kind: "incident", ID: "incident", Text: long, Compact: long})
+	f.bound()
+	if len(f.Banners) != 2 || utf8.RuneCountInString(f.Banners[0].Text) != 40 || !utf8.ValidString(f.Banners[0].Text) || utf8.RuneCountInString(f.OpenAIStatus.Compact) != maxBannerText {
+		t.Fatal("unexpected banner limits")
+	}
+	items := make([]store.ReceivedAnnouncement, 500)
+	for i := range items {
+		items[i].Title, items[i].Body, items[i].Link = long, long, strings.Repeat("<", 2048)
+	}
+	items[0].Link = "https://example.test/" + long
+	rows := boundHistory(items)
+	if len(rows) != maxHistory || utf8.RuneCountInString(rows[0].Title) != 40 || utf8.RuneCountInString(rows[0].Body) != 300 || rows[0].Link != "" {
+		t.Fatal("history limits")
+	}
+	for _, v := range []any{f, announcementReply{Items: rows}} {
+		raw, err := json.MarshalIndent(v, "", "  ")
+		if err != nil || len(raw) > 2<<20 {
+			t.Fatalf("oversized payload: %v bytes %v", len(raw), err)
+		}
+	}
+}
+
+func TestBulletinReadsPreserveNewRevisions(t *testing.T) {
+	var r BulletinReads
+	b := &Bulletins{bulletinFields: bulletinFields{Banners: []banner{{Kind: "announcement", ID: "a", Revision: 1}, {Kind: "announcement", ID: "b", Revision: 1}, {Kind: "announcement", ID: "a", Revision: 2}}}}
+	r.Record(4, b, AnnouncementQuery{ID: "a", Revision: 1})
+	r.Record(5, b, AnnouncementQuery{ID: "b", Revision: 1})
+	if got := r.Apply(4, b); len(got.Banners) != 1 || got.Banners[0].Revision != 2 {
+		t.Fatal("wrong revision filtered")
+	}
+	if got := r.Apply(6, b); len(got.Banners) != 3 || len(r) != 0 {
+		t.Fatal("receipts outlived in-flight reads")
 	}
 }

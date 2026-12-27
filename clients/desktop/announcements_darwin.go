@@ -59,8 +59,7 @@ func (h *macHost) announcements(ctx context.Context, method string, raw json.Raw
 		return nil, changed
 	}
 	if p.Read {
-		h.inspectSeq++ // an older inspect-cloud must not put back a read notice
-		s.Bulletins = s.Bulletins.AfterRead(p)
+		s.Bulletins = h.bulletinReads.Record(h.inspectSeq, s.Bulletins, p)
 		h.publish(pushEvent{"snapshot", s})
 	}
 	return json.RawMessage(result), nil

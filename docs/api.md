@@ -257,7 +257,7 @@
 | `banners[]` | 每条含字符串 `id`、整数 `revision`、`kind`、`level`、纯文本 `text` 和窄屏 `compactText`、`action`、布尔 `dismissible`、RFC3339 `expiresAt`。身份、种类、编号和版本共同确定一次操作。 |
 | `hasAnnouncements` | 当前用户有有效公告或可查历史时为 true。省略时隐藏历史入口。 |
 | `moreAnnouncements` | 除当前公告以外仍有效的未读公告数，省略时为 0。 |
-| `announcementsVersion` | 当前用户可查公告的内容版本字符串。变化时网页重新获取已打开的详情或历史，桌面关闭旧内容。已读操作不改内容版本。 |
+| `announcementsVersion` | 当前用户可查公告的内容版本字符串。变化时网页和桌面重新获取已打开的详情或历史。已读操作不改内容版本。 |
 | `openaiStatus` | 和故障条同一条记录，含 `id, scope, components, source, level, text, compactText, updatedAt, expiresAt`。范围 `chatgpt_login` 或 `codex`。官方来源 `official` 的组件为 `["chatgpt_login"]` 或 `web / desktop / api / cli / vscode` 中的一项或多项。标题明确提到 Codex 且未限定端时，多端异常合并为一条「Codex」，按组件名升序列出匹配项。仅全部不可用才标为 `outage`。手动来源 `manual` 的组件为空数组，不提供官方确认。 |
 
 - 最多两条，不轮播。第一条是故障（若有），第二条是公告（若有）。本机错误单独保留。用服务器时间判过期，离线、换用户、状态读取失败时先清空提示条。网页仅因刷新失败不关闭已打开的公告弹窗。切回标签页保留有效提醒并立即复核，过期即清空。缺失或过期不代表官方正常。
@@ -269,7 +269,7 @@
 
 网页使用本人会话。设备使用原设备身份和版本头。服务端从身份确定用户，每次都核对用户是否启用、当前收件范围、开始和撤回时间，忽略客户端指定的用户身份。网页和设备沿用状态刷新，不增加轮询。
 
-桌面本机快照的可选 `bulletins` 包含上表字段、`serverTime` 和本机毫秒时间 `sentAt`、`until`。重新显示快照不会延长时限。窗口仅在用户操作时调用 `announcements`（可传 `id`）或 `announcement_read`（传 `id`、`revision`），两者都带 `deviceId` 和公告内容版本 `version` 供本机核对。没有常驻后台的 Mac 通过一次性的 `inspect-announcements` 处理同一请求。设备端只向配置中的服务器发送下表指定的参数。
+桌面本机快照的可选 `bulletins` 包含上表字段、`serverTime` 和本机毫秒时间 `sentAt`、`until`。重新显示快照不会延长时限。没有有效快照时暂时隐藏提示条，保留已打开的详情。有效快照确认没有公告时关闭详情。桌面只保留一条故障和一条公告，故障文字最多 160 字。历史最多 100 条，标题和正文分别最多 40、300 字，超过 2048 字节的链接丢弃。窗口仅在用户操作时调用 `announcements`（可传 `id`）或 `announcement_read`（传 `id`、`revision`），两者都带 `deviceId` 和公告内容版本 `version` 供本机核对。没有常驻后台的 Mac 通过一次性的 `inspect-announcements` 处理同一请求。设备端只向配置中的服务器发送下表指定的参数。
 
 | 网页 | 设备 | 用法 |
 | --- | --- | --- |

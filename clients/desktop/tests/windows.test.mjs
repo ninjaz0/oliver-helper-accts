@@ -1053,3 +1053,92 @@ test('a tray link into a new settings window waits for reveal before reading', a
   assert.equal(calls.filter(([m]) => m === 'announcement_read').length, 1);
   emit('ui:hidden', { window: 'settings' });
 });
+
+test('a temporary lapse hides the bar, but only confirmed withdrawal closes the page', async () => {
+  const notice = withAnnouncement(1);
+  const id = notice.bulletins.banners[0].id;
+  let withdrawn = false;
+  const { emit, calls, body, shared } = await page('settings', m => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'announcements') return withdrawn ? { changed: true } : { items: [{ id, revision: 3, body: '照常阅读' }] };
+  });
+  const push = data => emit('core:push', { event: 'snapshot', data });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  const expired = withAnnouncement(2);
+  expired.bulletins.until = Date.now() - 1;
+  push(expired);
+  assert.equal(body.querySelector('.bulletins').hidden, true);
+  push({ ...withAnnouncement(3), bulletins: undefined });
+  assert.ok(shared.modalOpen());
+  const edited = withAnnouncement(4);
+  edited.bulletins.announcementsVersion = 'v2';
+  push(edited);
+  await flush();
+  assert.equal(body.querySelector('.bulletin-body').textContent, '照常阅读');
+  assert.equal(calls.filter(([m]) => m === 'announcement_read').length, 1);
+  withdrawn = true;
+  push(withAnnouncement(5));
+  await flush();
+  assert.equal(shared.modalOpen(), false);
+  push(snap(6));
+});
+
+test('a tray link and quit replace a reading dialog', async () => {
+  let notice = withAnnouncement(1);
+  const { emit, body, shared, calls } = await page('settings', (m, p) => {
+    if (m === 'get_snapshot') return notice;
+    if (m === 'get_quit_options') return new Promise(() => {});
+    if (m === 'announcements') return { items: [{ id: p.id, revision: 3, title: p.id }] };
+  });
+  emit('ui:shown', { window: 'settings' });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  const other = withAnnouncement(2);
+  const id = other.bulletins.banners[0].id = 'ann_' + 'b'.repeat(24);
+  notice = other; // the tray got it before the settings window did
+  emit('ui:navigate', { window: 'settings', tab: 'accounts', section: 'announcement:' + id });
+  await flush();
+  assert.equal(calls.filter(([m]) => m === 'announcements').at(-1)[1].id, id);
+  emit('quit_requested', { window: 'settings' });
+  assert.equal(shared.modalOpen(), false);
+  assert.equal(calls.filter(([m]) => m === 'get_quit_options').length, 1);
+  emit('core:push', { event: 'snapshot', data: snap(3) });
+});
+
+test('a tray keeps its valid layout while hidden and exposes the remaining count', async () => {
+  const notice = withAnnouncement(1);
+  notice.bulletins.moreAnnouncements = 2;
+  const { emit, body } = await page('popover', m => m === 'get_snapshot' ? notice : undefined);
+  const root = body.querySelector('.bulletins');
+  const row = root.querySelector('.announcement');
+  assert.match(root.querySelector('.bulletin-more').getAttribute('aria-label'), /2 条/);
+  emit('ui:hidden', { window: 'popover' });
+  assert.equal(root.hidden, false);
+  emit('ui:shown', { window: 'popover' });
+  await flush();
+  assert.equal(root.querySelector('.announcement'), row);
+  emit('core:push', { event: 'snapshot', data: snap(2) });
+  assert.equal(root.hidden, true);
+});
+
+test('a confirmation still blocks tray navigation and quit', async () => {
+  const { emit, shared, calls } = await page('settings');
+  const modal = shared.openModal({ role: 'dialog', labelledby: 'confirm', onCancel: () => assert.fail('discarded confirmation') });
+  emit('ui:navigate', { window: 'settings', tab: 'accounts', section: 'announcements' });
+  emit('quit_requested', { window: 'settings' });
+  assert.ok(shared.modalOpen());
+  assert.ok(!calls.some(([m]) => m === 'get_quit_options' || m === 'announcements'));
+  modal.close();
+});
+
+test('a withdrawn item reports a change on initial open', async () => {
+  const { body, emit } = await page('settings', m => {
+    if (m === 'get_snapshot') return withAnnouncement(1);
+    if (m === 'announcements') return { changed: true };
+  });
+  body.querySelector('.announcement').emit('click');
+  await flush();
+  assert.match(body.querySelector('.bulletin-scroll').textContent, /公告已变化/);
+  emit('core:push', { event: 'snapshot', data: snap(2) });
+});

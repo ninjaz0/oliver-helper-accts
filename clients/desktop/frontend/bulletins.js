@@ -60,15 +60,17 @@ export function createBulletins(session, error, compact = false) {
   // Wails creates settings hidden and reveals it after ui_ready. A tray
   // deep link must wait until the window can actually display and read it.
   let shown = false;
-  let timer, last, owner, modal, request = 0, invalidBefore = 0, queued;
+  let timer, last, owner, modal, reading, request = 0, invalidBefore = 0, queued;
   function current() {
-    if (!session.visible || session.readError || session.coreError || navigator.onLine === false) return;
+    if (session.readError || session.coreError || navigator.onLine === false) return;
     return bulletinState(session.snap, Date.now(), invalidBefore);
   }
   const scope = state => state?.history && JSON.stringify([identityKey(session.snap), state.version]);
   const params = (id, revision) => ({ deviceId: session.snap.config.deviceId, version: session.snap.bulletins.announcementsVersion, id, revision });
 
   function close() {
+    queued = undefined;
+    reading = undefined;
     request++;
     if (!modal) return;
     modal.close();
@@ -84,10 +86,7 @@ export function createBulletins(session, error, compact = false) {
   document.addEventListener('freeze', invalidate);
   document.addEventListener('resume', invalidate);
   window.addEventListener('focus', render);
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) close();
-    else render();
-  });
+  document.addEventListener('visibilitychange', render);
   onWindow('ui:hidden', () => { queued = undefined; render(); });
   onWindow('ui:reset', () => { queued = undefined; close(); });
   onWindow('ui:shown', () => { shown = true; render(); });
@@ -127,7 +126,7 @@ export function createBulletins(session, error, compact = false) {
         h('span', null, item.title), icon('chevron-right'))) : '暂无公告');
   }
 
-  async function open(id) {
+  async function open(id, refresh = false) {
     const state = current();
     if (!state?.history || owner !== scope(state) || (!modal && modalOpen())) return;
     if (compact) {
@@ -135,26 +134,52 @@ export function createBulletins(session, error, compact = false) {
       return call('open_window', { window: 'settings', tab: 'accounts', section }).catch(e => error(e.message));
     }
     const seq = ++request, who = owner;
-    const active = () => seq === request && who === scope(current()) && !document.hidden;
-    modal ||= openModal({ role: 'dialog', labelledby: 'bulletin-title', onCancel: close });
-    modal.dialog.classList.add('bulletin-modal');
-    const content = h('div', { class: 'bulletin-scroll' }, spinner());
-    const cancel = btn({ icon: 'x', iconOnly: true, title: '关闭', variant: 'ghost', size: 'sm', onClick: close });
-    fill(modal.dialog,
-      h('div', { class: 'bulletin-head' }, h('h2', { id: 'bulletin-title', class: 'modal__title' }, id ? '公告详情' : '历史公告'), cancel),
-      content, id && btn({ label: '历史公告', variant: 'ghost', size: 'sm', onClick: () => open('') }));
-    cancel.focus();
+    if (!refresh) {
+      modal ||= openModal({ role: 'dialog', labelledby: 'bulletin-title', onCancel: close });
+      modal.dialog.classList.add('bulletin-modal');
+      const content = h('div', { class: 'bulletin-scroll' }, spinner());
+      const cancel = btn({ icon: 'x', iconOnly: true, title: '关闭', variant: 'ghost', size: 'sm', onClick: close });
+      fill(modal.dialog,
+        h('div', { class: 'bulletin-head' }, h('h2', { id: 'bulletin-title', class: 'modal__title' }, id ? '公告详情' : '历史公告'), cancel),
+        content, id && btn({ label: '历史公告', variant: 'ghost', size: 'sm', onClick: () => open('') }));
+      cancel.focus();
+      reading = { id, content, identity: identityKey(session.snap) };
+    }
+    // A changed version may just mean another announcement was published.
+    // Keep the page in place while checking whether this item is still there.
+    const page = reading;
+    page.version = state.version;
+    const { content } = page;
+    function active() {
+      if (seq !== request) return false;
+      if (who === scope(current()) && session.visible && !document.hidden) return true;
+      page.version = undefined; // retry after the next fresh reading or reveal
+      return false;
+    }
     try {
       const reply = await call('announcements', params(id));
       if (!active()) return;
+      if (reply.changed) {
+        if (page.loaded) return close();
+        throw new Error('公告已变化，请重新查看');
+      }
       const items = reply.items || [];
-      if (!id) return fill(content, list(items, Date.parse(reply.serverTime)));
+      if (!id) {
+        fill(content, list(items, Date.parse(reply.serverTime)));
+        page.loaded = true;
+        return;
+      }
       const item = items.find(a => a.id === id);
-      if (!item) throw new Error('公告已撤下');
-      fill(content, detail(item));
-      if (active()) acknowledge(item);
+      if (!item) throw new Error('公告已变化，请重新查看');
+      if (page.revision !== item.revision || !page.loaded) {
+        fill(content, detail(item));
+        page.loaded = true;
+        page.revision = item.revision;
+        acknowledge(item);
+      }
     } catch (e) {
-      if (active()) fill(content, h('div', { class: 'bulletin-head' }, e.message,
+      if (!active()) return;
+      if (!page.loaded) fill(content, h('div', { class: 'bulletin-head' }, e.message,
         btn({ label: '重试', size: 'sm', variant: 'secondary', onClick: () => open(id) })));
     }
   }
@@ -167,19 +192,22 @@ export function createBulletins(session, error, compact = false) {
         () => valid() && (incident ? external('openai_status') : open(b.id)),
         icon(incident ? b.level === 'outage' ? 'alert-circle' : 'alert-triangle' : 'megaphone'),
         h('span', { class: 'ellipsis' }, compact && b.compactText || b.text), icon(incident ? 'external' : 'chevron-right')),
-      !incident && more > 0 && button('bulletin-more', '历史公告', () => open(''), '还有 ' + more + ' 条'),
+      !incident && more > 0 && button('bulletin-more', '还有 ' + more + ' 条，查看历史公告', () => open(''), '还有 ' + more + ' 条'),
       !incident && b.dismissible && button('bulletin-dismiss', '关闭公告', () => valid() && acknowledge(b), icon('x')));
   }
 
   function render() {
     clearTimeout(timer);
     const state = current();
-    const next = scope(state);
-    if (owner !== next) {
-      if (owner) queued = undefined;
-      close();
+    owner = scope(state);
+    if (reading) {
+      if (reading.identity !== identityKey(session.snap) || !session.snap?.enrolled ||
+          ['revoked', 'login_required'].includes(session.snap.connectionState) || (state && !state.history)) {
+        close();
+      } else if (state?.history && reading.version !== state.version && session.visible && !document.hidden) {
+        open(reading.id, true);
+      }
     }
-    owner = next;
     history.hidden = !state?.history;
     const key = JSON.stringify([owner, state?.rows, state?.more]);
     if (last !== key) {
@@ -192,17 +220,28 @@ export function createBulletins(session, error, compact = false) {
         fallback?.focus();
       }
     }
-    if (state) timer = setTimeout(render, Math.max(0, state.until - Date.now()));
+    if (state && (compact || session.visible)) timer = setTimeout(render, Math.max(0, state.until - Date.now()));
     if (queued !== undefined && shown && session.visible && session.snap && !document.hidden) {
-      const id = queued;
-      queued = undefined;
-      if (!id || state?.rows.some(b => b.kind === 'announcement' && b.id === id)) open(id);
+      const { id, identity } = queued;
+      if (identity && identity !== identityKey(session.snap)) {
+        queued = undefined;
+      } else if (state?.history && (!id || state.rows.some(b => b.kind === 'announcement' && b.id === id))) {
+        queued = undefined;
+        open(id);
+      } else if (!queued.checking) {
+        // The tray can receive the new state before the hidden settings
+        // window. Recheck the local snapshot once, never poll the server.
+        const pending = queued;
+        pending.checking = true;
+        session.refresh().finally(() => { if (queued === pending) queued = undefined; });
+      }
     }
   }
 
   function navigate(section) {
-    queued = section === 'announcements' ? '' : section?.startsWith(detailPrefix) ? section.slice(detailPrefix.length) : undefined;
+    const id = section === 'announcements' ? '' : section?.startsWith(detailPrefix) ? section.slice(detailPrefix.length) : undefined;
+    queued = id === undefined ? undefined : { id, identity: session.snap && identityKey(session.snap) };
     render();
   }
-  return { root, history, render, navigate };
+  return { root, history, render, navigate, close };
 }

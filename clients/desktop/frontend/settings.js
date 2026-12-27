@@ -1164,6 +1164,7 @@ function onQuitChange(reason) {
 // window only takes a quit_requested that is addressed to it.
 session.onQuitRequested = (p) => {
   if (p.window !== 'settings') return;
+  bulletins.close();
   if (modalOpen()) return showModalHint('请先完成或取消当前操作，再退出。');
   closeSwap(true);
   quit.start();
@@ -1190,6 +1191,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 onWindow('ui:navigate', (p) => {
+  bulletins.close();
   if (modalOpen() || quitLocked()) return showModalHint('请先完成当前操作，再重新打开所需页面。');
   if (p && p.window === 'settings') {
     setTab(p.tab || S.tab, p.section);
