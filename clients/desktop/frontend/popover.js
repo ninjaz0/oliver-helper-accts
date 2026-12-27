@@ -8,7 +8,9 @@ import {
   lifecycleOf, isReadOnly, accountsLocked, lifecycleTexts, renderLifecycle, acctHint, createQuitFlow, quitContent,
 } from './ui.js';
 import { createExclusiveCard } from './exclusive.js';
+import { createBulletins } from './bulletins.js';
 import { createInstaller } from './install.js';
+import { trayCheckup } from './checkup.js';
 import { emptyShop } from './shop.js';
 
 const MAX_HEIGHT = 820; // with every notice at once, see maxPopoverHeight
@@ -21,6 +23,7 @@ const S = {
 
 const session = createSession(render);
 const notices = new NoticeQueue(render);
+const bulletins = createBulletins(session, text => notices.error(text), true);
 session.onWarning = text => notices.error(text);
 const quitLocked = () => quit.open || quit.loading || !!quit.busy || quit.quitting;
 const op = createOperation(S, session, notices, render, key => {
@@ -43,7 +46,7 @@ const foot = document.getElementById('foot');
 const life = document.getElementById('life');
 
 const crashBanner = h('div', { class:'notice notice--warn crash-banner', hidden:true });
-head.after(crashBanner);
+head.after(bulletins.root, crashBanner);
 async function refreshCrashes() {
   crashBanner.hidden = true;
   const epoch = session.epoch;
@@ -95,6 +98,7 @@ const loading = h('div', { class: 'pop-loading', 'aria-label': '正在加载' },
 // ---------- rendering ----------
 
 function render() {
+  bulletins.render();
   const snap = session.snap;
   if (pressing(render)) {
     exclusive.checkAccess(snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
@@ -141,6 +145,7 @@ function render() {
   switchDrawer.render({ text: accountSummary(snap, S.drawer?.item) +
     '。' + switchNote(v, snap), confirmLabel: v?.hasActiveLease ? '归还并切换' : '确认切换' });
   swap.render();
+  bulletins.root.inert = !!S.drawer;
   if (S.drawer) slot.inert = true;
 }
 
@@ -161,12 +166,27 @@ const lifeHandlers = {
     .catch((e) => notices.error(e.message)),
 };
 
+// Keep the account card and controls untouched while the eyes blink.
+const plainMark = brand(24);
+const moodMark = h('img', { class: 'brand-mark brand-mark--mood', alt: '', 'aria-hidden': 'true' });
+function headerMark() {
+  const image = session.trayMood?.image;
+  if (!image) return plainMark;
+  if (moodMark.getAttribute('src') !== image) moodMark.setAttribute('src', image);
+  return moodMark;
+}
+session.onTrayMood = () => {
+  const mark = headerMark();
+  const current = head.firstElementChild;
+  if (current && current !== mark) current.replaceWith(mark);
+};
+
 function renderHead(v) {
   const title = v ? v.headerTitle : 'Oliver ACCTS';
   const sub = v ? v.headerSubtitle : '';
   const pillView = v || { statusText: '连接中', pillTone: 'busy' };
   carry(head, () => fill(head,
-    brand(24),
+    headerMark(),
     h('div', { class: 'pop-head__text' },
       h('div', { class: 'pop-head__title', title }, title),
       sub ? h('div', { class: 'pop-head__sub', title: sub }, sub) : null),
@@ -267,6 +287,7 @@ function renderFoot(snap, ro) {
     session.view?.shop ? btn({ label: '商店', icon: 'bag', variant: 'ghost', size: 'sm', fkey: 'foot:shop', onClick: () => openShop() }) : null,
     portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal',
       onClick: () => call('open_external', { url: portal }).catch((e) => notices.error(e.message)) }) : null,
+    trayCheckup(session, notices),
     btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',
       disabled: !!S.busy,
       busy: quit.loading || (!quit.open && (!!quit.busy || quit.quitting)),

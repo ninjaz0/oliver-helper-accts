@@ -64,7 +64,7 @@ func runSigninWindow(dir string) int {
 	}
 	p.app = application.New(application.Options{
 		Name:   appName,
-		Assets: application.AssetOptions{DisableLogging: true},
+		Assets: application.AssetOptions{Middleware: refuseRequests, DisableLogging: true},
 		// The answers of the scripts. OpenAI's page could send something as well,
 		// but all that this can do is describe that page.
 		RawMessageHandler: func(_ application.Window, text string, from *application.OriginInfo) {

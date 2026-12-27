@@ -4,12 +4,10 @@ import "unsafe"
 
 // macOS tray behaviour: the popover hangs 6 pt below the status item (Wails
 // SystemTray.PositionWindow) and grows downwards; left and right clicks both toggle
-// it. Normal states use a template image tinted by the menu bar; warn / danger
-// overlay a coloured badge, which requires a non-template image (§3.2).
+// it. All states use a template so changing a warning does not recreate the tray.
 const (
 	trayWindowOffset     = 6
 	trayRightClickMenu   = false
-	trayTemplateCapable  = true
 	popoverAnchorsToTray = true
 )
 

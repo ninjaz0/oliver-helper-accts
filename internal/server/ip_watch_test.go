@@ -58,6 +58,7 @@ type ipEnv struct {
 
 type ipDev struct {
 	id, tenant, card string
+	token            string
 	conn             uint64
 	send             chan hub.ServerMessage
 	session          string
@@ -218,10 +219,10 @@ func (e *ipEnv) newCard(user, name string) string {
 
 func (e *ipEnv) join(name, user, card string) *ipDev {
 	e.Helper()
-	dev, _, _, err := e.st.LoginDevice(e.username(user), ipPassword, name, "windows", "amd64", name, store.AppInfo{})
+	dev, _, token, err := e.st.LoginDevice(e.username(user), ipPassword, name, "windows", "amd64", name, store.AppInfo{})
 	e.must(err)
 	e.must(e.st.EnsureExclusiveDeviceGrant(user, dev.ID))
-	d := &ipDev{id: dev.ID, tenant: user, card: card, ip: ipUS}
+	d := &ipDev{id: dev.ID, tenant: user, card: card, ip: ipUS, token: token}
 	e.devs[name] = d
 	e.connect(d)
 	e.must(e.st.RecordClientPresence(d.id, "installed"))

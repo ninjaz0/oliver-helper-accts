@@ -255,7 +255,7 @@ func TestBridgeRejectsUnknownMethods(t *testing.T) {
 // internalMethod: the pages never see passwords and links of a sign-in, nor the
 // link of a payment.
 func internalMethod(m string) bool {
-	return m == "hello" || m == "prepare_shutdown" || m == "prepare_update" || m == "set_update_lock" || strings.HasPrefix(m, "exclusive_login_") || m == "shop_payment_link"
+	return m == "hello" || m == "checkup_state" || m == "prepare_shutdown" || m == "prepare_update" || m == "set_update_lock" || strings.HasPrefix(m, "exclusive_login_") || m == "shop_payment_link"
 }
 
 func TestBridgeShop(t *testing.T) {
@@ -677,7 +677,7 @@ func TestBridgeRejectsUntrustedLifecycleCalls(t *testing.T) {
 	if _, err := bcall(t, b, "update_preferences", `{"autoSendCrashReports":true}`); err == nil {
 		t.Fatal("untrusted window enabled automatic crash uploads")
 	}
-	for _, m := range []string{"set_background_hosting", "stop_hosting", "retry_pending_return", "set_hosting_intent", "apply_update_now", "quit_app"} {
+	for _, m := range []string{"announcements", "announcement_read", "set_background_hosting", "stop_hosting", "retry_pending_return", "set_hosting_intent", "apply_update_now", "quit_app"} {
 		if _, err := bcall(t, b, m, `{"enabled":true}`); err == nil {
 			t.Fatal(m)
 		}
@@ -1016,5 +1016,51 @@ func TestQuitAnywayRequiresCurrentVersion(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "重新确认") || host.quits != 0 {
 			t.Fatal("skipped cleanup for a different session", err)
 		}
+	}
+}
+
+func TestBridgeAnnouncementRoutes(t *testing.T) {
+	b, _, host := newTestBridge(t)
+	const detail = "announcement:ann_1234567890abcdef12345678"
+	for _, section := range []string{"announcements", detail} {
+		if _, err := bcall(t, b, "open_window", `{"window":"settings","tab":"accounts","section":"`+section+`"}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, params := range []string{
+		`{"window":"settings","tab":"accounts","section":"announcement:other"}`,
+		`{"window":"login","tab":"accounts","section":"announcements"}`,
+		`{"window":"settings","tab":"general","section":"announcements"}`,
+	} {
+		if _, err := bcall(t, b, "open_window", params); err == nil {
+			t.Errorf("accepted %s", params)
+		}
+	}
+	if !reflect.DeepEqual(host.opened, []string{"settings/accounts/announcements", "settings/accounts/" + detail}) {
+		t.Fatal(host.opened)
+	}
+}
+
+func TestBridgeBulletinBrowserTargets(t *testing.T) {
+	b, _, host := newTestBridge(t)
+	for _, raw := range []string{
+		`{"target":"openai_status","url":"https://example.test/ignored"}`,
+		`{"target":"announcement","url":"https://example.test/news"}`,
+	} {
+		if _, err := bcall(t, b, "open_external", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, raw := range []string{
+		`{"target":"announcement","url":"http://localhost/"}`,
+		`{"target":"announcement","url":"https://user@example.test/"}`,
+		`{"target":"unknown","url":"https://example.test/"}`,
+	} {
+		if _, err := bcall(t, b, "open_external", raw); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	if !reflect.DeepEqual(host.urls, []string{"https://status.openai.com/", "https://example.test/news"}) {
+		t.Fatal(host.urls)
 	}
 }

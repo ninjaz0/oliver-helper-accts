@@ -16,6 +16,14 @@ func readSystemProxy() proxySettings {
 	p := proxySettings{PAC: pac != ""}
 	enable, _, err := k.GetIntegerValue("ProxyEnable")
 	if err != nil || enable == 0 {
+		// WinINet also allows automatic detection without a PAC URL.
+		if err == nil && !p.PAC {
+			if connections, e := registry.OpenKey(k, "Connections", registry.QUERY_VALUE); e == nil {
+				defer connections.Close()
+				flags, _, e := connections.GetBinaryValue("DefaultConnectionSettings")
+				p.Disabled = e == nil && len(flags) >= 12 && flags[8] == 1
+			}
+		}
 		return p
 	}
 	server, _, err := k.GetStringValue("ProxyServer")

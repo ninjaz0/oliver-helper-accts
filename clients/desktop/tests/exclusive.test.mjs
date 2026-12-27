@@ -897,3 +897,28 @@ test('a paused card suppresses quota alerts and fallback sign-in', () => {
   m.draw();
   assert.ok(m.find('xc:signin-ok'));
 });
+
+test('forecast follows portal wording and disappears with the snapshot or reading', async () => {
+  const { cardWindows } = await import('../../../web/home.js');
+  const time = new Date(2026, 11, 7, 20).getTime(), iso = m => new Date(time + m * 60000).toISOString();
+  const quota = [{ seconds: 18000, remaining: 18, resetAt: iso(150) }, { seconds: 604800, remaining: 64, resetAt: iso(7200) }];
+  const quotaForecast = { seconds: 18000, validUntil: iso(15), emptyAt: iso(60) };
+  const card = { ...plus(), autoCandidate: true, endsAt: iso(12000), quotaUpdatedAt: iso(0), quotaValidUntil: iso(45), quota, quotaForecast };
+  const show = (change, snap = {}, minute = 0) => {
+    const view = { exclusiveAccounts: [{ ...card, ...change }], serverTime: iso(minute) };
+    stampSnapshot({ view, connectionState: 'online', ...snap });
+    return mount(view).text();
+  };
+  for (const [seconds, minutes] of [[18000, 30], [18000, 60], [604800, 300], [604800, 1440], [604800, 1450], [604800, 3000]]) {
+    const change = { quotaForecast: { ...quotaForecast, seconds, emptyAt: iso(minutes) } };
+    const forecast = cardWindows({ ...card, ...change }, time).find(w => w.seconds === seconds).forecast;
+    const text = show(change);
+    assert.ok(forecast && text.includes('照现在的速度，' + forecast), text);
+    assert.equal(text.split('照现在的速度').length, 2);
+  }
+  for (const change of [{ quotaForecast: undefined }, { quotaError: '失败' }, { quotaValidUntil: iso(0) }, { autoCandidate: false },
+    { signinLost: true }, { quota: [quota[0]] }, { quota: [quota[0], { ...quota[1], remaining: 0 }] }, { quota: [quota[0], { ...quota[1], resetAt: iso(-1) }] },
+    { quotaForecast: { ...quotaForecast, emptyAt: iso(151) } }, { endsAt: iso(60) }]) assert.doesNotMatch(show(change), /照现在的速度/);
+  for (const snap of [{ connectionState: 'reconnecting' }, { cached: true }, { stale: true }]) assert.doesNotMatch(show({}, snap), /照现在的速度/);
+  assert.doesNotMatch(show({}, {}, 15), /照现在的速度/);
+});

@@ -52,6 +52,7 @@ type shellHost interface {
 
 // desktopState is returned by get_desktop_state.
 type desktopState struct {
+	TrayMood trayView `json:"trayMood"`
 	serverTarget
 	LaunchAtLoginStatus    string            `json:"launchAtLoginStatus"`
 	NotificationStatus     string            `json:"notificationStatus"`
@@ -98,6 +99,8 @@ const diagnosticsFileName = "oliver-accts-diagnostics.json"
 // to agent.CoreMethods. Anything not listed here or in agent.CoreMethods is rejected
 // before it reaches any code path.
 var shellMethods = map[string]bool{
+	"checkup":                   true,
+	"cancel_checkup":            true,
 	"record_ui_error":           true,
 	"get_background_state":      true,
 	"set_background_hosting":    true,
@@ -122,6 +125,7 @@ var shellMethods = map[string]bool{
 	"reveal_export":             true,
 	"shop_pay_in_browser":       true,
 	"get_launch_at_login":       true,
+	"set_tray_mood":             true,
 	"set_launch_at_login":       true,
 	"set_appearance":            true,
 	"check_update_now":          true,
@@ -133,7 +137,7 @@ var shellMethods = map[string]bool{
 // isBridgeMethod reports whether the WebView may call method.
 func isBridgeMethod(method string) bool {
 	switch method {
-	case "hello", "prepare_shutdown",
+	case "hello", "prepare_shutdown", "checkup_state",
 		// The shell updates by itself, see updates.go.
 		"prepare_update", "set_update_lock",
 		// Only this shell drives a sign-in, see signin.go.
@@ -152,6 +156,7 @@ func isBridgeMethod(method string) bool {
 // oauth.SanitizeError. The one exception is exclusive_secret, which returns a
 // password or a current code of the user's own card to a trusted app window.
 type Bridge struct {
+	jobs    checkupJobs
 	core    coreCaller
 	host    shellHost
 	updates *updateController
@@ -160,6 +165,9 @@ type Bridge struct {
 	signin  *signinController
 	install installJob // ChatGPT, nil on Linux
 	codex   installJob // the Codex command line
+
+	trayPref *trayPreference
+	trayRead func(trayReading)
 
 	revision     atomic.Uint64
 	sessionTheme string
@@ -209,7 +217,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		method = required
 	}
 	switch method {
-	case "register", "register_at_server", "shop_buy", "shop_pay_in_browser",
+	case "announcements", "announcement_read", "register", "register_at_server", "shop_buy", "shop_pay_in_browser",
 		"login", "switch_account", "voluntary_return", "update_codex_homes", "login_at_server",
 		"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
 		"logout_if_match", "return_if_match", "switch_account_if_match", "set_codex_homes_if_match",
@@ -217,16 +225,16 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive", "ip_continue",
 		"start_card_signin", "show_card_signin", "stop_card_signin", "cancel_card_signin", "install_chatgpt", "install_codex",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
-		"retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
+		"checkup", "retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}
 	}
 	switch method {
-	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
+	case "set_tray_mood", "retry_crash_report", "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
-		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
+		"checkup", "cancel_checkup", "probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
 		"install_chatgpt", "install_codex", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app", "stay":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
@@ -261,6 +269,9 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		result, err = b.callCore(ctx, method, params)
 	}
 	if err != nil {
+		if method == "get_snapshot" && b.trayRead != nil {
+			b.trayRead(trayReading{revision: seq, unavailable: true})
+		}
 		return nil, err
 	}
 	switch method {
@@ -269,7 +280,11 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	case "export_diagnostics":
 		return projectDiagnostic(result)
 	}
-	return b.presentResult(result, seq), nil
+	result = b.presentResult(result, seq)
+	if snap, ok := result.(desktopSnapshot); ok && b.trayRead != nil && method == "get_snapshot" {
+		b.trayRead(readTray(snap, time.Now()))
+	}
+	return result, nil
 }
 
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -386,6 +401,8 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return b.installCall(b.install, params)
 	case "install_codex":
 		return b.installCall(b.codex, params)
+	case "checkup", "cancel_checkup":
+		return b.checkup(ctx, method, params)
 	case "probe_components":
 		rows, at := agent.ProbeDesktopComponents()
 		return map[string]any{"components": rows, "inventoryAt": at}, nil
@@ -437,6 +454,10 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			return nil, errors.New("未知页面")
 		}
 		switch p.Section {
+		case "checkup-error":
+			if p.Window != windowSettings || p.Tab != "env" {
+				return nil, errors.New("请在环境页开始体检")
+			}
 		case "feedback":
 			if p.Window != windowSettings {
 				return nil, errors.New("请在设置中反馈问题")
@@ -447,6 +468,9 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			b.mu.Unlock()
 		case "", "update", "maintenance":
 		default:
+			if p.Window == windowSettings && p.Tab == "accounts" && announcementSection.MatchString(p.Section) {
+				break
+			}
 			// The order that the shop shall offer to renew.
 			if p.Tab != "shop" || !renewSection.MatchString(p.Section) {
 				return nil, errors.New("未知分区")
@@ -468,10 +492,22 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 
 	case "open_external":
 		var p struct {
-			URL string `json:"url"`
+			Target string `json:"target"`
+			URL    string `json:"url"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
+		}
+		switch p.Target {
+		case "openai_status":
+			p.URL = "https://status.openai.com/"
+		case "announcement":
+			if !strings.HasPrefix(p.URL, "https://") {
+				return nil, errors.New("链接地址无效")
+			}
+		case "":
+		default:
+			return nil, errors.New("链接地址无效")
 		}
 		u, err := validateExternalURL(p.URL)
 		if err != nil {
@@ -557,6 +593,20 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		}
 		return map[string]any{"enabled": enabled, "supported": supported, "status": loginItemStatus(enabled, supported, err)}, nil
 
+	case "set_tray_mood":
+		if b.trayPref == nil || !b.host.trustedWindow(ctx) {
+			return nil, errors.New("请从应用窗口确认操作")
+		}
+		var p struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if decodeParams(params, &p) != nil || p.Enabled == nil {
+			return nil, errors.New("参数格式无效")
+		}
+		if err := b.trayPref.set(*p.Enabled); err != nil {
+			return nil, errors.New("无法保存图标设置，请重试")
+		}
+		return map[string]bool{"enabled": *p.Enabled}, nil
 	case "set_launch_at_login":
 		var p struct {
 			Enabled *bool `json:"enabled"`
@@ -629,6 +679,7 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 	return nil, fmt.Errorf("未知操作: %q", truncateForError(method))
 }
 
+var announcementSection = regexp.MustCompile("^(announcements|announcement:ann_[a-f0-9]{24})$")
 var renewSection = regexp.MustCompile(`^renew:ord_[A-Za-z0-9]{1,64}$`)
 
 func validWindow(name string) bool {
