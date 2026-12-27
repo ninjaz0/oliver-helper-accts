@@ -2,14 +2,13 @@ package store
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
 	_ "embed"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
-	"sync"
 )
 
 //go:embed invite_goal.sql
@@ -96,6 +95,15 @@ func (set goalSettings) countsSQL() string {
 	return fmt.Sprintf(`(o.status IN ('active','aftersale','ended') AND o.cash-o.refunded_cash>=%d AND NOT %s)`, set.min, giftOrderSQL)
 }
 
+// fitsSQL goes through the orders of a friend (t) that make them count. CROSS JOIN and +
+// keep SQLite from going through all rebates of the inviter instead, for each friend.
+func (set goalSettings) fitsSQL() string {
+	return `FROM shop_orders o CROSS JOIN rebates r ON r.order_id=o.id WHERE o.tenant_id=t.id AND +r.tenant_id=t.invited_by AND ` + set.countsSQL()
+}
+
+// notCountedSQL is true for a friend (t) who does not count yet.
+const notCountedSQL = `NOT EXISTS(SELECT 1 FROM invite_counts c WHERE c.friend_id=t.id)`
+
 type friend struct {
 	id, name      string
 	state         string
@@ -156,20 +164,23 @@ func friendsOf(q reader, inviter string, set goalSettings, limit int) (out []fri
 	return out, err
 }
 
-// tally is how many friends count, and when the next ones are expected to. It looks at
-// the rebates that are to come alone, there are never many of them.
+// tally is how many friends count, and when the next ones are expected to. Those whose
+// rebate is paid already are among them until payInvites has noted them, as in the list
+// of friends.
 func tally(q reader, inviter string, set goalSettings) (counted int64, soon []int64, err error) {
 	if err = q.QueryRow(`SELECT count(*) FROM invite_counts WHERE tenant_id=?`, inviter).Scan(&counted); err != nil {
 		return 0, nil, err
 	}
-	err = eachRow(q, `SELECT min(r.due_at) FROM rebates r JOIN shop_orders o ON o.id=r.order_id WHERE r.status='pending' AND r.due_at>0 AND +r.tenant_id=? AND `+set.countsSQL()+`
- AND NOT EXISTS(SELECT 1 FROM invite_counts c WHERE c.friend_id=o.tenant_id) GROUP BY o.tenant_id ORDER BY 1 LIMIT ?`, func(rows *sql.Rows) error {
-		var due int64
+	err = eachRow(q, `SELECT (SELECT min(r.due_at) `+set.fitsSQL()+` AND r.status IN ('pending','paid')) FROM tenants t WHERE t.invited_by=? AND t.invited_by<>'' AND `+notCountedSQL, func(rows *sql.Rows) error {
+		var due sql.NullInt64
 		err := rows.Scan(&due)
-		soon = append(soon, due)
+		if due.Valid {
+			soon = append(soon, due.Int64)
+		}
 		return err
-	}, inviter, goalMaxNeed)
-	return counted, soon, err
+	}, inviter)
+	slices.Sort(soon)
+	return counted, soon[:min(len(soon), goalMaxNeed)], err
 }
 
 // ---------- paying ----------
@@ -180,108 +191,45 @@ type InviteDue struct {
 	Amount int64 `json:"amount"`
 }
 
-// goalSeen is what payInvites has looked at already. A server that has just started
-// has seen nothing and looks at everything once.
-type goalSeen struct {
-	sync.Mutex
-	version int64
-	entry   int64           // the last entry of any balance
-	open    map[string]bool // those who had invited somebody and could get a reward
-}
-
-// payInvites counts the friends who have come and pays what was reached. Everything
-// follows from what is stored, so it does not matter how often it runs or what an
-// older server has done meanwhile. A friend can only begin to count when a rebate is
-// paid, which leaves an entry, when the settings change, or when the inviter becomes
-// somebody who gets rewards. So nothing else is looked at.
+// payInvites counts the friends who have come and pays what was reached. It always
+// looks at everybody who does not count yet: too many things can make a friend count
+// (a rebate, a delivery, an inviter who may get rewards again, an older server) to
+// follow each of them. Those who count are skipped, so it is quick.
 func (s *Store) payInvites() error {
-	seen := &s.goalSeen
-	seen.Lock()
-	defer seen.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	set, err := goalSettingsTx(tx)
-	if err != nil {
+	if err != nil || set.open == FeatureOff {
 		return err
 	}
-	if set.open == FeatureOff {
-		seen.open = nil
-		return nil
-	}
-	open, err := openInviters(tx, set)
-	if err != nil {
+	if _, err = payInvitesTx(tx, set, s.Now().Unix()); err != nil {
 		return err
 	}
-	var entry int64
-	if err = tx.QueryRow(`SELECT COALESCE(max(id),0) FROM wallet_entries`).Scan(&entry); err != nil {
-		return err
-	}
-	now := s.Now().Unix()
-	if seen.open == nil || seen.version != set.version {
-		_, err = payInvitesTx(tx, set, open, "", now)
-	} else {
-		if entry > seen.entry {
-			_, err = payInvitesTx(tx, set, open, `t.id IN (SELECT o.tenant_id FROM wallet_entries e JOIN shop_orders o ON o.id=e.ref WHERE e.id>? AND e.kind='rebate')`, now, seen.entry)
-		}
-		for id := range open {
-			if err == nil && !seen.open[id] {
-				_, err = payInvitesTx(tx, set, open, `t.invited_by=?`, now, id)
-			}
-		}
-	}
-	if err != nil {
-		return err
-	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	seen.version, seen.entry, seen.open = set.version, entry, open
-	return nil
+	return tx.Commit()
 }
 
-// openInviters are those who have invited somebody and get rewards.
-func openInviters(q reader, set goalSettings) (map[string]bool, error) {
-	open := map[string]bool{}
-	return open, eachRow(q, `SELECT t.id FROM tenants t WHERE t.is_admin=0 AND t.status='active' AND (?1=2 OR ?1=1 AND t.insider=1)
- AND EXISTS(SELECT 1 FROM tenants f WHERE f.invited_by=t.id AND f.invited_by<>'')`, func(rows *sql.Rows) error {
-		var id string
-		err := rows.Scan(&id)
-		open[id] = true
-		return err
-	}, set.open)
-}
-
-// payInvitesTx looks at the friends (t) of whom only is true, or at all of them, and
-// then at the rewards of their inviters.
-func payInvitesTx(tx *sql.Tx, set goalSettings, open map[string]bool, only string, now int64, args ...any) (due InviteDue, err error) {
-	type come struct {
-		friend, inviter string
-		order           sql.NullString
-	}
+func payInvitesTx(tx *sql.Tx, set goalSettings, now int64) (due InviteDue, err error) {
+	// Who gets rewards: b is the inviter.
+	open := fmt.Sprintf(`b.is_admin=0 AND b.status='active' AND (%d=2 OR %[1]d=1 AND b.insider=1)`, set.open)
+	type come struct{ friend, inviter, order string }
 	var friends []come
-	if err = eachRow(tx, `SELECT t.id,t.invited_by,CASE WHEN NOT EXISTS(SELECT 1 FROM invite_counts c WHERE c.friend_id=t.id) THEN
- (SELECT o.id FROM shop_orders o JOIN rebates r ON r.order_id=o.id WHERE o.tenant_id=t.id AND r.tenant_id=t.invited_by AND r.status='paid' AND `+set.countsSQL()+` ORDER BY o.seq LIMIT 1) END
- FROM tenants t WHERE t.invited_by<>'' AND `+cmp.Or(only, `1`), func(rows *sql.Rows) error {
+	if err = eachRow(tx, `SELECT t.id,t.invited_by,(SELECT o.id `+set.fitsSQL()+` AND r.status='paid' ORDER BY o.seq LIMIT 1)
+ FROM tenants t JOIN tenants b ON b.id=t.invited_by WHERE t.invited_by<>'' AND `+notCountedSQL+` AND `+open, func(rows *sql.Rows) error {
 		var v come
-		err := rows.Scan(&v.friend, &v.inviter, &v.order)
-		friends = append(friends, v)
+		var order sql.NullString
+		err := rows.Scan(&v.friend, &v.inviter, &order)
+		if v.order = order.String; order.Valid {
+			friends = append(friends, v)
+		}
 		return err
-	}, args...); err != nil {
+	}); err != nil {
 		return due, err
 	}
-	inviters := map[string]bool{}
 	for _, f := range friends {
-		if !open[f.inviter] {
-			continue
-		}
-		inviters[f.inviter] = true
-		if !f.order.Valid {
-			continue
-		}
-		if _, err = tx.Exec(`INSERT INTO invite_counts(friend_id,tenant_id,order_id,at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, f.friend, f.inviter, f.order.String, now); err != nil {
+		if _, err = tx.Exec(`INSERT INTO invite_counts(friend_id,tenant_id,order_id,at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, f.friend, f.inviter, f.order, now); err != nil {
 			return due, err
 		}
 	}
@@ -290,16 +238,14 @@ func payInvitesTx(tx *sql.Tx, set goalSettings, open map[string]bool, only strin
 		step   int
 	}
 	var reached []reward
-	for _, id := range slices.Sorted(maps.Keys(inviters)) {
-		if err = eachRow(tx, `SELECT s.step FROM invite_steps s WHERE s.need>0 AND s.need<=(SELECT count(*) FROM invite_counts WHERE tenant_id=?1)
- AND NOT EXISTS(SELECT 1 FROM invite_rewards r WHERE r.tenant_id=?1 AND r.step=s.step) ORDER BY s.need`, func(rows *sql.Rows) error {
-			v := reward{tenant: id}
-			err := rows.Scan(&v.step)
-			reached = append(reached, v)
-			return err
-		}, id); err != nil {
-			return due, err
-		}
+	if err = eachRow(tx, `SELECT c.tenant_id,s.step FROM (SELECT tenant_id,count(*) AS n FROM invite_counts GROUP BY tenant_id) c JOIN invite_steps s ON s.need>0 AND s.need<=c.n
+ JOIN tenants b ON b.id=c.tenant_id WHERE NOT EXISTS(SELECT 1 FROM invite_rewards r WHERE r.tenant_id=c.tenant_id AND r.step=s.step) AND `+open+` ORDER BY c.tenant_id,s.need`, func(rows *sql.Rows) error {
+		var v reward
+		err := rows.Scan(&v.tenant, &v.step)
+		reached = append(reached, v)
+		return err
+	}); err != nil {
+		return due, err
 	}
 	last := ""
 	for _, r := range reached {
@@ -575,16 +521,21 @@ type Inviter struct {
 // The console lists so many inviters. The sums are those of all.
 const inviterPage = 200
 
-// InviteGoals lists who has invited somebody, the most friends first. Nobody else can
-// use the database while a query runs, so each of them is on its own and short.
+// InviteGoals lists who has invited somebody, the most friends first. All of it is from
+// the same moment. Nobody else can use the database meanwhile, so it has to be quick.
 func (s *Store) InviteGoals() (v InviteAdmin, err error) {
-	set, err := s.goalSettings()
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return v, err
+	}
+	defer tx.Rollback()
+	set, err := goalSettingsTx(tx)
 	if err != nil {
 		return v, err
 	}
 	v = InviteAdmin{Open: set.open, Version: set.version, Steps: set.steps, Min: set.min, Users: []Inviter{}}
 	users, admins := map[string]*Inviter{}, map[string]bool{}
-	if err = eachRow(s.db, `SELECT t.id,t.name,t.is_admin FROM tenants t WHERE EXISTS(SELECT 1 FROM tenants f WHERE f.invited_by=t.id AND f.invited_by<>'')`, func(rows *sql.Rows) error {
+	if err = eachRow(tx, `SELECT t.id,t.name,t.is_admin FROM tenants t WHERE EXISTS(SELECT 1 FROM tenants f WHERE f.invited_by=t.id AND f.invited_by<>'')`, func(rows *sql.Rows) error {
 		u, admin := &Inviter{}, false
 		err := rows.Scan(&u.ID, &u.Name, &admin)
 		users[u.ID], admins[u.ID] = u, admin
@@ -593,8 +544,8 @@ func (s *Store) InviteGoals() (v InviteAdmin, err error) {
 		return v, err
 	}
 	// The first order that fits is enough for each friend.
-	fits := `EXISTS(SELECT 1 FROM shop_orders o JOIN rebates r ON r.order_id=o.id WHERE o.tenant_id=t.id AND r.tenant_id=t.invited_by AND ` + set.countsSQL() + ` AND r.status=`
-	if err = eachRow(s.db, `SELECT by_id,count(*),sum(state=3),sum(state=2),sum(state=1) FROM (SELECT t.invited_by AS by_id,CASE WHEN EXISTS(SELECT 1 FROM invite_counts c WHERE c.friend_id=t.id) THEN 3
+	fits := `EXISTS(SELECT 1 ` + set.fitsSQL() + ` AND r.status=`
+	if err = eachRow(tx, `SELECT by_id,count(*),sum(state=3),sum(state=2),sum(state=1) FROM (SELECT t.invited_by AS by_id,CASE WHEN NOT `+notCountedSQL+` THEN 3
  WHEN `+fits+`'paid') THEN 2 WHEN `+fits+`'pending') THEN 1 ELSE 0 END AS state FROM tenants t WHERE t.invited_by<>'') GROUP BY by_id`, func(rows *sql.Rows) error {
 		var id string
 		var joined, counted, ready, waiting int64
@@ -613,7 +564,7 @@ func (s *Store) InviteGoals() (v InviteAdmin, err error) {
 	// Everything is added up, so going through a table once and sorting (that is what the
 	// + is for) takes a third of the time of looking every row up by an index.
 	sums := func(query string, add func(u *InviteStats, n int64)) error {
-		return eachRow(s.db, query, func(rows *sql.Rows) error {
+		return eachRow(tx, query, func(rows *sql.Rows) error {
 			var id string
 			var n int64
 			if err := rows.Scan(&id, &n); err != nil {
@@ -638,7 +589,7 @@ func (s *Store) InviteGoals() (v InviteAdmin, err error) {
 		return v, err
 	}
 	got := map[string]bool{} // user and step
-	if err = eachRow(s.db, `SELECT tenant_id||step FROM invite_rewards`, func(rows *sql.Rows) error {
+	if err = eachRow(tx, `SELECT tenant_id||step FROM invite_rewards`, func(rows *sql.Rows) error {
 		var key string
 		err := rows.Scan(&key)
 		got[key] = true
@@ -661,15 +612,6 @@ func (s *Store) InviteGoals() (v InviteAdmin, err error) {
 	})
 	v.Users = v.Users[:min(len(v.Users), inviterPage)]
 	return v, nil
-}
-
-func (s *Store) goalSettings() (goalSettings, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return goalSettings{}, err
-	}
-	defer tx.Rollback()
-	return goalSettingsTx(tx)
 }
 
 // InviteGoalInput is what the administrator decides, all at once.
@@ -731,12 +673,7 @@ func (s *Store) changeGoalTx(tx *sql.Tx, in InviteGoalInput, version, now int64)
 	if in.Open == FeatureOff {
 		return due, nil
 	}
-	set = goalSettings{in.Open, version + 1, in.Min, in.Steps}
-	open, err := openInviters(tx, set)
-	if err != nil {
-		return due, err
-	}
-	return payInvitesTx(tx, set, open, "", now)
+	return payInvitesTx(tx, goalSettings{in.Open, version + 1, in.Min, in.Steps}, now)
 }
 
 // TryInviteGoal says what a change would pay at once. It does all of it and takes it
