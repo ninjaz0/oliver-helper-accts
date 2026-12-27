@@ -9,6 +9,7 @@ import {
 } from './ui.js';
 import { createExclusiveCard } from './exclusive.js';
 import { createInstaller } from './install.js';
+import { trayCheckup } from './checkup.js';
 import { emptyShop } from './shop.js';
 
 const MAX_HEIGHT = 820; // with every notice at once, see maxPopoverHeight
@@ -267,6 +268,7 @@ function renderFoot(snap, ro) {
     session.view?.shop ? btn({ label: '商店', icon: 'bag', variant: 'ghost', size: 'sm', fkey: 'foot:shop', onClick: () => openShop() }) : null,
     portal ? btn({ label: '门户', ext: true, variant: 'ghost', size: 'sm', fkey: 'foot:portal',
       onClick: () => call('open_external', { url: portal }).catch((e) => notices.error(e.message)) }) : null,
+    trayCheckup(session, notices),
     btn({ icon: 'power', iconOnly: true, variant: 'ghost', size: 'sm', title: '退出 Oliver ACCTS', cls: 'pop-foot__quit', fkey: 'foot:quit',
       disabled: !!S.busy,
       busy: quit.loading || (!quit.open && (!!quit.busy || quit.quitting)),

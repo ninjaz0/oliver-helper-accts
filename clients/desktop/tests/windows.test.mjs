@@ -91,7 +91,9 @@ async function page(name, respond = () => undefined) {
   const shared = await import(ui);
   let app;
   if (name) {
-    const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
+    const withUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
+    const checkup = moduleURL(withUI(source('checkup.js')).replace("'./checkup-model.js'", JSON.stringify(moduleURL(source('checkup-model.js')))));
+    const replaceUI = s => withUI(s).replace("'./checkup.js'", JSON.stringify(checkup));
     const exports = { login: 'doLogin, session', settings: 'session, switchTo, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
     const cards = JSON.stringify(moduleURL(replaceUI(source('exclusive.js'))));
@@ -113,6 +115,66 @@ test('window events require exact routing, broadcasts still reach the session', 
     for (const target of [undefined, 'settings', 'popover', 'login']) emit(event, { window: target });
   }
   assert.deepEqual(hits, ['ui:shown', 'ui:hidden', 'ui:reset', 'ui:navigate']);
+});
+
+async function checkupWindow(respond) {
+  const p = await page('settings', respond);
+  p.body.className = 'settings';
+  const content = new Element('div');
+  content.className = 'content';
+  p.body.append(content);
+  p.app.setTab('env');
+  p.calls.length = 0;
+  const entry = p.ids['page-actions'].querySelector('[data-fkey="checkup"]');
+  entry.emit('click');
+  entry.emit('click');
+  assert.deepEqual(p.calls.map(c => c[0]), ['checkup']);
+  await flush();
+  return p;
+}
+
+test('checkup cancels on navigation, network or identity change and discards late responses', async () => {
+  for (const stop of [p => p.app.setTab('general'), p => p.emit('ui:hidden', { window: 'settings' }),
+    p => p.emit('core:push', { event:'snapshot', data:snap(2, { config:{ deviceId:'other' } }) }),
+    () => window.emit('offline')]) {
+    let resolve;
+    const p = await checkupWindow(m => m === 'checkup' ? new Promise(done => { resolve = done; }) : undefined);
+    const exam = p.body.querySelector('.exam');
+    assert.ok(exam.textContent.includes('正在检查'));
+    stop(p);
+    resolve({ site: 'ok', cloud: { result: 'revoked' } });
+    await flush();
+    assert.equal(p.calls.filter(c => c[0] === 'cancel_checkup').length, 1);
+    assert.ok(exam.removed);
+    assert.ok(!exam.textContent.includes('登录已失效'));
+  }
+});
+
+test('checkup previews static content, confirms anonymous destination and distinguishes queued from delivered', async () => {
+  const p = await checkupWindow((m, args) => {
+    if (m === 'checkup') return { site: 'ok', cloud: { result: 'rejected', error: 'PRIVATE' } };
+    if (m === 'preview_report') return { clientReportId:'preview', anonymous:true, destination:'https://example.test',
+      title:args.title, description:args.description, os:'windows', arch:'amd64', appVersion:'0.7.5' };
+    if (m === 'submit_report') return { status:'queued' };
+  });
+  const exam = p.body.querySelector('.exam');
+  exam.querySelector('.exam-primary').emit('click');
+  await flush();
+  const modal = p.body.querySelector('.exam-preview');
+  assert.match(modal.textContent, /example.test/);
+  assert.doesNotMatch(modal.textContent, /PRIVATE/);
+  const send = modal.all().find(el => el.tagName === 'BUTTON' && el.textContent === '发送');
+  assert.ok(send.disabled);
+  assert.deepEqual(p.calls.map(c => c[0]), ['checkup','preview_report']);
+  const checkbox = modal.querySelector('input');
+  checkbox.checked = true;
+  checkbox.emit('change');
+  send.emit('click');
+  await flush();
+  assert.equal(p.calls[2][1].previewId, 'preview');
+  assert.equal(p.calls[2][1].includeLogs, false);
+  assert.match(exam.textContent, /已排队/);
+  assert.doesNotMatch(exam.textContent, /已发送/);
 });
 
 test('late reads, older pushes, stale caches and previous sessions cannot win', async () => {

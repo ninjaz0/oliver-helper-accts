@@ -690,6 +690,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
 
   return {
     render,
+    get viewed() { return viewed; },
     // A push can revoke this card while a pointer is still down.
     checkAccess(v, busyKey) {
       if (!shown) return;

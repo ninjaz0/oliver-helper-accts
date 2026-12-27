@@ -55,7 +55,7 @@ static void acctsReadProxy(acctsProxyInfo *out) {
 		return;
 	}
 	out->ok = 1;
- out->pac = acctsInt(d, CFSTR("ProxyAutoConfigEnable"));
+ out->pac = acctsInt(d, CFSTR("ProxyAutoConfigEnable")) || acctsInt(d, CFSTR("ProxyAutoDiscoveryEnable"));
 	out->httpEnable = acctsInt(d, CFSTR("HTTPEnable"));
 	out->httpPort = acctsInt(d, CFSTR("HTTPPort"));
 	acctsString(d, CFSTR("HTTPProxy"), out->httpHost, (CFIndex)sizeof(out->httpHost));
@@ -101,7 +101,7 @@ func readSystemProxy() proxySettings {
 	if info.ok == 0 {
 		return proxySettings{}
 	}
-	p := proxySettings{PAC: info.pac != 0}
+	p := proxySettings{PAC: info.pac != 0, Disabled: info.pac == 0 && info.httpEnable == 0 && info.httpsEnable == 0 && info.socksEnable == 0}
 	if info.httpEnable != 0 {
 		p.HTTP = joinProxyHost(C.GoString(&info.httpHost[0]), int(info.httpPort))
 	}

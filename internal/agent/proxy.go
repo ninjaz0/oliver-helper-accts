@@ -24,6 +24,7 @@ type proxySettings struct {
 	HTTP, HTTPS, SOCKS string
 	Bypass             []string
 	PAC                bool
+	Disabled           bool // confirmed off, distinct from unavailable settings
 	BypassLocal        bool // <local> / ExcludeSimpleHostnames: names without a dot
 }
 
