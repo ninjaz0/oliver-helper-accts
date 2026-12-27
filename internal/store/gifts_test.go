@@ -502,6 +502,30 @@ func TestGiftKeepsWhatWasAgreed(t *testing.T) {
 	f.giftBooks()
 }
 
+// A gift is not something that its new owner has bought, and money that has arrived
+// for an order is not there for a gift.
+func TestGiftBesideAPurchase(t *testing.T) {
+	f := newShop(t)
+	f.openGifts(FeatureOn)
+	alice, bob := f.quickUser("alice"), f.quickUser("bob")
+	p := f.plus(5000)
+	f.fund(alice, 5000, 0)
+	f.fund(bob, 5000, 0)
+	shop, err := f.st.Shop(bob) // the window to buy is open
+	exclusiveOK(t, err)
+	f.redeem(bob, f.buyGift(alice, p).Code)
+	_, err = f.st.PlaceOrder(bob, OrderRequest{ProductID: p.ID, Price: 5000, Idem: "own", Seen: &SeenShop{After: shop.LastOrder, Version: 1}})
+	exclusiveOK(t, err)
+
+	top, err := f.payFor(alice, p, "", 5000)
+	exclusiveOK(t, err)
+	exclusiveOK(t, f.exec(`UPDATE topups SET status='paid',paid_at=? WHERE no=?`, f.now.Unix(), top.No))
+	f.fund(alice, 5000, 0)
+	_, err = f.st.BuyGift(Buyer{Tenant: alice}, f.giftRequest(p, 5000))
+	wantCode(t, err, "purchase_waiting")
+	f.giftBooks()
+}
+
 func TestGiftAtTheBuyersPrice(t *testing.T) {
 	f := newShop(t)
 	f.openGifts(FeatureOn)
