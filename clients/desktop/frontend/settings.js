@@ -9,6 +9,7 @@ import { carry, enter, still, pressing, sure, openModal, spinner, reportButton,
 import { createAutoSwitch, createExclusiveCard } from './exclusive.js';
 import { createBulletins } from './bulletins.js';
 import { createInstaller } from './install.js';
+import { createCheckup } from './checkup.js';
 import { createShop, emptyShop } from './shop.js';
 
 const TABS = [
@@ -95,6 +96,7 @@ function placeTabs() {
 }
 
 function setTab(tab, section) {
+  checkup.close();
   if (!pages[tab]) tab = 'accounts';
   const changed = tab !== S.tab, order = (id) => TABS.findIndex((t) => t.id === id);
   const side = Math.sign(order(tab) - order(S.tab));
@@ -115,6 +117,7 @@ function setTab(tab, section) {
   render();
   bulletins.navigate(tab === 'accounts' ? section : undefined);
   if (tab === 'shop') shop.open(section);
+  if (tab === 'env' && section === 'checkup-error') checkup.fromTray();
   // The page comes from the side its entry in the rail is on.
   if (changed) enter(pages[tab], { y: 10 * side });
   const target = { update: updateSection, maintenance: maintSection }[section];
@@ -285,7 +288,6 @@ function renderAccounts(snap, v) {
     disabled: !!S.busy || accountsLocked(v),
     onClick: () => (S.swapOpen ? closeSwap() : openSwap()),
   }) : null;
-  preserveFocus(cloudChipSlot, () => fill(cloudChipSlot, ...(chip ? [chip] : [])));
   if (S.swapOpen && (!chip || accountsLocked(v) || v.swapControl?.state !== 'available')) closeSwap(true);
 
   const exclusive = snap?.enrolled && v.userKind === 'exclusive';
@@ -315,6 +317,7 @@ function renderAccounts(snap, v) {
   } else {
     cloudNodes.push(...cloud.map((it) => settingsRow(it, v)));
   }
+  preserveFocus(cloudChipSlot, () => fill(cloudChipSlot, checkup.entry(true), chip));
   preserveFocus(cloudCard, () => reconcile(cloudCard, cloudNodes));
 
   const localNodes = local.length
@@ -332,6 +335,7 @@ function renderHeader(snap, v) {
   if (S.tab !== 'accounts') {
     fill(pillSlot);
     if (S.tab === 'shop') shop.header();
+    else if (S.tab === 'env') preserveFocus(actionsEl, () => fill(actionsEl, checkup.entry()));
     else fill(actionsEl);
     return;
   }
@@ -1086,6 +1090,7 @@ async function previewDiagnostics() {
 function render() {
   bulletins.render();
   const snap = session.snap;
+  checkup.validate();
   if (pressing(render)) {
     exclusiveCard.checkAccess(S.tab === 'accounts' && snap?.enrolled && S.identity === identityKey(snap) ? session.view : null, S.busy);
     return;
@@ -1140,6 +1145,10 @@ function render() {
 
 // ---------- quit (contract §4: the settings window confirms in a modal) ----------
 
+const checkup = createCheckup({ session, notices, navigate: setTab, inventory: () => localInventory, exclusive: exclusiveCard,
+  busy: () => !!S.busy || quitLocked() || !!S.bgBusy,
+  actions: { ...lifeHandlers, login: openLogin, settings: openLoginItems, notice: noticeHandlers.action } });
+
 const quit = createQuitFlow(onQuitChange, session, () => !!S.busy || !!S.bgBusy);
 let quitModal = null;
 
@@ -1174,7 +1183,7 @@ session.onQuitRequested = (p) => {
 
 installGuards({
   onEscape() {
-    if (exclusiveCard.escape()) return;
+    if (checkup.close() || exclusiveCard.escape()) return;
     if (S.swapOpen) return closeSwap();
     call('close_window', { window: 'settings' }).catch(() => {});
   },
@@ -1219,6 +1228,7 @@ onWindow('ui:shown', () => {
   session.refreshDesktop();
 });
 onWindow('ui:reset', () => {
+  checkup.close();
   confirmation?.cancel();
   closeSwap(true);
   exclusiveCard.hide();
@@ -1227,6 +1237,7 @@ onWindow('ui:reset', () => {
 // A notice that is not seen does not use up its time.
 document.addEventListener('visibilitychange', () => document.hidden ? notices.shown('') : render());
 onWindow('ui:hidden', () => {
+  checkup.close();
   S.homeDraft = null;
   settingsVisible = false;
   notices.shown('');

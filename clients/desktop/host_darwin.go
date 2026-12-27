@@ -628,6 +628,9 @@ func (h *macHost) Call(ctx context.Context, m string, raw json.RawMessage) (any,
 	if p := (struct{ Person bool }{}); m == "exclusive_login_cancel" && json.Unmarshal(raw, &p) == nil && p.Person {
 		return h.callDirectly(ctx, m, raw)
 	}
+	if m == "checkup_state" {
+		return h.checkupState(ctx, raw)
+	}
 	if m == "get_snapshot" {
 		// The pages show an older state and stop their buttons when this fails.
 		// Most requests are over in a moment, and a sign-in makes many of them.

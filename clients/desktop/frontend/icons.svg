@@ -11,6 +11,8 @@
   <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7.5 18.5h9.75a4.25 4.25 0 0 0 .55-8.46A6 6 0 0 0 6.2 10.6 4 4 0 0 0 7.5 18.5Z"/></symbol>
   <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4.5" y="5" width="15" height="10.5" rx="1.75"/><path d="M2.5 19h19"/></symbol>
 
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 19a9.5 9.5 0 1 1 16 0M12 6v1.5M6.5 8.5l1 1M17.5 8.5l-1 1M5 14h1.5M19 14h-1.5M7 18l3.5-2"/><circle cx="12" cy="15" r="1.5"/></symbol>
   <!-- 状态 -->
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
   <!-- 勾的描边继承宿主的 stroke（由 .check-solid 设置），因为 CSP 下表现属性不能用 var -->

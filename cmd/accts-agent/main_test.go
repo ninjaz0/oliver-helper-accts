@@ -35,3 +35,20 @@ func TestInspectingWritesNothing(t *testing.T) {
 		t.Fatal(f, err)
 	}
 }
+
+func TestCheckupInspectCloud(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(root, "home"))
+	args := []string{"inspect-cloud", "-checkup", "-state-dir", filepath.Join(root, "missing")}
+	var out, diag bytes.Buffer
+	var state struct{ Result string }
+	if rc := run(args, strings.NewReader(`{"deviceId":"d"}`), &out, &diag); rc != 0 || json.Unmarshal(out.Bytes(), &state) != nil || state.Result != "unknown" {
+		t.Fatal(rc, diag.String(), out.String())
+	}
+	if rc := run(args, strings.NewReader("{"), &out, &diag); rc != 2 {
+		t.Fatal(rc)
+	}
+	if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+		t.Fatal(files, err)
+	}
+}

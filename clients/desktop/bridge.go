@@ -98,6 +98,8 @@ const diagnosticsFileName = "oliver-accts-diagnostics.json"
 // to agent.CoreMethods. Anything not listed here or in agent.CoreMethods is rejected
 // before it reaches any code path.
 var shellMethods = map[string]bool{
+	"checkup":                   true,
+	"cancel_checkup":            true,
 	"record_ui_error":           true,
 	"get_background_state":      true,
 	"set_background_hosting":    true,
@@ -133,7 +135,7 @@ var shellMethods = map[string]bool{
 // isBridgeMethod reports whether the WebView may call method.
 func isBridgeMethod(method string) bool {
 	switch method {
-	case "hello", "prepare_shutdown",
+	case "hello", "prepare_shutdown", "checkup_state",
 		// The shell updates by itself, see updates.go.
 		"prepare_update", "set_update_lock",
 		// Only this shell drives a sign-in, see signin.go.
@@ -152,6 +154,7 @@ func isBridgeMethod(method string) bool {
 // oauth.SanitizeError. The one exception is exclusive_secret, which returns a
 // password or a current code of the user's own card to a trusted app window.
 type Bridge struct {
+	jobs    checkupJobs
 	core    coreCaller
 	host    shellHost
 	updates *updateController
@@ -217,7 +220,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		"set_exclusive_current", "set_exclusive_auto_switch", "exclusive_secret", "copy_secret", "refresh_exclusive", "ip_continue",
 		"start_card_signin", "show_card_signin", "stop_card_signin", "cancel_card_signin", "install_chatgpt", "install_codex",
 		"update_preferences", "set_background_hosting", "set_hosting_intent", "stop_hosting", "retry_pending_return",
-		"retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
+		"checkup", "retry_desktop", "quit_app", "apply_update_now", "logout", "reset_identity":
 		if !b.host.trustedWindow(ctx) {
 			return nil, errors.New("请从应用窗口确认操作")
 		}
@@ -226,7 +229,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
-		"probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
+		"checkup", "cancel_checkup", "probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
 		"install_chatgpt", "install_codex", "ui_ready", "resize_popover", "open_window", "close_window", "open_external", "quit_app", "stay":
 	// open_external only hands a validated https URL to the browser; read-only users
 	// need it to reach the portal and the installer the read-only text points them to.
@@ -386,6 +389,8 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		return b.installCall(b.install, params)
 	case "install_codex":
 		return b.installCall(b.codex, params)
+	case "checkup", "cancel_checkup":
+		return b.checkup(ctx, method, params)
 	case "probe_components":
 		rows, at := agent.ProbeDesktopComponents()
 		return map[string]any{"components": rows, "inventoryAt": at}, nil
@@ -437,6 +442,10 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 			return nil, errors.New("未知页面")
 		}
 		switch p.Section {
+		case "checkup-error":
+			if p.Window != windowSettings || p.Tab != "env" {
+				return nil, errors.New("请在环境页开始体检")
+			}
 		case "feedback":
 			if p.Window != windowSettings {
 				return nil, errors.New("请在设置中反馈问题")

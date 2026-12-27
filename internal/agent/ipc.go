@@ -1226,6 +1226,12 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 
 func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
+	case "checkup_state":
+		var expected UIConfig
+		if json.Unmarshal(raw, &expected) != nil {
+			return CheckupState{Result: "unknown"}, nil
+		}
+		return c.checkupState(ctx, expected), nil
 	case "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report":
 		var p ReportParams
 		if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {

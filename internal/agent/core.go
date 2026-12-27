@@ -39,7 +39,7 @@ var (
 var CoreMethods = []string{
 	"hello", "stop_hosting", "retry_pending_return", "resolve_conflict", "set_hosting_intent",
 	"stop_hosting_if_match", "retry_pending_return_if_match", "update_preferences_if_match",
-	"get_snapshot",
+	"get_snapshot", "checkup_state",
 	"prepare_update", "set_update_lock",
 	"retry_desktop",
 	"export_diagnostics", "retry_crash_report", "get_pending_crashes", "dismiss_crash", "preview_report", "submit_report", "get_report_outbox", "delete_queued_report",

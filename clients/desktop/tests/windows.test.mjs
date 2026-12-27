@@ -91,7 +91,9 @@ async function page(name, respond = () => undefined) {
   const shared = await import(ui);
   let app;
   if (name) {
-    const replaceUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
+    const withUI = s => s.replace("'./ui.js'", JSON.stringify(ui));
+    const checkup = moduleURL(withUI(source('checkup.js')).replace("'./checkup-model.js'", JSON.stringify(moduleURL(source('checkup-model.js')))));
+    const replaceUI = s => withUI(s).replace("'./checkup.js'", JSON.stringify(checkup));
     const exports = { login: 'doLogin, session', settings: 'session, switchTo, changeHomes, changeDedicated, feedbackDialog, outbox, setTab, componentsCard, homesCard, expiryDesc, launchDesc, bgDesc',
       popover: 'session, onRowClick, overlay, S, closeDrawers, quit, doSwitch' }[name];
     const cards = JSON.stringify(moduleURL(replaceUI(source('exclusive.js'))));
@@ -114,6 +116,67 @@ test('window events require exact routing, broadcasts still reach the session', 
     for (const target of [undefined, 'settings', 'popover', 'login']) emit(event, { window: target });
   }
   assert.deepEqual(hits, ['ui:shown', 'ui:hidden', 'ui:reset', 'ui:navigate']);
+});
+
+async function checkupWindow(respond) {
+  const p = await page('settings', respond);
+  p.body.className = 'settings';
+  const content = new Element('div');
+  content.className = 'content';
+  p.body.append(content);
+  p.app.setTab('env');
+  p.calls.length = 0;
+  const entry = p.ids['page-actions'].querySelector('[data-fkey="checkup"]');
+  entry.emit('click');
+  entry.emit('click');
+  assert.deepEqual(p.calls.map(c => c[0]), ['checkup']);
+  await flush();
+  return p;
+}
+
+test('checkup cancels on navigation, network or identity change and discards late responses', async () => {
+  for (const stop of [p => p.app.setTab('general'), p => p.emit('ui:hidden', { window: 'settings' }),
+    p => p.emit('core:push', { event:'snapshot', data:snap(2, { config:{ deviceId:'other' } }) }),
+    () => window.emit('offline')]) {
+    let resolve;
+    const p = await checkupWindow(m => m === 'checkup' ? new Promise(done => { resolve = done; }) : undefined);
+    const exam = p.body.querySelector('.exam');
+    assert.ok(exam.textContent.includes('正在检查'));
+    assert.equal(exam.querySelector('progress').getAttribute('aria-label'), '体检进度');
+    stop(p);
+    resolve({ site: 'ok', cloud: { result: 'revoked' } });
+    await flush();
+    assert.equal(p.calls.filter(c => c[0] === 'cancel_checkup').length, 1);
+    assert.ok(exam.removed);
+    assert.ok(!exam.textContent.includes('登录已失效'));
+  }
+});
+
+test('checkup previews static content, confirms anonymous destination and distinguishes queued from delivered', async () => {
+  const p = await checkupWindow((m, args) => {
+    if (m === 'checkup') return { site: 'ok', cloud: { result: 'rejected', error: 'PRIVATE' } };
+    if (m === 'preview_report') return { clientReportId:'preview', anonymous:true, destination:'https://example.test',
+      title:args.title, description:args.description, os:'windows', arch:'amd64', appVersion:'0.7.5' };
+    if (m === 'submit_report') return { status:'queued' };
+  });
+  const exam = p.body.querySelector('.exam');
+  exam.querySelector('.exam-primary').emit('click');
+  await flush();
+  const modal = p.body.querySelector('.exam-preview');
+  assert.match(modal.textContent, /example.test/);
+  assert.doesNotMatch(modal.textContent, /PRIVATE/);
+  const send = modal.all().find(el => el.tagName === 'BUTTON' && el.textContent === '发送');
+  assert.ok(send.disabled);
+  assert.deepEqual(p.calls.map(c => c[0]), ['checkup','preview_report']);
+  const checkbox = modal.querySelector('input');
+  checkbox.checked = true;
+  checkbox.emit('change');
+  send.emit('click');
+  await flush();
+  assert.equal(p.calls[2][1].previewId, 'preview');
+  assert.equal(p.calls[2][1].includeLogs, false);
+  assert.match(exam.textContent, /已排队/);
+  assert.doesNotMatch(exam.textContent, /已发送/);
 });
 
 test('late reads, older pushes, stale caches and previous sessions cannot win', async () => {
@@ -1141,4 +1204,71 @@ test('a withdrawn item reports a change on initial open', async () => {
   await flush();
   assert.match(body.querySelector('.bulletin-scroll').textContent, /公告已变化/);
   emit('core:push', { event: 'snapshot', data: snap(2) });
+});
+
+test('checkup keeps a result across connectivity, address and status changes, closes on account change', async () => {
+  const p = await checkupWindow(m => m === 'checkup' ? { site: 'ok', cloud: { result: 'rejected' } } : undefined);
+  const exam = p.body.querySelector('.exam');
+  const push = data => p.emit('core:push', { event: 'snapshot', data });
+  push(snap(2, { address: { place: 'A' } }));
+  push(snap(3, { address: {}, grant: { generation: 3 }, view: { lifecycle: { desktopPhase: 'waiting_install' } } }));
+  push(snap(4, { address: { place: 'B' } }));
+  window.emit('offline');
+  assert.ok(!exam.removed);
+  push(snap(5, { activeAccount: { source: 'cloud', id: 'b' } }));
+  await flush();
+  assert.ok(exam.removed);
+  assert.match(p.body.textContent, /账号已变化/);
+});
+
+test('checkup follows the account across grant renewal and a transient install', async () => {
+  const snapshot = (revision, accountId, activeAccount) => snap(revision, {
+    grant: { accountId, generation: revision, grantId: 'grant-' + revision }, activeAccount,
+  });
+  const p = await checkupWindow(m => {
+    if (m === 'get_snapshot') return snapshot(1, 'a', { source: 'cloud', id: 'grant-1' });
+    if (m === 'checkup') return { site: 'ok', cloud: { result: 'rejected' } };
+  });
+  const exam = p.body.querySelector('.exam');
+  const push = data => p.emit('core:push', { event: 'snapshot', data });
+  push(snapshot(2, 'a', { source: 'none' }));
+  push(snapshot(3, 'a', { source: 'cloud', id: 'grant-3' }));
+  assert.ok(!exam.removed);
+  push(snapshot(4, 'b', { source: 'cloud', id: 'grant-4' }));
+  await flush();
+  assert.ok(exam.removed);
+});
+
+test('checkup ignores a temporarily empty address during a probe', async () => {
+  let resolve;
+  const p = await checkupWindow(m => m === 'checkup' ? new Promise(done => { resolve = done; }) : undefined);
+  const exam = p.body.querySelector('.exam');
+  for (const [i, place] of ['A', '', 'A'].entries()) p.emit('core:push', { event:'snapshot', data:snap(i + 2, { address: { place } }) });
+  assert.ok(!exam.removed);
+  p.emit('core:push', { event:'snapshot', data:snap(5, { address: { place: 'B' } }) });
+  assert.ok(exam.removed);
+  resolve({});
+  await flush();
+});
+
+test('failed checkup preview can retry with either report button', async () => {
+  for (const primary of [true, false]) {
+    let attempts = 0;
+    const p = await checkupWindow((m, args) => {
+      if (m === 'checkup') return { site: 'ok', cloud: { result: primary ? 'rejected' : 'revoked' } };
+      if (m === 'preview_report') {
+        if (!attempts++) throw new Error('PRIVATE');
+        return { clientReportId:'preview', anonymous:false, destination:'https://example.test', title:args.title, description:args.description };
+      }
+    });
+    const exam = p.body.querySelector('.exam');
+    for (let i = 0; i < 2; i++) {
+      exam.querySelector(primary ? '.exam-primary' : '.exam-report').emit('click');
+      await flush();
+      if (!i) assert.match(exam.textContent, /无法预览/);
+    }
+    assert.ok(p.body.querySelector('.exam-preview'));
+    assert.doesNotMatch(exam.textContent, /无法预览/);
+    assert.equal(attempts, 2);
+  }
 });

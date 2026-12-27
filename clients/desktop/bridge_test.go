@@ -255,7 +255,7 @@ func TestBridgeRejectsUnknownMethods(t *testing.T) {
 // internalMethod: the pages never see passwords and links of a sign-in, nor the
 // link of a payment.
 func internalMethod(m string) bool {
-	return m == "hello" || m == "prepare_shutdown" || m == "prepare_update" || m == "set_update_lock" || strings.HasPrefix(m, "exclusive_login_") || m == "shop_payment_link"
+	return m == "hello" || m == "checkup_state" || m == "prepare_shutdown" || m == "prepare_update" || m == "set_update_lock" || strings.HasPrefix(m, "exclusive_login_") || m == "shop_payment_link"
 }
 
 func TestBridgeShop(t *testing.T) {
