@@ -5,7 +5,6 @@ import (
 	"testing"
 )
 
-// Keep these regressions runnable against the previous report format.
 func financeAudit(t *testing.T, f *shopFixture, id, action, actor, card, detail string) {
 	t.Helper()
 	_, err := f.st.db.Exec("INSERT INTO audit_logs(id,action,actor,target_id,detail,at) VALUES(?,?,?,?,?,?)", id, action, actor, card, detail, f.now.Unix())
@@ -126,13 +125,15 @@ func TestFinanceSkipPeriod(t *testing.T) {
 		if repeat == "year" {
 			date = e.Day
 		}
-		replacement := FinanceRecord{Kind: "expense", Day: date, Amount: finAmount(700), Name: "demo", Category: "其他", ID: NewID("fin")}
-		save(FinanceRecord{Kind: "skip", Ref: e.ID, Day: date}, replacement)
-		e.Day = "2026-11-10"
+		e.Scope, e.Version, e.Period, e.Day, e.Amount = "single", 1, date[:7], date, finAmount(700)
 		if repeat == "year" {
-			e.Day = "2026-12-10"
+			e.Period = date[:4]
 		}
-		e.Version = 1
+		save(e)
+		e.Scope, e.Version, e.Day, e.Amount = "series", 2, "10", finAmount(1000)
+		if repeat == "year" {
+			e.Day = "12-10"
+		}
 		save(e)
 		r := financeRange(t, f, "2026-11-01", "2026-12-19")
 		want := int64(1700)
@@ -142,11 +143,8 @@ func TestFinanceSkipPeriod(t *testing.T) {
 		if r.Total.Other != want {
 			t.Errorf("%s %v", repeat, r.Total)
 		}
-		replacement.Version = 1
-		replacement.Deleted = true
-		e.Version = 2
-		e.Deleted = true
-		save(e, replacement)
+		e.Version, e.Deleted = 3, true
+		save(e)
 	}
 }
 func TestFinanceLastCardMismatch(t *testing.T) {

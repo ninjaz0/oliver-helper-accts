@@ -121,7 +121,7 @@ func TestFinanceExamples(t *testing.T) {
 				b = finFixture()
 				b.credits = []finPayment{{"pay", jan, 10100, 0}}
 				b.records["rate"] = FinanceRecord{Kind: "rate", Amount: finAmount(50), Day: "2026-01-01"}
-				b.records["rent"] = FinanceRecord{Kind: "expense", Day: "2026-01-31", Repeat: "month", Until: "2026-03-01", Amount: finAmount(1200)}
+				b.records["rent"] = FinanceRecord{Kind: "expense", Period: "2026-01", Repeat: "month", Until: "2026-03", Rules: []financeRule{{From: "2026-01", Day: "31", Amount: 1200}}}
 			}
 			b.reconcile()
 			r := b.report(finTime("01-01").AddDate(-1, 0, 0), from, finTime("03-31"), from.AddDate(0, 0, -1).Format(time.DateOnly))
@@ -202,8 +202,7 @@ func TestFinanceRandom(t *testing.T) {
 		// January and March still occur after the schedule moves. February
 		// remains excluded even when it was skipped on a different day.
 		fee := rng.Int64N(900) + 1
-		b.records["series"] = FinanceRecord{ID: "series", Kind: "expense", Day: fmt.Sprintf("2026-01-%02d", rng.IntN(29)+2), Repeat: "month", Amount: finAmount(fee)}
-		b.records["skip"] = FinanceRecord{Kind: "skip", Ref: "series", Day: fmt.Sprintf("2026-02-%02d", rng.IntN(28)+1)}
+		b.records["series"] = FinanceRecord{Kind: "expense", Repeat: "month", Period: "2026-01", Rules: []financeRule{{From: "2026-01", Day: fmt.Sprintf("%02d", rng.IntN(29)+2), Amount: fee}}, Singles: map[string]*financeRule{"2026-02": nil}}
 		b.reconcile()
 		got := b.report(finTime("01-01").AddDate(-1, 0, 0), finTime("01-01"), finTime("04-01"), "2025-12-31")
 		profit := cash - 2*fee
@@ -364,16 +363,16 @@ func TestFinanceDirectAndRecurrence(t *testing.T) {
 	exclusiveOK(t, s.AssignExclusive(id, u, "platform"))
 	entry := FinanceRecord{ID: NewID("fin"), Kind: "expense", Day: "2026-01-31", Repeat: "month", Amount: finAmount(1000), Name: "demo", Category: "example"}
 	exclusiveOK(t, s.SaveFinance(t.Context(), []FinanceRecord{{Kind: "sale", Account: id, Amount: finAmount(7500)}, {Kind: "cost", Account: id, Amount: finAmount(3000)}, entry}, "platform"))
-	entry.Version = 1
-	entry.Until = "2026-04-01"
-	exclusiveOK(t, s.SaveFinance(t.Context(), []FinanceRecord{entry, {Kind: "skip", Ref: entry.ID, Day: "2026-02-28"}}, "platform"))
+	entry.Scope, entry.Version, entry.Period, entry.Deleted = "single", 1, "2026-02", true
+	exclusiveOK(t, s.SaveFinance(t.Context(), []FinanceRecord{entry}, "platform"))
+	entry.Scope, entry.Version, entry.Period, entry.Deleted = "stop", 2, "2026-04", false
+	exclusiveOK(t, s.SaveFinance(t.Context(), []FinanceRecord{entry}, "platform"))
 	r, err := s.Finance(t.Context(), "2026-01-01", "2026-12-19", "", "")
 	exclusiveOK(t, err)
 	if r.Total.Profit != 2500 || r.Total.Other != 2000 || r.Entries[0].Date != "2026-03-31" || r.Products["direct"].Profit != 4500 {
 		t.Fatal(r.Total, r.Entries)
 	}
-	entry.Version = 2
-	entry.Deleted = true
+	entry.Scope, entry.Version, entry.Period, entry.Deleted = "series", 3, "2026-01", true
 	exclusiveOK(t, s.SaveFinance(t.Context(), []FinanceRecord{entry}, "platform"))
 	r, err = s.Finance(t.Context(), "2026-01-01", "2026-12-19", "", "")
 	exclusiveOK(t, err)
@@ -603,27 +602,6 @@ func TestFinanceMatchBeforeLaterDelivery(t *testing.T) {
 	}
 }
 
-func TestFinanceSplitSeries(t *testing.T) {
-	f := newShop(t)
-	old := FinanceRecord{Kind: "expense", ID: NewID("fin"), Category: "其他", Name: "示例", Day: "2026-08-15", Repeat: "month", Amount: finAmount(1000)}
-	save := func(items ...FinanceRecord) error { return f.st.SaveFinance(t.Context(), items, "platform") }
-	exclusiveOK(t, save(old))
-	exclusiveOK(t, save(FinanceRecord{Kind: "skip", Ref: old.ID, Day: "2026-11-15"}))
-	next := old
-	next.Series, next.ID, next.Amount, next.Day = old.ID, NewID("fin"), finAmount(1500), "2026-10-10"
-	old.Until, old.Version = "2026-10-15", 1
-	bad := next
-	bad.Amount = nil
-	if save(old, bad) == nil {
-		t.Fatal("accepted partial edit")
-	}
-	exclusiveOK(t, save(old, next))
-	r := financeRange(t, f, "2026-08-01", "2026-12-19")
-	if len(r.Entries) != 4 || r.Total.Other != 5000 || r.Days["2026-11-10"] != nil || r.Days["2026-09-15"].Other != 1000 || r.Days["2026-10-10"].Other != 1500 {
-		t.Fatal(r.Total, r.Entries)
-	}
-}
-
 func TestFinanceRecoveryAfterTransferAndPool(t *testing.T) {
 	b := finFixture()
 	at := finTime("01-01").Unix()
@@ -639,31 +617,6 @@ func TestFinanceRecoveryAfterTransferAndPool(t *testing.T) {
 	r := b.report(finTime("01-01").AddDate(-1, 0, 0), finTime("01-01"), finTime("03-31"), "2025-12-31")
 	if r.Total.Cost != 2900 || r.Total.Pool != 2000 || r.Days["2026-01-15"].Account != -400 || r.Days["2026-03-01"].Loss != -1200 {
 		t.Fatal(r.Total)
-	}
-}
-
-func TestFinanceSplitShortMonth(t *testing.T) {
-	f := newShop(t)
-	for _, repeat := range []string{"month", "year"} {
-		e := FinanceRecord{ID: NewID("fin"), Kind: "expense", Name: "示例", Category: "其他", Repeat: repeat, Day: "2026-01-31", Amount: finAmount(1000)}
-		from, want := "2026-02-28", "2026-03-31"
-		if repeat == "year" {
-			e.Day, from, want = "2024-02-29", "2025-02-28", "2028-02-29"
-		}
-		exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{e}, "platform"))
-		next := e
-		e.Until, e.Version = from, 1
-		next.Day, next.Series, next.ID, next.Amount = from, e.ID, NewID("fin"), finAmount(1200)
-		exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{e, next}, "platform"))
-		next.Version = 1
-		exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{next}, "platform"))
-		b, err := f.st.readFinance(t.Context())
-		exclusiveOK(t, err)
-		d, err := finDate(want)
-		exclusiveOK(t, err)
-		if len(occurrences(b.records[next.ID], d, d)) != 1 {
-			t.Fatal(repeat, want, b.records[next.ID])
-		}
 	}
 }
 

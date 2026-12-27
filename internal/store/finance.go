@@ -30,22 +30,24 @@ func finDate(day string) (time.Time, error) {
 
 // An absent amount is different from a deliberately free purchase.
 type FinanceRecord struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	Account   string `json:"account,omitempty"`
-	Ref       string `json:"ref,omitempty"`
-	Amount    *int64 `json:"amount"`
-	Day       string `json:"day,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Category  string `json:"category,omitempty"`
-	Note      string `json:"note,omitempty"`
-	Series    string `json:"series,omitempty"`
-	Anchor    int    `json:"anchor,omitempty"`    // original day when a series was split in a short month
-	Confirmed bool   `json:"confirmed,omitempty"` // a manual resolution, not a reason-only edit
-	Repeat    string `json:"repeat,omitempty"`
-	Until     string `json:"until,omitempty"` // first excluded day
-	Version   int64  `json:"version"`
-	Deleted   bool   `json:"deleted,omitempty"`
+	ID        string                  `json:"id"`
+	Kind      string                  `json:"kind"`
+	Account   string                  `json:"account,omitempty"`
+	Ref       string                  `json:"ref,omitempty"`
+	Amount    *int64                  `json:"amount"`
+	Day       string                  `json:"day,omitempty"`
+	Name      string                  `json:"name,omitempty"`
+	Category  string                  `json:"category,omitempty"`
+	Note      string                  `json:"note,omitempty"`
+	Period    string                  `json:"period,omitempty"`
+	Scope     string                  `json:"scope,omitempty"`
+	Rules     []financeRule           `json:"rules,omitempty"`
+	Singles   map[string]*financeRule `json:"singles,omitempty"`
+	Confirmed bool                    `json:"confirmed,omitempty"` // a manual resolution, not a reason-only edit
+	Repeat    string                  `json:"repeat,omitempty"`
+	Until     string                  `json:"until,omitempty"` // first excluded period
+	Version   int64                   `json:"version"`
+	Deleted   bool                    `json:"deleted,omitempty"`
 }
 
 func financeItem(tx *sql.Tx, id string) (FinanceRecord, error) {
@@ -93,7 +95,7 @@ func (s *Store) SaveFinance(ctx context.Context, items []FinanceRecord, actor st
 	seen := map[string]bool{}
 	today := finDay(s.Now().Unix())
 	for _, r := range items {
-		r.Anchor, r.Confirmed = 0, false
+		r.Confirmed = false
 		if r.Kind == "match" {
 			_, r.Confirmed = book.matches[r.Ref]
 			if seen["matched:"+r.Account] {
@@ -111,9 +113,6 @@ func (s *Store) SaveFinance(ctx context.Context, items []FinanceRecord, actor st
 				return err
 			}
 		}
-		if (r.Kind == "expense" || r.Kind == "income") && r.Day > today {
-			return fmt.Errorf("%w: 收支日期不能晚于今天", ErrInvalid)
-		}
 		r.Name = strings.TrimSpace(r.Name)
 		r.Category = strings.TrimSpace(r.Category)
 		if err := r.validate(tx); err != nil {
@@ -127,12 +126,14 @@ func (s *Store) SaveFinance(ctx context.Context, items []FinanceRecord, actor st
 		if err != nil {
 			return err
 		}
-		changedTarget := old.ID != "" && (old.Kind != r.Kind || old.Series != r.Series || old.Account != r.Account && r.Kind != "match" || old.Ref != r.Ref)
+		changedTarget := old.ID != "" && (old.Kind != r.Kind || old.Account != r.Account && r.Kind != "match" || old.Ref != r.Ref)
 		if old.Version != r.Version || changedTarget || old.Deleted && r.Kind != "match" || r.Deleted && (old.ID == "" || old.Deleted || old.Account != r.Account) {
 			return fmt.Errorf("%w: 记录已变化，请刷新后重试", ErrConflict)
 		}
-		if old.Day == r.Day && old.Repeat == r.Repeat && old.ID != "" {
-			r.Anchor = old.Anchor
+		if r.Kind == "expense" || r.Kind == "income" {
+			if err := r.editEntry(old, today); err != nil {
+				return err
+			}
 		}
 		if r.Deleted {
 			r = old
@@ -166,7 +167,7 @@ func (s *Store) SaveFinance(ctx context.Context, items []FinanceRecord, actor st
 
 func (r *FinanceRecord) validate(tx *sql.Tx) error {
 	invalid := fmt.Errorf("%w: 请检查财务记录的账号、日期和金额", ErrInvalid)
-	for _, s := range []string{r.ID, r.Account, r.Ref, r.Series, r.Day, r.Until, r.Name, r.Category, r.Note} {
+	for _, s := range []string{r.ID, r.Account, r.Ref, r.Period, r.Scope, r.Day, r.Name, r.Category, r.Note} {
 		if len([]rune(s)) > 200 || strings.IndexFunc(s, unicode.IsControl) >= 0 {
 			return invalid
 		}
@@ -174,20 +175,20 @@ func (r *FinanceRecord) validate(tx *sql.Tx) error {
 	if r.Amount != nil && (*r.Amount < 0 || *r.Amount > 10000000000) {
 		return invalid
 	}
-	if r.Day != "" {
-		if _, err := finDate(r.Day); err != nil {
-			return err
-		}
-	}
-	if r.Until != "" {
-		if _, err := finDate(r.Until); err != nil || r.Until < r.Day {
-			return invalid
-		}
-	}
-	if r.Kind != "expense" && r.Kind != "income" && (r.Repeat != "" || r.Until != "" || r.Series != "") {
+	if r.Until != "" || r.Rules != nil || r.Singles != nil {
 		return invalid
 	}
-	if r.Kind != "sale" && r.Kind != "skip" && r.Kind != "match" && r.Ref != "" {
+	if r.Kind != "expense" && r.Kind != "income" {
+		if r.Repeat != "" || r.Period != "" || r.Scope != "" {
+			return invalid
+		}
+		if r.Day != "" {
+			if _, err := finDate(r.Day); err != nil {
+				return err
+			}
+		}
+	}
+	if r.Kind != "sale" && r.Kind != "match" && r.Ref != "" {
 		return invalid
 	}
 	if r.Account != "" && r.Kind != "cost" && r.Kind != "sale" && r.Kind != "recovery" && r.Kind != "loss" && r.Kind != "match" {
@@ -215,43 +216,8 @@ func (r *FinanceRecord) validate(tx *sql.Tx) error {
 			return invalid
 		}
 		r.ID = "rate:" + r.Day
-	case "skip":
-		source, err := financeItem(tx, r.Ref)
-		if err != nil {
-			return err
-		}
-		if source.Repeat == "" || source.Deleted || r.Day == "" || r.Deleted {
-			return invalid
-		}
-		day, _ := finDate(r.Day)
-		if len(occurrences(source, day, day)) != 1 {
-			return invalid
-		}
-		r.ID = "skip:" + r.Ref + ":" + r.Day
-		r.Series = source.Series
 	case "expense", "income":
-		if r.Amount == nil || *r.Amount == 0 || r.Day == "" || r.Name == "" || r.Category == "" || r.Account != "" {
-			return invalid
-		}
-		if r.Series != "" && r.Version == 0 {
-			source, err := financeItem(tx, r.Series)
-			if err != nil {
-				return err
-			}
-			if source.Kind != r.Kind || source.Repeat == "" || source.Until == "" || source.Deleted {
-				return invalid
-			}
-			if source.Until == r.Day && source.Repeat == r.Repeat {
-				start, _ := finDate(source.Day)
-				r.Anchor = max(start.Day(), source.Anchor)
-			}
-			if source.Series != "" {
-				r.Series = source.Series
-			}
-		}
-		if r.Repeat != "" && r.Repeat != "month" && r.Repeat != "year" {
-			return invalid
-		}
+		// Validate against the current revision in editEntry.
 	case "loss":
 		if r.Account == "" || r.Day == "" || r.Name == "" {
 			return invalid

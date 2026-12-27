@@ -170,7 +170,20 @@ func (s *Store) loadFinance(ctx context.Context, z financeStamp) (*financeBook, 
 			return err
 		}
 		if r.Kind == "expense" || r.Kind == "income" {
-			b.categories = append(b.categories, r.Category)
+			if r.Repeat != "" && (len(r.Rules) == 0 || r.Rules[0].From != r.Period || !validPeriod(r.Repeat, r.Period)) {
+				return fmt.Errorf("收支系列缺少起始期")
+			}
+			if r.Category != "" {
+				b.categories = append(b.categories, r.Category)
+			}
+			for _, v := range r.Rules {
+				b.categories = append(b.categories, v.Category)
+			}
+			for _, v := range r.Singles {
+				if v != nil {
+					b.categories = append(b.categories, v.Category)
+				}
+			}
 		}
 		if !r.Deleted || r.Kind == "match" {
 			b.records[r.ID] = r
@@ -353,6 +366,7 @@ func (b *financeBook) reconcile() {
 	}
 	history := map[string][]string{}
 	beforeReissue := map[string]string{}
+	lastCard := map[string]string{}
 	current := map[string]string{}
 	seenAuto := map[finMoment]bool{}
 	var events []replacement
@@ -388,6 +402,7 @@ func (b *financeBook) reconcile() {
 			choices := append(slices.Clone(history[order]), auto...)
 			// last_card_id describes only the latest replacement of this order.
 			if old := b.orders[order].last; last[order] == a.id && old != "" {
+				lastCard[a.id] = old
 				choices = append(choices, old)
 				if old != id {
 					id = ""
@@ -425,7 +440,8 @@ func (b *financeBook) reconcile() {
 			seen := map[string]bool{}
 			for _, candidate := range e.choices {
 				c := b.cards[candidate]
-				if seen[candidate] || c == nil || c.pool || c.created > e.at || candidate != m.Account && (candidate == b.orders[e.order].card || c.delivered > e.at) {
+				verified := candidate == m.Account || candidate == lastCard[e.ref]
+				if seen[candidate] || c == nil || c.pool || c.created > e.at || candidate != m.Account && candidate == b.orders[e.order].card || !verified && c.delivered > e.at {
 					continue
 				}
 				seen[candidate] = true
@@ -437,10 +453,10 @@ func (b *financeBook) reconcile() {
 						choice.Assigned = finDay(d.at)
 					}
 				}
-				if candidate != m.Account && choice.Assigned == "" && len(c.deliveries) > 0 && c.delivered <= e.at {
+				if !verified && choice.Assigned == "" && len(c.deliveries) > 0 && c.delivered <= e.at {
 					continue
 				}
-				if candidate != m.Account && choice.Assigned == "" && c.order != "" && c.order != e.order && c.delivered <= e.at {
+				if !verified && choice.Assigned == "" && c.order != "" && c.order != e.order && c.delivered <= e.at {
 					continue
 				}
 				issue.Choices = append(issue.Choices, choice)
@@ -489,7 +505,7 @@ func (b *financeBook) reconcile() {
 			if c.lossRef == "" || c.lossRef == ref || c.lossOrder != issue.Order {
 				return false
 			}
-			return beforeReissue[ref] != v.ID && b.records["match:"+ref].Account != v.ID
+			return lastCard[ref] != v.ID && beforeReissue[ref] != v.ID && b.records["match:"+ref].Account != v.ID
 		})
 		b.matches[ref] = issue
 	}

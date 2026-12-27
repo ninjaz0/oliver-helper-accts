@@ -202,16 +202,6 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 		}
 	}
 	slices.Sort(r.Categories[6:])
-	// Match legacy skip rows by occurrence month/year, even when the
-	// anchor date has since moved.
-	skipped := map[string]bool{}
-	for _, e := range b.records {
-		if e.Kind == "skip" {
-			key := cmp.Or(e.Series, e.Ref)
-			skipped[key+":"+e.Day[:7]] = true
-			skipped[key+":"+e.Day[:4]] = true
-		}
-	}
 	recoveries := map[string][]FinanceRecord{}
 	for _, e := range b.records {
 		switch e.Kind {
@@ -220,21 +210,18 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 		case "recovery":
 			recoveries[e.Account] = append(recoveries[e.Account], e)
 		case "income", "expense":
-			for _, d := range occurrences(e, start, z) {
-				if skipped[cmp.Or(e.Series, e.ID)+":"+periodKey(e.Repeat, d.Format(time.DateOnly))] {
-					continue
-				}
+			e.eachEntry(start, z, func(row FinanceEntry, d time.Time) {
 				v := FinanceTotals{}
 				if e.Kind == "income" {
-					v.OtherIncome = *e.Amount
+					v.OtherIncome = *row.Amount
 				} else {
-					v.Other = *e.Amount
+					v.Other = *row.Amount
 				}
 				post(d.Unix(), finSale{}, v)
 				if !d.Before(a) {
-					r.Entries = append(r.Entries, FinanceEntry{e, d.Format(time.DateOnly)})
+					r.Entries = append(r.Entries, row)
 				}
-			}
+			})
 		}
 	}
 	slices.SortFunc(r.Rates, func(x, y FinanceRecord) int { return strings.Compare(x.Day, y.Day) })
@@ -386,52 +373,16 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 		return cmp.Or(strings.Compare(y.Lost, x.Lost), strings.Compare(x.ID, y.ID))
 	})
 	slices.SortFunc(r.Entries, func(x, y FinanceEntry) int {
-		return cmp.Or(strings.Compare(y.Date, x.Date), strings.Compare(x.ID, y.ID))
+		return cmp.Or(strings.Compare(y.Date, x.Date), strings.Compare(x.ID, y.ID), strings.Compare(x.Period, y.Period))
 	})
 	return r
 }
-func periodKey(repeat, day string) string {
-	switch repeat {
-	case "month":
-		return day[:7]
-	case "year":
-		return day[:4]
-	}
-	return day
-}
-
 func sortRate(rates []FinanceRecord, day string) int {
 	i, ok := slices.BinarySearchFunc(rates, day, func(e FinanceRecord, d string) int { return strings.Compare(e.Day, d) })
 	if !ok {
 		i--
 	}
 	return i
-}
-
-// Anchor to the original day, not the clamped date of the previous month.
-func occurrences(e FinanceRecord, start, end time.Time) []time.Time {
-	d, _ := finDate(e.Day)
-	if e.Repeat == "" {
-		if d.Before(start) || d.After(end) || e.Until != "" && e.Day >= e.Until {
-			return nil
-		}
-		return []time.Time{d}
-	}
-	step := 1
-	if e.Repeat == "year" {
-		step = 12
-	}
-	var days []time.Time
-	for m := d.AddDate(0, 0, 1-d.Day()); !m.After(end); m = m.AddDate(0, step, 0) {
-		day := m.AddDate(0, 0, min(max(d.Day(), e.Anchor), m.AddDate(0, 1, -1).Day())-1)
-		if day.After(end) || e.Until != "" && day.Format(time.DateOnly) >= e.Until {
-			break
-		}
-		if !day.Before(start) {
-			days = append(days, day)
-		}
-	}
-	return days
 }
 
 func (r *FinanceReport) Accounts(filter, id string, offset int) ([]FinanceCard, int) {

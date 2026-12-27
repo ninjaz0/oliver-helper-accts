@@ -79,7 +79,8 @@ const entries = [
   category,
   id: 'fin_example_' + d,
   version: 1,
-  day: '2026-12-' + d,
+  day: repeat === 'month' ? d : repeat === 'year' ? '12-' + d : '2026-12-' + d,
+  period: repeat === 'month' ? '2026-12' : repeat === 'year' ? '2026' : undefined,
   date: '2026-12-' + d,
   repeat,
   amount,
@@ -321,22 +322,62 @@ try {
   await shot('fee');
   await close();
   await fin('edit');
+  assert.equal(await page.locator('[name="repeat"]').isDisabled(), true);
   await page.selectOption('[name="scope"]', 'future');
   await page.fill('[name="amount"]', '330.00');
   await shot('series');
   await save();
   await page.waitForSelector('#fin-form', { state: 'detached' });
-  const [original, next] = writes.at(-1);
-  assert.equal(original.until, '2026-12-20');
-  assert.equal(original.amount, 32000);
+  assert.equal(writes.at(-1).length, 1);
+  const [next] = writes.at(-1);
+  assert.equal(next.id, entries[0].id);
   assert.equal(next.amount, 33000);
-  assert.equal(next.series, original.id);
-  assert.notEqual(next.id, original.id);
+  assert.equal(next.day, '20');
+  assert.equal(next.scope, 'future');
+  assert.equal(next.period, '2026-12');
+  assert.equal(next.repeat, 'month');
+  await fin('edit');
+  await page.fill('[name="day"]', '2026-11-30');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.equal(writes.at(-1)[0].period, '2026-12');
+  assert.equal(writes.at(-1)[0].day, '2026-11-30');
+  assert.equal(writes.at(-1)[0].scope, 'single');
+  await page.locator('[data-fin="edit"]').nth(1).click();
+  assert.equal(await page.locator('[name="repeat"]').isDisabled(), true);
+  await close();
+  await page.locator('[data-fin="edit"]').nth(2).click();
+  await page.selectOption('[name="scope"]', 'series');
+  await page.selectOption('[name="month"]', '02');
+  assert.equal(await page.locator('[name="day"] option').count(), 29);
+  await page.selectOption('[name="day"]', '29');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await shot('year');
+  await page.setViewportSize({ width: 320, height: 750 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await shot('year-dark');
+  assert.ok(await page.locator('select[name="day"]').evaluate((el) => el.clientWidth >= 95));
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.setViewportSize({ width: 1180, height: 850 });
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.equal(writes.at(-1)[0].day, '02-29');
+  assert.equal(writes.at(-1)[0].scope, 'series');
+  assert.equal(writes.at(-1)[0].period, '2026');
   await fin('edit');
   await click('[data-fin="stop"]');
   await save();
   await page.waitForSelector('#fin-form', { state: 'detached' });
-  assert.equal(writes.at(-1)[0].until, '2026-12-21');
+  assert.equal(writes.at(-1)[0].scope, 'stop');
+  assert.equal(writes.at(-1)[0].period, '2027-01');
+  await fin('edit');
+  await page.selectOption('[name="scope"]', 'series');
+  await fin('delete');
+  await page.check('#fin-form input[type="checkbox"]');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.equal(writes.at(-1)[0].scope, 'series');
+  assert.equal(writes.at(-1)[0].deleted, true);
   mode = 'pending';
   await click('#btn-refresh');
   await fin('match');
@@ -375,6 +416,7 @@ try {
   assert.equal(writes.at(-1)[0].version, 2);
   await fin('reason');
   await fin('undo');
+  assert.equal((await page.locator('#fin-form').innerText()).trim(), '');
   await save();
   await page.waitForSelector('#fin-form', { state: 'detached' });
   assert.equal(writes.at(-1)[0].deleted, true);

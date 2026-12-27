@@ -165,6 +165,7 @@ export function createFinance({
   function editEntry(source, kind = source?.kind || state.entries) {
     const { date, ...old } = source || { id: 'fin_' + newIdem(), version: 0 };
     const recurring = !!old.repeat;
+    const target = { id: old.id, version: old.version, kind, repeat: old.repeat, period: old.period };
     const opts = report.categories.map((t) => [t, t]);
     const f = form(
       source ? '编辑收支' : '记一笔',
@@ -183,7 +184,7 @@ export function createFinance({
         input('新分类', 'custom', '', 'text', true) +
         '</div>' +
         pair(
-          dateInput('日期', date || today()),
+          '<div data-entry-date>' + dateInput('日期', date || today()) + '</div>',
           select(
             '重复',
             'repeat',
@@ -210,30 +211,18 @@ export function createFinance({
           : ''),
       (v, form) => {
         const entry = {
-          ...old,
+          ...target,
+          kind,
+          scope: v.scope,
           name: v.name,
           category: v.category || v.custom.trim(),
           amount: amount(form),
-          day: v.day,
+          day: v.month ? v.month + '-' + v.day : v.day,
           note: v.note,
-          repeat: v.repeat || '',
-          kind,
+          repeat: source ? old.repeat : v.repeat,
         };
-        if (entry.day > today()) throw new Error('收支日期不能晚于今天');
+        if ((!recurring || v.scope === 'single') && entry.day > today()) throw new Error('收支日期不能晚于今天');
         if (!entry.category) throw new Error('请填写分类');
-        if (recurring && v.scope === 'single')
-          return [
-            skip(old, date),
-            { ...entry, id: 'fin_' + newIdem(), version: 0, series: '', repeat: '', until: '' },
-          ];
-        if (recurring && v.scope === 'future') {
-          if (entry.day.slice(0, old.repeat === 'year' ? 4 : 7) < date.slice(0, old.repeat === 'year' ? 4 : 7))
-            throw new Error('请选择本期或之后的日期');
-          return [
-            { ...old, until: date },
-            { ...entry, id: 'fin_' + newIdem(), version: 0, series: old.id },
-          ];
-        }
         return [entry];
       },
       '保存',
@@ -258,39 +247,61 @@ export function createFinance({
         }),
     );
     if (!source) return;
+    fields.repeat.disabled = true;
     if (recurring) {
+      const dateSlot = f.querySelector('[data-entry-date]');
+      const options = (n, suffix) =>
+        Array.from({ length: n }, (_, i) => [String(i + 1).padStart(2, '0'), i + 1 + suffix]);
       fields.scope.onchange = () => {
-        fields.repeat.disabled = fields.scope.value === 'single';
-        fields.day.value = fields.scope.value === 'series' ? old.day : date;
+        if (fields.scope.value === 'single') {
+          dateSlot.innerHTML = dateInput('日期', date);
+          return;
+        }
+        if (fields.day.tagName === 'SELECT') return;
+        const daySelect = (n, value) => select('每月几号', 'day', options(n, '日'), value);
+        if (old.repeat === 'month') {
+          dateSlot.innerHTML = daySelect(31, old.day);
+          return;
+        }
+        const [month, day] = old.day.split('-');
+        const daysIn = (m) => new Date(Date.UTC(2000, Number(m), 0)).getUTCDate();
+        dateSlot.innerHTML =
+          '<div class="fin-year-date">' +
+          select('月份', 'month', options(12, '月'), month) +
+          select('日期', 'day', options(daysIn(month), '日'), day) +
+          '</div>';
+        fields.month.onchange = () => {
+          const count = daysIn(fields.month.value);
+          const value = String(Math.min(count, Number(fields.day.value))).padStart(2, '0');
+          fields.day.closest('label').outerHTML = select('日期', 'day', options(count, '日'), value);
+        };
       };
-      fields.scope.onchange();
     }
     const remove = button('modal-foot').querySelector('[data-fin="delete"]');
     remove.onclick = () => {
-      const single = recurring && fields.scope.value === 'single';
-      const future = recurring && fields.scope.value === 'future';
+      const scope = fields.scope?.value;
+      const single = scope === 'single';
+      const future = scope === 'future';
       form(
         single ? '删除本次收支' : future ? '删除本次及以后收支' : recurring ? '删除整个系列' : '删除收支',
         confirmDelete,
-        () => [single ? skip(old, date) : future ? { ...old, until: date } : { ...old, deleted: true }],
+        () => [{ ...target, scope, deleted: true }],
         '删除',
       );
     };
     const stop = button('modal-foot').querySelector('[data-fin="stop"]');
     if (stop)
-      stop.onclick = () =>
+      stop.onclick = () => {
+        const annual = old.repeat === 'year';
+        const [year, month] = old.period.split('-').map(Number);
+        const next = annual ? String(year + 1) : new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 7);
         form(
           '停止重复',
-          dateInput('从这天起不再计入', dateFromNext(date)),
-          (v) => [{ ...old, until: v.day }],
+          input(annual ? '从哪一年停止' : '从哪一月停止', 'period', next, annual ? 'number' : 'month'),
+          (v) => [{ ...target, scope: 'stop', period: v.period }],
           '停止重复',
         );
-  }
-  function skip(e, date) {
-    return { kind: 'skip', ref: e.id, day: date, version: 0 };
-  }
-  function dateFromNext(d) {
-    return new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10);
+      };
   }
   function editRate() {
     const rates = report.rates || [],
@@ -378,7 +389,7 @@ export function createFinance({
     );
     if (old)
       button('modal-foot').querySelector('[data-fin="undo"]').onclick = () =>
-        form('撤销核对', '这笔补发将回到待核对列表。', () => [{ ...old, deleted: true }], '撤销核对');
+        form('撤销核对', '', () => [{ ...old, deleted: true }], '撤销核对');
   }
   function recovery(c, old) {
     if (c.cost.amount == null) {
@@ -550,7 +561,7 @@ export function createFinance({
         window.scrollTo(0, 0);
         break;
       case 'edit':
-        return editEntry(report.entries.find((v) => v.id + '|' + v.date === id));
+        return editEntry(report.entries.find((v) => v.id + '|' + (v.period || v.date) === id));
       case 'missing':
       case 'stock':
         return accounts(fin);

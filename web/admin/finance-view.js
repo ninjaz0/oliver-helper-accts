@@ -259,9 +259,11 @@ export function dashboard(r, state, label) {
           esc(e.name),
           esc(e.category),
           e.date,
-          ({ month: '每月', year: '每年' }[e.repeat] || '一次性') + (e.until ? ' · 已设截止日' : ''),
+          ({ month: '每月', year: '每年' }[e.repeat] || '一次性') +
+            (e.period && !e.date.startsWith(e.period) ? ' · ' + e.period : '') +
+            (e.until ? ' · 已设截止日' : ''),
           money(e.amount),
-          action('edit', '编辑', e.id + '|' + e.date),
+          action('edit', '编辑', e.id + '|' + (e.period || e.date)),
         ]),
       4,
     )}
