@@ -245,6 +245,8 @@ func TestReleaseFilesAreHashedOnce(t *testing.T) {
 		fi, _ := f.Stat()
 		var before time.Time
 		if v := h.verified[path]; v != nil {
+			// The clock on Windows may not move between two reads.
+			v.checked = v.checked.Add(-time.Nanosecond)
 			before = v.checked
 		}
 		sum, err := h.digest(f, fi)
