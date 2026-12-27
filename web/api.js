@@ -216,6 +216,9 @@ export const api = {
   // Shop. All amounts are whole cents.
   shop: (opts) => request('GET', '/api/shop', undefined, opts),
   levelSeen: (rank) => request('POST', '/api/shop/level/seen', { rank }),
+  couponsSeen: (ids) => request('POST', '/api/shop/coupons/seen', { ids }),
+  redeemLook: (code) => request('POST', '/api/shop/redeem/look', { code }),
+  redeem: (code, idem) => request('POST', '/api/shop/redeem', { code, idem }),
   orders: (params, opts) => request('GET', `/api/shop/orders${query(params)}`, undefined, opts),
   placeOrder: (body) => request('POST', '/api/shop/orders', body),
   cancelOrder: (id) => request('POST', `/api/shop/orders/${encodeURIComponent(id)}/cancel`, {}),
@@ -225,6 +228,7 @@ export const api = {
   topup: (no, opts) => request('GET', `/api/wallet/topups/${encodeURIComponent(no)}`, undefined, opts),
   checkTopup: (no) => request('POST', `/api/wallet/topups/${encodeURIComponent(no)}/check`, {}),
   invite: (opts) => request('GET', '/api/invite', undefined, opts),
+  inviteSeen: (kind, steps) => request('POST', '/api/invite/seen', { kind, steps }),
   // Shop administration, path relative to /api/admin/shop.
   visits: (view, offset, opts) => request('GET', '/api/admin/churn?view=' + view + '&offset=' + offset, undefined, opts),
   visitAction: (id, action, version, opts) => request('POST', '/api/admin/churn/' + encodeURIComponent(id), { action, version }, opts),

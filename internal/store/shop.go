@@ -48,6 +48,10 @@ type Product struct {
 	ListPrice int64  `json:"listPrice,omitempty"`
 	ListName  string `json:"listName,omitempty"`
 	PriceName string `json:"priceName,omitempty"`
+	// Coupons that lower the price for this user, the best one first. OwnName is
+	// what Price is called beside them.
+	Coupons []CouponFit `json:"coupons,omitempty"`
+	OwnName string      `json:"ownName,omitempty"`
 	// Bought counts the orders of this user in the last 30 days, for a client.
 	Bought   int64  `json:"bought,omitempty"`
 	BoughtAt string `json:"boughtAt,omitempty"` // the last of them
@@ -139,28 +143,46 @@ func (s *Store) products(q reader, all bool, tenant string) ([]Product, error) {
 // ProductsFor lists what a user can buy at the prices that user pays. Nothing
 // about other prices or the shop's margins is included.
 func (s *Store) ProductsFor(tenant string) ([]Product, error) {
-	list, _, err := s.productsFor(s.db, tenant)
+	list, _, _, err := s.productsFor(s.db, tenant)
 	return list, err
 }
 
-func (s *Store) productsFor(q reader, tenant string) ([]Product, *LevelView, error) {
+// productsFor also has the coupons of the user, nil while they are not open.
+func (s *Store) productsFor(q reader, tenant string) ([]Product, *LevelView, []CouponView, error) {
 	list, err := s.products(q, false, tenant)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	v, err := s.pricingTx(q, tenant)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	level, err := levelView(q, tenant, v, list)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	open, err := featureOpen(q, couponsKey, tenant)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var coupons []coupon
+	var views []CouponView
+	now := s.Now().Unix()
+	if open {
+		if coupons, err = couponsOf(q, tenant); err != nil {
+			return nil, nil, nil, err
+		}
+		views = couponViews(coupons, list, now)
 	}
 	for i := range list {
 		p := &list[i]
+		fits, err := v.couponFits(*p, coupons, now)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		quote, err := v.quote(*p, offer{})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		bare := v.bare(*p)
 		p.Price, p.Special = quote.Pay, quote.Kind == KindGroup
@@ -172,9 +194,12 @@ func (s *Store) productsFor(q reader, tenant string) ([]Product, *LevelView, err
 				p.ListPrice, p.ListName = quote.Base, "原价"
 			}
 		}
+		if len(fits) > 0 {
+			p.Coupons, p.OwnName = fits, v.ownName(p.ID, quote)
+		}
 		p.RebateBP, p.Sort = 0, 0
 	}
-	return list, level, nil
+	return list, level, views, nil
 }
 
 // SaveProduct creates a product, or replaces the version the caller has read.
@@ -259,6 +284,10 @@ type Order struct {
 	Help      string `json:"help,omitempty"`
 	HelpNo    int64  `json:"helpNo,omitempty"`
 	HelpReply string `json:"helpReply,omitempty"`
+	// CouponOff is what a coupon took off the price. CouponTaken says that the
+	// administrator has taken that coupon back, so cancelling does not return it.
+	CouponOff   int64 `json:"couponOff,omitempty"`
+	CouponTaken bool  `json:"couponTaken,omitempty"`
 	// Excluded says that the account was closed after its user chose to go on
 	// with a bad address, so that the order is not replaced or refunded.
 	Excluded bool `json:"excluded,omitempty"`
@@ -270,12 +299,14 @@ type Order struct {
 const orderColumns = `o.seq,o.id,o.tenant_id,o.product_id,o.name,o.effect,o.plan,o.days,o.rebate_bp,o.cash,o.bonus,o.refunded_cash,o.refunded_bonus,
 o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.ends_at,o.paused_at,o.closed_at,o.help,o.help_no,o.help_reply,o.last_card_id,
 (SELECT count(*) FROM shop_auto_reissues ar WHERE ar.order_id=o.id),
-EXISTS(SELECT 1 FROM ip_exclusions ie WHERE ie.order_id=o.id AND ie.card_id=o.card_id AND ie.lifted_at=0)`
+EXISTS(SELECT 1 FROM ip_exclusions ie WHERE ie.order_id=o.id AND ie.card_id=o.card_id AND ie.lifted_at=0),
+COALESCE((SELECT pq.coupon_off FROM price_quotes pq WHERE pq.ref=o.id),0),
+EXISTS(SELECT 1 FROM coupon_uses cu JOIN coupons cp ON cp.id=cu.coupon_id WHERE cu.order_id=o.id AND cp.taken_at<>0)`
 
 func scanOrder(row interface{ Scan(...any) error }, extra ...any) (Order, error) {
 	var o Order
 	err := row.Scan(append([]any{&o.Seq, &o.ID, &o.TenantID, &o.ProductID, &o.Name, &o.Effect, &o.Plan, &o.Days, &o.rebateBP, &o.Cash, &o.Bonus, &o.RefundedCash, &o.RefundedBonus,
-		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues, &o.Excluded}, extra...)...)
+		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues, &o.Excluded, &o.CouponOff, &o.CouponTaken}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("%w: 订单不存在", ErrNotFound)
 	}
@@ -367,6 +398,8 @@ type OrderRequest struct {
 	ParentID  string `json:"parentId"`
 	Price     int64  `json:"price"`
 	Idem      string `json:"idem"`
+	// Coupon is the one to use. Price is what remains to be paid then.
+	Coupon string `json:"coupon,omitempty"`
 	// Seen is what the shop looked like when the user decided.
 	Seen *SeenShop `json:"seen,omitempty"`
 
@@ -377,6 +410,9 @@ type OrderRequest struct {
 	// Any other product has to be what its payment was made for, at the price
 	// that was agreed then as long as the normal price is the same.
 	paidFor *purchaseTerms
+	// When the payment was opened, 0 without one. The time of its coupon has
+	// stood still since.
+	agreed int64
 }
 
 // PlaceOrder charges the wallet, records the order and delivers it in one
@@ -409,6 +445,11 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return Order{}, false, err
+	}
+	if in.Coupon != "" {
+		if _, err = s.catchUpCouponsTx(tx, in.Coupon, now); err != nil {
+			return Order{}, false, err
+		}
 	}
 	set, err := shopSettings(tx)
 	if err != nil {
@@ -450,11 +491,7 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		if v := in.paidFor; v != nil && v.quote != nil && v.quote.List == p.Price {
 			quote = v.quote
 		} else {
-			prices, err := s.pricingTx(tx, tenant)
-			if err != nil {
-				return Order{}, false, err
-			}
-			now, err := prices.quote(p, offer{})
+			now, err := s.priceTx(tx, tenant, p, in.Coupon, in.agreed != 0)
 			if err != nil {
 				return Order{}, false, err
 			}
@@ -536,6 +573,11 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if quote != nil {
 		if err = saveQuoteTx(tx, o.ID, *quote); err != nil {
 			return Order{}, false, err
+		}
+		if quote.CouponID != "" {
+			if err = useCouponTx(tx, o.ID, quote.CouponID, cmp.Or(in.agreed, now)); err != nil {
+				return Order{}, false, err
+			}
 		}
 	}
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "order", ref: o.ID, note: p.Name, actor: actor, cash: -o.Cash, bonus: -o.Bonus}, now); err != nil {
@@ -743,6 +785,14 @@ func (s *Store) CancelOrder(id, tenant, actor, note string) error {
 }
 
 func (s *Store) cancelOrderTx(tx *sql.Tx, o Order, note, actor string, now int64) error {
+	if err := s.payBackTx(tx, o, note, actor, now); err != nil {
+		return err
+	}
+	return returnCouponTx(tx, o.ID, actor == "tenant:"+o.TenantID, now)
+}
+
+// payBackTx is all there is to cancelling for a server that knows no coupons.
+func (s *Store) payBackTx(tx *sql.Tx, o Order, note, actor string, now int64) error {
 	if err := requireOne(tx.Exec(`UPDATE shop_orders SET status='cancelled',refunded_cash=cash,refunded_bonus=bonus,closed_at=? WHERE id=? AND status='queued'`, now, o.ID)); err != nil {
 		return err
 	}
@@ -1126,7 +1176,8 @@ func reviseRebateTx(tx *sql.Tx, order, actor string, now int64) error {
 	return err
 }
 
-// ShopPass ends finished orders and pays due rebates. It is safe to repeat.
+// ShopPass ends finished orders, pays due rebates and rewards and gives out coupons.
+// It is safe to repeat.
 func (s *Store) ShopPass() error {
 	if err := s.endOrders(); err != nil {
 		return err
@@ -1137,7 +1188,7 @@ func (s *Store) ShopPass() error {
 			return err
 		}
 		if !more {
-			return nil
+			return errors.Join(s.catchUpCoupons(), s.issueCoupons(), s.payInvites())
 		}
 	}
 }
@@ -1175,25 +1226,30 @@ func (s *Store) payRebate() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	w, err := walletTx(tx, tenant)
-	if err != nil {
-		return false, err
-	}
-	offset := min(w.Owed, amount)
-	note := "好友下单返利"
-	if offset > 0 {
-		note = fmt.Sprintf("好友下单返利，已抵扣待扣回的 %s 元", Yuan(offset))
-	}
-	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "rebate", ref: order, note: note, actor: "system", bonus: amount - offset}, now); err != nil {
-		return false, err
-	}
-	if _, err = tx.Exec(`UPDATE wallets SET owed=owed-? WHERE tenant_id=?`, offset, tenant); err != nil {
+	if err = giveRebateTx(tx, tenant, order, "好友下单返利", amount, now); err != nil {
 		return false, err
 	}
 	if _, err = tx.Exec(`UPDATE rebates SET status='paid' WHERE order_id=?`, order); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// giveRebateTx pays into the balance from rebates. What is owed is settled first.
+func giveRebateTx(tx *sql.Tx, tenant, ref, note string, amount, now int64) error {
+	w, err := walletTx(tx, tenant)
+	if err != nil {
+		return err
+	}
+	offset := min(w.Owed, amount)
+	if offset > 0 {
+		note += fmt.Sprintf("，已抵扣待扣回的 %s 元", Yuan(offset))
+	}
+	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "rebate", ref: ref, note: note, actor: "system", bonus: amount - offset}, now); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE wallets SET owed=owed-? WHERE tenant_id=?`, offset, tenant)
+	return err
 }
 
 // ShopOverview is the administrator's summary.

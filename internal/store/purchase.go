@@ -29,6 +29,8 @@ type TopupPurchase struct {
 	Effect    string `json:"effect,omitempty"`
 	Plan      string `json:"plan,omitempty"`
 	Days      int64  `json:"days,omitempty"`
+	// Coupon is the one it is paid with.
+	Coupon string `json:"coupon,omitempty"`
 
 	terms purchaseTerms // only set to create a payment
 }
@@ -49,7 +51,7 @@ func (p *TopupPurchase) same(q *TopupPurchase) bool {
 	if p == nil || q == nil {
 		return p == q
 	}
-	return p.ProductID == q.ProductID && p.ParentID == q.ParentID && p.Price == q.Price
+	return p.ProductID == q.ProductID && p.ParentID == q.ParentID && p.Price == q.Price && p.Coupon == q.Coupon
 }
 
 // tryPurchaseTx places the order as if the money were there and undoes it, so
@@ -149,7 +151,7 @@ func (s *Store) settleTx(tx *sql.Tx, t Topup) (delivered bool, err error) {
 	if t.Status != TopupPaid || p == nil || p.Status != PurchaseWaiting {
 		return false, nil
 	}
-	in := OrderRequest{ProductID: p.ProductID, ParentID: p.ParentID, Price: p.Price, Idem: "topup:" + t.No}
+	in := OrderRequest{ProductID: p.ProductID, ParentID: p.ParentID, Price: p.Price, Idem: "topup:" + t.No, Coupon: p.Coupon, agreed: t.created}
 	v := purchaseTerms{name: p.Name}
 	if err = tx.QueryRow(`SELECT effect,plan,days,rebate_bp,group_id,group_name FROM topup_purchases WHERE topup_no=?`, t.No).
 		Scan(&v.effect, &v.plan, &v.days, &v.rebateBP, &v.groupID, &v.groupName); err != nil {

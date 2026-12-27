@@ -344,6 +344,8 @@ type InviteView struct {
 	RebateBP  int64         `json:"rebateBp"` // products may have their own
 	Days      int64         `json:"rebateDays"`
 	Rebates   []RebateEntry `json:"rebates"`
+	// Goal is nil while rewards for inviting are not open to this user.
+	Goal *InviteGoal `json:"goal,omitempty"`
 }
 
 // RebateEntry tells an inviter what was earned, not what was bought.
@@ -403,7 +405,11 @@ func (s *Store) Invite(tenant string) (InviteView, error) {
 		e.Invitee, e.DueAt = maskName(e.Invitee), FormatTime(due)
 		v.Rebates = append(v.Rebates, e)
 	}
-	return v, rows.Err()
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return v, err
+	}
+	v.Goal, err = s.inviteGoal(tenant)
+	return v, err
 }
 
 // --- Settings ---

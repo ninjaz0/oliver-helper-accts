@@ -42,6 +42,10 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("GET /api/shop", user(s.handleShop))
 	mux.HandleFunc("POST /api/shop/level/seen", user(s.handleLevelSeen))
+	mux.HandleFunc("POST /api/shop/quote", user(s.handleQuote))
+	mux.HandleFunc("POST /api/shop/coupons/seen", user(s.handleCouponsSeen))
+	mux.HandleFunc("POST /api/shop/redeem/look", user(s.handleRedeemLook))
+	mux.HandleFunc("POST /api/shop/redeem", user(s.handleRedeem))
 	mux.HandleFunc("GET /api/shop/orders", user(s.handleOrders))
 	mux.HandleFunc("POST /api/shop/orders", user(s.handleOrderPlace))
 	mux.HandleFunc("POST /api/shop/orders/{id}/cancel", user(s.handleOrderCancel))
@@ -51,6 +55,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/wallet/topups/{no}", user(s.handleTopup))
 	mux.HandleFunc("POST /api/wallet/topups/{no}/check", user(s.handleTopupCheck))
 	mux.HandleFunc("GET /api/invite", user(s.handleInvite))
+	mux.HandleFunc("POST /api/invite/seen", user(s.handleInviteSeen))
 	mux.HandleFunc("GET /pay/{no}", s.handlePayPage)
 	mux.HandleFunc("GET /pay/result", s.handlePayResult)
 	mux.HandleFunc("GET /api/payments/zpay/notify", s.handleZPayNotice)
@@ -77,6 +82,9 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/shop/invites", s.requireAuth(true, s.handleInvites))
 	mux.HandleFunc("POST /api/admin/shop/invites", s.requireAuth(true, s.handleInviteSave))
 	mux.HandleFunc("PUT /api/admin/shop/invites/{code}", s.requireAuth(true, s.handleInviteSave))
+	mux.HandleFunc("GET /api/admin/shop/goal", s.requireAuth(true, s.handleInviteGoals))
+	mux.HandleFunc("PUT /api/admin/shop/goal", s.requireFresh(s.handleInviteGoalSave))
+	mux.HandleFunc("POST /api/admin/shop/goal/try", s.requireAuth(true, s.handleInviteGoalTry))
 	mux.HandleFunc("GET /api/admin/shop/groups", s.requireAuth(true, s.handleGroups))
 	mux.HandleFunc("POST /api/admin/shop/groups", s.requireFresh(s.handleGroupSave))
 	mux.HandleFunc("DELETE /api/admin/shop/groups/{id}", s.requireFresh(s.handleGroupDelete))
@@ -87,6 +95,15 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/admin/shop/levels/open", s.requireFresh(s.handleLevelsOpen))
 	mux.HandleFunc("PUT /api/admin/shop/levels/products/{id}", s.requireFresh(s.handleLevelPrices))
 	mux.HandleFunc("PUT /api/admin/shop/levels/users/{id}", s.requireFresh(s.handleUserLevel))
+	mux.HandleFunc("GET /api/admin/shop/coupons", s.requireAuth(true, s.handleCoupons))
+	mux.HandleFunc("PUT /api/admin/shop/coupons/open", s.requireFresh(s.handleCouponsOpen))
+	mux.HandleFunc("POST /api/admin/shop/coupons/limits", s.requireAuth(true, s.handleCouponLimits))
+	mux.HandleFunc("POST /api/admin/shop/coupons/give", s.requireFresh(s.handleCouponsGive))
+	mux.HandleFunc("POST /api/admin/shop/coupons/take", s.requireFresh(s.handleCouponTake))
+	mux.HandleFunc("POST /api/admin/shop/coupons/kinds", s.requireFresh(s.handleCouponKindSave))
+	mux.HandleFunc("GET /api/admin/shop/coupons/kinds/{id}", s.requireAuth(true, s.handleCouponKind))
+	mux.HandleFunc("PUT /api/admin/shop/coupons/kinds/{id}", s.requireFresh(s.handleCouponKindSave))
+	mux.HandleFunc("POST /api/admin/shop/coupons/kinds/{id}/stop", s.requireFresh(s.handleCouponKindStop))
 }
 
 func (s *Server) wakeShop() {
@@ -124,6 +141,13 @@ func (s *Server) handleShop(w http.ResponseWriter, r *http.Request, a authCtx) {
 	if v.Level != nil {
 		out["level"] = v.Level
 	}
+	if v.Coupons != nil {
+		// Whatever else can be redeemed says so in the same field.
+		out["coupons"], out["redeem"] = v.Coupons, true
+	}
+	if v.Invite != nil {
+		out["invite"] = v.Invite
+	}
 	reply(w, out, err)
 }
 
@@ -141,12 +165,18 @@ func (s *Server) handleOrderPlace(w http.ResponseWriter, r *http.Request, a auth
 	if !s.admit(w, "下单过于频繁，请稍后再试", usageQuota{"order:" + a.tenantID, 10, time.Minute}) {
 		return
 	}
-	o, err := s.store.PlaceOrder(a.tenantID, in)
-	if err == nil {
-		s.wakeShop()
-		o.TenantID, o.GroupName = "", ""
+	// Only a coupon can make the provider be asked: an unpaid payment may have it.
+	v, err := s.checkout(r.Context(), store.Buyer{Tenant: a.tenantID}, store.Checkout{Idem: in.Idem, Buy: &in})
+	if err == nil && v.Order == nil {
+		err = errPaymentArrived
 	}
-	reply(w, o, err)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	o := *v.Order
+	o.TenantID, o.GroupName = "", ""
+	reply(w, o, nil)
 }
 
 func (s *Server) handleOrderCancel(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -197,6 +227,7 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 			ParentID  string          `json:"parentId"`
 			Price     int64           `json:"price"`
 			Seen      *store.SeenShop `json:"seen"`
+			Coupon    string          `json:"coupon"`
 		} `json:"buy"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请填写充值金额") {
@@ -211,7 +242,7 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 	}
 	c := store.Checkout{Idem: in.Idem, Amount: in.Amount}
 	if b := in.Buy; b != nil {
-		c.Buy = &store.OrderRequest{ProductID: b.ProductID, ParentID: b.ParentID, Price: b.Price, Seen: b.Seen}
+		c.Buy = &store.OrderRequest{ProductID: b.ProductID, ParentID: b.ParentID, Price: b.Price, Seen: b.Seen, Coupon: b.Coupon}
 	}
 	if in.Amount <= 0 {
 		writeErr(w, http.StatusBadRequest, "请填写充值金额")
@@ -226,17 +257,31 @@ func (s *Server) handleTopupCreate(w http.ResponseWriter, r *http.Request, a aut
 	reply(w, map[string]any{"topup": v.Topup, "payUrl": "/pay/" + v.Topup.No}, nil)
 }
 
+// errPaymentArrived answers an order that is not made, because a payment which has
+// the same coupon turned out to be paid.
+var errPaymentArrived = &store.CodedError{Code: "payment_arrived", Err: fmt.Errorf("%w: 另一笔付款刚刚到账，请看过订单再选择", store.ErrConflict)}
+
 var errPaymentUnclear = &store.CodedError{Code: "payment_unclear", Err: fmt.Errorf("%w: 上一笔付款暂时无法核对，请稍后再试", store.ErrConflict)}
 
 // checkout pays or prepares a payment. Before a payment takes the place of an
 // unpaid one, the provider says whether somebody has just paid that. Then it
 // buys what it was made for, and is the answer: there is no new one.
 func (s *Server) checkout(ctx context.Context, b store.Buyer, c store.Checkout) (store.CheckoutResult, error) {
-	for range 3 { // another computer may open one meanwhile
+	tries := 3 // another computer may open one meanwhile
+	if c.Buy != nil && c.Buy.Coupon != "" {
+		tries++ // and one can have the coupon
+	}
+	for range tries {
 		v, err := s.store.Checkout(b, zpay.Provider, c)
 		var open *store.OpenPaymentError
 		if !errors.As(err, &open) {
 			return s.checkedOut(v, err)
+		}
+		if s.pay == nil { // it was opened before payments were switched off
+			return store.CheckoutResult{}, errPaymentUnclear
+		}
+		if c.Checked != nil {
+			c.Asked = append(c.Asked, c.Checked.No)
 		}
 		switch p, err := s.pay.Query(ctx, open.No); {
 		case err == nil && p.Paid:

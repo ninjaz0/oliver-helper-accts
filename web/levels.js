@@ -51,8 +51,11 @@ export function newsOf(reached, shop) {
   return level.up ? { shop, seen: false } : null;
 }
 
-/** What a price is made of, above the price itself. Nothing without a level price. */
-export const priceParts = p => p.listPrice > p.price ? [[p.listName, p.listPrice], [`${p.priceName}优惠`, p.price - p.listPrice]] : [];
+/** What a price is made of, above the price itself. Nothing without a level price or
+ * a coupon, which says how much it takes off. */
+export const priceParts = (p, coupon) => [
+  ...(p.listPrice > p.price ? [[p.listName, p.listPrice], [`${p.priceName}优惠`, p.price - p.listPrice]] : coupon ? [[p.ownName, p.price]] : []),
+  ...(coupon ? [['优惠券', -coupon.off]] : [])];
 
 // ---------- for the console ----------
 
