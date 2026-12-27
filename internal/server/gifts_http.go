@@ -1,9 +1,6 @@
 package server
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
 	"html/template"
 	"net/http"
 	"strings"
@@ -23,8 +20,10 @@ func (s *Server) registerGiftRoutes(mux *http.ServeMux, user func(func(http.Resp
 	mux.HandleFunc("GET /api/shop/gifts", user(s.handleGifts))
 	mux.HandleFunc("POST /api/shop/gifts", user(s.handleGiftBuy))
 	mux.HandleFunc("POST /api/shop/gifts/{id}/return", user(s.handleGiftReturn))
-	mux.HandleFunc("POST /api/shop/gifts/{id}/card", user(func(w http.ResponseWriter, _ *http.Request, _ authCtx) { writeStoreErr(w, errNoCards) }))
+	mux.HandleFunc("POST /api/shop/gifts/{id}/card", user(s.handleEditGiftCard))
 
+	mux.HandleFunc("POST /api/gift/report", s.handleReportGiftCard)
+	mux.HandleFunc("POST /api/admin/shop/gifts/sold/{id}/card", s.requireFresh(s.handleReviewGiftCard))
 	mux.HandleFunc("GET /api/admin/shop/gifts", s.requireAuth(true, s.handleGiftAdmin))
 	mux.HandleFunc("PUT /api/admin/shop/gifts/open", s.requireFresh(s.handleGiftsOpenSave))
 	mux.HandleFunc("GET /api/admin/shop/gifts/sold", s.requireAuth(true, s.handleGiftsSold))
@@ -42,8 +41,8 @@ var giftPage = template.Must(template.New("gift").Parse(`<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
 <title>你收到一份礼物</title><meta name="description" content="打开就能领取"><meta property="og:type" content="website"><meta property="og:site_name" content="Oliver ACCTS">
 <meta property="og:title" content="你收到一份礼物"><meta property="og:description" content="打开就能领取">{{with .}}<meta property="og:url" content="{{.}}/gift/"><meta property="og:image" content="{{.}}/gift.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta name="twitter:card" content="summary_large_image">{{end}}
-<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/pay.css"><script type="module" src="/gift.js"></script></head>
-<body class="pay"><main class="pay__card"><h1>你收到一份礼物</h1><noscript><p>请换一个浏览器打开这个链接。</p></noscript></main></body></html>`))
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/styles.css"><link rel="stylesheet" href="/gift-card.css"><script type="module" src="/gift.js"></script></head>
+<body class="parcel"><main><h1 class="is-late">你收到一份礼物</h1><noscript><p>请换一个浏览器打开这个链接。</p></noscript></main></body></html>`))
 
 func (s *Server) handleGiftPage(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -51,42 +50,50 @@ func (s *Server) handleGiftPage(w http.ResponseWriter, _ *http.Request) {
 	_ = giftPage.Execute(w, strings.TrimSuffix(s.publicURL, "/"))
 }
 
-// errNoCards answers whoever sends a greeting card. That is a feature of its own,
-// which fills in this place.
-var errNoCards = &store.CodedError{Code: "cards_closed", Err: fmt.Errorf("%w: 贺卡还没有开放", store.ErrConflict)}
-
 // guess runs try under the limits for wrong codes. Only a wrong code counts, and
 // only if there is any code that could be right: sign-ups from the same place share
-// the limit and must not suffer before.
+// the limit and must not suffer before. A right one takes up nothing at any moment, so
+// many people behind one address can open a link at once.
 func (s *Server) guess(w http.ResponseWriter, keys []string, there bool, tenant string, try func() (any, error)) {
 	if !there {
 		keys = nil
 	}
-	for i, key := range keys {
-		wait, err := s.store.Hit(key, inviteGuesses, time.Hour)
-		if err == nil && wait == 0 {
-			continue
-		}
-		for _, before := range keys[:i] {
-			_ = s.store.Unhit(before)
-		}
-		if err != nil {
-			writeStoreErr(w, err)
-			return
-		}
-		if known, err := s.store.GiftsKnown(); err == nil && known {
-			_ = s.store.Alert("gift_guessing", tenant, "有人反复输错礼品码或口令，已暂停一小时内的尝试")
-		}
-		tooMany(w, wait)
+	v, wait, err := s.guessed(keys, try)
+	if wait == 0 {
+		reply(w, v, err)
 		return
 	}
-	v, err := try()
-	if !store.IsCodeError(err) && !store.IsInviteError(err) {
-		for _, key := range keys {
-			_ = s.store.Unhit(key)
+	if known, err := s.store.GiftsKnown(); err == nil && known {
+		_ = s.store.Alert("gift_guessing", tenant, "有人反复输错礼品码或口令，已暂停一小时内的尝试")
+	}
+	tooMany(w, wait)
+}
+
+// guessed tries one code after the other: whoever sends many at once gets no more
+// answers than the limit allows. Sign-ups count on their own. If they have used up
+// the limit meanwhile, a wrong code is not told apart from one that was not tried.
+func (s *Server) guessed(keys []string, try func() (any, error)) (v any, wait int64, err error) {
+	if len(keys) > 0 {
+		s.guessing.Lock()
+		defer s.guessing.Unlock()
+	}
+	for _, key := range keys {
+		if wait, err = s.store.Held(key, inviteGuesses, time.Hour); err != nil || wait > 0 {
+			return nil, wait, err
 		}
 	}
-	reply(w, v, err)
+	v, err = try()
+	if !store.IsCodeError(err) && !store.IsInviteError(err) {
+		return v, 0, err
+	}
+	for _, key := range keys {
+		late, failed := s.store.Hit(key, inviteGuesses, time.Hour)
+		if failed != nil {
+			return nil, 0, failed
+		}
+		wait = max(wait, late)
+	}
+	return v, wait, err
 }
 
 // ---------- without an account ----------
@@ -132,19 +139,15 @@ func (s *Server) handleGiftBuy(w http.ResponseWriter, r *http.Request, a authCtx
 		Price     int64           `json:"price"`
 		Idem      string          `json:"idem"`
 		Seen      *store.SeenShop `json:"seen"`
-		Card      json.RawMessage `json:"card"`
+		Card      *store.GiftCard `json:"card"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请重新选择商品") {
-		return
-	}
-	if len(in.Card) > 0 && !bytes.Equal(in.Card, []byte("null")) {
-		writeStoreErr(w, errNoCards)
 		return
 	}
 	if !s.admit(w, "下单过于频繁，请稍后再试", usageQuota{"order:" + a.tenantID, 10, time.Minute}) {
 		return
 	}
-	v, err := s.store.BuyGift(store.Buyer{Tenant: a.tenantID}, store.GiftRequest{ProductID: in.ProductID, Price: in.Price, Idem: in.Idem, Seen: in.Seen})
+	v, err := s.store.BuyGift(store.Buyer{Tenant: a.tenantID}, store.GiftRequest{ProductID: in.ProductID, Price: in.Price, Idem: in.Idem, Seen: in.Seen, Card: in.Card})
 	reply(w, v, err)
 }
 
@@ -244,4 +247,48 @@ func (s *Server) takeCode(tenant, code, idem string) (redeemed, error) {
 	}
 	coupon, err := s.store.ClaimCoupon(tenant, code, idem)
 	return redeemed{Kind: redeemCoupon, Coupon: &coupon}, err
+}
+
+func (s *Server) handleEditGiftCard(w http.ResponseWriter, r *http.Request, a authCtx) {
+	var in struct {
+		Card *store.GiftCard `json:"card"`
+	}
+	if !decodeStrictJSON(w, r, &in, "请检查贺卡") || !complete(w, in.Card != nil) {
+		return
+	}
+	reply(w, map[string]bool{"ok": true}, s.store.EditGiftCard(a.tenantID, r.PathValue("id"), *in.Card))
+}
+
+func (s *Server) handleReportGiftCard(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Code string         `json:"code"`
+		Card store.GiftCard `json:"card"`
+	}
+	if !decodeStrictJSON(w, r, &in, "请检查贺卡") {
+		return
+	}
+	known, err := s.store.GiftsKnown()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.guess(w, []string{"invite:" + s.loginSource(r)}, known, "", func() (any, error) {
+		return map[string]bool{"ok": true}, s.store.ReportGiftCard(in.Code, in.Card)
+	})
+}
+
+func (s *Server) handleReviewGiftCard(w http.ResponseWriter, r *http.Request, a authCtx) {
+	var in struct {
+		Report string `json:"report"`
+		Action string `json:"action"`
+	}
+	if !decodeStrictJSON(w, r, &in, "请检查投诉") {
+		return
+	}
+	v, err := s.store.ReviewGiftCard(r.PathValue("id"), in.Report, in.Action, a.actor())
+	if in.Action == "view" {
+		reply(w, v, err)
+		return
+	}
+	reply(w, map[string]bool{"ok": true}, err)
 }

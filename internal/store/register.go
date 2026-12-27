@@ -42,6 +42,8 @@ type RegisterInput struct {
 	Invite   string `json:"invite"`
 	// Gift is a gift code instead of an invitation. Computers do not send one.
 	Gift string `json:"-"`
+	// Team is the code of a team that the new user is going to join.
+	Team string `json:"-"`
 }
 
 func (RegisterInput) String() string   { return "[REDACTED RegisterInput]" }
@@ -53,28 +55,38 @@ func (s *Store) Register(in RegisterInput) (id string, keyVersion int64, err err
 	return id, 1, err
 }
 
-// admitSignupTx uses up an invitation, or looks at a gift, for a name that is
-// free. The code comes first: without one nobody learns which names exist.
-func (s *Store) admitSignupTx(tx *sql.Tx, in RegisterInput, username string) (g giftCode, code, inviter, group string, err error) {
+// signup is what a registration comes with. Only one of gift and team is set.
+type signup struct {
+	gift                 giftCode
+	team                 team
+	code, inviter, group string
+}
+
+// admitSignupTx uses up an invitation, or looks at a gift or a team, for a name that
+// is free. The code comes first: without one nobody learns which names exist.
+func (s *Store) admitSignupTx(tx *sql.Tx, in RegisterInput, username string) (a signup, err error) {
 	now := s.Now().Unix()
-	if in.Gift != "" {
-		if g, err = giftByCodeTx(tx, in.Gift); err == nil {
-			err = g.usable()
+	switch {
+	case in.Gift != "":
+		if a.gift, err = giftByCodeTx(tx, in.Gift); err == nil {
+			err = a.gift.usable()
 		}
 		if err == nil {
-			code, inviter, err = giftInviterTx(tx, g.buyer, now)
+			a.code, a.inviter, err = giftInviterTx(tx, a.gift.buyer, now)
 		}
-	} else {
-		code, inviter, group, err = useInviteTx(tx, in.Invite, now)
+	case in.Team != "":
+		a.team, a.code, a.inviter, err = teamInviterTx(tx, in.Team, now)
+	default:
+		a.code, a.inviter, a.group, err = useInviteTx(tx, in.Invite, now)
 	}
 	if err != nil {
-		return
+		return a, err
 	}
 	var taken bool
 	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE username=?)`, username).Scan(&taken); err == nil && taken {
 		err = coded(ErrConflict, "username_taken", "登录账号已被占用")
 	}
-	return
+	return a, err
 }
 
 // register runs also in the same transaction, once the user exists.
@@ -95,7 +107,7 @@ func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) 
 	if err != nil {
 		return err
 	}
-	_, _, _, _, err = s.admitSignupTx(first, in, username)
+	_, err = s.admitSignupTx(first, in, username)
 	first.Rollback()
 	if err != nil {
 		return err
@@ -114,7 +126,7 @@ func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) 
 	}
 	defer s.rollbackTx(tx)
 	now := s.Now().Unix()
-	g, code, inviter, group, err := s.admitSignupTx(tx, in, username)
+	a, err := s.admitSignupTx(tx, in, username)
 	if err != nil {
 		return err
 	}
@@ -129,12 +141,15 @@ func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) 
 		name = string(r[:min(len(r), 57)]) + "-" + id[len(id)-6:]
 	}
 	if _, err = tx.Exec(`INSERT INTO tenants(id,name,username,password_hash,invited_by,invite_code,price_group,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-		id, name, username, hash, inviter, code, group, now); err != nil {
+		id, name, username, hash, a.inviter, a.code, a.group, now); err != nil {
 		return err
 	}
-	from := "邀请码 " + code
+	from := "邀请码 " + a.code
 	if in.Gift != "" {
-		from = strings.TrimSuffix("礼品码尾号 "+g.tail+" · 邀请码 "+code, " · 邀请码 ")
+		from = strings.TrimSuffix("礼品码尾号 "+a.gift.tail+" · 邀请码 "+a.code, " · 邀请码 ")
+	}
+	if in.Team != "" {
+		from = strings.TrimSuffix("拼团 "+a.team.id+" · 邀请码 "+a.code, " · 邀请码 ")
 	}
 	if err = s.recordAuditTx(tx, id, "tenant:"+id, "注册", "tenant", id, from, now); err != nil {
 		return err
@@ -148,7 +163,7 @@ func (s *Store) register(in RegisterInput, also func(tx *sql.Tx, tenant string) 
 	if in.Gift == "" {
 		return tx.Commit()
 	}
-	_, delivered, err := s.redeemGiftTx(tx, g, id)
+	_, delivered, err := s.redeemGiftTx(tx, a.gift, id)
 	if err != nil {
 		return err
 	}
@@ -161,7 +176,7 @@ func IsGiftTaken(err error) bool { return errors.Is(err, errGiftRedeemed) }
 // IsInviteError reports whether a registration failed on its invitation, the
 // only failure that counts as guessing.
 func IsInviteError(err error) bool {
-	return errors.Is(err, errInvite) || errors.Is(err, ErrGiftUnknown) || errors.Is(err, errGiftGuess)
+	return errors.Is(err, errInvite) || errors.Is(err, ErrGiftUnknown) || errors.Is(err, errGiftGuess) || errors.Is(err, ErrTeamUnknown)
 }
 
 // RecentSignups counts new users of the code behind a user, to spot misuse.

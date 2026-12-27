@@ -6,7 +6,7 @@ const plans = { plus: 'Plus', pro: 'Pro' };
 /** The code is behind the #, which a browser sends to nobody. */
 export const giftLink = (code, origin = location.origin) => `${origin}/gift/#gift=${encodeURIComponent(code)}`;
 /** What somebody forwards to a friend. */
-export const giftText = (g, origin) => `送你一个 ${plans[g.plan] || g.name} 独享账号，可用 ${g.days} 天。打开链接领取：\n${giftLink(g.code, origin)}`;
+export const giftText = (g, origin) => g.card ? `你收到一份礼物\n${giftLink(g.code, origin)}` : `送你一个 ${plans[g.plan] || g.name} 独享账号，可用 ${g.days} 天。打开链接领取：\n${giftLink(g.code, origin)}`;
 
 /** A code by its form, or ''. The server has the last word. */
 export function giftCode(text) {

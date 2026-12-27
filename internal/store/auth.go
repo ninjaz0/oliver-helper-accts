@@ -84,6 +84,21 @@ func (s *Store) Hit(key string, limit int64, window time.Duration) (wait int64, 
 	return 0, tx.Commit()
 }
 
+// Held is what Hit would say, without counting. For attempts that only count if they
+// fail, tried one at a time.
+func (s *Store) Held(key string, limit int64, window time.Duration) (wait int64, err error) {
+	now, sec := s.Now().Unix(), int64(window/time.Second)
+	var n, since int64
+	err = s.db.QueryRow(`SELECT n,since FROM auth_limits WHERE key=?`, key).Scan(&n, &since)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil || n < limit || now-since >= sec || since > now {
+		return 0, err
+	}
+	return since + sec - now, nil
+}
+
 // Unhit returns one use of Hit after an attempt that should not count.
 func (s *Store) Unhit(key string) error {
 	_, err := s.db.Exec(`UPDATE auth_limits SET n=max(n-1,0) WHERE key=?`, key)

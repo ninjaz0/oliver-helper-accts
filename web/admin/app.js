@@ -671,6 +671,8 @@ const AUDIT_ACTIONS = {
   'price_group.add': '新建价格组', 'price_group.update': '修改价格组', 'price_group.delete': '删除价格组', 'price_group.members': '调整价格组成员', 'price_group.keep_old': '现有用户保留原价',
   'levels.open': '会员开放范围', 'levels.update': '修改会员等级', 'levels.prices': '修改会员价', 'levels.user': '给用户定级',
   'coupons.open': '优惠券开放范围', 'coupons.add': '新建优惠券活动', 'coupons.update': '修改优惠券活动', 'coupons.stop': '停用优惠券活动', 'coupons.give': '发优惠券', 'coupons.take': '收回优惠券',
+  'gift.card.report': '投诉贺卡', 'gift.card.view': '查看被投诉的贺卡', 'gift.card.keep': '保留贺卡', 'gift.card.hide': '隐藏贺卡',
+  'teams.open': '拼团开放范围', 'teams.offer': '拼团设置', 'team.start': '开团', 'team.join': '参团', 'team.refund': '拼团退款', 'team.end': '结束拼团',
   'gifts.open': '礼品码开放范围', 'gifts.make': '生成礼品码', 'gifts.export': '导出礼品码', 'gifts.disable': '停用或启用礼品码', 'gift.buy': '买礼品码', 'gift.redeem': '兑换礼品码', 'gift.return': '退回礼品码', 'gift.refund': '礼品码退款',
 };
 const auditAction = (action) => AUDIT_ACTIONS[action] || action;

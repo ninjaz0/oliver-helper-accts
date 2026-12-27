@@ -217,6 +217,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		store.RegisterInput
 		Gift string `json:"gift"`
+		Team string `json:"team"`
 	}
 	if !decodeStrictJSON(w, r, &body, "请填写邀请码、登录账号和密码") {
 		return
@@ -225,6 +226,20 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if in.Gift = body.Gift; in.Gift != "" && in.Invite != "" {
 		writeErr(w, http.StatusBadRequest, "邀请码和礼品码只能填一个")
 		return
+	}
+	if in.Team = body.Team; in.Team != "" {
+		if in.Gift != "" || in.Invite != "" {
+			writeErr(w, http.StatusBadRequest, "拼团链接不能和邀请码、礼品码一起用")
+			return
+		}
+		known, err := s.store.TeamsKnown()
+		if err == nil && !known {
+			err = store.ErrTeamUnknown
+		}
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
 	}
 	if in.Gift != "" {
 		// Before there are any codes a wrong one is no guess at anything.

@@ -1,4 +1,5 @@
 @import url("styles.css");
+@import url("gift-card.css");
 
 /* ---------- the page ---------- */
 .wrap { width: var(--page-width); margin-inline: auto; min-width: 0; }
@@ -292,6 +293,87 @@ dialog.modal.modal--compact { width: min(460px, calc(100vw - 24px)); }
   .bill { grid-template-columns: 40px minmax(0, 1fr) max-content 32px; column-gap: 8px; }
   .bill .icon-btn { width: 32px; }
   .bill__amount, .bill .row-title { font-size: var(--text-base); }
+}
+/* ---------- buying together ---------- */
+.offer { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; margin-top: 12px; padding: 0 12px 0 16px; border: 0; border-radius: 12px; background: var(--accent-container); color: var(--accent-ink); font: inherit; font-size: var(--text-base); font-weight: 500; cursor: pointer; }
+.product--pro .offer { background: color-mix(in srgb, var(--surface-1) 62%, transparent); }
+.offer strong { font-size: 1.0625rem; font-weight: 600; }
+.offer .icon { width: 16px; height: 16px; }
+.offer:hover { background: color-mix(in srgb, var(--accent) 18%, var(--surface-1)); }
+.seats { display: flex; gap: clamp(14px, 1.8vw, 28px); margin: 0; padding: 0; list-style: none; }
+.seat { display: grid; justify-items: center; gap: 12px; min-width: 0; }
+.seat__face { display: grid; place-items: center; width: clamp(72px, 8.4vw, 124px); aspect-ratio: 1; border-radius: 50%; background: color-mix(in srgb, var(--accent) 17%, var(--surface-1)); color: var(--accent-ink); font-size: clamp(1.625rem, 2.8vw, 2.625rem); font-weight: 600; line-height: 1; }
+.seat--me .seat__face { background: var(--accent); color: var(--on-accent); }
+.seat--free .seat__face { background: none; border: 2px dashed var(--check-line); }
+.seat__name { font-size: var(--text-base); color: var(--ink-secondary); white-space: nowrap; }
+.seat--free .seat__name { color: var(--ink-muted); }
+.seats--small { flex: none; gap: 5px; }
+.seats--small .seat__face { width: 32px; font-size: var(--text-sm); }
+.seats--small .seat--free .seat__face { border-width: 1.5px; }
+.team .page__back { margin-bottom: clamp(24px, 3vw, 44px); }
+.team__in { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 40px clamp(36px, 6vw, 112px); align-items: center; }
+.lead .team__title { margin: 2px 0 0 -.03em; font-size: clamp(3.25rem, 7.2vw, 7.5rem); line-height: 1.15; font-weight: 600; letter-spacing: -.045em; }
+.team__note { margin-top: 10px; font-size: var(--text-lg); color: var(--ink-secondary); }
+.team__note strong, .team__left { font-weight: 600; color: var(--ink); }
+.team .lead__do { margin: 32px 0 0; }
+.team__each { margin-top: 24px; text-align: center; color: var(--ink-secondary); }
+.team-rows { margin-top: -12px; }
+.team-line { padding-bottom: 0; }
+.team-row { display: grid; grid-template-columns: 112px minmax(0, 1fr) minmax(120px, max-content) 88px 190px; gap: 6px clamp(16px, 2vw, 32px); align-items: center; min-height: 88px; padding-block: 14px; border-top: 1px solid var(--border); }
+.team-row:first-child { border-top: 0; }
+.team-row__state { color: var(--ink-secondary); }
+.team-row__state.is-on { font-weight: 600; color: var(--ink); }
+.team-row__state .row-note { font-weight: 400; }
+.team-row__sum { text-align: right; font-size: var(--text-lg); font-weight: 600; }
+.team-row__sum.is-idle { color: var(--ink-muted); }
+.team-row__do { display: flex; justify-content: flex-end; gap: 8px; }
+.guest { min-height: 100dvh; display: flex; flex-direction: column; background: var(--surface-1); }
+.guest[hidden] { display: none; }
+.guest__top { display: flex; align-items: center; gap: 11px; padding: 18px 24px; font-weight: 600; }
+/* The slot has no box of its own. */
+.guest__body { display: contents; }
+#auth-team:not([hidden]) { margin-bottom: 24px; }
+.guest__card { width: min(420px, 100% - 48px); margin: auto; padding: 12px 0 48px; }
+.guest__from { font-size: 1.0625rem; color: var(--ink-secondary); }
+.guest__plan { margin: 0 0 0 -.05em; font-size: 6.5rem; line-height: 1.12; letter-spacing: -.055em; }
+.guest__what { font-size: 1.0625rem; font-weight: 500; }
+.guest__price { display: flex; align-items: baseline; gap: 10px; margin: 18px 0 28px; color: var(--ink-secondary); }
+.guest__price strong { font-size: 2.75rem; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; color: var(--ink); }
+.guest .seats { gap: 20px; }
+.guest .seat__face { width: 76px; font-size: 1.625rem; }
+.guest__state { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 26px 0 16px; font-size: var(--text-lg); color: var(--ink-secondary); }
+.guest__state strong { font-weight: 600; color: var(--ink); }
+.guest__do { display: grid; gap: 10px; }
+.guest .banner { margin-bottom: 14px; }
+.guest__card[role="alert"] { display: grid; gap: 20px; }
+.guest__fine { margin-top: 14px; text-align: center; font-size: var(--text-sm); color: var(--ink-muted); }
+.join-what { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border-radius: 16px; background: var(--accent-container); }
+.join-what strong { display: block; font-weight: 600; }
+.join-what .seat__face { background: var(--surface-1); }
+.join-what .seat--free .seat__face { background: none; }
+.join-what > .num { margin-left: auto; font-size: 1.375rem; font-weight: 600; }
+.join-what div > span { font-size: var(--text-sm); color: var(--ink-secondary); }
+@media (forced-colors: active) { .seat__face { border: 2px solid CanvasText; } }
+@media (max-width: 900px) {
+  .team__in { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+  .team__side { order: -1; }
+  .team__each { text-align: left; margin-top: 18px; }
+}
+@media (max-width: 720px) {
+  /* The level leaves no room for two links beside it. */
+  .shop-top__side:has(> .level-line):has(> :nth-child(3)) { flex-wrap: wrap; }
+  .shop-top__side:has(> :nth-child(3)) > .level-line { flex: 1 1 100%; }
+  .offer { width: 100%; min-height: 44px; }
+  .offer .icon { margin-left: auto; }
+  .product__foot > div:first-child { flex: 1 1 100%; }
+  .team .lead__do .btn:not(.btn--icon) { flex: 1; }
+  .team-line { column-gap: 10px; }
+  .team-line .btn { flex: 1 1 auto; }
+  .team-row { grid-template-columns: 112px minmax(0, 1fr) max-content; }
+  .team-row__name { grid-column: 2 / 4; }
+  .team-row__state { grid-column: 1 / 3; }
+  .team-row__do { grid-column: 1 / 4; }
+  .team-row__do .btn { flex: 1; }
 }
 .toast { overflow-wrap: anywhere; }
 
