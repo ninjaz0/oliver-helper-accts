@@ -497,7 +497,7 @@ func TestPayingForATeam(t *testing.T) {
 		t.Fatal(again.No, top.No)
 	}
 	f.arrive(top)
-	exclusiveOK(t, f.st.SettlePurchases())
+	exclusiveOK(t, f.st.SettleTeamPayments())
 	list, err := f.st.Teams(poor[0])
 	exclusiveOK(t, err)
 	if q := f.purchase(top); len(list) != 1 || q.Status != PurchasePlaced || q.Team != list[0].Code {
@@ -534,18 +534,9 @@ func TestPayingForATeam(t *testing.T) {
 	f.teamBooks()
 }
 
-// arriveUnsettled books the money of a payment as if placing the order had failed.
-func (f *shopFixture) arriveUnsettled(t Topup) {
-	f.t.Helper()
-	ok, err := f.st.creditTopup(Payment{No: t.No, Provider: "zpay", ProviderNo: "Z" + t.No, Amount: t.Amount}, false)
-	if err != nil || !ok || f.purchase(t).Status != PurchaseWaiting {
-		f.t.Fatal(ok, err, f.purchase(t))
-	}
-}
-
 // Whether a payment is in time depends on when the money came, not on what runs first.
 func TestPaymentAroundTheEndOfATeam(t *testing.T) {
-	settle := func(f *shopFixture) { exclusiveOK(f.t, f.st.SettlePurchases()) }
+	settle := func(f *shopFixture) { exclusiveOK(f.t, f.st.SettleTeamPayments()) }
 	end := func(f *shopFixture) { exclusiveOK(f.t, f.st.SettleTeams()) }
 	for name, c := range map[string]struct {
 		paid  time.Duration // after the end, 0 for never
@@ -585,7 +576,7 @@ func TestPaymentAroundTheEndOfATeam(t *testing.T) {
 			if c.paid > 0 {
 				f.now = over.Add(c.paid)
 				if c.later > 0 {
-					f.arriveUnsettled(top)
+					f.credit(top)
 				} else {
 					f.arrive(top)
 				}
@@ -626,9 +617,9 @@ func TestLateTurnForANewTeam(t *testing.T) {
 			start := f.now
 			top := f.payTeam(f.quickUser("alice"), p, 9000, "")
 			f.now = start.Add(c.paid)
-			f.arriveUnsettled(top)
+			f.credit(top)
 			f.now = start.Add(c.turn)
-			exclusiveOK(t, f.st.SettlePurchases())
+			exclusiveOK(t, f.st.SettleTeamPayments())
 			if q := f.purchase(top); q.Status != c.status {
 				t.Fatalf("%+v", q)
 			}
@@ -717,7 +708,7 @@ func TestTeamWhileTheShopIsClosed(t *testing.T) {
 	if r := f.teamIs(v.ID, TeamWaiting, 1); r.EndsAt != FormatTime(f.unix(30*time.Minute)) {
 		t.Fatalf("%+v", r)
 	}
-	exclusiveOK(t, f.st.SettlePurchases())
+	exclusiveOK(t, f.st.SettleTeamPayments())
 	exclusiveOK(t, f.st.SettleTeams())
 	f.teamIs(v.ID, TeamWaiting, 2)
 	f.teamBooks()
@@ -1241,7 +1232,7 @@ func TestLateTeamsAmongManyPayments(t *testing.T) {
 	t.Log("whose turn it is:", time.Since(start))
 	exclusiveOK(t, tx.Rollback())
 	start = time.Now()
-	exclusiveOK(t, f.st.SettlePurchases())
+	exclusiveOK(t, f.st.SettleTeamPayments())
 	t.Log("a round with nothing to do:", time.Since(start))
 }
 
@@ -1263,7 +1254,7 @@ func TestEarlierMoneyGetsTheLastPlace(t *testing.T) {
 			f.now = f.now.Add(time.Minute)
 			f.pauseShop(false)
 		},
-		"a fault": func(f *shopFixture, first Topup) { f.arriveUnsettled(first) },
+		"a fault": func(f *shopFixture, first Topup) { f.credit(first) },
 	}
 	for name, wait := range waited {
 		for _, later := range []string{"payment", "payment within the second", "balance", "payment page"} {
@@ -1291,7 +1282,7 @@ func TestEarlierMoneyGetsTheLastPlace(t *testing.T) {
 					f.arrive(second)
 					f.purchaseIs(second, PurchaseWaiting, "")
 				}
-				exclusiveOK(t, f.st.SettlePurchases())
+				exclusiveOK(t, f.st.SettleTeamPayments())
 				f.purchaseIs(first, PurchasePlaced, "")
 				if strings.HasPrefix(later, "payment w") || later == "payment" {
 					f.purchaseIs(second, PurchaseFailed, "这个团已经满了")
@@ -1312,11 +1303,11 @@ func TestEarlierMoneyStartsTheLastTeam(t *testing.T) {
 	p := f.teams()
 	f.offer(p, TeamOfferInput{Active: true, Price: 9000, Need: 3, Hours: 24, Total: 3})
 	first, second := f.payTeam(f.quickUser("one"), p, 9000, ""), f.payTeam(f.quickUser("two"), p, 9000, "")
-	f.arriveUnsettled(first)
+	f.credit(first)
 	_, err := f.tryTeam(f.rich("rich")[0], p, 9000, "")
 	wantCode(t, err, "purchase_waiting")
 	f.arrive(second)
-	exclusiveOK(t, f.st.SettlePurchases())
+	exclusiveOK(t, f.st.SettleTeamPayments())
 	f.purchaseIs(first, PurchasePlaced, "")
 	if q := f.purchase(second); q.Status != PurchaseFailed {
 		t.Fatalf("%+v", q)
@@ -1346,7 +1337,7 @@ func (f *shopFixture) breakSeats(users ...string) (mend func() error) {
 
 func (f *shopFixture) settleBroken() {
 	f.t.Helper()
-	if err := f.st.SettlePurchases(); err == nil || !strings.Contains(err.Error(), "broken") {
+	if err := f.st.SettleTeamPayments(); err == nil || !strings.Contains(err.Error(), "broken") {
 		f.t.Fatal(err)
 	}
 }
@@ -1413,7 +1404,7 @@ func TestTeamPaymentIsGivenUp(t *testing.T) {
 	exclusiveOK(t, mend())
 	exclusiveOK(t, f.st.MarkAlertsSeen(1<<40))
 	f.now = f.now.Add(time.Hour)
-	exclusiveOK(t, f.st.SettlePurchases())
+	exclusiveOK(t, f.st.SettleTeamPayments())
 	if n := f.givenUp(first); n != 1 {
 		t.Fatal(n, "alerts")
 	}
@@ -1428,25 +1419,40 @@ func TestTeamPaymentIsGivenUp(t *testing.T) {
 	f.teamBooks()
 }
 
-// Whoever was behind for all that time is not given up for a single fault.
-func TestNextPaymentGetsASecondTry(t *testing.T) {
-	f := newShop(t)
-	p := f.teams()
-	v := f.team(f.rich("alice")[0], p, "")
-	one, two := f.quickUser("one"), f.quickUser("two")
-	first, second := f.payTeam(one, p, 9000, v.Code), f.payTeam(two, p, 9000, v.Code)
-	mend := f.breakSeats(one, two)
-	f.arrive(first)
-	f.arrive(second)
-	f.settleBroken()
-	f.now = f.now.Add(10 * time.Minute)
-	f.settleBroken()
-	f.purchaseIs(first, PurchaseFailed, gaveUp)
-	f.purchaseIs(second, PurchaseWaiting, "")
-	exclusiveOK(t, mend())
-	exclusiveOK(t, f.st.SettlePurchases())
-	f.purchaseIs(second, PurchasePlaced, "")
-	f.teamBooks()
+// Everybody has ten minutes from their own first try, however long the one before took.
+func TestNextPaymentHasItsOwnTenMinutes(t *testing.T) {
+	for _, works := range []bool{true, false} {
+		t.Run(fmt.Sprint(works), func(t *testing.T) {
+			f := newShop(t)
+			p := f.teams()
+			v := f.team(f.rich("alice")[0], p, "")
+			one, two := f.quickUser("one"), f.quickUser("two")
+			first, second := f.payTeam(one, p, 9000, v.Code), f.payTeam(two, p, 9000, v.Code)
+			mend := f.breakSeats(one, two)
+			f.arrive(first)
+			f.arrive(second)
+			f.settleBroken()
+			f.now = f.now.Add(10 * time.Minute)
+			f.settleBroken()
+			f.purchaseIs(first, PurchaseFailed, gaveUp)
+			f.now = f.now.Add(10*time.Minute - time.Second)
+			f.settleBroken()
+			f.purchaseIs(second, PurchaseWaiting, "")
+			if works {
+				exclusiveOK(t, mend())
+				exclusiveOK(t, f.st.SettleTeamPayments())
+				f.purchaseIs(second, PurchasePlaced, "")
+			} else {
+				f.now = f.now.Add(time.Second)
+				f.settleBroken()
+				f.purchaseIs(second, PurchaseFailed, gaveUp)
+				if n := f.givenUp(first, second); n != 2 {
+					t.Fatal(n, "alerts")
+				}
+			}
+			f.teamBooks()
+		})
+	}
 }
 
 // Without anybody else the team ends and pays back as always.
@@ -1518,7 +1524,7 @@ func TestMaintenanceDoesNotCount(t *testing.T) {
 	f.settleBroken()
 	f.pauseShop(true)
 	for range 3 {
-		exclusiveOK(t, f.st.SettlePurchases())
+		exclusiveOK(t, f.st.SettleTeamPayments())
 		f.now = f.now.Add(time.Hour)
 	}
 	f.purchaseIs(top, PurchaseWaiting, "")
@@ -1531,7 +1537,7 @@ func TestMaintenanceDoesNotCount(t *testing.T) {
 		t.Fatal("too early")
 	}
 	exclusiveOK(t, mend())
-	exclusiveOK(t, f.st.SettlePurchases())
+	exclusiveOK(t, f.st.SettleTeamPayments())
 	f.purchaseIs(top, PurchasePlaced, "")
 	f.teamIs(v.ID, TeamWaiting, 2)
 	f.teamBooks()
@@ -1551,16 +1557,16 @@ func TestGivingUpAgainstTheOrder(t *testing.T) {
 		f.settleBroken()
 		f.now = f.now.Add(10 * time.Minute)
 		if i%2 == 0 {
-			raceShop(mend, f.st.SettlePurchases, f.st.SettlePurchases)
+			raceShop(mend, f.st.SettleTeamPayments, f.st.SettleTeamPayments)
 		} else {
 			exclusiveOK(t, mend())
-			raceShop(f.st.SettlePurchases, func() error {
+			raceShop(f.st.SettleTeamPayments, func() error {
 				f.st.exclusiveMu.Lock()
 				defer f.st.exclusiveMu.Unlock()
 				return f.st.giveUpTeamPayment(top.No)
 			})
 		}
-		exclusiveOK(t, f.st.SettlePurchases())
+		exclusiveOK(t, f.st.SettleTeamPayments())
 		q := f.purchase(top)
 		seen[q.Status]++
 		if q.Status == PurchasePlaced {
@@ -1595,16 +1601,16 @@ func TestFaultsOfOneTeamHoldUpNobodyElse(t *testing.T) {
 	}
 	f.breakSeats(f.named("crowd0"))
 	for _, top := range crowd {
-		f.arriveUnsettled(top)
+		f.credit(top)
 	}
 	friend, buyer := f.quickUser("friend"), f.quickUser("buyer")
 	joins := f.payTeam(friend, p, 9000, other.Code)
-	alone, err := f.payFor(buyer, q, "", 10000)
-	exclusiveOK(t, err)
-	f.arriveUnsettled(joins)
-	f.arriveUnsettled(alone)
+	alone := f.buyLater(buyer, q)
+	f.credit(joins, alone)
 	f.settleBroken()
 	f.purchaseIs(joins, PurchasePlaced, "")
+	f.purchaseIs(alone, PurchaseWaiting, "") // it has rounds of its own
+	exclusiveOK(t, f.st.SettlePurchases())
 	f.purchaseIs(alone, PurchasePlaced, "")
 	f.purchaseIs(crowd[1], PurchaseWaiting, "") // behind the first one
 	f.now = f.now.Add(10 * time.Minute)
@@ -1615,12 +1621,41 @@ func TestFaultsOfOneTeamHoldUpNobodyElse(t *testing.T) {
 	f.teamIs(stuck.ID, TeamDone, 3)
 	f.purchaseIs(crowd[10], PurchaseWaiting, "") // so many in one round
 	for range 4 {
-		exclusiveOK(t, f.st.SettlePurchases())
+		exclusiveOK(t, f.st.SettleTeamPayments())
 	}
 	for _, top := range crowd[3:] {
 		f.purchaseIs(top, PurchaseFailed, "这个团已经满了")
 	}
 	f.teamBooks()
+}
+
+// Whatever happens to teams, ordinary purchases go as in TestOrdinaryRounds.
+func TestOrdinaryRoundsBesideTeams(t *testing.T) {
+	for name, run := range ordinaryRounds {
+		t.Run(name, func(t *testing.T) {
+			f := newShop(t)
+			p := f.teams()
+			v := f.team(f.rich("alice")[0], p, "")
+			var crowd []Topup
+			var users []string
+			for i := range 60 {
+				code := v.Code
+				if i%2 == 0 {
+					code = "" // a new one
+				}
+				users = append(users, f.quickUser(fmt.Sprint("crowd", i)))
+				crowd = append(crowd, f.payTeam(users[i], p, 9000, code))
+			}
+			f.breakSeats(users...)
+			f.credit(crowd...)
+			f.settleBroken()
+			run(f)
+			if got := f.states(crowd...); got != strings.Repeat("w", 60) {
+				t.Fatal(got)
+			}
+			f.teamBooks()
+		})
+	}
 }
 
 // Nor do more faults than fit into one round.
@@ -1629,14 +1664,14 @@ func TestFaultsGoToTheBack(t *testing.T) {
 	p := f.teams()
 	var users []string
 	var tops []Topup
-	for i := range purchaseRound + 5 {
+	for i := range teamRounds + 5 {
 		users = append(users, f.quickUser(fmt.Sprint("new", i)))
 		tops = append(tops, f.payTeam(users[i], p, 9000, ""))
 	}
 	last := len(tops) - 1
 	f.breakSeats(users[:last]...)
 	for _, top := range tops {
-		f.arriveUnsettled(top)
+		f.credit(top)
 	}
 	f.settleBroken()
 	f.purchaseIs(tops[last], PurchaseWaiting, "") // its turn has not come
@@ -1651,8 +1686,8 @@ func TestFaultsGoToTheBack(t *testing.T) {
 	if n := f.givenUp(tops...); n != last {
 		t.Fatal(n, "alerts")
 	}
-	exclusiveOK(t, f.st.SettlePurchases())
-	if len(f.st.purchaseFaults)+len(f.st.purchaseWaits) != 0 {
+	exclusiveOK(t, f.st.SettleTeamPayments())
+	if len(f.st.teamFaults)+len(f.st.teamTried) != 0 {
 		t.Fatal("remembers faults for ever")
 	}
 	f.teamBooks()

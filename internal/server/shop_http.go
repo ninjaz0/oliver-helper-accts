@@ -500,6 +500,9 @@ func (s *Server) settlePurchases() {
 	if err := s.store.SettlePurchases(); err != nil {
 		s.shopProblem("付款后自动下单失败", err)
 	}
+	if err := s.store.SettleTeamPayments(); err != nil {
+		s.shopProblem("付款后自动参团失败", err)
+	}
 	s.wakeShop()
 }
 
@@ -524,6 +527,9 @@ func (s *Server) RunShop(ctx context.Context) {
 		}
 		if err := s.store.SettlePurchases(); err != nil {
 			s.shopProblem("付款后自动下单失败", err)
+		}
+		if err := s.store.SettleTeamPayments(); err != nil {
+			s.shopProblem("付款后自动参团失败", err)
 		}
 		if err := s.store.SettleTeams(); err != nil {
 			s.shopProblem("拼团到期退款失败", err)

@@ -7,7 +7,9 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 	"strings"
 )
 
@@ -274,7 +276,7 @@ var errTeamTurn = conflict("purchase_waiting", "前面的付款还在处理，�
 // teamBehindTx reports whether money of somebody else has arrived before and still waits
 // for the same thing: a place in this team, or without one, a new team for a product of
 // which only so many can be sold. Its order may have had to wait, for maintenance or a
-// fault. SettlePurchases works them off one after the other. no is the payment that
+// fault. SettleTeamPayments works them off one after the other. no is the payment that
 // wants something now, or empty for a purchase from the balance.
 func teamBehindTx(tx *sql.Tx, team, product, no string) (behind bool, err error) {
 	const before = ` AND u.no<>?2 AND (?2='' OR e.id<(SELECT x.id FROM topups y CROSS JOIN wallet_entries x ON x.tenant_id=y.tenant_id AND x.kind='topup' AND x.ref=y.no WHERE y.no=?2)))`
@@ -290,9 +292,113 @@ func teamBehindTx(tx *sql.Tx, team, product, no string) (behind bool, err error)
 	return behind, err
 }
 
-// giveUpTeamPayment ends a payment whose order still fails after ten minutes in which it
-// could have been placed: neither maintenance nor a server that was off counts. The money
-// stays in the balance, and whoever comes next has the place. The caller holds exclusiveMu.
+// teamRounds is how many payments SettleTeamPayments tries at most, and teamRound how
+// many of them for one team.
+const (
+	teamRounds = 50
+	teamRound  = 10
+)
+
+// SettleTeamPayments does for teams what SettlePurchases does for everything else.
+//
+// Payments for the same team stand in a line, in the order in which their money came.
+// Each line has a turn before any has a second one, and one that has failed goes to the
+// back in the next round, so no team waits for the faults of another.
+func (s *Store) SettleTeamPayments() error {
+	lines, err := s.teamLines()
+	if err != nil {
+		return err
+	}
+	var failed error
+	for turn, tried := 0, 0; turn < teamRound && len(lines) > 0; turn++ {
+		var more []teamLine
+		for _, l := range lines {
+			if tried++; tried > teamRounds {
+				return failed
+			}
+			waits, err := s.settleTeamPayment(l.key, l.nos[turn])
+			if err != nil {
+				failed = errors.Join(failed, fmt.Errorf("%s: %w", l.nos[turn], err))
+			}
+			if !waits && turn+1 < len(l.nos) {
+				more = append(more, l)
+			}
+		}
+		lines = more
+	}
+	return failed
+}
+
+type teamLine struct {
+	key string
+	nos []string
+}
+
+// teamLines are the payments that wait for a place, by the entries in the ledger: they
+// have the order in which money came, also within a second. New teams stand in one line
+// if only so many can be sold.
+func (s *Store) teamLines() (lines []teamLine, err error) {
+	s.exclusiveMu.Lock()
+	defer s.exclusiveMu.Unlock()
+	set, err := s.ShopSettings()
+	if err != nil {
+		return nil, err
+	}
+	at, tried := map[string]int{}, map[string]int64{}
+	err = eachRow(s.db, `SELECT p.topup_no,CASE WHEN m.team_id<>'' THEN m.team_id WHEN o.total>0 THEN 'new:'||p.product_id ELSE p.topup_no END
+ FROM topup_purchases p CROSS JOIN team_payments m ON m.topup_no=p.topup_no CROSS JOIN topups u ON u.no=p.topup_no
+ CROSS JOIN wallet_entries e ON e.tenant_id=u.tenant_id AND e.kind='topup' AND e.ref=u.no LEFT JOIN team_offers o ON o.product_id=p.product_id
+ WHERE p.status='waiting' AND u.status='paid' ORDER BY e.id`, func(rows *sql.Rows) error {
+		var no, key string
+		if err := rows.Scan(&no, &key); err != nil {
+			return err
+		}
+		i, ok := at[key]
+		if !ok {
+			i, at[key] = len(lines), len(lines)
+			lines = append(lines, teamLine{key: key})
+		}
+		lines[i].nos = append(lines[i].nos, no)
+		if first, ok := s.teamTried[no]; ok && !set.Paused { // maintenance does not count
+			tried[no] = first
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.teamTried = tried
+	maps.DeleteFunc(s.teamFaults, func(key string, _ int64) bool { _, ok := at[key]; return !ok })
+	slices.SortStableFunc(lines, func(a, b teamLine) int { return cmp.Compare(s.teamFaults[a.key], s.teamFaults[b.key]) })
+	return lines, nil
+}
+
+// settleTeamPayment tries one payment, and gives it up if it still fails ten minutes
+// after its first try. waits is true if it may have its order later.
+func (s *Store) settleTeamPayment(line, no string) (waits bool, err error) {
+	if err = s.settlePurchase(no); err != nil {
+		s.exclusiveMu.Lock()
+		defer s.exclusiveMu.Unlock()
+		if s.teamTried == nil || s.teamFaults == nil {
+			s.teamTried, s.teamFaults = map[string]int64{}, map[string]int64{}
+		}
+		s.teamFault++
+		s.teamFaults[line] = s.teamFault
+		now := s.Now().Unix()
+		if first, ok := s.teamTried[no]; !ok {
+			s.teamTried[no] = now
+		} else if now-first >= purchaseGrace {
+			err = errors.Join(err, s.giveUpTeamPayment(no))
+		}
+	}
+	if e := s.db.QueryRow(`SELECT status='waiting' FROM topup_purchases WHERE topup_no=?`, no).Scan(&waits); e != nil {
+		return true, errors.Join(err, e)
+	}
+	return waits, err
+}
+
+// giveUpTeamPayment leaves the money in the balance, and whoever comes next has the
+// place. Nothing happens if the order was placed meanwhile.
 func (s *Store) giveUpTeamPayment(no string) error {
 	tx, err := s.db.Begin()
 	if err != nil {

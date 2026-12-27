@@ -266,6 +266,8 @@ func (w *crashWorld) background() {
 	w.t.Helper()
 	for w.after(w.st.SettlePurchases()) {
 	}
+	for w.after(w.st.SettleTeamPayments()) {
+	}
 	for w.after(w.st.DispatchShop()) {
 	}
 }
@@ -558,7 +560,7 @@ func crashCases() []crashCase {
 			t := w.teamPayment(p[0], 6500, v.Code)
 			w.calm(func() {
 				w.now = w.now.Add(5 * time.Minute)
-				w.arriveUnsettled(*t)
+				w.credit(*t)
 				w.now = w.now.Add(time.Hour)
 			})
 			w.until(func() error { return w.st.SettleTeams() })
@@ -574,7 +576,7 @@ func crashCases() []crashCase {
 			var other Topup
 			w.calm(func() {
 				other = w.payTeam(w.quickUser("dave"), p[0], 9000, v.Code)
-				w.arriveUnsettled(*mine)
+				w.credit(*mine)
 			})
 			w.pay(&other)
 			w.finish(1, 0, 0)
@@ -589,11 +591,11 @@ func crashCases() []crashCase {
 			w.calm(func() {
 				next = w.payTeam(w.quickUser("dave"), p[0], 9000, v.Code)
 				w.breakSeats(w.buyer.Tenant)
-				w.arriveUnsettled(*mine)
-				w.arriveUnsettled(next)
+				w.credit(*mine)
+				w.credit(next)
 			})
 			settle := func() {
-				err := w.st.SettlePurchases()
+				err := w.st.SettleTeamPayments()
 				if err == nil || w.faults.dead || !strings.Contains(err.Error(), "broken") {
 					w.after(err)
 				}

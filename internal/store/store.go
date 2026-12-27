@@ -222,11 +222,10 @@ type Store struct {
 	failed            map[string]failedChecks // by card
 	couponEvents      atomic.Int64            // the last event of an order that catchUpCoupons has seen
 
-	// Of SettlePurchases, under exclusiveMu: how long each payment waits, and which line
-	// has failed when.
-	purchaseWaits  map[string]purchaseWait
-	purchaseFaults map[string]int64
-	purchaseTurn   int64
+	// Of SettleTeamPayments, under exclusiveMu: when the order for each payment has failed
+	// first, and which line has failed last, as a number that grows.
+	teamTried, teamFaults map[string]int64
+	teamFault             int64
 }
 
 // Open initializes SQLite with WAL, foreign keys, and busy_timeout.
