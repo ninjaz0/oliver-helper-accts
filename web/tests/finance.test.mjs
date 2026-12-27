@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { amountOf, amountValue, batchValues } from '../admin/finance-input.js';
-import { dayAt, period, series } from '../admin/finance-view.js';
+import { dayAt, period, series, financeScale } from '../admin/finance-view.js';
 
 test('财务按北京时间分日，月底和闰日截齐上期', () => {
   assert.equal(dayAt(Date.parse('2026-01-31T16:00:00Z')), '2026-02-01');
@@ -53,4 +53,16 @@ test('成本留空、免费、金额无效分开处理，重试跳过已保存�
       ['2', 1235, 0],
     ],
   );
+});
+
+test('走势图按整元标刻度，正负值都包括零线', () => {
+  assert.deepEqual(financeScale([22666, 1]), [25000, 12500, 0]);
+  assert.deepEqual(financeScale([-22666, -1]), [0, -12500, -25000]);
+  for (const values of [[0], [-1, 1], [15000, -125], [-14567, 81001], [100000000000, -55555]]) {
+    const ticks = financeScale(values);
+    assert.ok(ticks.includes(0));
+    assert.ok(ticks.every((n) => Number.isInteger(n / 100)));
+    assert.ok(ticks[0] >= Math.max(...values) && ticks.at(-1) <= Math.min(...values));
+    assert.ok(ticks.every((n, i) => !i || n < ticks[i - 1]));
+  }
 });

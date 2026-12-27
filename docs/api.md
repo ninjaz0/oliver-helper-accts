@@ -1010,7 +1010,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 
 仅平台管理员网页会话可用，响应为 `Cache-Control: no-store`。客户、设备和公开接口不返回财务记录。算法、补发判定和算例见[财务分析](finance.md)。
 
-- `GET /api/admin/finance?from=2026-01-01&to=2026-01-31`。日期均为北京时间，含首尾日，截止日不晚于今天。可传 `prev`、`prevTo` 指定上一期间，默认紧邻的等长区间。返回 `from, to, total, days, missing, previous, products, inventory, unpriced, losses, issues, entries, categories, rates`。金额为整数分，`income` 含其他收入，`loss` 已减赔回，`cost` 含净货损，`profit` 为收入减总成本。`missing` 是影响本期成本的未填账号数，库存缺项单列 `unpriced`。`issues` 列待核对的补发。
+- `GET /api/admin/finance?from=2026-01-01&to=2026-01-31`。日期均为北京时间，含首尾日，截止日不晚于今天。可传 `prev`、`prevTo` 指定上一期间，默认紧邻的等长区间。返回 `from, to, total, days, missing, previous, products, inventory, unpriced, losses, issues, entries, categories, rates`。金额为整数分，`income` 含其他收入，`loss` 已减赔回，`cost` 含净货损，`profit` 为收入减总成本。`missing` 是影响本期成本的未填账号数，库存缺项单列 `unpriced`。`issues` 列待核对的补发，每条的 `choices` 给出本单可选旧号的 `id, assigned, deleted`，无分配日期时省略 `assigned`。
 - 同一查询加 `view=accounts` 返回 `{cards,total}`，支持 `id`、`offset`（从 0 开始，每页 50 条）和 `filter`（`missing` 本期缺项、`blank` 全部缺项、`stock` 期末库存、`direct` 直接分配）。加 `view=csv` 下载 UTF-8 CSV。
 - `POST /api/admin/finance` 传 `{"items":[{"kind":"cost","account":"example","amount":0,"version":0}]}`。一次 1 至 200 条，同事务成功返回 `{"ok":true}`。版本从 0 新增，改动携带当前版本，冲突返回 409，非法输入返回 400。每次成功后重新读取。收支或赔回可传 `fin_` 加 32 位十六进制随机编号作为 `id` 防重，编辑沿用原编号。删除这些记录传原记录加 `deleted:true`。
 - `cost`、`sale` 传 `account,amount`，售价仅限直接分配。留空不新增，清空已有金额传 `null`，0 代表已填。`expense`、`income` 传 `name,category,amount,day`，可带 `note,repeat,until`。周期留空、`month` 或 `year`，从 `until` 起停止。`skip` 用 `ref` 指向系列编号，`day` 指定跳过哪一次。

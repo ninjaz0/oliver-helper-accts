@@ -175,10 +175,36 @@ try {
         return send({ cards: [{ id, cost: { amount: null }, direct: true, sale: { amount: null } }], total: 1 });
       return send({ cards, total: cards.length });
     }
+    if (mode === 'negative') {
+      const days = { ...report.days, '2026-12-03': { profit: -22666 } };
+      return send({ ...report, days });
+    }
+    if (mode === 'multiple')
+      return send({
+        ...report,
+        issues: [
+          {
+            day: '2026-12-12',
+            ref: 'multiple',
+            order: '示例单 02',
+            choices: [
+              { id: 'sample-01', assigned: '2026-12-08' },
+              { id: 'example-048173', deleted: true, assigned: '2026-12-09' },
+            ],
+          },
+        ],
+      });
     if (mode === 'pending')
       return send({
         ...report,
-        issues: [{ day: '2026-12-12', ref: 'example', order: '示例单 02', choices: ['sample-01'] }],
+        issues: [
+          {
+            day: '2026-12-12',
+            ref: 'example',
+            order: '示例单 02',
+            choices: [{ id: 'sample-01', assigned: '2026-12-08' }],
+          },
+        ],
       });
     if (mode === 'error') return send({ error: '财务数据加载失败' }, 503);
     if (mode === 'empty') return send({ ...report, days: {}, inventory: 0 });
@@ -198,6 +224,8 @@ try {
   await click('[data-tab="finance"]');
   await page.waitForSelector('.fin-metrics');
   await shot('home', true);
+  assert.deepEqual(await page.locator('.fin-scale').allTextContents(), ['250', '125', '0']);
+  assert.equal(await page.locator('.fin-zero').count(), 1);
   assert.equal(await page.locator('.fin-metrics strong').first().innerText(), '¥4,100.00');
   await page.locator('[data-grain]').selectOption({ label: '按月' });
   await page.locator('[data-grain]').selectOption({ label: '按天' });
@@ -254,12 +282,35 @@ try {
   mode = 'pending';
   await click('#btn-refresh');
   await fin('match');
-  await page.fill('[name="account"]', 'sample-01');
-  await page.fill('[name="name"]', '手动补发');
+  const accountSelect = page.locator('select[name="account"]');
+  assert.equal(await accountSelect.inputValue(), 'sample-01');
+  assert.match(await accountSelect.innerText(), /sample-01@example.invalid · 2026-12-08/);
+  await page.selectOption('[name="reason"]', '封号');
   await shot('confirm');
   await save();
   await page.waitForSelector('#fin-form', { state: 'detached' });
   assert.equal(writes.at(-1)[0].ref, 'example');
+  assert.equal(writes.at(-1)[0].name, '封号');
+  mode = 'multiple';
+  await click('#btn-refresh');
+  await fin('match');
+  assert.equal(await accountSelect.inputValue(), '');
+  assert.match(await accountSelect.innerText(), /已删除 · 尾号 048173 · 2026-12-09/);
+  await accountSelect.selectOption('example-048173');
+  await page.selectOption('[name="reason"]', '其他');
+  await page.fill('[name="other"]', '示例原因');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.equal(writes.at(-1)[0].name, '示例原因');
+  assert.equal(writes.at(-1)[0].account, 'example-048173');
+  await fin('reason');
+  assert.equal(await page.locator('select[name="reason"]').inputValue(), '封号');
+  await close();
+  mode = 'negative';
+  await click('#btn-refresh');
+  await page.locator('.fin-scale', {hasText:'-250'}).waitFor();
+  assert.deepEqual(await page.locator('.fin-scale').allTextContents(), ['250', '0', '-250']);
+  assert.equal(await page.locator('.fin-zero').evaluate(el => el.style.top),'50%');
   mode = 'error';
   await click('#btn-refresh');
   await page.waitForSelector('[data-fin="retry"]');

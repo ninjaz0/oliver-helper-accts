@@ -67,15 +67,21 @@ type finAudit struct {
 	at                        int64
 }
 type finCard struct {
-	id, order, assignment, fault, reason, lossRef string
-	pool                                          bool
-	created, delivered, deleted, lost, faultAt    int64
+	id, order, assignment, fault, reason, lossRef, reissue string
+	pool                                                   bool
+	created, delivered, deleted, lost, faultAt             int64
 }
+type FinanceChoice struct {
+	ID       string `json:"id"`
+	Assigned string `json:"assigned,omitempty"`
+	Deleted  bool   `json:"deleted,omitempty"`
+}
+
 type FinanceIssue struct {
-	Ref     string   `json:"ref"`
-	Order   string   `json:"order"`
-	Day     string   `json:"day"`
-	Choices []string `json:"choices"`
+	Ref     string          `json:"ref"`
+	Order   string          `json:"order"`
+	Day     string          `json:"day"`
+	Choices []FinanceChoice `json:"choices"`
 	at      int64
 }
 
@@ -274,7 +280,9 @@ func (b *financeBook) reconcile() {
 		at                  int64
 	}
 	var gaps, orphaned []gap
+	candidates := map[string][]string{}
 	confirm := func(ref, order, id, reason string, at int64, extra []string) {
+		reissue := reason
 		m := b.records["match:"+ref]
 		if m.ID != "" {
 			id, reason = m.Account, m.Name
@@ -285,7 +293,8 @@ func (b *financeBook) reconcile() {
 			if o := b.orders[order]; o.last != "" {
 				choices = append(choices, o.last)
 			}
-			b.issues = append(b.issues, FinanceIssue{ref, order, finDay(at), choices, at})
+			candidates[ref] = choices
+			b.issues = append(b.issues, FinanceIssue{Ref: ref, Order: order, Day: finDay(at), at: at})
 			return
 		}
 		if m.ID == "" {
@@ -302,7 +311,7 @@ func (b *financeBook) reconcile() {
 				}
 			}
 		}
-		c.order, c.lost, c.lossRef, c.reason = order, at, ref, reason
+		c.order, c.lost, c.lossRef, c.reason, c.reissue = order, at, ref, reason, reissue
 	}
 	for _, a := range b.audit {
 		switch a.action {
@@ -358,7 +367,11 @@ func (b *financeBook) reconcile() {
 			continue
 		}
 		pending[g.account] = true
-		confirm(g.ref, g.order, "", "", g.at, []string{g.account})
+		method := ""
+		if strings.HasPrefix(g.ref, "auto:") {
+			method = "自动补发"
+		}
+		confirm(g.ref, g.order, "", method, g.at, []string{g.account})
 	}
 	for id, o := range b.orders {
 		if c := b.cards[o.card]; c != nil && c.assignment == "" && c.order == "" && o.started != 0 {
@@ -389,6 +402,33 @@ func (b *financeBook) reconcile() {
 			if c.lost == 0 || d.Unix() <= c.lost {
 				c.lost, c.reason = d.Unix(), r.Name
 			}
+		}
+	}
+
+	// Wait until every assignment and loss is known before offering a card.
+	// No account addresses or other identity data enter the finance response.
+	for i := range b.issues {
+		issue := &b.issues[i]
+		seen := map[string]bool{}
+		for _, id := range candidates[issue.Ref] {
+			c := b.cards[id]
+			if seen[id] || c == nil || c.pool || c.lossRef != "" || c.created > issue.at || c.delivered > issue.at || id == b.orders[issue.Order].card {
+				continue
+			}
+			if c.order != issue.Order && (c.order != "" || c.assignment != "") {
+				continue
+			}
+			// A missing reissue audit leaves the following assignment as a time
+			// boundary only. It cannot be the old card, even within the same second.
+			if c.assignment != "" && issue.Ref == "assign:"+c.assignment {
+				continue
+			}
+			seen[id] = true
+			choice := FinanceChoice{ID: id, Deleted: c.deleted != 0}
+			if c.delivered > 0 {
+				choice.Assigned = finDay(c.delivered)
+			}
+			issue.Choices = append(issue.Choices, choice)
 		}
 	}
 }

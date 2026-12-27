@@ -367,6 +367,8 @@ func TestFinanceUncertain(t *testing.T) {
 	at := finTime("01-01").Unix()
 	b.addCard("a", 500, at)
 	b.addCard("b", 300, at)
+	b.orders["first"] = finSale{last: "b"}
+	b.addCard("unrelated", 100, at)
 	b.event("exclusive.assign", "shop:other", "a", at)
 	b.event("shop.reissue", "system", "first", at)
 	b.reconcile()
@@ -376,6 +378,10 @@ func TestFinanceUncertain(t *testing.T) {
 	m := FinanceRecord{Kind: "match", Ref: "2", Account: "a", Name: "补发"}
 	if b.checkRecord(m, "2026-01-01") == nil {
 		t.Fatal("cross-order match")
+	}
+	m.Account = "unrelated"
+	if b.checkRecord(m, "2026-01-01") == nil {
+		t.Fatal("unrelated stock offered for a reissue")
 	}
 	m.Account = "b"
 	exclusiveOK(t, b.checkRecord(m, "2026-01-01"))
@@ -513,4 +519,25 @@ func TestFinanceFeesOnlyOnPaidTopups(t *testing.T) {
 	exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{{Kind: "rate", Day: today, Amount: finAmount(51)}}, "platform"))
 	fees(26)
 	f.wallet(u, 14000, 500)
+}
+
+func TestFinanceChoicesFromThisOrder(t *testing.T) {
+	b := finFixture()
+	at := finTime("01-03").Unix()
+	for _, id := range []string{"old", "deleted", "current", "elsewhere"} {
+		b.addCard(id, 900, at)
+	}
+	b.orders["one"] = finSale{card: "current", last: "deleted"}
+	b.event("exclusive.assign", "shop:one", "old", at)
+	b.event("shop.reissue", "platform", "one", at)
+	b.event("exclusive.assign", "shop:one", "deleted", at)
+	b.cards["deleted"].deleted = at
+	b.event("shop.reissue", autoReissueActor, "one", at)
+	b.event("exclusive.assign", "shop:one", "current", at)
+	b.event("exclusive.assign", "shop:two", "elsewhere", at)
+	b.reconcile()
+	want := FinanceChoice{ID: "deleted", Assigned: "2026-01-03", Deleted: true}
+	if len(b.issues) != 1 || len(b.issues[0].Choices) != 1 || b.issues[0].Choices[0] != want {
+		t.Fatal(b.issues)
+	}
 }

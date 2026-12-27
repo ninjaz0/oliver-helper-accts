@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -314,11 +315,8 @@ func (b *financeBook) checkRecord(r FinanceRecord, today string) error {
 			return nil
 		}
 		for _, issue := range b.issues {
-			if issue.Ref != r.Ref || b.orders[issue.Order].card == c.id || c.created > issue.at || c.delivered > issue.at {
+			if issue.Ref != r.Ref || !slices.ContainsFunc(issue.Choices, func(v FinanceChoice) bool { return v.ID == r.Account }) {
 				continue
-			}
-			if c.order != issue.Order && (c.order != "" || c.assignment != "") {
-				return invalid
 			}
 			if c.lost > 0 {
 				// A deleted card without an assignment audit can look like a

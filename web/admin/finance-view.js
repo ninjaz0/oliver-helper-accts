@@ -52,13 +52,39 @@ export function series(p, key, monthly) {
   return [...points];
 }
 
+// Work in fen. A whole-yuan step keeps labels readable even when the
+// recorded amounts have fractional yuan. Include zero as an exact tick.
+export function financeScale(values) {
+  const high = Math.max(0, ...values),
+    low = Math.min(0, ...values);
+  if (high === low) return [200, 100, 0];
+  const target = Math.ceil((high - low) / 200);
+  const unit = 10 ** Math.floor(Math.log10(target));
+  const step =
+    100 *
+    [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 8, 10]
+      .map((n) => n * unit)
+      .find((n) => Number.isInteger(n) && n >= target);
+  const up = Math.ceil(high / step),
+    down = Math.ceil(-low / step);
+  return Array.from({ length: up + down + 1 }, (_, i) => (up - i) * step);
+}
+function axisAmount(fen) {
+  const n = fen / 100;
+  for (const [factor, unit] of [
+    [1e8, '亿'],
+    [1e4, '万'],
+  ]) {
+    if (n && n % factor === 0) return n / factor + unit;
+  }
+  return String(n);
+}
 export function trend(r, key, monthly) {
   const curr = series(r, key, monthly),
     prior = series(r.previous, key, monthly);
-  const values = [...curr, ...prior].map((v) => v[1]),
-    hi = Math.max(0, ...values),
-    lo = Math.min(0, ...values);
-  const top = hi === lo ? 100 : hi;
+  const scale = financeScale([...curr, ...prior].map(([, value]) => value));
+  const top = scale[0],
+    lo = scale.at(-1);
   const x = (i, n) => (n === 1 ? 50 : (i * 100) / (n - 1)),
     y = (n) => ((top - n) * 100) / (top - lo);
   const path = (a) =>
@@ -81,7 +107,7 @@ export function trend(r, key, monthly) {
     `<div class="qc"><div class="fin-legend"><span>本期 <b>¥${money(r.total[key])}</b></span><span>上期 <b>¥${money(r.previous.total[key])}</b></span>
       <select class="select" aria-label="统计粒度" data-grain><option>按天</option><option ${monthly ? 'selected' : ''}>按月</option></select></div>
       <div class="qc__plot" tabindex="0" role="slider" aria-label="${keys[key]}走势" aria-valuemin="1" aria-valuemax="${curr.length}" aria-valuenow="${curr.length}">
-        ${[top, (top + lo) / 2, lo].map((n, i) => `<span class="fin-scale" style="top:${i * 50}%">${(n / 100).toLocaleString('zh-CN', { notation: 'compact', maximumFractionDigits: 2 })}</span>`).join('')}
+        ${scale.map((n) => `<div class="fin-grid${n === 0 ? ' fin-zero' : ''}" style="top:${y(n)}%"><span class="fin-scale">${axisAmount(n)}</span></div>`).join('')}
         ${ticks.map(([v]) => `<i class="qc__tick" style="left:${v}%"></i>`).join('')}
         <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path class="qc__wash" d="M0 ${y(0)}L${path(curr)}L100 ${y(0)}Z"/><path class="qc__line fin-prior" d="M${path(prior)}"/><path class="qc__line" d="M${path(curr)}"/></svg>
         <i class="qc__dot" style="left:100%;top:${y(curr.at(-1)[1])}%"></i><i class="qc__tick fin-point" hidden></i>
@@ -155,7 +181,7 @@ function losses(r, state, label) {
     (c) =>
       !state.lossPage ||
       state.filter === '全部' ||
-      (state.filter === '库存' ? !c.order : c.reason.includes(state.filter)),
+      (state.filter === '库存' ? !c.order : (c.reissue || c.reason).includes(state.filter)),
   );
   const more = state.lossPage
     ? segments('filter', ['全部', '自动补发', '手动补发', '库存'], state.filter)
@@ -166,7 +192,7 @@ function losses(r, state, label) {
     (r.issues || [])
       .map(
         (i) =>
-          `<div class="fin-head is-warn">待核对 · ${i.day} · ${esc(i.order)} ${action('match', '指定账号', i.ref)}</div>`,
+          `<div class="fin-head is-warn">待核对 · ${i.day} · ${esc(i.order)} ${i.choices?.length ? action('match', '核对补发', i.ref) : '暂无可选账号'}</div>`,
       )
       .join('') +
     table(

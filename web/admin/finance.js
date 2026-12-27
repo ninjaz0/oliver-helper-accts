@@ -302,22 +302,62 @@ export function createFinance({
         }),
     );
   }
+  function lossForm(title, fields, current, submit) {
+    const reasons = ['封号', '登录失效', '客户要求', '其他'];
+    const selected = reasons.includes(current) || !current ? current : '其他';
+    const options = [['', '请选择'], ...reasons.map((name) => [name, name])];
+    const f = form(
+      title,
+      fields +
+        select('原因', 'reason', options, selected) +
+        '<div data-other hidden>' +
+        input('其他原因', 'other', selected === '其他' ? current : '') +
+        '</div>',
+      (v) => {
+        const name = v.reason === '其他' ? v.other.trim() : v.reason;
+        if (!name) throw new Error('请填写原因');
+        return [submit(v, name)];
+      },
+    );
+    if (!f) return;
+    const { reason, other } = f.elements;
+    reason.onchange = () => {
+      other.disabled = f.querySelector('[data-other]').hidden = reason.value !== '其他';
+    };
+    reason.onchange();
+  }
   function editLoss(c, manual = false) {
     const old = c.link || {};
     const match = old.kind === 'match';
-    form(
+    const reason = old.version ? old.name : (c.reason || '').replace(/(?: · )?(自动补发|手动补发)$/, '');
+    lossForm(
       manual ? '登记货损' : '货损原因',
-      input('原因', 'name', c.reason || '库存过期') + (match ? '' : dateInput('损失日期', c.lost || today())),
-      (v) => [
-        {
-          ...old,
-          kind: match ? 'match' : 'loss',
-          account: c.id,
-          name: v.name,
-          day: v.day,
-          version: old.version || 0,
-        },
-      ],
+      match ? '' : dateInput('损失日期', c.lost || today()),
+      reason,
+      (v, name) => ({
+        ...old,
+        kind: match ? 'match' : 'loss',
+        account: c.id,
+        name,
+        day: v.day,
+        version: old.version || 0,
+      }),
+    );
+  }
+  function confirmReissue(issue) {
+    const label = labels();
+    const choices = issue.choices.map(({ id, assigned, deleted }) => {
+      const tail = '尾号 ' + id.slice(-6);
+      const name = deleted ? '已删除 · ' + tail : label(id) === id ? tail : label(id);
+      return [id, assigned ? name + ' · ' + assigned : name];
+    });
+    const selected = choices.length === 1 ? choices[0][0] : '';
+    if (!selected) choices.unshift(['', '请选择']);
+    lossForm(
+      '核对补发',
+      `<b>${esc(issue.order)}</b>` + select('被换掉的账号', 'account', choices, selected),
+      '',
+      (v, name) => ({ kind: 'match', ref: issue.ref, account: v.account, name, version: 0 }),
     );
   }
   function recovery(c, old) {
@@ -484,19 +524,8 @@ export function createFinance({
         return recovery(row);
       case 'reason':
         return editLoss(row);
-      case 'match': {
-        const issue = report.issues.find((v) => v.ref === id);
-        const label = labels();
-        const choices = [...new Set(issue.choices || [])]
-          .map((x) => `<option value="${esc(x)}">${esc(label(x))}</option>`)
-          .join('');
-        const accountInput =
-          input('被换掉的账号编号', 'account').replace('<input ', '<input list="fin-choices" ') +
-          `<datalist id="fin-choices">${choices}</datalist>`;
-        return form('核对补发', `<b>${esc(issue.order)}</b>` + accountInput + input('原因', 'name'), (v) => [
-          { kind: 'match', ref: id, account: v.account, name: v.name, version: 0 },
-        ]);
-      }
+      case 'match':
+        return confirmReissue(report.issues.find((v) => v.ref === id));
       case 'fee':
         return editRate();
       default:

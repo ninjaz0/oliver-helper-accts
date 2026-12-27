@@ -56,6 +56,7 @@ type FinanceCard struct {
 	Cost       FinanceRecord   `json:"cost"`
 	Sale       *FinanceRecord  `json:"sale,omitempty"`
 	Lost       string          `json:"lost,omitempty"`
+	Reissue    string          `json:"reissue,omitempty"`
 	Reason     string          `json:"reason,omitempty"`
 	Link       *FinanceRecord  `json:"link,omitempty"`
 	Recoveries []FinanceRecord `json:"recoveries,omitempty"`
@@ -288,7 +289,7 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 			}
 		}
 		if c.lost > 0 && c.lost < end {
-			f.Lost, f.Reason = finDay(c.lost), c.reason
+			f.Lost, f.Reason, f.Reissue = finDay(c.lost), c.reason, c.reissue
 			e := b.records["loss:"+id]
 			if c.lossRef != "" {
 				e = b.records["match:"+c.lossRef]
