@@ -76,17 +76,15 @@ const (
 	FriendOther    = "other"    // bought something that never counts
 	FriendQueued   = "queued"   // has paid and waits for the delivery
 	FriendRefunded = "refunded" // got the money back
+	FriendGift     = "gift"     // has only bought gift codes
 	FriendNone     = "none"     // has not bought anything
 )
 
-var friendStates = []string{FriendCounted, FriendSoon, FriendSmall, FriendOther, FriendQueued, FriendRefunded, FriendNone}
+var friendStates = []string{FriendCounted, FriendSoon, FriendSmall, FriendOther, FriendQueued, FriendRefunded, FriendGift, FriendNone}
 
 // giftOrderSQL says that an order (o) was redeemed from a gift code. Those never count,
-// neither for who paid nor for who got it, even if the least payment is 0. There are no
-// gift codes yet. Whoever adds them puts
-// EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id) here and nowhere else, and
-// the skipped TestGiftOrdersDoNotCount says what has to hold.
-const giftOrderSQL = `0`
+// neither for who paid nor for who got it, even if the least payment is 0.
+const giftOrderSQL = `EXISTS(SELECT 1 FROM gift_codes g WHERE g.order_id=o.id)`
 
 // countsSQL is the only place that knows which orders (o) make their buyer a friend who
 // counts, once the rebate for them is paid: delivered, neither cancelled nor refunded,
@@ -111,12 +109,15 @@ type friend struct {
 	pending, paid int64 // rebates to come and paid
 }
 
-// friendsOf looks at those whom a user has invited, the last to sign up first, and at
-// no more than limit of them.
+// pageSQL are those whom ?1 has invited, the last to sign up first, and no more than ?2.
+const pageSQL = `(SELECT id,name,invited_by,created_at FROM tenants WHERE invited_by=?1 AND invited_by<>'' ORDER BY created_at DESC,id LIMIT ?2)`
+
+// friendsOf looks at those of pageSQL. An order from a gift code is not what whoever
+// got it has bought, so addGifts lists it with the buyer.
 func friendsOf(q reader, inviter string, set goalSettings, limit int) (out []friend, err error) {
 	err = eachRow(q, `SELECT t.id,t.name,c.friend_id IS NOT NULL,COALESCE(o.status,''),COALESCE(`+set.countsSQL()+`,0),
  COALESCE(r.status,''),COALESCE(r.amount,0),COALESCE(r.due_at,0),`+giftOrderSQL+`
- FROM (SELECT id,name,invited_by,created_at FROM tenants WHERE invited_by=?1 AND invited_by<>'' ORDER BY created_at DESC,id LIMIT ?2) t
+ FROM `+pageSQL+` t
  LEFT JOIN invite_counts c ON c.friend_id=t.id LEFT JOIN shop_orders o ON o.tenant_id=t.id LEFT JOIN rebates r ON r.order_id=o.id AND r.tenant_id=t.invited_by
  ORDER BY t.created_at DESC,t.id,o.seq`, func(rows *sql.Rows) error {
 		var id, name, status, rebate string
@@ -129,39 +130,74 @@ func friendsOf(q reader, inviter string, set goalSettings, limit int) (out []fri
 			out = append(out, friend{id: id, name: name, state: FriendNone})
 		}
 		f := &out[len(out)-1]
-		is := func(state string) {
-			if slices.Index(friendStates, state) < slices.Index(friendStates, f.state) {
-				f.state = state
-			}
-		}
 		if counted {
-			is(FriendCounted)
+			f.is(FriendCounted)
 		}
-		switch rebate {
-		case "pending":
-			f.pending += amount
-		case "paid":
-			f.paid += amount
+		if gift {
+			return nil
 		}
+		f.earned(rebate, amount)
 		switch {
 		case status == "" || status == OrderCancelled:
 		case status == OrderQueued:
-			is(FriendQueued)
+			f.is(FriendQueued)
 		case status == OrderRefunded:
-			is(FriendRefunded)
-		case gift || rebate != "pending" && rebate != "paid":
-			is(FriendOther)
+			f.is(FriendRefunded)
+		case rebate != "pending" && rebate != "paid":
+			f.is(FriendOther)
 		case counts:
-			is(FriendSoon)
+			f.is(FriendSoon)
 			if f.due == 0 || due < f.due {
 				f.due = due
 			}
 		default:
-			is(FriendSmall)
+			f.is(FriendSmall)
 		}
 		return nil
 	}, inviter, limit)
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, addGifts(q, inviter, limit, out)
+}
+
+// addGifts adds the gift codes that the friends have bought, and their rebates. It
+// starts from the friends, so it costs next to nothing if none of them has bought any.
+func addGifts(q reader, inviter string, limit int, friends []friend) error {
+	at := map[string]*friend{}
+	for i := range friends {
+		at[friends[i].id] = &friends[i]
+	}
+	return eachRow(q, `SELECT g.buyer_id,COALESCE(o.status,''),COALESCE(r.status,''),COALESCE(r.amount,0)
+ FROM `+pageSQL+` t CROSS JOIN gift_codes g ON g.buyer_id=t.id LEFT JOIN shop_orders o ON o.id=g.order_id LEFT JOIN rebates r ON r.order_id=g.order_id AND r.tenant_id=?1
+ WHERE g.status<>'returned'`, func(rows *sql.Rows) error {
+		var id, status, rebate string
+		var amount int64
+		if err := rows.Scan(&id, &status, &rebate, &amount); err != nil {
+			return err
+		}
+		f := at[id]
+		f.earned(rebate, amount)
+		if status != OrderCancelled {
+			f.is(FriendGift)
+		}
+		return nil
+	}, inviter, limit)
+}
+
+func (f *friend) is(state string) {
+	if slices.Index(friendStates, state) < slices.Index(friendStates, f.state) {
+		f.state = state
+	}
+}
+
+func (f *friend) earned(rebate string, amount int64) {
+	switch rebate {
+	case "pending":
+		f.pending += amount
+	case "paid":
+		f.paid += amount
+	}
 }
 
 // tally is how many friends count, and when the next ones are expected to. Those whose
@@ -580,6 +616,11 @@ func (s *Store) InviteGoals() (v InviteAdmin, err error) {
 	if err = sums(`SELECT t.invited_by,sum(b.spent) FROM (SELECT tenant_id,sum(cash-refunded_cash) AS spent FROM shop_orders WHERE status NOT IN ('queued','cancelled') GROUP BY +tenant_id) b
  CROSS JOIN tenants t ON t.id=b.tenant_id WHERE t.invited_by<>'' GROUP BY t.invited_by`,
 		func(u *InviteStats, n int64) { u.Spent += n }); err != nil {
+		return v, err
+	}
+	// A gift says 0 there: its price stands beside its code, for the buyer. See spentSQL.
+	if err = sums(`SELECT t.invited_by,sum(g.cash-g.refunded_cash) FROM gift_codes g CROSS JOIN shop_orders o ON o.id=g.order_id CROSS JOIN tenants t ON t.id=g.buyer_id
+ WHERE o.status NOT IN ('queued','cancelled') AND t.invited_by<>'' GROUP BY t.invited_by`, func(u *InviteStats, n int64) { u.Spent += n }); err != nil {
 		return v, err
 	}
 	if err = sums(`SELECT tenant_id,sum(amount) FROM rebates WHERE status='paid' GROUP BY +tenant_id`, func(u *InviteStats, n int64) { u.Rebates += n }); err != nil {

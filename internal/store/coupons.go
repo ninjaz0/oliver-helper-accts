@@ -719,7 +719,12 @@ func IsCodeError(err error) bool { return errors.Is(err, errCodeUnknown) }
 
 // CodesOpen reports whether there is anything that a code could stand for. If not,
 // every code is wrong, and trying one is no guess.
-func (s *Store) CodesOpen(tenant string) (bool, error) { return featureOpen(s.db, couponsKey, tenant) }
+func (s *Store) CodesOpen(tenant string) (bool, error) {
+	if known, err := s.GiftsKnown(); err != nil || known {
+		return known, err
+	}
+	return featureOpen(s.db, couponsKey, tenant)
+}
 
 func (s *Store) couponByCodeTx(q reader, tenant, raw string) (k couponKind, err error) {
 	var active bool

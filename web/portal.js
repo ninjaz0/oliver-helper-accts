@@ -4,6 +4,7 @@ import {
 } from './api.js';
 import { createAnnouncements } from './announcements.js';
 import { couponNews, untold } from './coupons.js';
+import { giftCode, giftFrom, giftWhat } from './gifts.js';
 import { inviteNews } from './invites.js';
 import { needsStep, passwordProblem, showSteps, signIn } from './session.js';
 import { levelTable, levelUp, moon, newsOf } from './levels.js';
@@ -117,7 +118,13 @@ function startPortal() {
   };
   $('#site-topup').onclick = () => setPage('wallet', { topup: true });
   takeInvite();
-  window.addEventListener?.('hashchange', () => { if (takeInvite() && !$('#portal-login').hidden) useInvite(); });
+  takeGift();
+  window.addEventListener?.('hashchange', () => {
+    if (takeInvite() && !$('#portal-login').hidden) useInvite();
+    if (takeGift()) { if (!$('#portal-login').hidden) useGift(); else if (state.snap) openGift(); }
+  });
+  $('#reg-invite').addEventListener('input', () => { state.giftSeen = ''; aboutCode(); });
+  $('#reg-invite').addEventListener('paste', () => setTimeout(lookGift));
   window.addEventListener?.('focus', () => shop.back());
   $('#auth-mode').onclick = e => {
     const mode = e.target.closest('[data-auth-mode]')?.dataset.authMode;
@@ -216,6 +223,58 @@ function takeInvite() {
   state.invite = code;
   return true;
 }
+// A gift stays until it is redeemed, also while somebody signs in first.
+function takeGift() {
+  const gift = giftFrom(globalThis.location?.hash || '');
+  if (!gift) return false;
+  if (gift.kind === 'gift') { location.replace('/gift/' + location.hash); return false; }
+  history.replaceState(null, '', location.pathname + location.search);
+  state.gift = gift.code;
+  return true;
+}
+function useGift() {
+  if (!state.gift || !$('#auth-step').hidden) return;
+  $('#reg-invite').value = state.gift;
+  setAuthMode('register');
+  lookGift();
+}
+function openGift() {
+  const code = state.gift;
+  if (!code || state.snap?.role === 'platform') return;
+  delete state.gift;
+  setPage('shop');
+  shop.redeem(code);
+}
+/** The field takes a gift code as well as soon as there is one, or somebody brings it. */
+const asGift = () => state.giftsOpen || state.gift ? giftCode($('#reg-invite').value) : '';
+function aboutCode() {
+  const either = !!(state.giftsOpen || state.gift);
+  $('label[for="reg-invite"]').textContent = either ? '邀请码或礼品码' : '邀请码';
+  $('#register-form [type="submit"]').textContent = asGift() ? '注册并兑换' : '注册并登录';
+  if (!state.giftSeen) forgetLook();
+}
+function forgetLook() {
+  state.giftSeen = '';
+  $('#reg-gift').hidden = true;
+  $('#reg-gift').replaceChildren();
+}
+async function askGifts() {
+  if (state.giftsAsked) return;
+  state.giftsAsked = true;
+  try { state.giftsOpen = (await api.giftsOpen()).open; } catch { state.giftsAsked = false; return; }
+  aboutCode();
+}
+/** Not while typing: every wrong code counts. */
+async function lookGift() {
+  const code = asGift(), epoch = state.epoch, slot = $('#reg-gift');
+  if (!code || state.giftSeen === code) return;
+  state.giftSeen = code;
+  let html;
+  try { html = giftWhat(await api.lookGift(code)); } catch (err) { html = `<div class="form-error" role="alert">${esc(err.message)}</div>`; }
+  if (epoch !== state.epoch || state.giftSeen !== code) return;
+  slot.innerHTML = html;
+  slot.hidden = false;
+}
 function useInvite() {
   if (!state.invite) return;
   $('#reg-invite').value = state.invite;
@@ -234,28 +293,29 @@ function setAuthMode(mode) {
   $('#register-form').hidden = mode !== 'register';
   if (mode !== 'step') $('#auth-step').replaceChildren();
   if (!$('#portal-login').hidden) refresh($({ login: '#portal-login-form', register: '#register-form', step: '#auth-step' }[mode]));
-  if (mode === 'register') $($('#reg-invite').value ? '#reg-user' : '#reg-invite').focus();
+  if (mode === 'register') { askGifts(); aboutCode(); $($('#reg-invite').value ? '#reg-user' : '#reg-invite').focus(); }
   if (mode === 'login') $('#portal-user').focus();
 }
 async function register(e) {
   e.preventDefault();
-  const epoch = state.epoch, form = e.currentTarget, error = $('#register-error'), btn = $('[type="submit"]', form);
+  const epoch = state.epoch, error = $('#register-error'), btn = $('[type="submit"]', e.currentTarget);
   if (btn.disabled) return;
-  const invite = $('#reg-invite').value.trim(), username = $('#reg-user').value.trim(), password = $('#reg-pass').value;
+  const gift = asGift(), invite = $('#reg-invite').value.trim(), username = $('#reg-user').value.trim(), password = $('#reg-pass').value;
   const wrong = passwordProblem(password, $('#reg-again').value).replace('新密码', '密码');
-  const [text, field] = !invite ? ['请填写邀请码', '#reg-invite'] : !username ? ['请填写登录账号', '#reg-user'] :
+  const [text, field] = !invite ? [`请填写${state.giftsOpen ? '邀请码或礼品码' : '邀请码'}`, '#reg-invite'] : !username ? ['请填写登录账号', '#reg-user'] :
     [wrong, /不一致/.test(wrong) ? '#reg-again' : '#reg-pass'];
   error.textContent = text;
   error.hidden = !text;
   if (text) { $(field).focus(); return; }
   setBusy(btn, true, '注册中…');
   try {
-    await api.register({ invite, username, password });
+    await api.register(gift ? { gift, username, password } : { invite, username, password });
     if (epoch !== state.epoch) return;
-    form.reset();
     delete state.invite;
+    if (gift) delete state.gift;
+    clearRegister();
     state.authenticated = true;
-    state.firstPage = 'shop';
+    state.firstPage = gift ? 'orders' : 'shop';
     boot();
   } catch (err) {
     if (epoch !== state.epoch) return;
@@ -302,9 +362,14 @@ function clearInvalid(input) {
   input.removeAttribute('aria-describedby');
 }
 
+function clearRegister() {
+  $('#register-form').reset();
+  forgetLook();
+}
+
 function resetLogin() {
   $('#portal-login-form').reset();
-  $('#register-form').reset();
+  clearRegister();
   $('#portal-code-field').hidden = true;
   $('#register-error').hidden = true;
   for (const input of [$('#portal-user'), $('#portal-key')]) {
@@ -340,7 +405,7 @@ function returnToLogin() {
   delete state.firstPage;
   resetLogin();
   showView('login');
-  if (state.invite) useInvite(); else setAuthMode('login');
+  if (state.gift) useGift(); else if (state.invite) useInvite(); else setAuthMode('login');
 }
 
 async function boot() {
@@ -638,6 +703,7 @@ async function startCustomer(snap) {
   const customer = snap.role !== 'platform';
   for (const id of ['#portal-nav', '#menu-security', '#foot-security']) $(id).hidden = !customer;
   setPage(customer && state.firstPage || 'service');
+  if (customer) openGift();
   delete state.firstPage;
   delete state.invite; // somebody who is signed in needs none
   if (customer) await loadMarket();

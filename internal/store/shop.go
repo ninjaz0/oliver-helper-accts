@@ -52,6 +52,8 @@ type Product struct {
 	// what Price is called beside them.
 	Coupons []CouponFit `json:"coupons,omitempty"`
 	OwnName string      `json:"ownName,omitempty"`
+	// Gift: this user can buy a code for it now. Only there while they may buy codes.
+	Gift bool `json:"gift,omitempty"`
 	// Bought counts the orders of this user in the last 30 days, for a client.
 	Bought   int64  `json:"bought,omitempty"`
 	BoughtAt string `json:"boughtAt,omitempty"` // the last of them
@@ -288,6 +290,8 @@ type Order struct {
 	// administrator has taken that coupon back, so cancelling does not return it.
 	CouponOff   int64 `json:"couponOff,omitempty"`
 	CouponTaken bool  `json:"couponTaken,omitempty"`
+	// Gift: it came from a gift code, so it says 0 and its user cannot cancel it.
+	Gift bool `json:"gift,omitempty"`
 	// Excluded says that the account was closed after its user chose to go on
 	// with a bad address, so that the order is not replaced or refunded.
 	Excluded bool `json:"excluded,omitempty"`
@@ -301,12 +305,13 @@ o.status,o.parent_id,o.card_id,o.reissue,o.group_name,o.paid_at,o.started_at,o.e
 (SELECT count(*) FROM shop_auto_reissues ar WHERE ar.order_id=o.id),
 EXISTS(SELECT 1 FROM ip_exclusions ie WHERE ie.order_id=o.id AND ie.card_id=o.card_id AND ie.lifted_at=0),
 COALESCE((SELECT pq.coupon_off FROM price_quotes pq WHERE pq.ref=o.id),0),
-EXISTS(SELECT 1 FROM coupon_uses cu JOIN coupons cp ON cp.id=cu.coupon_id WHERE cu.order_id=o.id AND cp.taken_at<>0)`
+EXISTS(SELECT 1 FROM coupon_uses cu JOIN coupons cp ON cp.id=cu.coupon_id WHERE cu.order_id=o.id AND cp.taken_at<>0),
+EXISTS(SELECT 1 FROM gift_codes gc WHERE gc.order_id=o.id)`
 
 func scanOrder(row interface{ Scan(...any) error }, extra ...any) (Order, error) {
 	var o Order
 	err := row.Scan(append([]any{&o.Seq, &o.ID, &o.TenantID, &o.ProductID, &o.Name, &o.Effect, &o.Plan, &o.Days, &o.rebateBP, &o.Cash, &o.Bonus, &o.RefundedCash, &o.RefundedBonus,
-		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues, &o.Excluded, &o.CouponOff, &o.CouponTaken}, extra...)...)
+		&o.Status, &o.ParentID, &o.CardID, &o.Reissue, &o.GroupName, &o.paid, &o.started, &o.ends, &o.paused, &o.closed, &o.Help, &o.HelpNo, &o.HelpReply, &o.lastCard, &o.AutoReissues, &o.Excluded, &o.CouponOff, &o.CouponTaken, &o.Gift}, extra...)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, fmt.Errorf("%w: 订单不存在", ErrNotFound)
 	}
@@ -413,6 +418,8 @@ type OrderRequest struct {
 	// When the payment was opened, 0 without one. The time of its coupon has
 	// stood still since.
 	agreed int64
+	// The code that is redeemed. Its terms are in terms, and it costs nothing here.
+	gift *giftCode
 }
 
 // PlaceOrder charges the wallet, records the order and delivers it in one
@@ -455,7 +462,7 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if err != nil {
 		return Order{}, false, err
 	}
-	if set.Paused && in.terms == nil {
+	if set.Paused && (in.terms == nil || in.gift != nil) {
 		return Order{}, false, conflict("shop_paused", "商店维护中，请稍后再试")
 	}
 	var kind string
@@ -511,13 +518,9 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 			return Order{}, false, errProductChanged
 		}
 	}
-	if p.MaxPerUser > 0 {
-		var n int64
-		if err = tx.QueryRow(`SELECT count(*) FROM shop_orders WHERE tenant_id=? AND product_id=? AND status NOT IN ('cancelled','refunded')`, tenant, p.ID).Scan(&n); err != nil {
+	if in.gift == nil { // the limit is for whoever pays
+		if err = limitTx(tx, tenant, p); err != nil {
 			return Order{}, false, err
-		}
-		if n >= p.MaxPerUser {
-			return Order{}, false, conflict("limit_reached", fmt.Sprintf("该商品每人限购 %d 件", p.MaxPerUser))
 		}
 	}
 	if (in.ParentID != "") != (p.Effect == EffectRenew) {
@@ -526,20 +529,18 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	switch p.Effect {
 	case EffectExclusive:
 		if err = s.becomeExclusiveTx(tx, tenant, kind, actor, now); err != nil {
+			if in.gift != nil && errors.Is(err, ErrConflict) {
+				err = conflict("kind_conflict", "你正在使用号池服务，请等号池到期并归还授权后再兑换")
+			}
 			return Order{}, false, err
 		}
-		if !p.AllowQueue {
-			signsIn, err := buyerSignsIn(tx, tenant)
+		if !p.AllowQueue && in.gift == nil {
+			free, err := cardFreeTx(tx, p.Plan, tenant, now)
 			if err != nil {
 				return Order{}, false, err
 			}
-			var free bool
-			if err = tx.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL("?")+`)>
- (SELECT count(*) FROM shop_orders o WHERE o.plan=? AND `+orderWaitsSQL("o", "?")+`)`, p.Plan, now, signsIn, now, p.Plan, now).Scan(&free); err != nil {
-				return Order{}, false, err
-			}
 			if !free {
-				return Order{}, false, conflict("sold_out", "暂时无货，请稍后再来")
+				return Order{}, false, errSoldOut
 			}
 		}
 	case EffectRenew:
@@ -583,7 +584,14 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 	if _, err = moveWalletTx(tx, walletMove{tenant: tenant, kind: "order", ref: o.ID, note: p.Name, actor: actor, cash: -o.Cash, bonus: -o.Bonus}, now); err != nil {
 		return Order{}, false, err
 	}
-	if err = orderEventTx(tx, o.ID, OrderQueued, actor, "已付款", now); err != nil {
+	note := "已付款"
+	if in.gift != nil {
+		note = "用礼品码兑换"
+		if err = s.takeGiftTx(tx, in.gift, o, actor, now); err != nil {
+			return Order{}, false, err
+		}
+	}
+	if err = orderEventTx(tx, o.ID, OrderQueued, actor, note, now); err != nil {
 		return Order{}, false, err
 	}
 	if err = s.recordAuditTx(tx, tenant, actor, "shop.order", "order", o.ID, fmt.Sprintf("%s · 充值余额 %s 元 · 返利余额 %s 元", p.Name, Yuan(o.Cash), Yuan(o.Bonus)), now); err != nil {
@@ -609,6 +617,43 @@ func (s *Store) placeOrderTx(tx *sql.Tx, tenant string, in OrderRequest) (Order,
 		return Order{}, false, err
 	}
 	return o, delivered, nil
+}
+
+var errSoldOut = conflict("sold_out", "暂时无货，请稍后再来")
+
+// cardFreeTx reports whether there are more cards than orders that wait for them.
+// tenant is empty for somebody who is not known yet.
+func cardFreeTx(tx queryRower, plan, tenant string, now int64) (free bool, err error) {
+	signsIn, err := buyerSignsIn(tx, tenant)
+	if err != nil {
+		return false, err
+	}
+	err = tx.QueryRow(`SELECT (SELECT count(*) FROM exclusive_accounts x WHERE x.plan_type=? AND `+stockSQL("?")+`)>
+ (SELECT count(*) FROM shop_orders o WHERE o.plan=? AND `+orderWaitsSQL("o", "?")+`)`, plan, now, signsIn, now, plan, now).Scan(&free)
+	return free, err
+}
+
+// fromGiftSQL is true for an order (alias) that came from a gift code. Somebody else
+// has paid for it.
+func fromGiftSQL(o string) string {
+	return `EXISTS(SELECT 1 FROM gift_codes gc WHERE gc.order_id=` + o + `.id)`
+}
+
+// limitTx refuses a product that this user has paid for often enough, for themselves
+// or for somebody else.
+func limitTx(tx *sql.Tx, tenant string, p Product) error {
+	if p.MaxPerUser == 0 {
+		return nil
+	}
+	var n int64
+	if err := tx.QueryRow(`SELECT (SELECT count(*) FROM shop_orders o WHERE o.tenant_id=?1 AND o.product_id=?2 AND o.status NOT IN ('cancelled','refunded') AND NOT `+fromGiftSQL("o")+`)
+ +(SELECT count(*) FROM gift_codes g LEFT JOIN shop_orders o ON o.id=g.order_id WHERE g.buyer_id=?1 AND g.product_id=?2 AND g.status<>'returned' AND COALESCE(o.status,'') NOT IN ('cancelled','refunded'))`, tenant, p.ID).Scan(&n); err != nil {
+		return err
+	}
+	if n >= p.MaxPerUser {
+		return conflict("limit_reached", fmt.Sprintf("该商品每人限购 %d 件", p.MaxPerUser))
+	}
+	return nil
 }
 
 // Yuan formats fen for people.
@@ -695,14 +740,30 @@ func (s *Store) deliverOrderTx(tx *sql.Tx, o Order, card string, now int64) erro
 
 // completePurchaseTx runs once per order, when the buyer got what they paid
 // for: it opens the buyer's own invite code and books the inviter's rebate.
+//
+// For an order from a gift code that is whoever has bought the code.
 func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
-	if o.Cash == 0 {
+	payer, cash, kept := o.TenantID, o.Cash, o.Cash
+	if g, err := giftOfOrder(tx, o.ID); err != nil {
+		return err
+	} else if g != nil {
+		res, err := tx.Exec(`UPDATE gift_codes SET delivered_at=? WHERE id=? AND delivered_at=0`, now, g.id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil // already
+		}
+		// It may have been paid back before this was caught up on.
+		payer, cash, kept = g.buyer, g.cash, g.cash-g.refundedCash
+	}
+	if cash == 0 {
 		return nil
 	}
-	if err := ensureInviteTx(tx, o.TenantID, now); err != nil {
+	if err := ensureInviteTx(tx, payer, now); err != nil {
 		return err
 	}
-	amount := o.Cash * o.rebateBP / 10000
+	amount := kept * o.rebateBP / 10000
 	if amount == 0 {
 		return nil
 	}
@@ -714,7 +775,7 @@ func (s *Store) completePurchaseTx(tx *sql.Tx, o Order, now int64) error {
 	// under the old rules must never be issued twice.
 	_, err = tx.Exec(`INSERT INTO rebates(order_id,tenant_id,amount,due_at,status) SELECT ?,invited_by,?,?,'pending' FROM tenants WHERE id=? AND invited_by<>''
  ON CONFLICT(order_id) DO UPDATE SET tenant_id=excluded.tenant_id,amount=excluded.amount,due_at=excluded.due_at,status='pending'
- WHERE rebates.status='void'`, o.ID, amount, now+set.RebateDays*86400, o.TenantID)
+ WHERE rebates.status='void'`, o.ID, amount, now+set.RebateDays*86400, payer)
 	return err
 }
 
@@ -778,6 +839,9 @@ func (s *Store) CancelOrder(id, tenant, actor, note string) error {
 	if o.Status != OrderQueued {
 		return conflict("not_cancellable", "订单已交付或已结束，不能取消")
 	}
+	if tenant != "" && o.Gift { // the money is not theirs
+		return conflict("gift_order", "用礼品码兑换的订单不能自己取消，请联系管理员")
+	}
 	if err = s.cancelOrderTx(tx, o, cmp.Or(strings.TrimSpace(note), "已取消并全额退回余额"), actor, s.Now().Unix()); err != nil {
 		return err
 	}
@@ -786,6 +850,9 @@ func (s *Store) CancelOrder(id, tenant, actor, note string) error {
 
 func (s *Store) cancelOrderTx(tx *sql.Tx, o Order, note, actor string, now int64) error {
 	if err := s.payBackTx(tx, o, note, actor, now); err != nil {
+		return err
+	}
+	if err := s.cancelGiftTx(tx, o, "订单取消", actor, now); err != nil {
 		return err
 	}
 	return returnCouponTx(tx, o.ID, actor == "tenant:"+o.TenantID, now)
@@ -1012,6 +1079,8 @@ type RefundQuote struct {
 	Cash  int64        `json:"cash"`
 	Bonus int64        `json:"bonus"`
 	Parts []RefundPart `json:"parts"`
+	// Gift is what goes to the buyer of the code instead, for an order from one.
+	Gift *GiftBack `json:"gift,omitempty"`
 }
 
 // refundQuoteTx splits the time that is left between the order and the renewals
@@ -1054,6 +1123,13 @@ func refundQuoteTx(tx *sql.Tx, o Order, now int64) (RefundQuote, error) {
 		p.Cash, p.Bonus = max(p.Cash, 0), max(p.Bonus, 0)
 		q.Cash, q.Bonus = q.Cash+p.Cash, q.Bonus+p.Bonus
 		q.Parts = append(q.Parts, p)
+	}
+	if g, err := giftOfOrder(tx, o.ID); err != nil {
+		return q, err
+	} else if g != nil {
+		term := o.Days * 86400
+		b := g.back(min(o.left(at), term), term)
+		q.Gift = &b
 	}
 	next, waits, err := queuedRenewalTx(tx, o.ID)
 	if waits {
@@ -1133,10 +1209,21 @@ func (s *Store) refundTx(tx *sql.Tx, o Order, goesOn bool, note, actor string, n
 				return q, err
 			}
 		}
-		if err = reviseRebateTx(tx, p.OrderID, actor, now); err != nil {
-			return q, err
+		if p.OrderID != o.ID || q.Gift == nil { // payGiftBackTx sees to that of a gift
+			if err = reviseRebateTx(tx, p.OrderID, actor, now); err != nil {
+				return q, err
+			}
 		}
 		if err = orderEventTx(tx, p.OrderID, OrderRefunded, actor, fmt.Sprintf("%s：充值余额 %s 元，返利余额 %s 元", note, Yuan(p.Cash), Yuan(p.Bonus)), now); err != nil {
+			return q, err
+		}
+	}
+	if q.Gift != nil {
+		g, err := giftOfOrder(tx, o.ID)
+		if err == nil {
+			err = s.payGiftBackTx(tx, g, *q.Gift, note, actor, now)
+		}
+		if err != nil {
 			return q, err
 		}
 	}
@@ -1146,9 +1233,14 @@ func (s *Store) refundTx(tx *sql.Tx, o Order, goesOn bool, note, actor string, n
 // reviseRebateTx lowers a rebate to what the order still paid after a refund.
 // A rebate that was already spent is owed and offset against later ones.
 func reviseRebateTx(tx *sql.Tx, order, actor string, now int64) error {
+	return lowerRebateTx(tx, order, `o.cash-o.refunded_cash`, actor, now)
+}
+
+// lowerRebateTx does it for an order (alias o) of which paid is what stays paid.
+func lowerRebateTx(tx *sql.Tx, order, paid, actor string, now int64) error {
 	var inviter, status string
 	var had, keep int64
-	err := tx.QueryRow(`SELECT r.tenant_id,r.status,r.amount,(o.cash-o.refunded_cash)*o.rebate_bp/10000 FROM rebates r JOIN shop_orders o ON o.id=r.order_id WHERE r.order_id=? AND r.status<>'void'`, order).
+	err := tx.QueryRow(`SELECT r.tenant_id,r.status,r.amount,(`+paid+`)*o.rebate_bp/10000 FROM rebates r JOIN shop_orders o ON o.id=r.order_id WHERE r.order_id=? AND r.status<>'void'`, order).
 		Scan(&inviter, &status, &had, &keep)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && keep >= had {
 		return nil
@@ -1179,7 +1271,7 @@ func reviseRebateTx(tx *sql.Tx, order, actor string, now int64) error {
 // ShopPass ends finished orders, pays due rebates and rewards and gives out coupons.
 // It is safe to repeat.
 func (s *Store) ShopPass() error {
-	if err := s.endOrders(); err != nil {
+	if err := errors.Join(s.catchUpGifts(), s.endOrders()); err != nil {
 		return err
 	}
 	for {
@@ -1188,7 +1280,7 @@ func (s *Store) ShopPass() error {
 			return err
 		}
 		if !more {
-			return errors.Join(s.catchUpCoupons(), s.issueCoupons(), s.payInvites())
+			return errors.Join(s.catchUpCoupons(), s.issueCoupons(), s.payInvites(), s.forgetExported())
 		}
 	}
 }

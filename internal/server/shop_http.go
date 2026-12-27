@@ -41,6 +41,7 @@ func (s *Server) registerShopRoutes(mux *http.ServeMux) {
 		})
 	}
 	mux.HandleFunc("GET /api/shop", user(s.handleShop))
+	s.registerGiftRoutes(mux, user)
 	mux.HandleFunc("POST /api/shop/level/seen", user(s.handleLevelSeen))
 	mux.HandleFunc("POST /api/shop/quote", user(s.handleQuote))
 	mux.HandleFunc("POST /api/shop/coupons/seen", user(s.handleCouponsSeen))
@@ -142,8 +143,12 @@ func (s *Server) handleShop(w http.ResponseWriter, r *http.Request, a authCtx) {
 		out["level"] = v.Level
 	}
 	if v.Coupons != nil {
-		// Whatever else can be redeemed says so in the same field.
-		out["coupons"], out["redeem"] = v.Coupons, true
+		out["coupons"] = v.Coupons
+	}
+	for name, on := range map[string]bool{"redeem": v.Redeem, "gifts": v.Gifts, "giftCodes": v.GiftCodes} {
+		if on {
+			out[name] = true
+		}
 	}
 	if v.Invite != nil {
 		out["invite"] = v.Invite
@@ -658,6 +663,12 @@ func (s *Server) handleAdminOrder(w http.ResponseWriter, r *http.Request, _ auth
 		return
 	} else if quote != nil {
 		out["price"] = quote
+	}
+	if gift, err := s.store.OrderGift(id); err != nil {
+		writeStoreErr(w, err)
+		return
+	} else if gift != nil {
+		out["gift"] = gift
 	}
 	if quote, err := s.store.RefundQuote(id); err == nil {
 		out["refund"] = quote

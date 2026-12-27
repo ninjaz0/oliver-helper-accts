@@ -235,11 +235,90 @@ func TestWhichFriendsCount(t *testing.T) {
 	}
 }
 
-// Whoever adds gift codes sets giftOrderSQL and fills this in: an
-// order that was redeemed counts neither for who paid nor for who got it, also with a
-// minimum of 0, before and after its rebate is paid. What each of them pays for
-// themselves later, a renewal of the present too, counts as ever.
-func TestGiftOrdersDoNotCount(t *testing.T) { t.Skip("there are no gift codes yet") }
+// Gift codes bring their buyer's inviter a rebate and nothing else, whatever counts.
+func TestGiftOrdersDoNotCount(t *testing.T) {
+	for _, min := range []int64{5000, 0} {
+		f := newShop(t)
+		boss := f.quickUser("boss")
+		buyer, taker := f.friend(boss, "buyer"), f.friend(boss, "taker")
+		p := f.plus(10000)
+		f.openGifts(FeatureOn)
+		f.goal(func(in *InviteGoalInput) { in.Open, in.Min = FeatureOn, min })
+		var pending, paid int64 // the rebate for the gift, which belongs to the buyer
+		state := func(user, want string) {
+			t.Helper()
+			list, err := friendsOf(f.st.db, boss, must(goalSettingsTx(f.st.db)), friendPage)
+			exclusiveOK(t, err)
+			got := list[slices.IndexFunc(list, func(v friend) bool { return v.id == user })]
+			if got.state != want || got.due != 0 && (want == FriendGift || want == FriendNone) {
+				t.Fatalf("%s: %+v", want, got)
+			}
+			if want == FriendGift && (got.pending != pending || got.paid != paid) || want == FriendNone && got.pending+got.paid != 0 {
+				t.Fatalf("%s: %+v", want, got)
+			}
+		}
+		spent := func(want int64) { // what the friends have paid, for the console
+			t.Helper()
+			v := f.goals()
+			if v.Sum.Spent != want || v.Users[0].Spent != want || v.Sum.Counted+v.Sum.Waiting != 0 {
+				t.Fatalf("%+v", v)
+			}
+		}
+		f.fund(buyer, 30000, 0)
+		g := f.buyGift(buyer, p)
+		state(buyer, FriendGift)
+		f.redeem(taker, g.Code)
+		state(buyer, FriendGift)
+		state(taker, FriendNone)
+		spent(0)
+		f.readyCard("one", "plus")
+		f.dispatch()
+		pending = 1000
+		state(buyer, FriendGift)
+		state(taker, FriendNone)
+		spent(10000)
+		f.now = f.now.Add(8 * 24 * time.Hour)
+		f.pass()
+		f.wallet(boss, 0, 1000) // the rebate, and no reward
+		f.invited(boss, 0)
+		pending, paid = 0, 1000
+		state(buyer, FriendGift)
+		state(taker, FriendNone)
+		spent(10000)
+		// Codes that were given back, and orders that were paid back, are none.
+		other := f.friend(boss, "other")
+		f.fund(other, 20000, 0)
+		exclusiveOK(t, f.st.ReturnGift(f.buyGift(other, p).ID, other, "tenant:"+other))
+		state(other, FriendNone)
+		o := f.redeem(f.quickUser("stranger"), f.buyGift(other, p).Code)
+		pending, paid = 0, 0
+		state(other, FriendGift)
+		exclusiveOK(t, f.st.CancelOrder(o.ID, "", "platform", ""))
+		state(other, FriendNone)
+		spent(10000)
+		f.readyCard("two", "plus")
+		o = f.redeem(f.quickUser("guest"), f.buyGift(other, p).Code)
+		spent(20000)
+		f.now = f.now.Add(7 * 24 * time.Hour)
+		must(f.st.RefundOrder(o.ID, "", "platform"))
+		spent(12500)
+		pending = 250 // a quarter of the rebate is left
+		state(other, FriendGift)
+		f.giftBooks()
+		// What either of them pays for later counts.
+		help := f.product(Product{Name: "协助", Effect: EffectManual, Price: 10000})
+		f.served(buyer, help)
+		f.served(taker, help)
+		state(buyer, FriendSoon)
+		f.now = f.now.Add(8 * 24 * time.Hour)
+		f.pass()
+		state(buyer, FriendCounted)
+		state(taker, FriendCounted)
+		if v, err := f.st.Invite(boss); err != nil || v.Goal.Counted != 2 {
+			t.Fatal(v, err)
+		}
+	}
+}
 
 func TestInviteRewardsArePaidOnce(t *testing.T) {
 	f := newShop(t)
@@ -888,6 +967,19 @@ func TestInviteWorkWithManyFriends(t *testing.T) {
 	})
 	quick("the first page", func() { must(f.st.Shop(boss)) })
 	quick("the console", func() { f.goals() })
+
+	// The same with a gift code from each of them.
+	exclusiveOK(t, f.exec(`INSERT INTO gift_codes(id,code_hash,tail,buyer_id,product_id,name,plan,days,cash,status,order_id,idem,created_at)
+ SELECT 'gft_'||t.id,t.id,'x',t.id,o.product_id,'x','plus',28,100,'redeemed',(SELECT id FROM shop_orders WHERE tenant_id=t.id ORDER BY seq DESC LIMIT 1),t.id,0 FROM tenants t JOIN shop_orders o ON o.id=? WHERE t.invited_by=?`, o.ID, boss))
+	start = time.Now()
+	quick("the regular work with gifts", func() { exclusiveOK(t, f.st.payInvites()) })
+	quick("the page of the inviter with gifts", func() {
+		if v := must(f.st.Invite(boss)); v.Goal.Counted != 2500 || len(v.Goal.Friends) != friendPage {
+			t.Fatal(v.Goal.Counted)
+		}
+	})
+	quick("the first page with gifts", func() { must(f.st.Shop(boss)) })
+	quick("the console with gifts", func() { f.goals() })
 }
 
 // Somebody without a code who has an account already does not need to buy one.

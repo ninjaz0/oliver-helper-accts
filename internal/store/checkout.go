@@ -418,7 +418,7 @@ func (c Checkout) stillWanted(tx *sql.Tx, tenant string) error {
 		return nil // an older website
 	}
 	var bought bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders WHERE tenant_id=? AND product_id=? AND seq>? AND status NOT IN ('cancelled','refunded'))`, tenant, c.Buy.ProductID, after).Scan(&bought); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM shop_orders o WHERE o.tenant_id=? AND o.product_id=? AND o.seq>? AND o.status NOT IN ('cancelled','refunded') AND NOT `+fromGiftSQL("o")+`)`, tenant, c.Buy.ProductID, after).Scan(&bought); err != nil {
 		return err
 	}
 	if bought {

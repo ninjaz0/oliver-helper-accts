@@ -3,7 +3,6 @@ package server
 import (
 	"net/http"
 	"slices"
-	"time"
 
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
@@ -32,14 +31,18 @@ func (s *Server) handleCouponsSeen(w http.ResponseWriter, r *http.Request, a aut
 	reply(w, map[string]bool{"ok": true}, s.store.SeenCoupons(a.tenantID, in.IDs))
 }
 
-// redeemed is what a code stands for. Kind says how to show it: there will be codes
-// for other things than coupons.
+// redeemed is what a code stands for. Kind says how to show it.
 type redeemed struct {
 	Kind   string            `json:"kind"`
 	Coupon *store.CouponView `json:"coupon,omitempty"`
+	Gift   *store.GiftOffer  `json:"gift,omitempty"`  // before it is redeemed
+	Order  *store.Order      `json:"order,omitempty"` // and afterwards
 }
 
-const redeemCoupon = "coupon"
+const (
+	redeemCoupon = "coupon"
+	redeemGift   = "gift"
+)
 
 func (s *Server) handleRedeemLook(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var in struct {
@@ -48,7 +51,7 @@ func (s *Server) handleRedeemLook(w http.ResponseWriter, r *http.Request, a auth
 	if !decodeStrictJSON(w, r, &in, "请输入兑换码") {
 		return
 	}
-	s.redeem(w, r, a, func() (store.CouponView, error) { return s.store.LookCoupon(a.tenantID, in.Code) })
+	s.redeem(w, r, a, func() (any, error) { return s.lookCode(a.tenantID, in.Code) })
 }
 
 func (s *Server) handleRedeem(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -59,41 +62,18 @@ func (s *Server) handleRedeem(w http.ResponseWriter, r *http.Request, a authCtx)
 	if !decodeStrictJSON(w, r, &in, "请输入兑换码") {
 		return
 	}
-	s.redeem(w, r, a, func() (store.CouponView, error) { return s.store.ClaimCoupon(a.tenantID, in.Code, in.Idem) })
+	s.redeem(w, r, a, func() (any, error) { return s.takeCode(a.tenantID, in.Code, in.Idem) })
 }
 
 // redeem limits how often somebody may guess, together with invitations: from one
-// place, and by one user from anywhere. Only a wrong code counts.
-func (s *Server) redeem(w http.ResponseWriter, r *http.Request, a authCtx, try func() (store.CouponView, error)) {
-	keys := []string{"invite:" + s.loginSource(r), "redeem:" + a.tenantID}
-	if open, err := s.store.CodesOpen(a.tenantID); err != nil {
+// place, and by one user from anywhere.
+func (s *Server) redeem(w http.ResponseWriter, r *http.Request, a authCtx, try func() (any, error)) {
+	open, err := s.store.CodesOpen(a.tenantID)
+	if err != nil {
 		writeStoreErr(w, err)
 		return
-	} else if !open {
-		keys = nil // no code is right, and sign-ups from here must not suffer
 	}
-	for i, key := range keys {
-		wait, err := s.store.Hit(key, inviteGuesses, time.Hour)
-		if err == nil && wait == 0 {
-			continue
-		}
-		for _, before := range keys[:i] {
-			_ = s.store.Unhit(before)
-		}
-		if err != nil {
-			writeStoreErr(w, err)
-		} else {
-			tooMany(w, wait)
-		}
-		return
-	}
-	v, err := try()
-	if !store.IsCodeError(err) {
-		for _, key := range keys {
-			_ = s.store.Unhit(key)
-		}
-	}
-	reply(w, redeemed{redeemCoupon, &v}, err)
+	s.guess(w, []string{"invite:" + s.loginSource(r), "redeem:" + a.tenantID}, open, a.tenantID, try)
 }
 
 // ---------- for the administrator ----------
