@@ -38,3 +38,20 @@ test('a late desktop state response does not overwrite newer push events', async
   assert.deepEqual(session.desktop.background, { enabled: true, status: 'running' });
   assert.equal(session.coreError, 'newer error');
 });
+
+test('tray preference and expiry win over a delayed desktop read', async () => {
+  const session = createSession(() => {});
+  const seen = [];
+  session.onTrayMood = state => seen.push(state.serial);
+  let finish;
+  respond = () => new Promise(resolve => { finish = resolve; });
+  const pending = session.refreshDesktop();
+  const push = data => events.get('ui:tray-mood')({ data });
+  push({ serial: 2, enabled: true, image: 'sleepy' });
+  push({ serial: 3, enabled: false });
+  finish({ trayMood: { serial: 1, enabled: true, image: 'happy' } });
+  await pending;
+  push({ serial: 2, enabled: true, image: 'sleepy' });
+  assert.deepEqual(seen, [2, 3]);
+  assert.deepEqual(session.trayMood, { serial: 3, enabled: false });
+});

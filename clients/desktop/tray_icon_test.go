@@ -49,47 +49,37 @@ var allTones = []string{toneGray, toneBlue, toneGreen, toneYellow, toneRed}
 
 func TestTrayIconsMac(t *testing.T) {
 	for _, tone := range append(allTones, "bogus", "") {
-		for _, dark := range []bool{false, true} {
-			set := renderTrayIcons(tone, "mac", dark)
-			if set.DarkIcon != nil {
-				t.Errorf("%s: macOS has no separate dark icon", tone)
-			}
-			img := decodePNG(t, set.Icon)
-			if b := img.Bounds(); b.Dx() != macTrayPixels || b.Dy() != macTrayPixels {
-				t.Errorf("%s: %v, want %dx%d", tone, b, macTrayPixels, macTrayPixels)
-			}
-			abnormal := tone == toneYellow || tone == toneRed
-			if set.Template == abnormal {
-				t.Errorf("%s: template=%v (badged icons must keep their colour)", tone, set.Template)
-			}
-			if set.Template && hasColor(img, brand.BadgeWarn) {
-				t.Errorf("%s: template image carries colour", tone)
-			}
-			if c := img.NRGBAAt(0, 0); c.A != 0 {
-				t.Errorf("%s: corner not transparent: %v", tone, c)
-			}
+		set := visualForTone(tone).render("mac")
+		if set.DarkIcon != nil {
+			t.Errorf("%s: macOS has no separate dark icon", tone)
+		}
+		img := decodePNG(t, set.Icon)
+		if b := img.Bounds(); b.Dx() != macTrayPixels || b.Dy() != macTrayPixels {
+			t.Errorf("%s: %v, want %dx%d", tone, b, macTrayPixels, macTrayPixels)
+		}
+		if !set.Template {
+			t.Error("macOS must always use a template")
+		}
+		if hasColor(img, brand.BadgeWarn) {
+			t.Errorf("%s: template image carries colour", tone)
+		}
+		if c := img.NRGBAAt(0, 0); c.A != 0 {
+			t.Errorf("%s: corner not transparent: %v", tone, c)
 		}
 	}
-	gray := decodePNG(t, renderTrayIcons(toneGray, "mac", false).Icon)
-	blue := decodePNG(t, renderTrayIcons(toneBlue, "mac", false).Icon)
+	gray := decodePNG(t, visualForTone(toneGray).render("mac").Icon)
+	blue := decodePNG(t, visualForTone(toneBlue).render("mac").Icon)
 	if a, b := maxAlpha(gray), maxAlpha(blue); a >= b || a < 100 {
 		t.Errorf("idle glyph alpha %d should be dimmed relative to %d", a, b)
 	}
-	if !hasColor(decodePNG(t, renderTrayIcons(toneYellow, "mac", true).Icon), brand.BadgeWarn) {
-		t.Error("yellow tone lacks the warn badge")
-	}
-	red := decodePNG(t, renderTrayIcons(toneRed, "mac", true).Icon)
-	if !hasColor(red, brand.BadgeDanger) || !hasColor(red, inkWhite) {
-		t.Error("red tone on a dark menu bar needs a white glyph and a danger badge")
-	}
-	if !hasColor(decodePNG(t, renderTrayIcons(toneRed, "mac", false).Icon), inkBlack) {
-		t.Error("red tone on a light menu bar needs a black glyph")
+	if !bytes.Equal(visualForTone(toneYellow).render("mac").Icon, visualForTone(toneRed).render("mac").Icon) {
+		t.Error("Mac warnings share one monochrome glyph")
 	}
 }
 
 func TestTrayIconsWindows(t *testing.T) {
 	for _, tone := range append(allTones, "bogus") {
-		set := renderTrayIcons(tone, "windows", false)
+		set := visualForTone(tone).render("windows")
 		if set.Template {
 			t.Errorf("%s: Windows icons are never templates", tone)
 		}
@@ -115,7 +105,7 @@ func TestTrayIconsWindows(t *testing.T) {
 
 func TestTrayIconsOtherPlatforms(t *testing.T) {
 	dot := func(tone string, dark bool) *image.NRGBA {
-		set := renderTrayIcons(tone, "linux", false)
+		set := visualForTone(tone).render("linux")
 		b := set.Icon
 		if dark {
 			b = set.DarkIcon

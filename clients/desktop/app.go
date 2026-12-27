@@ -83,10 +83,13 @@ type Shell struct {
 	theme           string // applied preference: system | light | dark
 	coreErr         string
 
-	tray         *application.SystemTray
-	trayTone     string
-	trayTemplate bool
-	trayMu       sync.Mutex
+	tray       *application.SystemTray
+	trayFrame  trayVisual
+	trayStatus string
+	trayView   trayView
+	moods      trayMoods
+	trayIcons  map[trayVisual]trayIconSet
+	trayMu     sync.Mutex
 
 	popHeight    int
 	popAnchor    *popoverAnchor
@@ -134,16 +137,20 @@ func run() int {
 		accepted:  make(chan struct{}),
 		stopWatch: make(chan struct{}),
 		popHeight: popoverInitialHeight,
-		trayTone:  toneGray,
+		trayFrame: visualForTone(toneGray),
+		trayIcons: make(map[trayVisual]trayIconSet),
 		shown:     make(chan struct{}),
 		start:     start,
 		theme:     normalizeTheme(core.Snapshot().Config.Theme),
 	}
+	s.moods.reading.visual = s.trayFrame
 	s.coreCtx, s.coreCancel = context.WithCancel(context.Background())
 	s.updates = newUpdateController(shellWorld{s, dir}, in, rt, func(st updateState) {
 		s.queue.push(pushEvent{Event: "update_state", Data: st})
 	})
 	s.bridge = newBridge(core, s, s.updates, rt)
+	s.bridge.trayPref = newTrayPreference(dir, s.requestTrayRefresh)
+	s.bridge.trayRead = func(r trayReading) { s.queue.push(pushEvent{"tray_read", r}) }
 	s.bridge.clip.warn = func() { s.queue.push(pushEvent{"clipboard_warning", map[string]string{"message": clipboardWarning}}) }
 	s.bridge.signin.changed = func(st signinState) { s.queue.push(pushEvent{"card_signin", st}) }
 	s.bridge.signin.log = func(text string) {
@@ -159,8 +166,11 @@ func run() int {
 	}
 	s.queue.prepareSnapshot = func(data any) any {
 		result := s.bridge.presentResult(data, s.bridge.revision.Add(1))
-		if snap, ok := result.(desktopSnapshot); ok && rt.Platform == "mac" && !core.background().Connected {
-			snap.Cached = true
+		if snap, ok := result.(desktopSnapshot); ok {
+			snap.trayReceived = time.Now()
+			if rt.Platform == "mac" && !core.background().Connected {
+				snap.Cached = true
+			}
 			return snap
 		}
 		return result
@@ -237,6 +247,7 @@ func run() int {
 	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		s.onStarted()
 	})
+	s.app.Event.OnApplicationEvent(events.Common.SystemDidWake, func(*application.ApplicationEvent) { s.queue.push(pushEvent{Event: "tray_wake"}) })
 	s.app.Event.OnApplicationEvent(events.Common.ThemeChanged, func(*application.ApplicationEvent) {
 		go s.onSystemThemeChanged()
 	})
@@ -327,6 +338,7 @@ func (s *Shell) onStarted() {
 	applyNativeTheme(s.currentTheme(), nil)
 	s.ensureWindow(windowPopover, nil) // warm the popover so the first click is instant
 	s.setupTray()
+	s.requestTrayRefresh()
 	go s.checkCrashes()
 	drillSignin(s)
 	go s.updates.run(s.coreCtx, s.accepted, s.coreReady)
@@ -348,7 +360,22 @@ func (s *Shell) deliver(ev pushEvent) {
 		if snap, ok := ev.Data.(desktopSnapshot); ok {
 			s.onSnapshot(snap)
 		}
-	case "update_state", "core_error":
+	case "tray_read":
+		if r, ok := ev.Data.(trayReading); ok {
+			s.observeTray(r)
+		}
+		return
+	case "tray_wake", "tray_refresh":
+		// A one-shot timer may have fired before the wall-clock deadline.
+		// Forget it so the same deadline can be armed again.
+		s.moods.schedule(time.Time{}, nil)
+		s.refreshMood()
+		return
+	case "core_error", "background_state":
+		if bg, ok := ev.Data.(backgroundState); !ok || !bg.Connected {
+			s.clearMood()
+		}
+	case "update_state":
 	default:
 		for _, n := range s.rules.event(ev.Event, time.Now()) {
 			s.notifier.notify(n)
@@ -359,7 +386,7 @@ func (s *Shell) deliver(ev pushEvent) {
 
 func (s *Shell) onSnapshot(snap desktopSnapshot) {
 	s.updates.follow(snap.ClientUpdate)
-	s.setTrayTone(snap.View.TrayTone, snap.View.StatusText)
+	s.observeTray(readTray(snap, snap.trayReceived))
 	for _, n := range s.rules.snapshot(snap.LocalSnapshot, time.Now()) {
 		s.notifier.notify(n)
 	}
@@ -376,14 +403,14 @@ func (s *Shell) onSnapshot(snap desktopSnapshot) {
 func (s *Shell) setupTray() {
 	s.trayMu.Lock()
 	defer s.trayMu.Unlock()
-	s.tray = s.newTray(s.trayTone)
+	s.tray = s.newTray(s.trayFrame)
 }
 
-// newTray creates and configures a tray for tone. Requires trayMu.
-func (s *Shell) newTray(tone string) *application.SystemTray {
+// newTray creates and configures a tray for the initial frame. Requires trayMu.
+func (s *Shell) newTray(frame trayVisual) *application.SystemTray {
 	tray := s.app.SystemTray.New()
-	tray.SetTooltip(appName)
-	s.applyTrayIcons(tray, tone)
+	tray.SetTooltip(s.trayTooltip())
+	s.applyTrayIcons(tray, frame)
 	tray.OnClick(func() { go s.togglePopover() })
 	if trayRightClickMenu {
 		menu := application.NewMenu()
@@ -402,52 +429,6 @@ func (s *Shell) newTray(tone string) *application.SystemTray {
 		}
 	}
 	return tray
-}
-
-// applyTrayIcons sets the icons for tone on tray. Requires trayMu.
-func (s *Shell) applyTrayIcons(tray *application.SystemTray, tone string) {
-	set := renderTrayIcons(tone, platformName, s.app.Env.IsDarkMode())
-	if set.Template {
-		tray.SetTemplateIcon(set.Icon)
-	} else {
-		tray.SetIcon(set.Icon)
-	}
-	if set.DarkIcon != nil {
-		tray.SetDarkModeIcon(set.DarkIcon)
-	}
-	s.trayTemplate = set.Template
-}
-
-func (s *Shell) setTrayTone(tone, status string) {
-	tone = normalizeTone(tone)
-	s.trayMu.Lock()
-	defer s.trayMu.Unlock()
-	if s.tray == nil {
-		s.trayTone = tone
-		return
-	}
-	if status != "" {
-		s.tray.SetTooltip(appName + " · " + status)
-	}
-	if tone == s.trayTone {
-		return
-	}
-	s.trayTone = tone
-	s.refreshTrayLocked()
-}
-
-// refreshTrayLocked re-renders the current tone. Wails cannot turn a macOS status
-// item image back from template mode, so going from a template (normal) icon to a
-// badged colour icon recreates the status item.
-func (s *Shell) refreshTrayLocked() {
-	next := renderTrayIcons(s.trayTone, platformName, s.app.Env.IsDarkMode())
-	if trayTemplateCapable && s.trayTemplate && !next.Template {
-		old := s.tray
-		s.tray = s.newTray(s.trayTone)
-		old.Destroy()
-		return
-	}
-	s.applyTrayIcons(s.tray, s.trayTone)
 }
 
 // ---------- windows ----------
@@ -811,6 +792,7 @@ func (s *Shell) desktopState() desktopState {
 	s.notifier.refresh()
 	bds := backdrops()
 	return desktopState{
+		TrayMood:               s.currentTrayView(),
 		Runtime:                s.runtime,
 		Background:             s.core.background(),
 		LaunchAtLogin:          enabled,
@@ -1022,11 +1004,6 @@ func (s *Shell) syncNativeAppearance() {
 		}
 	}
 	applyNativeTheme(theme, handles)
-	s.trayMu.Lock()
-	if s.tray != nil && !s.trayTemplate {
-		s.refreshTrayLocked()
-	}
-	s.trayMu.Unlock()
 }
 
 func (s *Shell) onSystemThemeChanged() {

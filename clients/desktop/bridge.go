@@ -52,6 +52,7 @@ type shellHost interface {
 
 // desktopState is returned by get_desktop_state.
 type desktopState struct {
+	TrayMood trayView `json:"trayMood"`
 	serverTarget
 	LaunchAtLoginStatus    string            `json:"launchAtLoginStatus"`
 	NotificationStatus     string            `json:"notificationStatus"`
@@ -124,6 +125,7 @@ var shellMethods = map[string]bool{
 	"reveal_export":             true,
 	"shop_pay_in_browser":       true,
 	"get_launch_at_login":       true,
+	"set_tray_mood":             true,
 	"set_launch_at_login":       true,
 	"set_appearance":            true,
 	"check_update_now":          true,
@@ -163,6 +165,9 @@ type Bridge struct {
 	signin  *signinController
 	install installJob // ChatGPT, nil on Linux
 	codex   installJob // the Codex command line
+
+	trayPref *trayPreference
+	trayRead func(trayReading)
 
 	revision     atomic.Uint64
 	sessionTheme string
@@ -226,7 +231,7 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		}
 	}
 	switch method {
-	case "retry_crash_report", "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
+	case "set_tray_mood", "retry_crash_report", "get_report_outbox", "delete_queued_report", "record_ui_error", "get_pending_crashes",
 		"preview_report", "submit_report", "dismiss_crash", "set_appearance", "set_launch_at_login",
 		"get_snapshot", "export_diagnostics", "export_diagnostics_file", "reveal_export",
 		"checkup", "cancel_checkup", "probe_components", "get_desktop_state", "get_background_state", "get_quit_options", "get_launch_at_login",
@@ -264,6 +269,9 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 		result, err = b.callCore(ctx, method, params)
 	}
 	if err != nil {
+		if method == "get_snapshot" && b.trayRead != nil {
+			b.trayRead(trayReading{revision: seq, unavailable: true})
+		}
 		return nil, err
 	}
 	switch method {
@@ -272,7 +280,11 @@ func (b *Bridge) Call(ctx context.Context, method string, params json.RawMessage
 	case "export_diagnostics":
 		return projectDiagnostic(result)
 	}
-	return b.presentResult(result, seq), nil
+	result = b.presentResult(result, seq)
+	if snap, ok := result.(desktopSnapshot); ok && b.trayRead != nil && method == "get_snapshot" {
+		b.trayRead(readTray(snap, time.Now()))
+	}
+	return result, nil
 }
 
 func (b *Bridge) callCore(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -581,6 +593,20 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 		}
 		return map[string]any{"enabled": enabled, "supported": supported, "status": loginItemStatus(enabled, supported, err)}, nil
 
+	case "set_tray_mood":
+		if b.trayPref == nil || !b.host.trustedWindow(ctx) {
+			return nil, errors.New("请从应用窗口确认操作")
+		}
+		var p struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if decodeParams(params, &p) != nil || p.Enabled == nil {
+			return nil, errors.New("参数格式无效")
+		}
+		if err := b.trayPref.set(*p.Enabled); err != nil {
+			return nil, errors.New("无法保存图标设置，请重试")
+		}
+		return map[string]bool{"enabled": *p.Enabled}, nil
 	case "set_launch_at_login":
 		var p struct {
 			Enabled *bool `json:"enabled"`
