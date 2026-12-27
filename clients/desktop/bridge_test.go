@@ -1040,3 +1040,27 @@ func TestBridgeAnnouncementRoutes(t *testing.T) {
 		t.Fatal(host.opened)
 	}
 }
+
+func TestBridgeBulletinBrowserTargets(t *testing.T) {
+	b, _, host := newTestBridge(t)
+	for _, raw := range []string{
+		`{"target":"openai_status","url":"https://example.test/ignored"}`,
+		`{"target":"announcement","url":"https://example.test/news"}`,
+	} {
+		if _, err := bcall(t, b, "open_external", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, raw := range []string{
+		`{"target":"announcement","url":"http://localhost/"}`,
+		`{"target":"announcement","url":"https://user@example.test/"}`,
+		`{"target":"unknown","url":"https://example.test/"}`,
+	} {
+		if _, err := bcall(t, b, "open_external", raw); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	if !reflect.DeepEqual(host.urls, []string{"https://status.openai.com/", "https://example.test/news"}) {
+		t.Fatal(host.urls)
+	}
+}

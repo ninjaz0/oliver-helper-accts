@@ -471,10 +471,22 @@ func (b *Bridge) callShell(ctx context.Context, method string, params json.RawMe
 
 	case "open_external":
 		var p struct {
-			URL string `json:"url"`
+			Target string `json:"target"`
+			URL    string `json:"url"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
+		}
+		switch p.Target {
+		case "openai_status":
+			p.URL = "https://status.openai.com/"
+		case "announcement":
+			if !strings.HasPrefix(p.URL, "https://") {
+				return nil, errors.New("链接地址无效")
+			}
+		case "":
+		default:
+			return nil, errors.New("链接地址无效")
 		}
 		u, err := validateExternalURL(p.URL)
 		if err != nil {

@@ -3,7 +3,6 @@
 import { h, fill, btn, call, icon, identityKey, modalOpen, openModal, onWindow, preserveFocus, spinner } from './ui.js';
 
 const detailPrefix = 'announcement:';
-const official = 'https://status.openai.com/';
 const keyOf = b => JSON.stringify([b.id, b.revision]);
 
 export function announcementURL(raw) {
@@ -93,9 +92,10 @@ export function createBulletins(session, error, compact = false) {
   onWindow('ui:reset', () => { queued = undefined; close(); });
   onWindow('ui:shown', () => { shown = true; render(); });
 
-  function external(url) {
-    if (!current() || !announcementURL(url) || (url !== official && owner !== scope(current()))) return;
-    call('open_external', { url }).catch(e => error(e.message));
+  function external(target, url) {
+    const state = current();
+    if (!state || (target === 'announcement' && (!announcementURL(url) || owner !== scope(state)))) return;
+    call('open_external', { target, url }).catch(e => error(e.message));
   }
 
   async function acknowledge(item) {
@@ -116,7 +116,7 @@ export function createBulletins(session, error, compact = false) {
       h('div', { class: 'bulletin-meta' }, item.level === 'important' && h('strong', null, '重要'), date(item.startsAt)),
       h('h3', null, item.title),
       item.body && h('div', { class: 'bulletin-body' }, item.body),
-      url && button('bulletin-link', url, () => external(url), h('span', null, url), icon('external')));
+      url && button('bulletin-link', url, () => external('announcement', url), h('span', null, url), icon('external')));
   }
 
   function list(items, now) {
@@ -164,7 +164,7 @@ export function createBulletins(session, error, compact = false) {
     const valid = () => current()?.rows?.some(v => v.kind === b.kind && keyOf(v) === keyOf(b));
     return h('div', { class: 'bulletin bulletin--' + b.level },
       button('bulletin-main ' + b.kind, incident ? b.text + '，查看 OpenAI 官方状态' : b.text,
-        () => valid() && (incident ? external(official) : open(b.id)),
+        () => valid() && (incident ? external('openai_status') : open(b.id)),
         icon(incident ? b.level === 'outage' ? 'alert-circle' : 'alert-triangle' : 'megaphone'),
         h('span', { class: 'ellipsis' }, compact && b.compactText || b.text), icon(incident ? 'external' : 'chevron-right')),
       !incident && more > 0 && button('bulletin-more', '历史公告', () => open(''), '还有 ' + more + ' 条'),
