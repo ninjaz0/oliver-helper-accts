@@ -30,19 +30,22 @@ func finDate(day string) (time.Time, error) {
 
 // An absent amount is different from a deliberately free purchase.
 type FinanceRecord struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"`
-	Account  string `json:"account,omitempty"`
-	Ref      string `json:"ref,omitempty"`
-	Amount   *int64 `json:"amount"`
-	Day      string `json:"day,omitempty"`
-	Name     string `json:"name,omitempty"`
-	Category string `json:"category,omitempty"`
-	Note     string `json:"note,omitempty"`
-	Repeat   string `json:"repeat,omitempty"`
-	Until    string `json:"until,omitempty"` // first excluded day
-	Version  int64  `json:"version"`
-	Deleted  bool   `json:"deleted,omitempty"`
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Account   string `json:"account,omitempty"`
+	Ref       string `json:"ref,omitempty"`
+	Amount    *int64 `json:"amount"`
+	Day       string `json:"day,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Category  string `json:"category,omitempty"`
+	Note      string `json:"note,omitempty"`
+	Series    string `json:"series,omitempty"`
+	Anchor    int    `json:"anchor,omitempty"`    // original day when a series was split in a short month
+	Confirmed bool   `json:"confirmed,omitempty"` // a manual resolution, not a reason-only edit
+	Repeat    string `json:"repeat,omitempty"`
+	Until     string `json:"until,omitempty"` // first excluded day
+	Version   int64  `json:"version"`
+	Deleted   bool   `json:"deleted,omitempty"`
 }
 
 func financeItem(tx *sql.Tx, id string) (FinanceRecord, error) {
@@ -90,7 +93,9 @@ func (s *Store) SaveFinance(ctx context.Context, items []FinanceRecord, actor st
 	seen := map[string]bool{}
 	today := finDay(s.Now().Unix())
 	for _, r := range items {
+		r.Anchor, r.Confirmed = 0, false
 		if r.Kind == "match" {
+			_, r.Confirmed = book.matches[r.Ref]
 			if seen["matched:"+r.Account] {
 				return fmt.Errorf("%w: 一个账号只能匹配一次", ErrInvalid)
 			}
@@ -122,9 +127,12 @@ func (s *Store) SaveFinance(ctx context.Context, items []FinanceRecord, actor st
 		if err != nil {
 			return err
 		}
-		changedTarget := old.ID != "" && (old.Kind != r.Kind || old.Account != r.Account || old.Ref != r.Ref)
-		if old.Version != r.Version || changedTarget || old.Deleted || r.Deleted && old.ID == "" {
+		changedTarget := old.ID != "" && (old.Kind != r.Kind || old.Series != r.Series || old.Account != r.Account && r.Kind != "match" || old.Ref != r.Ref)
+		if old.Version != r.Version || changedTarget || old.Deleted && r.Kind != "match" || r.Deleted && (old.ID == "" || old.Deleted || old.Account != r.Account) {
 			return fmt.Errorf("%w: 记录已变化，请刷新后重试", ErrConflict)
+		}
+		if old.Day == r.Day && old.Repeat == r.Repeat && old.ID != "" {
+			r.Anchor = old.Anchor
 		}
 		if r.Deleted {
 			r = old
@@ -158,7 +166,7 @@ func (s *Store) SaveFinance(ctx context.Context, items []FinanceRecord, actor st
 
 func (r *FinanceRecord) validate(tx *sql.Tx) error {
 	invalid := fmt.Errorf("%w: 请检查财务记录的账号、日期和金额", ErrInvalid)
-	for _, s := range []string{r.ID, r.Account, r.Ref, r.Day, r.Until, r.Name, r.Category, r.Note} {
+	for _, s := range []string{r.ID, r.Account, r.Ref, r.Series, r.Day, r.Until, r.Name, r.Category, r.Note} {
 		if len([]rune(s)) > 200 || strings.IndexFunc(s, unicode.IsControl) >= 0 {
 			return invalid
 		}
@@ -176,7 +184,7 @@ func (r *FinanceRecord) validate(tx *sql.Tx) error {
 			return invalid
 		}
 	}
-	if r.Kind != "expense" && r.Kind != "income" && (r.Repeat != "" || r.Until != "") {
+	if r.Kind != "expense" && r.Kind != "income" && (r.Repeat != "" || r.Until != "" || r.Series != "") {
 		return invalid
 	}
 	if r.Kind != "sale" && r.Kind != "skip" && r.Kind != "match" && r.Ref != "" {
@@ -220,9 +228,26 @@ func (r *FinanceRecord) validate(tx *sql.Tx) error {
 			return invalid
 		}
 		r.ID = "skip:" + r.Ref + ":" + r.Day
+		r.Series = source.Series
 	case "expense", "income":
 		if r.Amount == nil || *r.Amount == 0 || r.Day == "" || r.Name == "" || r.Category == "" || r.Account != "" {
 			return invalid
+		}
+		if r.Series != "" && r.Version == 0 {
+			source, err := financeItem(tx, r.Series)
+			if err != nil {
+				return err
+			}
+			if source.Kind != r.Kind || source.Repeat == "" || source.Until == "" || source.Deleted {
+				return invalid
+			}
+			if source.Until == r.Day && source.Repeat == r.Repeat {
+				start, _ := finDate(source.Day)
+				r.Anchor = max(start.Day(), source.Anchor)
+			}
+			if source.Series != "" {
+				r.Series = source.Series
+			}
 		}
 		if r.Repeat != "" && r.Repeat != "month" && r.Repeat != "year" {
 			return invalid
@@ -278,12 +303,21 @@ func (r *FinanceRecord) validate(tx *sql.Tx) error {
 // The only sale editable by hand is an actual direct allocation.
 func (b *financeBook) directSale(r *FinanceRecord) error {
 	c := b.cards[r.Account]
-	if c == nil || c.pool || c.assignment == "" || c.order != "" || r.Ref != "" && r.Ref != c.assignment || r.Version == 0 && r.Amount == nil || r.Deleted {
-		return fmt.Errorf("%w: 仅可填写直接分配的售价", ErrInvalid)
+	if c != nil && !c.pool && !r.Deleted && (r.Version > 0 || r.Amount != nil) {
+		for i := len(c.deliveries) - 1; i >= 0; i-- {
+			d := c.deliveries[i]
+			if r.Ref != "" && r.Ref != d.ref {
+				continue
+			}
+			if d.order != "" {
+				break
+			}
+			r.Ref = d.ref
+			r.ID = "sale:" + d.ref
+			return nil
+		}
 	}
-	r.Ref = c.assignment
-	r.ID = "sale:" + c.assignment
-	return nil
+	return fmt.Errorf("%w: 仅可填写直接分配的售价", ErrInvalid)
 }
 
 func (b *financeBook) checkRecord(r FinanceRecord, today string) error {
@@ -295,41 +329,30 @@ func (b *financeBook) checkRecord(r FinanceRecord, today string) error {
 			return invalid
 		}
 	case "recovery":
-		if c == nil || c.lost == 0 || r.Day < finDay(c.lost) || r.Day > today {
+		if c == nil || r.Day < finDay(c.created) || r.Day > today {
 			return invalid
 		}
 	case "loss":
-		if c == nil || c.pool || c.delivered > 0 || c.lossRef != "" || r.Day < finDay(c.created) || r.Day > today || r.Deleted || c.deleted > 0 && r.Day > finDay(c.deleted) || c.fault == "blocked" && c.faultAt > 0 && r.Day > finDay(c.faultAt) {
+		if c == nil || c.pool || c.lossRef != "" || r.Deleted || r.Day < finDay(c.created) || r.Day > today {
 			return invalid
 		}
-		for _, v := range b.records {
-			if v.Kind == "recovery" && v.Account == c.id && v.Day < r.Day {
-				return invalid
-			}
+		if c.delivered > 0 && (c.lost == 0 || r.Day > finDay(c.delivered)) {
+			return invalid
+		}
+		if c.deleted > 0 && r.Day > finDay(c.deleted) || c.blocked > 0 && r.Day > finDay(c.blocked) {
+			return invalid
 		}
 	case "match":
-		if c == nil || c.pool || r.Deleted || c.lossRef != "" && c.lossRef != r.Ref {
+		if c == nil || c.pool || r.Ref == "" {
 			return invalid
 		}
-		if c.lossRef == r.Ref && r.Ref != "" {
+		if c.lossRef == r.Ref {
 			return nil
 		}
-		for _, issue := range b.issues {
-			if issue.Ref != r.Ref || !slices.ContainsFunc(issue.Choices, func(v FinanceChoice) bool { return v.ID == r.Account }) {
-				continue
-			}
-			if c.lost > 0 {
-				// A deleted card without an assignment audit can look like a
-				// stock loss. Allow correction unless it conflicts with a receipt.
-				for _, payment := range b.records {
-					if payment.Kind == "recovery" && payment.Account == c.id && payment.Day < issue.Day {
-						return invalid
-					}
-				}
-			}
-			return nil
+		issue, ok := b.matches[r.Ref]
+		if !ok || !slices.ContainsFunc(issue.Choices, func(v FinanceChoice) bool { return v.ID == r.Account }) {
+			return invalid
 		}
-		return invalid
 	}
 	return nil
 }

@@ -201,10 +201,14 @@ function losses(r, state, label) {
         c.lost,
         action('account', esc(label(c.id)), c.id),
         esc(c.order || '—'),
-        action('reason', esc(c.reason), c.id, 'link-btn link-btn--ink'),
-        c.cost.amount == null ? '未填' : money(c.gross),
-        action('recover', c.recovered ? money(c.recovered) : '添加', c.id),
-        c.cost.amount == null ? '暂估' : money(c.gross - c.recovered),
+        c.noCharge
+          ? c.match
+            ? action('rematch', esc(c.reason), c.match.ref, 'link-btn link-btn--ink')
+            : esc(c.reason)
+          : action('reason', esc(c.reason), c.id, 'link-btn link-btn--ink'),
+        c.noCharge ? '0.00' : c.cost.amount == null ? '未填' : money(c.gross),
+        c.noCharge ? '—' : action('recover', c.recovered ? money(c.recovered) : '添加', c.id),
+        c.noCharge ? '0.00' : c.cost.amount == null ? '暂估' : money(c.gross - c.recovered),
       ]),
       4,
     ) +

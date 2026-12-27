@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -46,6 +47,8 @@ type financeBook struct {
 	refunds    []finPayment
 	credits    []finPayment
 	issues     []FinanceIssue
+	matches    map[string]FinanceIssue
+	freeLosses []FinanceCard
 }
 type finSale struct {
 	product, name   string
@@ -66,10 +69,16 @@ type finAudit struct {
 	id, action, actor, target string
 	at                        int64
 }
+type finDelivery struct {
+	ref, order string
+	at         int64
+}
 type finCard struct {
-	id, order, assignment, fault, reason, lossRef, reissue string
-	pool                                                   bool
-	created, delivered, deleted, lost, faultAt             int64
+	deliveries                                            []finDelivery
+	blocked                                               int64
+	id, order, lossOrder, fault, reason, lossRef, reissue string
+	pool                                                  bool
+	created, delivered, deleted, lost, faultAt            int64
 }
 type FinanceChoice struct {
 	ID       string `json:"id"`
@@ -82,7 +91,7 @@ type FinanceIssue struct {
 	Order   string          `json:"order"`
 	Day     string          `json:"day"`
 	Choices []FinanceChoice `json:"choices"`
-	at      int64
+	Version int64           `json:"version"`
 }
 
 func (s *Store) readFinance(ctx context.Context) (*financeBook, error) {
@@ -163,7 +172,7 @@ func (s *Store) loadFinance(ctx context.Context, z financeStamp) (*financeBook, 
 		if r.Kind == "expense" || r.Kind == "income" {
 			b.categories = append(b.categories, r.Category)
 		}
-		if !r.Deleted {
+		if !r.Deleted || r.Kind == "match" {
 			b.records[r.ID] = r
 		}
 		return nil
@@ -255,7 +264,7 @@ func (s *Store) loadFinance(ctx context.Context, z financeStamp) (*financeBook, 
 		b.auto[k] = append(b.auto[k], id)
 		return nil
 	})
-	read("audit_logs", "id,action,actor,target_id,at", `AND action IN ('exclusive.add','exclusive.assign','shop.reissue')`, z.audit, func(row *sql.Rows) error {
+	read("audit_logs", "id,action,actor,target_id,at", `AND (action IN ('exclusive.add','exclusive.assign','shop.reissue') OR (action='exclusive.fault' AND detail='`+NoteBlocked+`'))`, z.audit, func(row *sql.Rows) error {
 		var a finAudit
 		if err := row.Scan(&a.id, &a.action, &a.actor, &a.target, &a.at); err != nil {
 			return err
@@ -266,136 +275,68 @@ func (s *Store) loadFinance(ctx context.Context, z financeStamp) (*financeBook, 
 	return b, err
 }
 
-// Only pair events within one order. Row order breaks ties between multiple
-// replacements in the same second. An automatic replacement also names its
-// previous card, except for a first failed login (actor "system").
+// Follow assignments in audit order. One purchase can have many deliveries,
+// but only the first delivery (or an earlier stock loss) consumes its cost.
 func (b *financeBook) reconcile() {
-	current := map[string]string{}
-	history := map[string][]string{}
-	seenAuto := map[finMoment]bool{}
-	// A gap in either log needs an explicit choice. Never use the next
-	// assignment as proof of why or when the previous one ended.
-	type gap struct {
-		ref, order, account string
-		at                  int64
+	b.matches = make(map[string]FinanceIssue)
+	b.issues = nil
+	b.freeLosses = nil
+	for id := range b.moved {
+		delete(b.cards, id)
 	}
-	var gaps, orphaned []gap
-	candidates := map[string][]string{}
-	confirm := func(ref, order, id, reason string, at int64, extra []string) {
-		reissue := reason
-		m := b.records["match:"+ref]
-		if m.ID != "" {
-			id, reason = m.Account, m.Name
-		}
-		c := b.cards[id]
-		if c == nil || c.pool || c.lost > 0 || c.order != "" && c.order != order || c.assignment != "" && c.order == "" || c.delivered > at || c.created > at {
-			choices := append(slices.Clone(history[order]), extra...)
-			if o := b.orders[order]; o.last != "" {
-				choices = append(choices, o.last)
-			}
-			candidates[ref] = choices
-			b.issues = append(b.issues, FinanceIssue{Ref: ref, Order: order, Day: finDay(at), at: at})
-			return
-		}
-		if m.ID == "" {
-			if c.deleted > 0 && c.deleted <= at && c.reason != "" {
-				reason = c.reason + " · " + reason
-			} else if c.faultAt > 0 && c.faultAt <= at {
-				switch c.fault {
-				case "blocked":
-					reason = "封号 · " + reason
-				case "password", "code", "missing":
-					reason = "登录失效 · " + reason
-				case "plan":
-					reason = "套餐失效 · " + reason
-				}
-			}
-		}
-		c.order, c.lost, c.lossRef, c.reason, c.reissue = order, at, ref, reason, reissue
-	}
+	last := map[string]string{}
 	for _, a := range b.audit {
+		c := b.cards[a.target]
 		switch a.action {
+		case "shop.reissue":
+			last[a.target] = a.id
 		case "exclusive.add":
-			if c := b.cards[a.target]; c != nil {
+			if c != nil {
 				c.created = a.at
 			}
+		case "exclusive.fault":
+			// Only explicit blocked-account audits were loaded. The live fault
+			// can be cleared when the account returns to inventory.
+			if c != nil && len(c.deliveries) == 0 && c.blocked == 0 {
+				c.blocked = a.at
+			}
 		case "exclusive.assign":
+			if c == nil {
+				continue
+			}
 			order, shop := strings.CutPrefix(a.actor, "shop:")
 			if !shop {
 				order = ""
 			}
-			if shop {
-				if prev := current[order]; prev != "" && prev != a.target {
-					gaps = append(gaps, gap{"assign:" + a.id, order, prev, a.at})
-				}
-				current[order] = a.target
-				history[order] = append(history[order], a.target)
+			if len(c.deliveries) == 0 {
+				c.order, c.delivered = order, a.at
 			}
-			if c := b.cards[a.target]; c != nil && c.assignment == "" {
-				c.assignment, c.order, c.delivered = a.id, order, a.at
-			}
-		case "shop.reissue":
-			order := a.target
-			id := current[order]
-			delete(current, order)
-			auto := b.auto[finMoment{order, a.at}]
-			if a.actor == autoReissueActor {
-				seenAuto[finMoment{order, a.at}] = true
-				if !slices.Contains(auto, id) {
-					id = ""
-				}
-			}
-			reason := "手动补发"
-			if a.actor == "system" || a.actor == autoReissueActor {
-				reason = "自动补发"
-			}
-			confirm(a.id, order, id, reason, a.at, auto)
+			c.deliveries = append(c.deliveries, finDelivery{a.id, order, a.at})
 		}
-	}
-	for k, cards := range b.auto {
-		if !seenAuto[k] {
-			for _, id := range cards {
-				orphaned = append(orphaned, gap{"auto:" + k.order + ":" + id, k.order, id, k.at})
-			}
-		}
-	}
-	// Prefer the actual automatic event's date to a later assignment.
-	slices.SortFunc(orphaned, func(x, y gap) int { return strings.Compare(x.ref, y.ref) })
-	pending := map[string]bool{}
-	for _, g := range append(orphaned, gaps...) {
-		if c := b.cards[g.account]; pending[g.account] || c != nil && c.lost > 0 {
-			continue
-		}
-		pending[g.account] = true
-		method := ""
-		if strings.HasPrefix(g.ref, "auto:") {
-			method = "自动补发"
-		}
-		confirm(g.ref, g.order, "", method, g.at, []string{g.account})
 	}
 	for id, o := range b.orders {
-		if c := b.cards[o.card]; c != nil && c.assignment == "" && c.order == "" && o.started != 0 {
+		if c := b.cards[o.card]; c != nil && len(c.deliveries) == 0 && o.started != 0 {
 			c.order = id
 			if c.delivered == 0 {
 				c.delivered = o.started
 			}
 		}
 	}
-	for id := range b.moved {
-		delete(b.cards, id)
-	}
 	for id, c := range b.cards {
-		if c.pool || c.lost > 0 || c.delivered > 0 {
+		if c.pool {
 			continue
 		}
-		if c.deleted != 0 {
+		if c.delivered == 0 && c.deleted != 0 {
 			c.lost = c.deleted
 			if c.reason == "" {
 				c.reason = "库存删除"
 			}
 		}
-		if c.fault == "blocked" && c.faultAt > 0 && (c.lost == 0 || c.faultAt < c.lost) {
-			c.lost, c.reason = c.faultAt, "封号"
+		if c.fault == "blocked" && c.faultAt > 0 && (c.delivered == 0 || c.faultAt < c.delivered) && c.blocked == 0 {
+			c.blocked = c.faultAt
+		}
+		if c.blocked > 0 && (c.delivered == 0 || c.blocked <= c.delivered) && (c.lost == 0 || c.blocked < c.lost) {
+			c.lost, c.reason = c.blocked, "封号"
 		}
 		if r := b.records["loss:"+id]; r.ID != "" {
 			d, _ := finDate(r.Day)
@@ -405,30 +346,154 @@ func (b *financeBook) reconcile() {
 		}
 	}
 
-	// Wait until every assignment and loss is known before offering a card.
-	// No account addresses or other identity data enter the finance response.
-	for i := range b.issues {
-		issue := &b.issues[i]
-		seen := map[string]bool{}
-		for _, id := range candidates[issue.Ref] {
-			c := b.cards[id]
-			if seen[id] || c == nil || c.pool || c.lossRef != "" || c.created > issue.at || c.delivered > issue.at || id == b.orders[issue.Order].card {
+	type replacement struct {
+		ref, order, card, method string
+		at                       int64
+		choices                  []string
+	}
+	history := map[string][]string{}
+	beforeReissue := map[string]string{}
+	current := map[string]string{}
+	seenAuto := map[finMoment]bool{}
+	var events []replacement
+	for _, a := range b.audit {
+		switch a.action {
+		case "exclusive.assign":
+			order, shop := strings.CutPrefix(a.actor, "shop:")
+			if !shop {
 				continue
 			}
-			if c.order != issue.Order && (c.order != "" || c.assignment != "") {
-				continue
+			if prev := current[order]; prev != "" && prev != a.target {
+				events = append(events, replacement{ref: "assign:" + a.id, order: order, at: a.at, choices: history[order]})
 			}
-			// A missing reissue audit leaves the following assignment as a time
-			// boundary only. It cannot be the old card, even within the same second.
-			if c.assignment != "" && issue.Ref == "assign:"+c.assignment {
-				continue
+			current[order] = a.target
+			history[order] = append(history[order], a.target)
+		case "shop.reissue":
+			order := a.target
+			id := current[order]
+			beforeReissue[a.id] = id
+			delete(current, order)
+			k := finMoment{order, a.at}
+			auto := b.auto[k]
+			if a.actor == autoReissueActor {
+				seenAuto[k] = true
+				if !slices.Contains(auto, id) {
+					id = ""
+				}
 			}
-			seen[id] = true
-			choice := FinanceChoice{ID: id, Deleted: c.deleted != 0}
-			if c.delivered > 0 {
-				choice.Assigned = finDay(c.delivered)
+			method := "手动补发"
+			if a.actor == "system" || a.actor == autoReissueActor {
+				method = "自动补发"
 			}
-			issue.Choices = append(issue.Choices, choice)
+			choices := append(slices.Clone(history[order]), auto...)
+			// last_card_id describes only the latest replacement of this order.
+			if old := b.orders[order].last; last[order] == a.id && old != "" {
+				choices = append(choices, old)
+				if old != id {
+					id = ""
+				}
+			}
+			events = append(events, replacement{a.id, order, id, method, a.at, choices})
 		}
+	}
+	// A missing audit and the following assignment describe just one gap.
+	orphan := map[[2]string]bool{}
+	for k, ids := range b.auto {
+		if seenAuto[k] {
+			continue
+		}
+		for _, id := range ids {
+			orphan[[2]string{k.order, id}] = true
+			events = append(events, replacement{"auto:" + k.order + ":" + id, k.order, "", "自动补发", k.at, []string{id}})
+		}
+	}
+	slices.SortStableFunc(events, func(x, y replacement) int { return cmp.Compare(x.at, y.at) })
+	pending := make([]string, 0)
+	for _, e := range events {
+		if strings.HasPrefix(e.ref, "assign:") && orphan[[2]string{e.order, e.choices[len(e.choices)-1]}] {
+			continue
+		}
+		m := b.records["match:"+e.ref]
+		id := e.card
+		if id == "" || b.cards[id] == nil || m.Confirmed || m.ID != "" && id != m.Account {
+			// last_card_id can change after another replacement. Keep the
+			// previously confirmed delivery available for editing and undo.
+			if m.Account != "" {
+				e.choices = append(slices.Clone(e.choices), m.Account)
+			}
+			issue := FinanceIssue{Ref: e.ref, Order: e.order, Day: finDay(e.at), Version: m.Version}
+			seen := map[string]bool{}
+			for _, candidate := range e.choices {
+				c := b.cards[candidate]
+				if seen[candidate] || c == nil || c.pool || c.created > e.at || candidate != m.Account && (candidate == b.orders[e.order].card || c.delivered > e.at) {
+					continue
+				}
+				seen[candidate] = true
+				choice := FinanceChoice{ID: candidate, Deleted: c.deleted != 0}
+				// Without an assignment audit, automatic replacement evidence or
+				// last_card_id may still identify a card. Never borrow another order's delivery.
+				for _, d := range c.deliveries {
+					if d.at <= e.at && d.order == e.order {
+						choice.Assigned = finDay(d.at)
+					}
+				}
+				if candidate != m.Account && choice.Assigned == "" && len(c.deliveries) > 0 && c.delivered <= e.at {
+					continue
+				}
+				if candidate != m.Account && choice.Assigned == "" && c.order != "" && c.order != e.order && c.delivered <= e.at {
+					continue
+				}
+				issue.Choices = append(issue.Choices, choice)
+			}
+			b.matches[e.ref] = issue
+			if m.ID == "" || m.Deleted {
+				pending = append(pending, e.ref)
+				continue
+			}
+			id = m.Account
+		}
+		c := b.cards[id]
+		if c == nil || c.pool {
+			continue
+		}
+		reason := e.method
+		if m.ID != "" && !m.Deleted {
+			reason = m.Name
+		} else if c.deleted > 0 && c.deleted <= e.at && c.reason != "" {
+			reason = c.reason + " · " + reason
+		} else if c.faultAt > 0 && c.faultAt <= e.at {
+			switch c.fault {
+			case "blocked":
+				reason = "封号 · " + reason
+			case "password", "code", "missing":
+				reason = "登录失效 · " + reason
+			case "plan":
+				reason = "套餐失效 · " + reason
+			}
+		}
+		if c.lost != 0 && c.lost <= e.at && (c.lossRef != "" || c.blocked > 0 || c.delivered > 0 || b.records["loss:"+id].ID != "") {
+			row := FinanceCard{ID: id, Order: e.order, Lost: finDay(e.at), Reissue: e.method, Reason: reason, NoCharge: true}
+			if m.ID != "" && !m.Deleted {
+				row.Link = &m
+			}
+			b.freeLosses = append(b.freeLosses, row)
+			continue
+		}
+		c.lossOrder, c.lost, c.lossRef, c.reason, c.reissue = e.order, e.at, e.ref, reason, e.method
+	}
+	// Exclude a delivery already consumed on this order. A new assignment of
+	// the same account (here or on another order) is still eligible.
+	for ref, issue := range b.matches {
+		issue.Choices = slices.DeleteFunc(issue.Choices, func(v FinanceChoice) bool {
+			c := b.cards[v.ID]
+			if c.lossRef == "" || c.lossRef == ref || c.lossOrder != issue.Order {
+				return false
+			}
+			return beforeReissue[ref] != v.ID && b.records["match:"+ref].Account != v.ID
+		})
+		b.matches[ref] = issue
+	}
+	for _, ref := range pending {
+		b.issues = append(b.issues, b.matches[ref])
 	}
 }

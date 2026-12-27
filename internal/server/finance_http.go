@@ -74,7 +74,7 @@ func financeCSV(w http.ResponseWriter, r *store.FinanceReport) {
 	_ = out.Write([]string{"货损日期", "账号编号", "订单编号", "原因", "本期原损失", "本期赔回", "本期净货损"})
 	for _, c := range r.Losses {
 		gross, net := money(c.Gross), money(c.Gross-c.Recovered)
-		if c.Cost.Amount == nil {
+		if !c.NoCharge && c.Cost.Amount == nil {
 			gross, net = "未填", "未填"
 		}
 		_ = out.Write([]string{c.Lost, financeCell(c.ID), financeCell(c.Order), financeCell(c.Reason), gross, money(c.Recovered), net})

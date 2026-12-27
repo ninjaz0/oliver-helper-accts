@@ -54,6 +54,9 @@ type FinanceCard struct {
 	Stock      bool            `json:"stock,omitempty"`
 	Missing    bool            `json:"missing,omitempty"`
 	Cost       FinanceRecord   `json:"cost"`
+	Sales      []FinanceRecord `json:"sales,omitempty"`
+	Match      *FinanceIssue   `json:"match,omitempty"`
+	NoCharge   bool            `json:"noCharge,omitempty"`
 	Sale       *FinanceRecord  `json:"sale,omitempty"`
 	Lost       string          `json:"lost,omitempty"`
 	Reissue    string          `json:"reissue,omitempty"`
@@ -199,6 +202,16 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 		}
 	}
 	slices.Sort(r.Categories[6:])
+	// Match legacy skip rows by occurrence month/year, even when the
+	// anchor date has since moved.
+	skipped := map[string]bool{}
+	for _, e := range b.records {
+		if e.Kind == "skip" {
+			key := cmp.Or(e.Series, e.Ref)
+			skipped[key+":"+e.Day[:7]] = true
+			skipped[key+":"+e.Day[:4]] = true
+		}
+	}
 	recoveries := map[string][]FinanceRecord{}
 	for _, e := range b.records {
 		switch e.Kind {
@@ -208,7 +221,7 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 			recoveries[e.Account] = append(recoveries[e.Account], e)
 		case "income", "expense":
 			for _, d := range occurrences(e, start, z) {
-				if b.records["skip:"+e.ID+":"+d.Format(time.DateOnly)].ID != "" {
+				if skipped[cmp.Or(e.Series, e.ID)+":"+periodKey(e.Repeat, d.Format(time.DateOnly))] {
 					continue
 				}
 				v := FinanceTotals{}
@@ -252,18 +265,26 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 			amount = *f.Cost.Amount
 		}
 		sale := b.orders[c.order]
-		if c.order == "" && c.assignment != "" {
+		direct := finSale{product: "direct", name: "直接分配"}
+		for i, d := range c.deliveries {
+			if d.order != "" || d.at >= end {
+				continue
+			}
+			if i == 0 {
+				sale = direct
+			}
+			e := b.records["sale:"+d.ref]
+			e.Ref, e.Day = d.ref, finDay(d.at)
 			f.Direct = true
-			e := b.records["sale:"+c.assignment]
 			f.Sale = &e
-			sale = finSale{product: "direct", name: "直接分配"}
+			f.Sales = append(f.Sales, e)
 			if e.Amount != nil {
-				post(c.delivered, sale, FinanceTotals{Income: *e.Amount, Sold: 1})
+				post(d.at, direct, FinanceTotals{Income: *e.Amount, Sold: 1})
 			}
 		}
 		var affected, prior bool
 		var product *FinanceProduct
-		cost := func(at int64, v FinanceTotals) {
+		cost := func(at int64, target finSale, v FinanceTotals) {
 			if at <= 0 || at >= end {
 				return
 			}
@@ -272,15 +293,15 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 			} else if at >= first && finDay(at) <= prevTo {
 				prior = true
 			}
-			if p := post(at, sale, v); p != nil {
+			if p := post(at, target, v); p != nil {
 				product = p
 			}
 		}
 		switch {
 		case c.pool:
-			cost(c.created, FinanceTotals{Pool: amount})
-		case c.delivered > 0 && c.delivered < end:
-			cost(c.delivered, FinanceTotals{Account: amount})
+			cost(c.created, sale, FinanceTotals{Pool: amount})
+		case c.delivered > 0 && c.delivered < end && (c.lost == 0 || c.delivered <= c.lost && c.lossRef != ""):
+			cost(c.delivered, sale, FinanceTotals{Account: amount})
 		case c.lost == 0 || c.lost >= end:
 			f.Stock = true
 			r.Inventory += amount
@@ -288,35 +309,55 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 				r.Unpriced++
 			}
 		}
-		if c.lost > 0 && c.lost < end {
-			f.Lost, f.Reason, f.Reissue = finDay(c.lost), c.reason, c.reissue
+		hasLoss := c.lost > 0 && c.lost < end
+		lossSale := b.orders[c.lossOrder]
+		if hasLoss {
+			f.Lost, f.Reason, f.Reissue, f.Order = finDay(c.lost), c.reason, c.reissue, c.lossOrder
 			e := b.records["loss:"+id]
 			if c.lossRef != "" {
 				e = b.records["match:"+c.lossRef]
-				if e.ID == "" {
-					e = FinanceRecord{Kind: "match", Account: id, Ref: c.lossRef, Name: c.reason}
+				if e.ID == "" || e.Deleted {
+					e = FinanceRecord{Kind: "match", Account: id, Ref: c.lossRef, Name: c.reason, Version: e.Version}
+				}
+				if issue, ok := b.matches[c.lossRef]; ok {
+					f.Match = &issue
+				}
+				if c.delivered > 0 && c.delivered <= c.lost {
+					cost(c.lost, sale, FinanceTotals{Account: -amount})
 				}
 			}
 			f.Link = &e
-			v := FinanceTotals{Loss: amount}
-			if c.delivered > 0 && c.delivered <= c.lost {
-				v.Account = -amount
-			}
-			cost(c.lost, v)
+			cost(c.lost, lossSale, FinanceTotals{Loss: amount})
 			if r.includes(f.Lost) {
 				f.Gross = amount
 			}
-			for _, rec := range recoveries[id] {
-				d, _ := finDate(rec.Day)
-				post(d.Unix(), sale, FinanceTotals{Recovered: *rec.Amount})
+		}
+		// Receipts stay on their arrival dates even if a later delivery,
+		// correction or withdrawal changes the classification of a loss.
+		for _, rec := range recoveries[id] {
+			d, _ := finDate(rec.Day)
+			if d.Unix() >= end {
+				continue
+			}
+			f.Recoveries = append(f.Recoveries, rec)
+			switch {
+			case hasLoss && rec.Day >= f.Lost:
+				post(d.Unix(), lossSale, FinanceTotals{Recovered: *rec.Amount})
 				if r.includes(rec.Day) {
 					f.Recovered += *rec.Amount
 				}
-				f.Recoveries = append(f.Recoveries, rec)
+			case c.pool:
+				post(d.Unix(), finSale{}, FinanceTotals{Pool: -*rec.Amount})
+			default:
+				target := sale
+				if c.delivered == 0 || finDay(c.delivered) > rec.Day {
+					target = finSale{}
+				}
+				post(d.Unix(), target, FinanceTotals{Account: -*rec.Amount})
 			}
-			if r.includes(f.Lost) || f.Recovered != 0 {
-				r.Losses = append(r.Losses, f)
-			}
+		}
+		if hasLoss && (r.includes(f.Lost) || f.Recovered != 0) {
+			r.Losses = append(r.Losses, f)
 		}
 		if missing && affected {
 			f.Missing = true
@@ -330,6 +371,16 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 		}
 		r.cards = append(r.cards, f)
 	}
+	for _, loss := range b.freeLosses {
+		if r.includes(loss.Lost) {
+			if loss.Link != nil {
+				if issue, ok := b.matches[loss.Link.Ref]; ok {
+					loss.Match = &issue
+				}
+			}
+			r.Losses = append(r.Losses, loss)
+		}
+	}
 	slices.SortFunc(r.cards, func(x, y FinanceCard) int { return strings.Compare(x.ID, y.ID) })
 	slices.SortFunc(r.Losses, func(x, y FinanceCard) int {
 		return cmp.Or(strings.Compare(y.Lost, x.Lost), strings.Compare(x.ID, y.ID))
@@ -339,6 +390,16 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 	})
 	return r
 }
+func periodKey(repeat, day string) string {
+	switch repeat {
+	case "month":
+		return day[:7]
+	case "year":
+		return day[:4]
+	}
+	return day
+}
+
 func sortRate(rates []FinanceRecord, day string) int {
 	i, ok := slices.BinarySearchFunc(rates, day, func(e FinanceRecord, d string) int { return strings.Compare(e.Day, d) })
 	if !ok {
@@ -362,7 +423,7 @@ func occurrences(e FinanceRecord, start, end time.Time) []time.Time {
 	}
 	var days []time.Time
 	for m := d.AddDate(0, 0, 1-d.Day()); !m.After(end); m = m.AddDate(0, step, 0) {
-		day := m.AddDate(0, 0, min(d.Day(), m.AddDate(0, 1, -1).Day())-1)
+		day := m.AddDate(0, 0, min(max(d.Day(), e.Anchor), m.AddDate(0, 1, -1).Day())-1)
 		if day.After(end) || e.Until != "" && day.Format(time.DateOnly) >= e.Until {
 			break
 		}

@@ -202,7 +202,8 @@ export function createFinance({
               'scope',
               [
                 ['single', '仅本次'],
-                ['series', '整个系列'],
+                ['future', '从本次起'],
+                ['series', '全部'],
               ],
               'single',
             )
@@ -221,7 +222,18 @@ export function createFinance({
         if (entry.day > today()) throw new Error('收支日期不能晚于今天');
         if (!entry.category) throw new Error('请填写分类');
         if (recurring && v.scope === 'single')
-          return [skip(old, date), { ...entry, id: 'fin_' + newIdem(), version: 0, repeat: '', until: '' }];
+          return [
+            skip(old, date),
+            { ...entry, id: 'fin_' + newIdem(), version: 0, series: '', repeat: '', until: '' },
+          ];
+        if (recurring && v.scope === 'future') {
+          if (entry.day.slice(0, old.repeat === 'year' ? 4 : 7) < date.slice(0, old.repeat === 'year' ? 4 : 7))
+            throw new Error('请选择本期或之后的日期');
+          return [
+            { ...old, until: date },
+            { ...entry, id: 'fin_' + newIdem(), version: 0, series: old.id },
+          ];
+        }
         return [entry];
       },
       '保存',
@@ -249,17 +261,18 @@ export function createFinance({
     if (recurring) {
       fields.scope.onchange = () => {
         fields.repeat.disabled = fields.scope.value === 'single';
-        fields.day.value = fields.repeat.disabled ? date : old.day;
+        fields.day.value = fields.scope.value === 'series' ? old.day : date;
       };
       fields.scope.onchange();
     }
     const remove = button('modal-foot').querySelector('[data-fin="delete"]');
     remove.onclick = () => {
       const single = recurring && fields.scope.value === 'single';
+      const future = recurring && fields.scope.value === 'future';
       form(
-        single ? '删除本次收支' : recurring ? '删除整个系列' : '删除收支',
+        single ? '删除本次收支' : future ? '删除本次及以后收支' : recurring ? '删除整个系列' : '删除收支',
         confirmDelete,
-        () => [single ? skip(old, date) : { ...old, deleted: true }],
+        () => [single ? skip(old, date) : future ? { ...old, until: date } : { ...old, deleted: true }],
         '删除',
       );
     };
@@ -302,7 +315,7 @@ export function createFinance({
         }),
     );
   }
-  function lossForm(title, fields, current, submit) {
+  function lossForm(title, fields, current, submit, extra = '') {
     const reasons = ['封号', '登录失效', '客户要求', '其他'];
     const selected = reasons.includes(current) || !current ? current : '其他';
     const options = [['', '请选择'], ...reasons.map((name) => [name, name])];
@@ -318,6 +331,8 @@ export function createFinance({
         if (!name) throw new Error('请填写原因');
         return [submit(v, name)];
       },
+      '保存',
+      extra,
     );
     if (!f) return;
     const { reason, other } = f.elements;
@@ -328,6 +343,7 @@ export function createFinance({
   }
   function editLoss(c, manual = false) {
     const old = c.link || {};
+    if (c.match) return confirmReissue(c.match, old);
     const match = old.kind === 'match';
     const reason = old.version ? old.name : (c.reason || '').replace(/(?: · )?(自动补发|手动补发)$/, '');
     lossForm(
@@ -344,21 +360,25 @@ export function createFinance({
       }),
     );
   }
-  function confirmReissue(issue) {
+  function confirmReissue(issue, old) {
     const label = labels();
-    const choices = issue.choices.map(({ id, assigned, deleted }) => {
+    const choices = (issue.choices || []).map(({ id, assigned, deleted }) => {
       const tail = '尾号 ' + id.slice(-6);
       const name = deleted ? '已删除 · ' + tail : label(id) === id ? tail : label(id);
       return [id, assigned ? name + ' · ' + assigned : name];
     });
-    const selected = choices.length === 1 ? choices[0][0] : '';
+    const selected = old?.account || (choices.length === 1 ? choices[0][0] : '');
     if (!selected) choices.unshift(['', '请选择']);
     lossForm(
       '核对补发',
       `<b>${esc(issue.order)}</b>` + select('被换掉的账号', 'account', choices, selected),
-      '',
-      (v, name) => ({ kind: 'match', ref: issue.ref, account: v.account, name, version: 0 }),
+      old?.name || '',
+      (v, name) => ({ kind: 'match', ref: issue.ref, account: v.account, name, version: issue.version || 0 }),
+      old ? action('undo', '撤销核对', '', 'btn btn--ghost-danger') : '',
     );
+    if (old)
+      button('modal-foot').querySelector('[data-fin="undo"]').onclick = () =>
+        form('撤销核对', '这笔补发将回到待核对列表。', () => [{ ...old, deleted: true }], '撤销核对');
   }
   function recovery(c, old) {
     if (c.cost.amount == null) {
@@ -411,23 +431,37 @@ export function createFinance({
       amount: value,
       version: old?.version || 0,
     });
+    const sales = c.sales || (c.direct ? [c.sale] : []);
+    const field = (i) => (i === 0 ? 'sale' : 'sale' + i);
+    const canRecover = c.cost.amount != null;
     form(
       '账号收支',
       '<b>' +
         esc(labels()(c.id)) +
         '</b>' +
         costField(c.cost.amount) +
-        (c.direct ? saleField(c.sale?.amount) : ''),
+        sales
+          .map((sale, i) =>
+            sales.length === 1
+              ? saleField(sale?.amount)
+              : moneyField(sale.day + ' · 售价（元）', field(i), sale.amount, true),
+          )
+          .join(''),
       (_, f) => {
         const items = [],
           cost = amount(f, 'cost');
         if (cost !== c.cost.amount) items.push(edit('cost', c.cost, cost));
-        if (c.direct && amount(f, 'sale') !== c.sale?.amount) items.push(edit('sale', c.sale, amount(f, 'sale')));
+        sales.forEach((sale, i) => {
+          const value = amount(f, field(i));
+          if (value !== (sale?.amount ?? null)) items.push(edit('sale', sale, value));
+        });
         return items;
       },
       '保存',
-      c.stock ? action('loss', '登记货损', '', 'btn') : '',
+      (c.stock ? action('loss', '登记货损', '', 'btn') : '') +
+        (canRecover ? action('payment', '上家赔回', '', 'btn') : ''),
     );
+    if (canRecover) button('modal-foot').querySelector('[data-fin="payment"]').onclick = () => recovery(c);
     if (c.stock) button('modal-foot').querySelector('[data-fin="loss"]').onclick = () => editLoss(c, true);
   }
   async function accounts(filter = '', id = '', offset = 0) {
@@ -474,7 +508,7 @@ export function createFinance({
     if (fin === 'batch') return accounts('blank');
     if (fin === 'account') return accounts('', id);
     if (!active) return;
-    const row = report?.losses?.find((c) => c.id === id);
+    const row = report?.losses?.find((c) => c.id === id && !c.noCharge);
     switch (fin) {
       case 'range':
         if (id === '自定义') {
@@ -522,6 +556,8 @@ export function createFinance({
         return accounts(fin);
       case 'recover':
         return recovery(row);
+      case 'rematch':
+        return editLoss(report.losses.find((c) => c.match?.ref === id));
       case 'reason':
         return editLoss(row);
       case 'match':

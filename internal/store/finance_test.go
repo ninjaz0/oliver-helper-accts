@@ -161,6 +161,11 @@ func TestFinanceRandom(t *testing.T) {
 				n := rng.Int64N(8000)
 				b.addCard(card, n, at)
 				spent[card] = n
+				scrapped := rng.IntN(6) == 0
+				if scrapped {
+					b.records["loss:"+card] = FinanceRecord{ID: "loss:" + card, Kind: "loss", Name: "过期", Account: card, Day: finDay(at)}
+					lost += n
+				}
 				b.event("exclusive.assign", "shop:"+order, card, at)
 				if rng.IntN(2) == 0 {
 					b.cards[card].deleted = at + 120
@@ -174,7 +179,16 @@ func TestFinanceRandom(t *testing.T) {
 					break
 				}
 				b.event("shop.reissue", "platform_key", order, at)
-				lost += n
+				if !scrapped {
+					lost += n
+				}
+				if b.cards[card].deleted == 0 && rng.IntN(2) == 0 {
+					// A second direct allocation earns a new price, not a new purchase.
+					extra := rng.Int64N(5000)
+					ref := b.event("exclusive.assign", "platform", card, at+90)
+					b.records["sale:"+ref] = FinanceRecord{Kind: "sale", Amount: finAmount(extra)}
+					cash += extra
+				}
 			}
 			if rng.IntN(3) == 0 {
 				next := "renew" + order
@@ -185,9 +199,14 @@ func TestFinanceRandom(t *testing.T) {
 				b.event("exclusive.assign", "shop:"+next, next, at+600)
 			}
 		}
+		// January and March still occur after the schedule moves. February
+		// remains excluded even when it was skipped on a different day.
+		fee := rng.Int64N(900) + 1
+		b.records["series"] = FinanceRecord{ID: "series", Kind: "expense", Day: fmt.Sprintf("2026-01-%02d", rng.IntN(29)+2), Repeat: "month", Amount: finAmount(fee)}
+		b.records["skip"] = FinanceRecord{Kind: "skip", Ref: "series", Day: fmt.Sprintf("2026-02-%02d", rng.IntN(28)+1)}
 		b.reconcile()
 		got := b.report(finTime("01-01").AddDate(-1, 0, 0), finTime("01-01"), finTime("04-01"), "2025-12-31")
-		profit := cash
+		profit := cash - 2*fee
 		for _, cost := range spent {
 			profit -= cost
 		}
@@ -538,6 +557,157 @@ func TestFinanceChoicesFromThisOrder(t *testing.T) {
 	b.reconcile()
 	want := FinanceChoice{ID: "deleted", Assigned: "2026-01-03", Deleted: true}
 	if len(b.issues) != 1 || len(b.issues[0].Choices) != 1 || b.issues[0].Choices[0] != want {
+		t.Fatal(b.issues)
+	}
+}
+
+func TestFinanceUnpricedFirstDelivery(t *testing.T) {
+	f := newShop(t)
+	id := f.readyCard("again", "plus").ID
+	financeAudit(t, f, "d1", "exclusive.assign", "platform", id, "")
+	f.now = f.now.Add(40 * day)
+	financeAudit(t, f, "d2", "exclusive.assign", "platform", id, "")
+	save := func(r FinanceRecord) {
+		t.Helper()
+		exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{r}, "platform"))
+	}
+	save(FinanceRecord{Kind: "sale", Account: id, Amount: finAmount(8000)})
+	r := financeRange(t, f, "2027-01-01", "2027-01-28")
+	if r.Total.Income != 8000 || r.Previous.Total.Income != 0 {
+		t.Fatal(r.Total, r.Previous.Total)
+	}
+	rows, _ := r.Accounts("", id, 0)
+	if len(rows) != 1 || len(rows[0].Sales) != 2 || rows[0].Sales[0].Amount != nil || rows[0].Sales[1].Ref != "d2" {
+		t.Fatal(rows)
+	}
+	save(FinanceRecord{Kind: "sale", Ref: "d1", Account: id, Amount: finAmount(4500)})
+	r = financeRange(t, f, "2027-01-01", "2027-01-28")
+	if r.Total.Income != 8000 || r.Previous.Total.Income != 4500 {
+		t.Fatal(r.Total, r.Previous.Total)
+	}
+}
+
+func TestFinanceMatchBeforeLaterDelivery(t *testing.T) {
+	b := finFixture()
+	at := finTime("01-01").Unix()
+	b.addCard("old", 2500, at)
+	b.orders["one"] = finSale{last: "old"}
+	ref := b.event("shop.reissue", "platform", "one", at)
+	b.records["match:"+ref] = FinanceRecord{ID: "match:" + ref, Kind: "match", Account: "old", Ref: ref, Name: "客户要求", Version: 1}
+	b.event("exclusive.assign", "shop:two", "old", at+86400)
+	b.cards["old"].deleted = at + 2*86400
+	b.reconcile()
+	r := b.report(finTime("01-01").AddDate(-1, 0, 0), finTime("01-01"), finTime("03-31"), "2025-12-31")
+	if r.Total.Loss != 2500 || r.Total.Account != 0 || len(r.Losses) != 1 || r.Losses[0].Match == nil {
+		t.Fatal(r.Total, r.Losses)
+	}
+}
+
+func TestFinanceSplitSeries(t *testing.T) {
+	f := newShop(t)
+	old := FinanceRecord{Kind: "expense", ID: NewID("fin"), Category: "其他", Name: "示例", Day: "2026-08-15", Repeat: "month", Amount: finAmount(1000)}
+	save := func(items ...FinanceRecord) error { return f.st.SaveFinance(t.Context(), items, "platform") }
+	exclusiveOK(t, save(old))
+	exclusiveOK(t, save(FinanceRecord{Kind: "skip", Ref: old.ID, Day: "2026-11-15"}))
+	next := old
+	next.Series, next.ID, next.Amount, next.Day = old.ID, NewID("fin"), finAmount(1500), "2026-10-10"
+	old.Until, old.Version = "2026-10-15", 1
+	bad := next
+	bad.Amount = nil
+	if save(old, bad) == nil {
+		t.Fatal("accepted partial edit")
+	}
+	exclusiveOK(t, save(old, next))
+	r := financeRange(t, f, "2026-08-01", "2026-12-19")
+	if len(r.Entries) != 4 || r.Total.Other != 5000 || r.Days["2026-11-10"] != nil || r.Days["2026-09-15"].Other != 1000 || r.Days["2026-10-10"].Other != 1500 {
+		t.Fatal(r.Total, r.Entries)
+	}
+}
+
+func TestFinanceRecoveryAfterTransferAndPool(t *testing.T) {
+	b := finFixture()
+	at := finTime("01-01").Unix()
+	b.addCard("pool", 3000, at)
+	b.cards["pool"].pool = true
+	b.addCard("x", 2500, at)
+	b.event("exclusive.assign", "shop:o", "x", at)
+	b.event("shop.reissue", "platform", "o", finTime("02-01").Unix())
+	b.records["poolpay"] = FinanceRecord{Kind: "recovery", Account: "pool", Day: "2026-01-05", Amount: finAmount(1000)}
+	b.records["pre"] = FinanceRecord{Kind: "recovery", Account: "x", Day: "2026-01-15", Amount: finAmount(400)}
+	b.records["post"] = FinanceRecord{Kind: "recovery", Account: "x", Day: "2026-03-01", Amount: finAmount(1200)}
+	b.reconcile()
+	r := b.report(finTime("01-01").AddDate(-1, 0, 0), finTime("01-01"), finTime("03-31"), "2025-12-31")
+	if r.Total.Cost != 2900 || r.Total.Pool != 2000 || r.Days["2026-01-15"].Account != -400 || r.Days["2026-03-01"].Loss != -1200 {
+		t.Fatal(r.Total)
+	}
+}
+
+func TestFinanceSplitShortMonth(t *testing.T) {
+	f := newShop(t)
+	for _, repeat := range []string{"month", "year"} {
+		e := FinanceRecord{ID: NewID("fin"), Kind: "expense", Name: "示例", Category: "其他", Repeat: repeat, Day: "2026-01-31", Amount: finAmount(1000)}
+		from, want := "2026-02-28", "2026-03-31"
+		if repeat == "year" {
+			e.Day, from, want = "2024-02-29", "2025-02-28", "2028-02-29"
+		}
+		exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{e}, "platform"))
+		next := e
+		e.Until, e.Version = from, 1
+		next.Day, next.Series, next.ID, next.Amount = from, e.ID, NewID("fin"), finAmount(1200)
+		exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{e, next}, "platform"))
+		next.Version = 1
+		exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{next}, "platform"))
+		b, err := f.st.readFinance(t.Context())
+		exclusiveOK(t, err)
+		d, err := finDate(want)
+		exclusiveOK(t, err)
+		if len(occurrences(b.records[next.ID], d, d)) != 1 {
+			t.Fatal(repeat, want, b.records[next.ID])
+		}
+	}
+}
+
+func TestFinanceUndoZeroCostMatch(t *testing.T) {
+	f := newShop(t)
+	id := f.readyCard("again", "plus").ID
+	save := func(items ...FinanceRecord) {
+		t.Helper()
+		exclusiveOK(t, f.st.SaveFinance(t.Context(), items, "platform"))
+	}
+	save(FinanceRecord{Kind: "cost", Account: id, Amount: finAmount(3000)}, FinanceRecord{Kind: "loss", Account: id, Day: "2026-12-19", Name: "过期"})
+	financeAudit(t, f, "d", "exclusive.assign", "shop:demo", id, "")
+	financeAudit(t, f, "r", "shop.reissue", autoReissueActor, "demo", "")
+	m := FinanceRecord{Kind: "match", Account: id, Ref: "r", Name: "手动补发"}
+	save(m)
+	r := financeRange(t, f, "2026-12-01", "2026-12-19")
+	if len(r.Losses) != 2 || r.Total.Loss != 3000 || len(r.Issues) != 0 {
+		t.Fatal(r.Losses, r.Total, r.Issues)
+	}
+	for _, c := range r.Losses {
+		if c.NoCharge && (c.Match == nil || c.Link == nil || c.Match.Ref != "r" || !c.Link.Confirmed) {
+			t.Fatal(c)
+		}
+	}
+	m.Version, m.Deleted = 1, true
+	save(m)
+	r = financeRange(t, f, "2026-12-01", "2026-12-19")
+	if len(r.Losses) != 1 || r.Total.Loss != 3000 || len(r.Issues) != 1 {
+		t.Fatal(r.Losses, r.Total, r.Issues)
+	}
+}
+
+// A second delivery remains a valid candidate if its own reissue lacks
+// corroboration. The earlier charge must not make the new gap unresolvable.
+func TestFinanceSecondOrderMissingEvidence(t *testing.T) {
+	b := finFixture()
+	at := finTime("01-03").Unix()
+	b.addCard("again", 900, at)
+	b.event("exclusive.assign", "shop:first", "again", at)
+	b.event("shop.reissue", "platform", "first", at+1)
+	b.event("exclusive.assign", "shop:next", "again", at+2)
+	b.event("shop.reissue", autoReissueActor, "next", at+3)
+	b.reconcile()
+	if len(b.issues) != 1 || len(b.issues[0].Choices) != 1 || b.issues[0].Choices[0].ID != "again" {
 		t.Fatal(b.issues)
 	}
 }

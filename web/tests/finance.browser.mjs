@@ -128,7 +128,8 @@ const report = {
     ),
   },
 };
-let mode = 'normal';
+let mode = 'normal',
+  failCost = false;
 try {
   const page = await browser.newPage({
     offline: true,
@@ -167,14 +168,53 @@ try {
     if (path !== '/api/admin/finance') return send({});
     if (req.method() === 'POST') {
       writes.push(req.postDataJSON().items);
+      if (failCost) {
+        failCost = false;
+        return send({ error: '成本保存失败' }, 409);
+      }
       return send({ ok: true });
     }
     if (url.searchParams.get('view') === 'accounts') {
       const id = url.searchParams.get('id');
+      if (id && mode === 'resold')
+        return send({
+          cards: [
+            {
+              id,
+              direct: true,
+              cost: { amount: 3000, version: 1 },
+              sales: [
+                { amount: 8000, version: 1, ref: 'example-first', day: '2026-11-08' },
+                { amount: null, version: 0, ref: 'example-next', day: '2026-12-10' },
+              ],
+            },
+          ],
+          total: 1,
+        });
       if (id)
         return send({ cards: [{ id, cost: { amount: null }, direct: true, sale: { amount: null } }], total: 1 });
       return send({ cards, total: cards.length });
     }
+    if (mode === 'matched')
+      return send({
+        ...report,
+        losses: [
+          {
+            ...losses[0],
+            link: { kind: 'match', name: '封号', ref: 'example', account: 'sample-01', version: 2 },
+            match: {
+              ref: 'example',
+              order: '示例单 02',
+              version: 2,
+              choices: [
+                { id: 'sample-01', assigned: '2026-12-08' },
+                { id: 'sample-02', assigned: '2026-12-09' },
+              ],
+            },
+          },
+          { ...losses[0], noCharge: true, cost: { amount: null } },
+        ],
+      });
     if (mode === 'negative') {
       const days = { ...report.days, '2026-12-03': { profit: -22666 } };
       return send({ ...report, days });
@@ -218,7 +258,13 @@ try {
     await page.locator('#toast-region .toast').first().waitFor({ state: 'detached', timeout: 7000 });
     await page.waitForTimeout(280);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, name);
-    if (shots) await page.screenshot({ path: shots + '/' + name + '.png', fullPage, animations: 'disabled' });
+    if (shots)
+      await page.screenshot({
+        path: shots + '/' + name + '.png',
+        fullPage,
+        animations: 'disabled',
+        timeout: 15000,
+      });
   };
   await page.goto('https://admin.test/admin/');
   await click('[data-tab="finance"]');
@@ -275,6 +321,18 @@ try {
   await shot('fee');
   await close();
   await fin('edit');
+  await page.selectOption('[name="scope"]', 'future');
+  await page.fill('[name="amount"]', '330.00');
+  await shot('series');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  const [original, next] = writes.at(-1);
+  assert.equal(original.until, '2026-12-20');
+  assert.equal(original.amount, 32000);
+  assert.equal(next.amount, 33000);
+  assert.equal(next.series, original.id);
+  assert.notEqual(next.id, original.id);
+  await fin('edit');
   await click('[data-fin="stop"]');
   await save();
   await page.waitForSelector('#fin-form', { state: 'detached' });
@@ -306,11 +364,25 @@ try {
   await fin('reason');
   assert.equal(await page.locator('select[name="reason"]').inputValue(), '封号');
   await close();
+  mode = 'matched';
+  await click('#btn-refresh');
+  await fin('reason');
+  await page.selectOption('[name="account"]', 'sample-02');
+  await shot('correct');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.equal(writes.at(-1)[0].account, 'sample-02');
+  assert.equal(writes.at(-1)[0].version, 2);
+  await fin('reason');
+  await fin('undo');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.equal(writes.at(-1)[0].deleted, true);
   mode = 'negative';
   await click('#btn-refresh');
-  await page.locator('.fin-scale', {hasText:'-250'}).waitFor();
+  await page.locator('.fin-scale', { hasText: '-250' }).waitFor();
   assert.deepEqual(await page.locator('.fin-scale').allTextContents(), ['250', '0', '-250']);
-  assert.equal(await page.locator('.fin-zero').evaluate(el => el.style.top),'50%');
+  assert.equal(await page.locator('.fin-zero').evaluate((el) => el.style.top), '50%');
   mode = 'error';
   await click('#btn-refresh');
   await page.waitForSelector('[data-fin="retry"]');
@@ -330,6 +402,22 @@ try {
     writes.at(-1).map((v) => [v.kind, v.amount]),
     [['sale', 7500]],
   );
+  mode = 'resold';
+  await fin('account');
+  await page.fill('[name="sale1"]', '45');
+  await shot('resold');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.deepEqual(
+    writes.at(-1).map((v) => [v.kind, v.amount, v.ref]),
+    [['sale', 4500, 'example-next']],
+  );
+  await fin('account');
+  await fin('payment');
+  await page.fill('[name="amount"]', '8');
+  await save();
+  await page.waitForSelector('#fin-form', { state: 'detached' });
+  assert.equal(writes.at(-1)[0].kind, 'recovery');
   await click('[data-account-close]');
   await click('#btn-primary-cta');
   await click('#add-exclusive');
@@ -349,9 +437,35 @@ try {
   assert.equal(await rows.count(), 2);
   assert.equal(await rows.first().inputValue(), '60.00');
   await rows.last().fill('15.00');
+  // Force a real state refresh during cost entry, even though the normal
+  // poller pauses while a new-account dialog is open. Track node lifetime
+  // across refresh, screenshot and a rejected write, not just visibility.
+  await page.evaluate(() => {
+    const save = document.querySelector('#imp-save-cost');
+    window.costTrace = { clicks: 0, removed: false };
+    save.addEventListener('click', () => window.costTrace.clicks++);
+    const observer = new MutationObserver(() => {
+      if (!save.isConnected) {
+        window.costTrace.removed = true;
+        observer.disconnect();
+      }
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  });
+  const refreshed = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/state');
+  await page.evaluate(() => document.querySelector('#btn-refresh').click());
+  await refreshed;
+  await page.waitForSelector('#btn-refresh:enabled');
   await shot('pool-batch');
+  assert.deepEqual(await page.evaluate(() => window.costTrace), { clicks: 0, removed: false });
+  failCost = true;
+  await click('#imp-save-cost');
+  await page.locator('#account-login-error').waitFor({ state: 'visible' });
+  assert.deepEqual(await page.evaluate(() => window.costTrace), { clicks: 1, removed: false });
+  assert.equal(await rows.last().inputValue(), '15.00');
   await click('#imp-save-cost');
   await page.waitForSelector('#imp-save-cost', { state: 'detached' });
+  assert.equal(await page.locator('#account-login-error').isVisible(), false);
   assert.deepEqual(
     writes.at(-1).map((v) => [v.account, v.amount]),
     [
@@ -360,6 +474,16 @@ try {
     ],
   );
   await close();
+  assert.deepEqual(await page.evaluate(() => window.costTrace), { clicks: 2, removed: true });
+  await click('#btn-primary-cta');
+  await click('#add-pool');
+  await click('[data-login-method="import"]');
+  await page.fill('#imp-payload', '[{"dummy":1},{"dummy":2},{"dummy":3}]');
+  await click('#login-start');
+  await page.waitForSelector('#imp-save-cost');
+  const closedRefresh = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/state', { timeout: 1600 });
+  await close();
+  await closedRefresh;
   assert.deepEqual(errors, []);
   console.log('Finance browser passed');
 } finally {

@@ -617,6 +617,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       verify.focus();
     }
     const priced = new Set();
+    let pricingImport = false;
     async function showImport(outcome, request) {
       const committed = outcome.items.filter((it) => it.status === 'committed');
       const priceRows = [];
@@ -628,6 +629,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       }
       if (costInput && outcome.settled && priceRows.length && outcome.items.length > 1) {
         busy = false;
+        pricingImport = true;
         stage.hidden = false;
         close.hidden = true;
         announce(importSummary(outcome));
@@ -636,6 +638,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
         const finish = async save => {
           if (busy) return;
           busy = true;
+          showError();
           try {
             const items = save ? batchValues(stage, priceRows) : [];
             for (let i = 0; i < items.length; i += 200) {
@@ -651,6 +654,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
             for (const el of stage.querySelectorAll('[data-cost]')) if (priced.has(el.dataset.cost)) { el.value = ''; el.disabled = true; }
             return;
           }
+          pricingImport = false;
           close.hidden = false;
           priceRows.forEach(it => priced.add(it.id));
           if (active()) await showImport(outcome, request);
@@ -711,7 +715,7 @@ export function createAccountLogin({ openModal, closeModal, snapshot, refreshSta
       if (owned && waiting(flow)) cancelOnClose(flow.flowId);
       if (lookup) api.lookupLogin(lookup).then((r) => { if (waiting(r)) cancelOnClose(r.flowId); }).catch(() => {});
       if (previous?.owned && waiting(previous.flow) && previous.flow !== flow) cancelOnClose(previous.flow.flowId);
-      if (!saved && (card || flow || busy)) refreshState(true);
+      if (!saved && (card || flow || busy || pricingImport)) refreshState(true);
     }
     function foreground() {
       if (!document.hidden && !paused && !busy && (flow || lookup)) read();
