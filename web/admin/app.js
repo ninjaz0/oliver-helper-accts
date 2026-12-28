@@ -1,3 +1,5 @@
+import { createAdministrators } from './administrators.js';
+import { useKey, supportsKeys, cancelled } from '../passkeys.js';
 import { createFinance } from './finance.js';
 import { enter, flip, morph, refresh, startMotion } from '../motion.js';
 import { api, createLatestRequest, consumeSessionChangeNotice, createServerClock, createStatePoller, setUnauthorizedHandler, setVerifyHandler, watchSessionChanges } from '../api.js';
@@ -360,7 +362,11 @@ const budgets = createBudgetAdmin({
   },
 });
 
+const administrators = createAdministrators({ workspace: $('#workspace'), openModal, closeModal, dialogs,
+  openConfirmDialog, toast, refreshState, signedIn, snap: () => state.snap });
+
 function resetWorkspace() {
+  administrators.close();
   workspaceGeneration++;
   pendingRows.clear();
   clearTimeout(grantTimer);
@@ -422,42 +428,55 @@ function loginBusy(busy) {
   setBusy($('#login-submit'), busy, '正在验证…');
 }
 
-let loginMode = 'key';
-const modeKey = 'accts-login-mode';
-function lastLoginMode() {
-  try { return localStorage.getItem(modeKey) === 'account' ? 'account' : 'key'; } catch { return 'key'; }
-}
-function rememberLoginMode() {
-  try { localStorage.setItem(modeKey, loginMode); } catch { /* storage disabled */ }
-}
-
+let loginMode = 'account', second, consoleConfig = {};
+const recover = new URLSearchParams(globalThis.location?.search).has('recover');
+const allowKeys = () => supportsKeys() && consoleConfig.origin === location.origin;
 function setLoginMode(mode) {
-  resetSensitiveFields();
-  loginMode = mode === 'account' ? 'account' : 'key';
-  for (const btn of document.querySelectorAll('#login-mode [data-login-mode]')) {
-    const active = btn.dataset.loginMode === loginMode;
-    btn.classList.toggle('is-active', active);
-    btn.setAttribute('aria-selected', String(active));
-  }
+  login.abort();
+  loginMode = mode;
+  const primary = mode === 'account', key = mode === 'key', code = mode === 'code';
   for (const el of document.querySelectorAll('#login-form [data-login-show]')) {
-    el.hidden = el.dataset.loginShow !== loginMode;
-    if (!el.hidden) refresh(el);
+    el.hidden = el.dataset.loginShow !== mode;
   }
+  $('#login-code-field').hidden = !code;
   $('#login-error').hidden = true;
+  $('#login-passkey').hidden = !primary || !allowKeys();
+  $('#login-alternate').hidden = !(second?.totp && second.passkey && allowKeys() && !primary && !key);
+  $('#login-alternate').textContent = code ? '改用通行密钥' : '改用验证码';
+  $('#login-return').hidden = primary;
+  $('#login-recovery').hidden = !primary || !(recover || consoleConfig.bootstrap);
+  $('#login-submit').textContent = mode === 'passkey' ? '用通行密钥验证' : code ? '验证并登录' : '登录';
+  $('#login-code').value = '';
+  if (primary || key) { second = null; resetSensitiveFields(); }
+  refresh($('#login-form'));
+  if (primary) $('#login-user').focus();
+  else if (key) $('#login-key').focus();
+  else if (code) $('#login-code').focus();
+  else $('#login-submit').focus();
 }
 
-function focusLogin() {
-  (loginMode === 'key' ? $('#login-key') : ($('#login-user').value ? $('#login-pass') : $('#login-user'))).focus();
+async function prepareLogin() {
+  consoleConfig = {};
+  setLoginMode(recover ? 'key' : 'account');
+  const task = login.next('prepare');
+  try {
+    const config = await api.consoleOptions(task);
+    if (!login.isCurrent(task)) return;
+    consoleConfig = config;
+    if (loginMode !== 'account') return;
+    $('#login-recovery').hidden = !consoleConfig.bootstrap && !recover;
+    $('#login-passkey').hidden = !allowKeys();
+    if (allowKeys() && await PublicKeyCredential.isConditionalMediationAvailable?.() && login.isCurrent(task)) {
+      const result = await useKey({ conditional: true, signal: task.signal });
+      if (login.isCurrent(task)) signedIn(result);
+    }
+  } catch { /* Password sign-in and explicit recovery work independently. */ }
 }
 
-setLoginMode(lastLoginMode());
-
-$('#login-mode').addEventListener('click', (e) => {
-  const btn = e.target.closest('[data-login-mode]');
-  if (!btn || btn.dataset.loginMode === loginMode) return;
-  setLoginMode(btn.dataset.loginMode);
-  focusLogin();
-});
+$('#login-recovery').onclick = () => setLoginMode('key');
+$('#login-return').onclick = () => { setLoginMode('account'); };
+$('#login-alternate').onclick = () => setLoginMode(loginMode === 'code' ? 'passkey' : 'code');
+$('#login-passkey').onclick = () => submitLogin(true);
 
 function returnToLogin() {
   poller.stop();
@@ -467,7 +486,10 @@ function returnToLogin() {
   loginBusy(false);
   resetSensitiveFields();
   showView('login');
-  focusLogin();
+  $('#auth-step').hidden = true;
+  $('#auth-step').replaceChildren();
+  $('#login-form').hidden = false;
+  prepareLogin();
 }
 
 watchSessionChanges(returnToLogin);
@@ -518,60 +540,64 @@ for (const [btnId, inputId] of [['#btn-toggle-key', '#login-key'], ['#btn-toggle
   });
 }
 
-$('#login-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const errEl = $('#login-error');
-  const submitBtn = $('#login-submit');
-  if (submitBtn.disabled) return;
-  const key = $('#login-key').value.trim();
-  const username = $('#login-user').value.trim();
+$('#login-form').addEventListener('submit', event => {
+  event.preventDefault();
+  submitLogin(false);
+});
+
+async function submitLogin(discover) {
+  if ($('#login-submit').disabled) return;
+  const error = $('#login-error');
+  const key = $('#login-key').value.trim(), username = $('#login-user').value.trim();
   const password = $('#login-pass').value, code = $('#login-code').value.trim();
-  errEl.hidden = true;
-  if (loginMode === 'key' ? !key : (!username || !password)) {
-    errEl.textContent = loginMode === 'key' ? '请输入管理密钥' : '请输入账号和密码';
-    errEl.hidden = false;
+  error.hidden = true;
+  if (!discover && (loginMode === 'key' ? !key : !username || !password || loginMode === 'code' && !code)) {
+    error.textContent = loginMode === 'key' ? '请输入管理密钥' : loginMode === 'code' ? '请输入验证码' : '请输入账号和密码';
+    error.hidden = false;
     return;
   }
-  const attempt = login.next(loginMode);
+  const task = login.next(loginMode);
   loginBusy(true);
   try {
-    const res = loginMode === 'key' ? await api.login(key, attempt) : await signIn({ username, password, ...(code && { code }) }, attempt);
-    if (!login.isCurrent(attempt)) return;
-    resetSensitiveFields();
-    $('#login-user').value = '';
-    rememberLoginMode();
-    if (res?.role !== 'platform') {
-      // A regular user signed in here: their session belongs to the portal.
-      leaveForPortal();
-      return;
-    }
-    if (res.restricted) {
-      finishSteps(res.restricted);
-      return;
-    }
-    const sent = performance.now();
-    const snap = await api.state(attempt);
-    if (!login.isCurrent(attempt)) return;
-    clock.record(snap.serverTime, sent, performance.now());
-    if (snap.role !== 'platform') {
-      leaveForPortal();
-      return;
-    }
-    state.snap = snap;
-    enterApp();
+    let result;
+    if (discover || loginMode === 'passkey') {
+      result = await useKey({ options: discover ? undefined : second.passkey, signal: task.signal });
+    } else if (loginMode === 'key') result = await api.login(key, task);
+    else result = await signIn({ username, password, ...(code && { code }) }, task);
+    if (login.isCurrent(task)) signedIn(result);
   } catch (err) {
-    if (!login.isCurrent(attempt)) return;
+    if (!login.isCurrent(task) || cancelled(err)) return;
     $('#login-code').value = '';
     if (err.code === 'totp_required') {
-      $('#login-code-field').hidden = false;
-      setTimeout(() => $('#login-code').focus());
+      second = err;
+      loginBusy(false);
+      if (err.passkey && allowKeys()) { setLoginMode('passkey'); return; }
+      if (err.totp !== false) { setLoginMode('code'); return; }
+      error.textContent = '请换用支持通行密钥的浏览器，或请其他管理员重置登录方式。';
+      error.hidden = false;
+      return;
     }
-    errEl.textContent = err.message || '登录失败';
-    errEl.hidden = false;
+    if (err.code === 'passkey_invalid' && !discover) {
+      loginBusy(false);
+      setLoginMode('account');
+    }
+    error.textContent = err.message || '登录失败';
+    error.hidden = false;
   } finally {
-    if (login.isCurrent(attempt)) loginBusy(false);
+    if (login.isCurrent(task)) loginBusy(false);
   }
-});
+}
+
+function signedIn(result, temporary) {
+  if (state.snap) { poller.stop(); resetWorkspace(); }
+  loginBusy(false);
+  resetSensitiveFields();
+  second = null;
+  $('#login-user').value = '';
+  if (result.role !== 'platform') return leaveForPortal();
+  if (result.restricted) return finishSteps(result.restricted, temporary);
+  boot();
+}
 
 $('#btn-logout').addEventListener('click', async (e) => {
   const btn = e.currentTarget;
@@ -590,6 +616,13 @@ $('#btn-logout').addEventListener('click', async (e) => {
 });
 
 function enterApp() {
+  const snap = state.snap;
+  if (!snap.selfTenantId) api.consoleOptions().then(config => {
+    if (state.snap !== snap || !config.bootstrap || modal.open) return;
+    state.tab = 'administrators';
+    renderAll();
+    administrators.add(true);
+  }).catch(() => {});
   $('#toast-region').replaceChildren();
   showView('app');
   syncStatus({ lastSyncedAt: Date.now() });
@@ -602,7 +635,7 @@ function enterApp() {
 }
 
 /** Finishes what a restricted session has to do, then loads the console. */
-function finishSteps(restricted) {
+function finishSteps(restricted, temporary) {
   showView('login');
   $('#login-form').hidden = true;
   $('#auth-step').hidden = false;
@@ -611,14 +644,22 @@ function finishSteps(restricted) {
     $('#auth-step').replaceChildren();
     $('#login-form').hidden = false;
   };
-  showSteps($('#auth-step'), restricted, {
-    async leave() {
-      try { await api.logout(); } catch { /* the session expires by itself */ }
-      end();
-      returnToLogin();
-    },
-    done() { end(); boot(); },
-  }).catch((err) => {
+  const steps = async () => {
+    if (consoleConfig.origin == null) {
+      try { consoleConfig = await api.consoleOptions(); } catch { /* The authenticator still works. */ }
+    }
+    if ($('#auth-step').hidden) return;
+    return showSteps($('#auth-step'), restricted, {
+      temporary, allowKey: allowKeys(),
+      async leave() {
+        try { await api.logout(); } catch { /* the session expires by itself */ }
+        end();
+        returnToLogin();
+      },
+      done() { end(); boot(); },
+    });
+  };
+  steps().catch((err) => {
     if (err.status === 401) return;
     end();
     $('#login-error').textContent = err.message;
@@ -749,6 +790,7 @@ $('#sidebar-nav').addEventListener('click', (e) => {
 
 // Pages that belong together share one entry in the navigation.
 const families = {
+  tenants: [['tenants', '客户'], ['administrators', '管理员']],
   pools: [['pools', '号池'], ['swaps', '换号申请'], ['budgets', '个人额度']],
   devices: [['devices', '电脑'], ['grants', '授权'], ['egress', 'IP 观测'], ['updates', '客户端更新'], ['announcements', '公告']],
   audit: [['audit', '操作记录'], ['errors', '错误与反馈']],
@@ -767,6 +809,8 @@ $('#btn-primary-cta').addEventListener('click', () => {
     finance.write();
   } else if (state.tab === 'announcements' && isPlatform) {
     announcementAdmin.write();
+  } else if (state.tab === 'administrators' && isPlatform) {
+    administrators.add();
   } else if (state.tab === 'tenants' && isPlatform) {
     openTenantModal();
   } else if (state.tab === 'pools' && isPlatform) {
@@ -875,7 +919,7 @@ export function preserveView(draw) {
 // Two tabs that share one page. Going between them is a filter, not a new page.
 const pageOf = tab => tab === 'exclusive' ? 'accounts' : tab;
 const navOrder = tab => [...document.querySelectorAll('#sidebar-nav [data-tab]')].findIndex(btn => btn.dataset.tab === navTab(tab));
-const navTab = tab => ({ churn: visits.origin(), exclusive: 'accounts', swaps: 'pools', budgets: 'pools', grants: 'devices', egress: 'devices', updates: 'devices', announcements: 'devices', errors: 'audit' }[tab] || tab);
+const navTab = tab => ({ administrators: 'tenants', churn: visits.origin(), exclusive: 'accounts', swaps: 'pools', budgets: 'pools', grants: 'devices', egress: 'devices', updates: 'devices', announcements: 'devices', errors: 'audit' }[tab] || tab);
 
 function renderAll() {
   if (!state.snap) return;
@@ -915,7 +959,7 @@ function drawPage() {
   for (const btn of document.querySelectorAll('[data-platform-only="true"]')) {
     btn.hidden = !isPlatform;
   }
-  if (!isPlatform && ['churn', 'exclusive', 'accounts', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'announcements', 'shop', 'finance'].includes(state.tab)) {
+  if (!isPlatform && ['churn', 'exclusive', 'accounts', 'administrators', 'tenants', 'pools', 'swaps', 'errors', 'usage', 'budgets', 'egress', 'updates', 'announcements', 'shop', 'finance'].includes(state.tab)) {
     state.tab = 'overview';
   }
 
@@ -946,6 +990,7 @@ function drawPage() {
     accounts: ['账号', '添加账号'],
     exclusive: ['账号', '添加账号'],
     tenants: ['用户', '新建用户'],
+    administrators: ['用户', '添加管理员'],
     pools: ['号池', '新建号池'],
     swaps: ['号池', ''],
     budgets: ['号池', '设置额度'],
@@ -985,6 +1030,7 @@ function drawPage() {
   if (state.tab !== 'overview') overview.render(false);
   visits.enter(isPlatform && ['overview', 'churn'].includes(state.tab) ? state.tab : '');
 
+  if (state.tab !== 'administrators') administrators.close();
   if (state.tab !== 'budgets') budgets.reset();
   if (state.tab !== 'shop') shopAdmin.close();
   if (state.tab !== 'egress') ip.leave();
@@ -1003,6 +1049,9 @@ function drawPage() {
     case 'churn':
       pageHead('客户回访', visits.origin() === 'tenants' ? '用户' : '总览');
       visits.draw();
+      break;
+    case 'administrators':
+      administrators.show(snap);
       break;
     case 'tenants':
       morph(ws, '<div><div class="tools tools--end"><button class="link-btn" data-visit="all">客户回访<svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button></div>' + renderTenants(snap) + '</div>');
@@ -1839,8 +1888,7 @@ function renderTenants(snap) {
           const over = b.expired || fmtPoolExpiry(b.expiresAt).expired, name = b.poolName || (poolsById.get(b.poolId)?.name ?? shortID(b.poolId, 10));
           return `<span class="${over ? 'is-wrong' : ''}">${esc(name)}${over ? ' 已到期' : b.expiresAt ? ` 至 ${esc(fmtDate(b.expiresAt))}` : ''}</span>`;
         });
-        const more = (t.username ? menuItem(`data-tenant-reset="${esc(t.id)}"`, '重置密码', { icon: 'i-key' }) : '') +
-          (t.isAdmin && t.id !== snap.selfTenantId ? menuItem(`data-tenant-totp="${esc(t.id)}"`, '重置两步验证', { icon: 'i-shield' }) : '') +
+        const more = (t.username && !t.isAdmin ? menuItem(`data-tenant-reset="${esc(t.id)}"`, '重置密码', { icon: 'i-key' }) : '') +
           (personal ? '' : menuItem(`data-budget-tenant="${esc(t.id)}"`, '个人额度', { icon: 'i-budget' }));
         return `<tr data-key="${esc(t.id)}">
           <td><div class="cell-main">${esc(t.name)}</div><div class="cell-sub">${esc(about)}</div></td>
@@ -2371,12 +2419,6 @@ function openTenantModal(existing = null) {
         </div>
         <div class="field">
           <label class="checkbox-row">
-            <input type="checkbox" role="switch" id="tf-admin" ${self ? 'disabled' : ''} ${existing?.isAdmin ? 'checked' : ''}>
-            <span>同时具备平台管理员权限</span>
-          </label>
-        </div>
-        <div class="field">
-          <label class="checkbox-row">
             <input type="checkbox" role="switch" id="tf-insider" ${existing?.insider ? 'checked' : ''}>
             <span>内测用户</span>
           </label>
@@ -2529,7 +2571,6 @@ function openTenantModal(existing = null) {
         swapSilentAuto: $('#tf-silent').checked,
         swapDailyLimit: $('#tf-swap-limit').value.trim() === '' ? 3 : Math.max(0, Number($('#tf-swap-limit').value) || 0),
       }),
-      isAdmin: $('#tf-admin').checked,
       insider: $('#tf-insider').checked,
     };
     const unassigned = existing?.accessMode === 'single' && !existing.singleAccountId;
@@ -2546,7 +2587,6 @@ function openTenantModal(existing = null) {
     }
 
     if (userKind === 'exclusive' && blockers.length) return;
-    if (existing && existing.isAdmin === payload.isAdmin && !self) delete payload.isAdmin;
     if (existing && Boolean(existing.insider) === payload.insider) delete payload.insider;
     preserveHiddenSettings(payload, existing);
     const problem = validateTenant(payload, self);
@@ -2554,7 +2594,7 @@ function openTenantModal(existing = null) {
     const removed = [...bound.keys()].filter(id => !payload.pools.some(b => b.poolId === id));
     const notices = [];
     if (existing && existing.activeDevices > payload.maxDevices) notices.push('设备数已超限，保留现有设备并暂停新增。');
-    if (existing && ((payload.isAdmin !== undefined && existing.isAdmin !== payload.isAdmin) || existing.status !== payload.status || payload.password))
+    if (existing && (existing.status !== payload.status || payload.password))
       notices.push('权限、状态或密码发生变化，相关会话可能退出。');
     if (existing && initialUserKind(existing) !== userKind) notices.push('即将更改用户类型，请核对权益变更。');
     for (const b of payload.pools) {
@@ -3335,15 +3375,10 @@ $('#workspace').addEventListener('click', async (e) => {
     if (t) openTenantModal(t);
     return;
   }
-  const resetBtn = e.target.closest('[data-tenant-reset], [data-tenant-totp]');
+  const resetBtn = e.target.closest('[data-tenant-reset]');
   if (resetBtn) {
-    const t = snap.tenants.find((x) => x.id === (resetBtn.dataset.tenantReset || resetBtn.dataset.tenantTotp));
-    if (t && resetBtn.dataset.tenantReset) openPasswordReset(t);
-    else if (t) openConfirmDialog({
-      title: `重置两步验证 · ${t.name}`, confirmLabel: '重置',
-      message: '该管理员会退出所有网页，下次登录时重新绑定验证器。请先通过其他方式确认是本人。',
-      onConfirm: async () => { await api.resetTOTP(t.id); return `${t.name} 的两步验证已重置`; },
-    });
+    const t = snap.tenants.find(x => x.id === resetBtn.dataset.tenantReset);
+    if (t) openPasswordReset(t);
     return;
   }
   const poolEditBtn = e.target.closest('[data-pool-edit]');

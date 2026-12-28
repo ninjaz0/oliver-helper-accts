@@ -1,5 +1,6 @@
 // Sign-in steps shared by the portal and the console: extra puzzle, two-step
 // setup, replacing a temporary password, and proving the person again.
+import { useKey, canEnroll, supportsKeys, cancelled } from './passkeys.js';
 import { api } from './api.js';
 import { copyFrom, esc, setBusy } from './format.js';
 import { clearExit, fadeAway, fluid, refresh } from './motion.js';
@@ -93,14 +94,13 @@ export function passwordProblem(next, again) {
 }
 
 /** Walks through what a restricted session has to do, then calls done. */
-export async function showSteps(root, restricted, { done, leave }) {
+export async function showSteps(root, restricted, { done, leave, temporary, authenticator = false, allowKey = true, inDialog = false }) {
   if (!restricted) { root.replaceChildren(); done(); return; }
-  const again = async () => showSteps(root, (await api.me()).restricted, { done, leave });
-  const foot = '<button type="button" class="btn" data-leave>退出登录</button>';
+  const again = async () => showSteps(root, (await api.me()).restricted, { done, leave, allowKey });
+  const foot = `<button type="button" class="btn" data-leave>${inDialog ? '取消' : '退出登录'}</button>`;
   if (restricted === 'password') {
     root.innerHTML = `<form class="form-stack"><h2 class="auth-title">修改临时密码</h2>
-      <p class="field__hint">临时密码只能用一次，请设置自己的密码。</p>
-      ${field('step-old', '临时密码', 'type="password" autocomplete="current-password"')}
+      ${temporary ? '' : field('step-old', '临时密码', 'type="password" autocomplete="current-password"')}
       ${field('step-new', '新密码', 'type="password" autocomplete="new-password" placeholder="至少 10 位"')}
       ${field('step-again', '再次输入新密码', 'type="password" autocomplete="new-password"')}
       ${failure}<button type="submit" class="btn btn--primary btn--lg btn--block">保存并继续</button>${foot}</form>`;
@@ -108,9 +108,31 @@ export async function showSteps(root, restricted, { done, leave }) {
     submitter(form, async () => {
       const problem = passwordProblem(value('step-new'), value('step-again'));
       if (problem) throw new Error(problem);
-      await api.changePassword({ old: value('step-old'), new: value('step-new'), logoutDevices: false });
+      await api.changePassword({ old: temporary || value('step-old'), new: value('step-new'), logoutDevices: false });
       await again();
     });
+  } else if (!authenticator && allowKey && canEnroll()) {
+    root.innerHTML = `<div class="form-stack"><h2 class="auth-title">设置登录方式</h2>
+      <button class="btn btn--primary btn--lg btn--block" data-enroll-key>设置通行密钥</button>
+      <button class="btn btn--lg btn--block" data-use-phone>用手机验证器</button>${failure}${foot}</div>`;
+    const button = root.querySelector('[data-enroll-key]'), phone = root.querySelector('[data-use-phone]');
+    phone.onclick = () => showSteps(root, restricted, { done, leave, authenticator: true });
+    button.onclick = async () => {
+      const error = root.querySelector('[data-error]');
+      error.hidden = true;
+      phone.disabled = true;
+      setBusy(button, true, '等待验证…');
+      try {
+        await useKey({ purpose: 'create' });
+        if (button.isConnected) await again();
+      } catch (err) {
+        if (!cancelled(err)) { error.textContent = err.message; error.hidden = false; }
+      } finally {
+        phone.disabled = false;
+        setBusy(button, false);
+      }
+    };
+    button.focus();
   } else {
     root.innerHTML = '<p role="status" class="is-late">正在准备两步验证…</p>';
     let setup;
@@ -121,13 +143,13 @@ export async function showSteps(root, restricted, { done, leave }) {
       root.querySelector('[data-leave]').onclick = leave;
       return;
     }
-    root.innerHTML = `<form class="form-stack"><h2 class="auth-title">设置两步验证</h2>
-      <p class="field__hint">管理员账号必须绑定。用手机验证器扫码，或手动输入密钥。</p>
+    root.innerHTML = `<form class="form-stack">${inDialog ? '' : '<h2 class="auth-title">设置两步验证</h2>'}
+      <p class="field__hint">用手机验证器扫码，或手动输入密钥。</p>
       ${qrSVG(setup.uri, '两步验证二维码')}
       <div class="field"><span class="field__label">密钥</span><div class="highlight-code highlight-code--wrap">
         <span class="mono" id="step-secret">${esc(setup.secret.replace(/(.{4})(?=.)/g, '$1 '))}</span>
         <button type="button" class="btn btn--sm" id="step-copy">复制</button></div>
-        <span class="field__hint">请另外妥善保存。手机丢失后，需要其他管理员或管理密钥重置。</span></div>
+        </div>
       ${field('step-code', '验证器显示的 6 位数字', codeAttrs)}
       ${failure}<button type="submit" class="btn btn--primary btn--lg btn--block">确认绑定</button>${foot}</form>`;
     root.querySelector('#step-copy').onclick = (event) => copyFrom(event.currentTarget, setup.secret);
@@ -155,16 +177,19 @@ export function createVerifier(byKey) {
     dialog.setAttribute('aria-label', '验证身份');
     dialog.innerHTML = `<div class="modal__head"><h2 class="modal__title">验证身份</h2></div>
       <div class="modal__body"><form class="form-stack" id="verify-form">
-        <p class="field__hint">验证后 10 分钟内有效。</p>
         ${key ? field('verify-value', '管理密钥', 'type="password" autocomplete="off"') : field('verify-value', '两步验证码', codeAttrs)}
         ${failure}</form></div>
       <div class="toast-live" aria-live="polite"></div>
       <div class="modal__foot"><button type="button" class="btn" data-cancel>取消</button>
         <button type="submit" form="verify-form" class="btn btn--primary">验证并继续</button></div>`;
     let finished = false;
+    const life = new AbortController();
+    let prompt;
     const finish = (ok) => {
       if (finished) return;
       finished = true;
+      life.abort();
+      prompt?.abort();
       open = undefined;
       input.value = '';
       dialog.querySelector('.toast-live').replaceChildren();
@@ -179,7 +204,7 @@ export function createVerifier(byKey) {
     const button = dialog.querySelector('[type="submit"]'), input = dialog.querySelector('#verify-value');
     form.onsubmit = async (event) => {
       event.preventDefault();
-      if (button.disabled) return;
+      if (button.disabled || input.disabled) return;
       error.hidden = true;
       setBusy(button, true, '验证中…');
       try {
@@ -199,5 +224,51 @@ export function createVerifier(byKey) {
     clearExit();
     dialog.showModal();
     input.focus();
+    if (key) return;
+    Promise.all([api.methods({ signal: life.signal }), api.consoleOptions({ signal: life.signal })]).then(([methods, config]) => {
+      if (finished || !methods.keys.length || input.value || button.disabled) return;
+      const field = input.closest('.field');
+      if (!supportsKeys() || config.origin !== location.origin) {
+        if (!methods.totp) {
+          field.hidden = button.hidden = input.disabled = true;
+          error.textContent = '请用支持通行密钥的浏览器打开管理后台。';
+          error.hidden = false;
+        }
+        return;
+      }
+      const use = document.createElement('button');
+      use.type = 'button';
+      use.className = 'btn btn--primary btn--lg btn--block';
+      use.textContent = '用通行密钥验证';
+      form.prepend(use);
+      const change = document.createElement('button');
+      change.type = 'button';
+      change.className = 'btn btn--block';
+      if (methods.totp) form.append(change);
+      let byCode = false;
+      const choose = code => {
+        prompt?.abort();
+        byCode = code;
+        error.hidden = true;
+        use.hidden = code;
+        field.hidden = button.hidden = input.disabled = !code;
+        change.textContent = code ? '改用通行密钥' : '改用验证码';
+        (code ? input : use).focus();
+      };
+      change.onclick = () => choose(!byCode);
+      use.onclick = async () => {
+        error.hidden = true;
+        prompt = new AbortController();
+        setBusy(use, true, '等待验证…');
+        try {
+          await useKey({ purpose: 'verify', signal: prompt.signal });
+          if (!byCode) finish(true);
+        } catch (err) {
+          if (!finished && !byCode && !cancelled(err)) { error.textContent = err.message; error.hidden = false; }
+        } finally { setBusy(use, false); }
+      };
+      choose(false);
+      use.click();
+    }).catch(() => { /* The existing code form remains available. */ });
   });
 }

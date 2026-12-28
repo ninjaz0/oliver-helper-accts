@@ -6,7 +6,7 @@ export class APIError extends Error {
     super(message || '请求失败');
     this.name = 'APIError';
     this.status = status;
-    for (const key of ['reason', 'flow', 'code', 'impact', 'imported', 'failed', 'details', 'currentStatus', 'challenge', 'bits', 'computers']) {
+    for (const key of ['reason', 'flow', 'code', 'impact', 'imported', 'failed', 'details', 'currentStatus', 'challenge', 'bits', 'computers', 'totp', 'passkey']) {
       if (data && Object.hasOwn(data, key)) this[key] = data[key];
     }
   }
@@ -146,7 +146,7 @@ async function send(method, path, body, { signal, timeoutMs = 30000 } = {}) {
       }
       throw new APIError(data?.error || `请求失败 (${res.status})`, res.status, data);
     }
-    if (['/api/auth/login', '/api/auth/logout', '/api/auth/register'].includes(path)) {
+    if (['/api/auth/login', '/api/auth/passkey/login', '/api/auth/logout', '/api/auth/register'].includes(path)) {
       loginGeneration++;
       announceSessionChange();
     }
@@ -175,6 +175,14 @@ function query(params = {}) {
 }
 
 export const api = {
+  consoleOptions: opts => request('GET', '/api/auth/console', undefined, opts),
+  keyOptions: (purpose, opts) => request('POST', purpose === 'login' ? '/api/auth/passkey/options' : `/api/admin/passkeys/${purpose}/options`, {}, opts),
+  finishKey: (purpose, body, opts) => request('POST', purpose === 'login' ? '/api/auth/passkey/login' : `/api/admin/passkeys/${purpose}/finish`, body, opts),
+  methods: opts => request('GET', '/api/admin/methods', undefined, opts),
+  editKey: body => request('POST', '/api/admin/passkeys/edit', body),
+  administrators: opts => request('GET', '/api/admin/administrators', undefined, opts),
+  newAdministrator: body => request('POST', '/api/admin/administrators', body),
+  changeAdministrator: (id, action) => request('POST', `/api/admin/administrators/${encodeURIComponent(id)}/${action}`, {}),
   errorLogs: (path, method = 'GET', body) => request(method, `/api/${path}`, body),
   badges: opts => request('GET', '/api/badges', undefined, opts),
   claimBadges: opts => request('POST', '/api/badges/claim', {}, opts),

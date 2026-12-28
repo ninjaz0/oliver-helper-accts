@@ -17,12 +17,12 @@
   - 时间默认使用 RFC3339 UTC 字符串。用量、额度、预演和反馈的数字时间见各接口。部分错误额外返回 `code`，应按该字段处理冲突。批量操作还需检查逐项结果。
 - **双端入口**：
   - **用户门户**：`/`（`web/index.html` + `portal.js` / `portal.css`，租户客户自助查看配额、管理本租户设备、查看当前授权/租约、发起归还、下载客户端）。
-  - **管理控制台**：`/admin/`（`web/admin/index.html` + `admin/app.js`；`/admin` 302 跳转到 `/admin/`）。登录方式：管理密钥，或 `is_admin` 账号的账号密码。
+  - **管理控制台**：`/admin/`（`web/admin/index.html` + `admin/app.js`；`/admin` 302 跳转到 `/admin/`）。支持通行密钥和账号密码加第二步验证，首次设置与恢复见[管理员登录](admin-login.md)。
   - 共享静态资源位于根路径：`/styles.css`、`/motion.js`、`/api.js`、`/format.js`、`/favicon.svg`。
 - **管理员双身份**：
-  - 租户可设置 `isAdmin`（「同时具备平台管理员权限」）。该账号通过 `POST /api/auth/login`（`username + password`）登录时获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
+  - 管理员权限沿用 `isAdmin`。完成登录验证后获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
   - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ok, role, tenantId, tenantName, selfTenantId, actor}`。平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。
-  - 撤销 `isAdmin`、修改密码或暂停该租户会立即使其全部网页会话失效。
+  - 撤销 `isAdmin`、重置登录方式、重置密码或暂停账号会结束全部网页会话。本人改密保留当前会话。
   - 租户可设置 `insider`（「内测用户」），创建和 `PATCH /api/tenants/{id}` 都接受，省略表示不改。改动需要最近验证过身份，并写入审计 `tenant.insider`。只有管理员的列表里能看到这一项。
   - `POST /agent/v1/login`（桌面客户端设备登录）始终按普通租户授权，`isAdmin` 永不赋予设备任何管理权限。
 - **公开健康检查** `GET /healthz` 返回 `{ok, usageEnabled, usageHealthy, usageError}`。只有主库探测失败才返回 503 和 `ok:false`。用量库不可用、探测忙或超时（250 ms）时，主库正常仍返回 200，`usageHealthy:false`。采集已启用或有用量库时，失败原因显示「用量库不可用」。采集关闭且未连接用量库时原因留空。
@@ -47,7 +47,7 @@
 ## 1. 认证接口（管理端与客户门户共用）
 
 ### `POST /api/auth/login`
-- 平台管理员请求：`{"key": "平台管理密钥"}`（仅校验 `admin.key`）
+- 应急登录请求：`{"key": "平台管理密钥"}`（仅校验 `admin.key`）
 - 租户请求：`{"username": "登录账号", "password": "登录密码"}`（租户不再支持密钥登录）
 - 响应 `200`：
   ```json
@@ -63,6 +63,23 @@
   - 平台密钥登录时 `role` 为 `platform`，`tenantId` 为空。管理员账号登录时角色相同，`tenantId` 为本人 ID。
   - 租户管理员/客户：`role: "tenant"`, `tenantId: "t_..."`, `tenantName: "研发团队"`
   - 用户（租户）账号长期有效、没有到期日：即使没有任何号池或号池已全部过期，仍可登录门户与桌面客户端、保持设备绑定并查看历史；仅当管理员将 `status` 设为 `suspended` 时返回 `403`「该账号已被暂停，请联系管理员」。
+
+### 管理员登录和通行密钥
+
+`GET /api/auth/console` 返回 `bootstrap`（尚无能用的管理员）和 `origin`（未配置时可能为空）。不接收账号。账号密码正确后，需要第二步的管理员收到 401 `totp_required`，附 `totp` 布尔值及可选的 `passkey` 质询。可按原接口加 `code` 提交 6 位验证码，或提交通行密钥响应。未设置登录方式的管理员只得到 `restricted=totp` 的设置会话，需修改临时密码时先返回 `restricted=password`。
+
+| 接口 | 用法 |
+| --- | --- |
+| `POST /api/auth/passkey/options` | 无账号登录，返回 `attempt, challenge, rpId, ids`，其中 `ids` 为空数组 |
+| `POST /api/auth/passkey/login` | 直接登录或完成密码后的通行密钥验证。成功返回与登录相同的会话信息 |
+| `GET /api/admin/methods` | 本人的 `username, totp, keys[]`，每项含 `id, label, added, used` |
+| `POST /api/admin/passkeys/{purpose}/options`、`/finish` | `create` 登记，`verify` 重新验证。登记选项另含 `user`，已有编号用于排除重复登记。验证时编号限定为本人凭据 |
+| `POST /api/admin/passkeys/edit` | `{id,label}` 改名，`{id,remove:true}` 删除。至少保留一种第二步验证方式 |
+| `GET /api/admin/administrators` | `items[]` 包含 `id, name, username, status, totp, passkeys, lastLogin` |
+| `POST /api/admin/administrators` | 提交 `name, username`，只在这次响应中返回 `id, password, validHours` |
+| `POST /api/admin/administrators/{id}/{action}` | `grant` 授权已有用户，`suspend` 停用，`restore` 恢复，`reset` 清除两种登录方式，`revoke` 撤权。密码重置沿用 `POST /api/tenants/{id}/reset-password` |
+
+通行密钥响应提交 `attempt, type, id, clientData, authenticatorData`。登记补充 `publicKey`（SPKI）及可选的 `label`。验证补充 `signature` 和认证器返回的 `userHandle`，无账号登录必须带后者。二进制字段用不带填充的 base64url。质询 5 分钟内只能提交一次，验证失败返回 403 `passkey_invalid`，限流返回 429。管理员变更和登录方式管理需要最近 10 分钟的验证，首次设置使用受限会话。旧版 `reset-totp` 入口也执行登录方式重置及最后一人保护。
 
 ### `POST /api/auth/logout`
 - 请求：`{}`

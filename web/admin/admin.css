@@ -619,3 +619,9 @@ dialog.modal:has(.ann-layout) { width: min(980px, 100vw - 24px); }
 .pick:hover { background: var(--state-hover); }
 #coupon-people .list-table { min-width: 0; }
 #coupon-people > .table-wrap { margin-top: 20px; }
+
+.manager-list td { overflow-wrap: anywhere; }
+.manager-list td:nth-child(-n+2) { max-width: 18rem; }
+@media (max-width: 760px) {
+  .manager-list td:nth-child(-n+2) { max-width: none; }
+}

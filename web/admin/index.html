@@ -83,11 +83,7 @@
         <h1 class="auth__title">管理后台</h1>
       <div id="auth-step" hidden></div>
       <form id="login-form" class="form-stack" novalidate>
-        <div class="segmented segmented--fill" id="login-mode" role="tablist" aria-label="登录方式">
-          <button type="button" class="segmented__item is-active" role="tab" aria-selected="true" data-login-mode="key">管理密钥</button>
-          <button type="button" class="segmented__item" role="tab" aria-selected="false" data-login-mode="account">管理员账号</button>
-        </div>
-        <div class="field" data-login-show="key">
+        <div class="field" data-login-show="key" hidden>
           <label class="field__label" for="login-key">管理密钥</label>
           <div class="input-group">
             <input id="login-key" class="input mono" type="password" autocomplete="off" spellcheck="false" placeholder="输入管理密钥">
@@ -96,14 +92,14 @@
             </button>
           </div>
         </div>
-        <div class="field" data-login-show="account" hidden>
+        <div class="field" data-login-show="account">
           <label class="field__label" for="login-user">账号</label>
-          <input id="login-user" class="input" type="text" autocomplete="username" spellcheck="false" placeholder="具备管理员权限的账号">
+          <input id="login-user" class="input" type="text" autocomplete="username webauthn" spellcheck="false">
         </div>
-        <div class="field" data-login-show="account" hidden>
+        <div class="field" data-login-show="account">
           <label class="field__label" for="login-pass">密码</label>
           <div class="input-group">
-            <input id="login-pass" class="input" type="password" autocomplete="current-password" spellcheck="false" placeholder="输入密码">
+            <input id="login-pass" class="input" type="password" autocomplete="current-password" spellcheck="false">
             <button type="button" class="input-group__btn" id="btn-toggle-pass" aria-label="显示密码" aria-pressed="false">
               <svg class="icon"><use href="#i-eye"></use></svg>
             </button>
@@ -115,6 +111,10 @@
         </div>
         <div id="login-error" class="form-error" role="alert" hidden></div>
         <button type="submit" class="btn btn--primary btn--lg btn--block" id="login-submit">登录</button>
+        <button type="button" class="btn btn--lg btn--block" id="login-passkey" hidden><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg>用通行密钥登录</button>
+        <button type="button" class="btn btn--block" id="login-alternate" hidden></button>
+        <button type="button" class="btn btn--block" id="login-return" hidden>返回</button>
+        <button type="button" class="link-btn" id="login-recovery" hidden>用管理密钥登录</button>
       </form>
       </section>
     </div>
