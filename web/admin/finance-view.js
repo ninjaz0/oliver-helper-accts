@@ -104,18 +104,18 @@ export function trend(r, key, monthly) {
     );
   return (
     head(keys[key] + '走势', segments('metric', Object.values(keys), keys[key])) +
-    `<div class="qc"><div class="fin-legend"><span>本期 <b>¥${money(r.total[key])}</b></span><span>上期 <b>¥${money(r.previous.total[key])}</b></span>
+    `<div class="trace"><div class="fin-legend"><span>本期 <b>¥${money(r.total[key])}</b></span><span>上期 <b>¥${money(r.previous.total[key])}</b></span>
       <select class="select" aria-label="统计粒度" data-grain><option>按天</option><option ${monthly ? 'selected' : ''}>按月</option></select></div>
-      <div class="qc__plot" tabindex="0" role="slider" aria-label="${keys[key]}走势" aria-valuemin="1" aria-valuemax="${curr.length}" aria-valuenow="${curr.length}">
+      <div class="trace__plot" tabindex="0" role="slider" aria-label="${keys[key]}走势" aria-valuemin="1" aria-valuemax="${curr.length}" aria-valuenow="${curr.length}">
         ${scale.map((n) => `<div class="fin-grid${n === 0 ? ' fin-zero' : ''}" style="top:${y(n)}%"><span class="fin-scale">${axisAmount(n)}</span></div>`).join('')}
-        ${ticks.map(([v]) => `<i class="qc__tick" style="left:${v}%"></i>`).join('')}
-        <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path class="qc__wash" d="M0 ${y(0)}L${path(curr)}L100 ${y(0)}Z"/><path class="qc__line fin-prior" d="M${path(prior)}"/><path class="qc__line" d="M${path(curr)}"/></svg>
-        <i class="qc__dot" style="left:100%;top:${y(curr.at(-1)[1])}%"></i><i class="qc__tick fin-point" hidden></i>
-      </div><div class="qc__axis">${ticks.map(([v, t]) => `<span style="left:${v}%;transform:translateX(-${v === 100 ? 100 : v === 0 ? 0 : 50}%)">${t}</span>`).join('')}</div></div>`
+        ${ticks.map(([v]) => `<i class="trace__tick" style="left:${v}%"></i>`).join('')}
+        <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><path class="trace__wash" d="M0 ${y(0)}L${path(curr)}L100 ${y(0)}Z"/><path class="trace__line fin-prior" d="M${path(prior)}"/><path class="trace__line" d="M${path(curr)}"/></svg>
+        <i class="trace__dot" style="left:100%;top:${y(curr.at(-1)[1])}%"></i><i class="trace__tick fin-point" hidden></i>
+      </div><div class="trace__axis">${ticks.map(([v, t]) => `<span style="left:${v}%;transform:translateX(-${v === 100 ? 100 : v === 0 ? 0 : 50}%)">${t}</span>`).join('')}</div></div>`
   );
 }
 export function bindTrend(el, r, key, monthly) {
-  const plot = el.querySelector('.qc__plot');
+  const plot = el.querySelector('.trace__plot');
   if (!plot) return;
   const line = plot.querySelector('.fin-point'),
     labels = el.querySelectorAll('.fin-legend span');

@@ -81,9 +81,9 @@ function ticks(range, from, to) {
 
 function plot(w, { range, from, to, now, grid }) {
   const x = t => pct(Math.min(100, Math.max(0, (t - from) / (to - from) * 100))), y = v => pct(100 - v);
-  const rows = w.rows.filter(r => r[1] >= from && r[0] <= to), lines = grid.map(([t]) => `<i class="qc__tick" style="left:${x(t)}%"></i>`).join('');
+  const rows = w.rows.filter(r => r[1] >= from && r[0] <= to), lines = grid.map(([t]) => `<i class="trace__tick" style="left:${x(t)}%"></i>`).join('');
   if (daily(w, range)) {
-    return `<div class="qc__plot">${lines}${lows(rows, from, to).map(([a, b, v]) => v === null ? '' : `<i class="qc__bar" style="left:${x(a)}%;width:${pct(x(b) - x(a))}%"><i style="height:${Math.max(3, v)}%"></i></i>`).join('')}</div>`;
+    return `<div class="trace__plot">${lines}${lows(rows, from, to).map(([a, b, v]) => v === null ? '' : `<i class="trace__bar" style="left:${x(a)}%;width:${pct(x(b) - x(a))}%"><i style="height:${Math.max(3, v)}%"></i></i>`).join('')}</div>`;
   }
   const parts = runs(rows), last = rows.at(-1);
   const path = run => run.flatMap(r => [[r[0], r[2]], [r[1], r[2]]]).map(([t, v]) => `${x(t)} ${y(v)}`).join('L');
@@ -91,11 +91,11 @@ function plot(w, { range, from, to, now, grid }) {
   const lone = parts.filter((run, i) => run.at(-1)[1] - run[0][0] < 600 && run[0][0] >= from && run.at(-1) !== last
     && !(parts[i - 1] && run[0][0] - parts[i - 1].at(-1)[1] <= GAP) && parts[i + 1][0][0] - run.at(-1)[1] > GAP);
   const marks = w.seconds < DAY && range !== 'day' ? [] : resets(rows, now).filter(t => t > from);
-  return `<div class="qc__plot">${lines}${marks.map(t => `<i class="qc__reset" style="left:${x(t)}%"></i>`).join('')}
+  return `<div class="trace__plot">${lines}${marks.map(t => `<i class="trace__reset" style="left:${x(t)}%"></i>`).join('')}
     <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${parts.map(run =>
-      `<path class="qc__wash" d="M${x(run[0][0])} 100L${path(run)}L${x(run.at(-1)[1])} 100Z"/><path class="qc__line" d="M${path(run)}"/>`).join('')}</svg>
-    ${lone.map(([r]) => `<i class="qc__spot" style="left:${x(r[0])}%;top:${y(r[2])}%"></i>`).join('')}
-    ${last ? `<i class="qc__dot${now - last[1] > GAP ? ' is-old' : ''}" style="left:${x(last[1])}%;top:${y(last[2])}%"></i>` : ''}<i class="qc__here" hidden></i></div>`;
+      `<path class="trace__wash" d="M${x(run[0][0])} 100L${path(run)}L${x(run.at(-1)[1])} 100Z"/><path class="trace__line" d="M${path(run)}"/>`).join('')}</svg>
+    ${lone.map(([r]) => `<i class="trace__spot" style="left:${x(r[0])}%;top:${y(r[2])}%"></i>`).join('')}
+    ${last ? `<i class="trace__dot${now - last[1] > GAP ? ' is-old' : ''}" style="left:${x(last[1])}%;top:${y(last[2])}%"></i>` : ''}<i class="trace__here" hidden></i></div>`;
 }
 
 function currentText(windows) {
@@ -116,14 +116,14 @@ function head(w, now) {
 /** windows: as cardWindows and poolWindows give them, with rows. */
 export function quotaChart({ windows, now, range = 'day', failed = false }) {
   const [from, to] = bounds(range, now), grid = ticks(range, from, to), place = t => (t - from) / (to - from) * 100;
-  return `<div class="qc" data-key="quota-chart"><div class="segmented segmented--fill" role="group" aria-label="时间范围">${Object.entries(RANGES).map(([key, name]) =>
+  return `<div class="trace" data-key="remaining"><div class="segmented segmented--fill" role="group" aria-label="时间范围">${Object.entries(RANGES).map(([key, name]) =>
     `<button type="button" class="segmented__item${key === range ? ' is-active' : ''}" aria-pressed="${key === range}" data-quota-range="${key}">${name}</button>`).join('')}</div>
-    <div class="qc__area" tabindex="0" role="slider" aria-label="额度变化" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="${esc(currentText(windows))}">${windows.map(w => `<section class="qc__panel" data-key="${esc(w.name)}">
-      <header class="qc__head"><span>${esc(w.name)}${daily(w, range) ? '<small>每天最低</small>' : ''}</span><span class="qc__now${w.old ? ' is-old' : ''}">${head(w, now)}</span><span class="qc__then" hidden></span></header>
+    <div class="trace__area" tabindex="0" role="slider" aria-label="额度变化" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="${esc(currentText(windows))}">${windows.map(w => `<section class="trace__panel" data-key="${esc(w.name)}">
+      <header class="trace__head"><span>${esc(w.name)}${daily(w, range) ? '<small>每天最低</small>' : ''}</span><span class="trace__now${w.old ? ' is-old' : ''}">${head(w, now)}</span><span class="trace__then" hidden></span></header>
       ${plot(w, { range, from, to, now, grid })}${forecastHTML(w)}</section>`).join('')}
-      <div class="qc__axis" aria-hidden="true">${grid.filter(([t]) => place(t) >= 3 && place(t) <= 95).map(([t, text]) => `<span style="left:${pct(place(t))}%">${text}</span>`).join('')}<b class="qc__time" hidden></b></div>
-      <i class="qc__cross" hidden></i></div>
-    ${failed ? '<p class="qc__failed">图表读取失败<button type="button" class="link-btn" data-quota-retry>重试</button></p>' : ''}</div>`;
+      <div class="trace__axis" aria-hidden="true">${grid.filter(([t]) => place(t) >= 3 && place(t) <= 95).map(([t, text]) => `<span style="left:${pct(place(t))}%">${text}</span>`).join('')}<b class="trace__time" hidden></b></div>
+      <i class="trace__cross" hidden></i></div>
+    ${failed ? '<p class="trace__failed">图表读取失败<button type="button" class="link-btn" data-quota-retry>重试</button></p>' : ''}</div>`;
 }
 
 /**
@@ -170,10 +170,10 @@ export function createQuotaChart({ clock, load, changed }) {
 
   /** Shows the numbers of the moment that somebody points at. */
   function draw() {
-    const root = document.querySelector('.qc');
+    const root = document.querySelector('.trace');
     if (!root || !view) return;
     const { windows, from, to } = view, on = at !== null, place = on ? (at - from) / (to - from) * 100 : 0;
-    const find = (sel, el = root) => el.querySelector(sel), cross = find('.qc__cross'), time = find('.qc__time'), area = find('.qc__area');
+    const find = (sel, el = root) => el.querySelector(sel), cross = find('.trace__cross'), time = find('.trace__time'), area = find('.trace__area');
     if (!on && cross.hidden) return;
     root.classList.toggle('is-pointed', on);
     cross.hidden = time.hidden = !on;
@@ -181,9 +181,9 @@ export function createQuotaChart({ clock, load, changed }) {
     time.style.left = `clamp(46px, ${place}%, 100% - 46px)`;
     time.textContent = on ? date(at) + (range === 'month' ? '' : ' ' + hour(new Date(at * 1000))) : '';
     const said = [time.textContent];
-    root.querySelectorAll('.qc__panel').forEach((panel, i) => {
-      const w = windows[i], near = on && valueAt(w, at, range), here = find('.qc__here', panel), then = find('.qc__then', panel);
-      find('.qc__now', panel).hidden = on;
+    root.querySelectorAll('.trace__panel').forEach((panel, i) => {
+      const w = windows[i], near = on && valueAt(w, at, range), here = find('.trace__here', panel), then = find('.trace__then', panel);
+      find('.trace__now', panel).hidden = on;
       then.hidden = !on;
       then.innerHTML = near ? strong(near[0]) : on ? '没有读数' : '';
       said.push(w.name + (near ? `还剩 ${then.textContent}` : '没有读数'));
@@ -201,7 +201,7 @@ export function createQuotaChart({ clock, load, changed }) {
 
   // The pane is drawn again and again, so nothing hangs on its elements.
   function listen(root = document) {
-    const area = e => e.target.closest?.('.qc__area');
+    const area = e => e.target.closest?.('.trace__area');
     const move = e => {
       const el = area(e);
       if (!el || !view) return;
