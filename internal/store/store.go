@@ -324,6 +324,9 @@ func (s *Store) initialize() (err error) {
 			return err
 		}
 	}
+	if err := adoptCustomersTx(tx); err != nil {
+		return err
+	}
 	if err := guardExclusiveCarriers(tx, s.now().Unix()); err != nil {
 		return err
 	}

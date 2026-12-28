@@ -25,8 +25,6 @@ CREATE TABLE IF NOT EXISTS administrator_passkeys (
  used INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS administrator_keys_owner ON administrator_passkeys(tenant_id);
--- An earlier server that took somebody's role away left them out of the customers.
-UPDATE administrator_directory SET dedicated=0 WHERE dedicated=1 AND tenant_id IN (SELECT id FROM tenants WHERE is_admin=0 AND status='active');
 `
 
 const customerTenant = ` NOT IN (SELECT tenant_id FROM administrator_directory WHERE dedicated=1) `
@@ -77,6 +75,13 @@ const administratorPurchases = `(EXISTS(SELECT 1 FROM shop_orders o WHERE o.tena
 const administratorStays = "(NOT EXISTS(SELECT 1 FROM administrator_directory own WHERE own.tenant_id=t.id AND own.dedicated=1) OR " +
 	administratorDevices + " > 0 OR " + administratorAccounts + " > 0 OR " + administratorPurchases +
 	" OR EXISTS(SELECT 1 FROM wallets WHERE tenant_id=t.id AND (cash<>0 OR bonus<>0 OR owed<>0)))"
+
+// An earlier server does not know who only had the console. Somebody it took the
+// role from, and who can still sign in, is a customer. Called when a server starts.
+func adoptCustomersTx(tx *sql.Tx) error {
+	_, err := tx.Exec("UPDATE administrator_directory SET dedicated=0 WHERE dedicated=1 AND tenant_id IN (SELECT id FROM tenants WHERE is_admin=0 AND status='active')")
+	return err
+}
 
 func becomeCustomerTx(tx *sql.Tx, id string) error {
 	_, err := tx.Exec("UPDATE administrator_directory SET dedicated=0 WHERE tenant_id=? AND dedicated=1", id)
