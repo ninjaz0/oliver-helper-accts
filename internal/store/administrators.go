@@ -47,7 +47,7 @@ func guardAdminTx(tx *sql.Tx, id, actor string, now int64, leaving bool) error {
 	if err := tx.QueryRow("SELECT count(*)=1 AND coalesce(max(id=?),0) FROM tenants WHERE "+usableAdmin, id, now).Scan(&last); err != nil {
 		return err
 	}
-	if last {
+	if last && (leaving || actor != "platform_key") {
 		return conflict("last_admin", "请先让另一位管理员完成登录设置")
 	}
 	return nil
@@ -69,7 +69,7 @@ const administratorDevices = `(SELECT count(*) FROM devices d WHERE d.tenant_id=
 // restore a suspended identity as a side effect of removing privileges.
 func demoteAdministratorTx(tx *sql.Tx, id string, now int64) (bool, error) {
 	var retained bool
-	if err := tx.QueryRow("SELECT "+administratorDevices+" > 0 OR "+administratorAccounts+" > 0 FROM tenants t WHERE t.id=?2", now, id).Scan(&retained); err != nil {
+	if err := tx.QueryRow("SELECT "+administratorDevices+" > 0 OR "+administratorAccounts+" > 0 OR EXISTS(SELECT 1 FROM wallets WHERE tenant_id=t.id AND (cash<>0 OR bonus<>0 OR owed<>0)) FROM tenants t WHERE t.id=?2", now, id).Scan(&retained); err != nil {
 		return false, err
 	}
 	if !retained {
@@ -84,6 +84,7 @@ func demoteAdministratorTx(tx *sql.Tx, id string, now int64) (bool, error) {
 }
 
 type Administrator struct {
+	Pending   bool   `json:"pending,omitempty"`
 	Accounts  int    `json:"accounts"`
 	Devices   int    `json:"devices"`
 	ID        string `json:"id"`
@@ -97,13 +98,13 @@ type Administrator struct {
 
 func (s *Store) Administrators() ([]Administrator, error) {
 	out := []Administrator{}
-	err := eachRow(s.db, `SELECT t.id,t.name,t.username,t.status,t.totp_ready,`+administratorAccounts+","+administratorDevices+`,
+	err := eachRow(s.db, `SELECT t.id,t.name,t.username,t.status,t.totp_ready,t.temp_password_until>0,`+administratorAccounts+","+administratorDevices+`,
  (SELECT count(*) FROM administrator_passkeys WHERE tenant_id=t.id),
  coalesce(d.last_login,(SELECT max(at) FROM auth_events WHERE tenant_id=t.id AND ok=1 AND kind='web'),0)
  FROM tenants t LEFT JOIN administrator_directory d ON d.tenant_id=t.id WHERE t.is_admin=1 ORDER BY t.created_at,t.id`, func(rows *sql.Rows) error {
 		var a Administrator
 		var at int64
-		if err := rows.Scan(&a.ID, &a.Name, &a.Username, &a.Status, &a.TOTP, &a.Accounts, &a.Devices, &a.Passkeys, &at); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Username, &a.Status, &a.TOTP, &a.Pending, &a.Accounts, &a.Devices, &a.Passkeys, &at); err != nil {
 			return err
 		}
 		a.LastLogin = FormatTime(at)
@@ -161,15 +162,47 @@ func clearMethodsTx(tx *sql.Tx, id string) error {
 	return requireOneRow(tx.Exec("UPDATE tenants SET totp_ready=0,enc_totp=NULL,totp_last=0,key_version=key_version+1 WHERE id=?", id))
 }
 
+// Former console identities stay outside customer reports but remain selectable.
+func (s *Store) FormerAdministrators() ([]Administrator, error) {
+	out := []Administrator{}
+	err := eachRow(s.db, `SELECT id,name,username FROM tenants t JOIN administrator_directory d ON d.tenant_id=t.id
+ WHERE t.is_admin=0 AND d.dedicated=1 ORDER BY name`, func(r *sql.Rows) error {
+		var a Administrator
+		if err := r.Scan(&a.ID, &a.Name, &a.Username); err != nil {
+			return err
+		}
+		out = append(out, a)
+		return nil
+	})
+	return out, err
+}
+
 func (s *Store) ChangeAdministrator(id, action, actor string) error {
+	_, err := s.ChangeAdministratorWithSync(id, action, actor)
+	return err
+}
+
+type AdministratorChange struct {
+	Devices   []string
+	Suspended bool
+}
+
+func (s *Store) ChangeAdministratorWithSync(id, action, actor string) (change AdministratorChange, err error) {
+	s.exclusiveMu.Lock()
+	defer s.exclusiveMu.Unlock()
+	err = s.updateAdministrator(id, action, actor, &change)
+	return
+}
+
+func (s *Store) updateAdministrator(id, action, actor string, change *AdministratorChange) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var admin, dedicated, configured bool
-	var status string
-	err = tx.QueryRow(`SELECT t.is_admin,t.status,coalesce(d.dedicated,0),t.username<>'' AND t.password_hash<>'' FROM tenants t LEFT JOIN administrator_directory d ON d.tenant_id=t.id WHERE t.id=?`, id).Scan(&admin, &status, &dedicated, &configured)
+	var status, kind string
+	err = tx.QueryRow(`SELECT t.is_admin,t.status,t.user_kind,coalesce(d.dedicated,0),t.username<>'' AND t.password_hash<>'' FROM tenants t LEFT JOIN administrator_directory d ON d.tenant_id=t.id WHERE t.id=?`, id).Scan(&admin, &status, &kind, &dedicated, &configured)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -188,7 +221,7 @@ func (s *Store) ChangeAdministrator(id, action, actor string) error {
 	var label string
 	switch action {
 	case "grant":
-		if !configured || status != "active" || dedicated {
+		if !configured || status != "active" && !dedicated {
 			return fmt.Errorf("%w: 请选择已启用并设有密码的用户", ErrInvalid)
 		}
 		if err = openOrderTx(tx, id); err != nil {
@@ -202,7 +235,7 @@ func (s *Store) ChangeAdministrator(id, action, actor string) error {
 			return conflict("exclusive_active", "该用户仍有有效的独享账号")
 		}
 		label = "授予管理员权限"
-		_, err = tx.Exec("UPDATE tenants SET is_admin=1,key_version=key_version+1 WHERE id=?", id)
+		_, err = tx.Exec("UPDATE tenants SET is_admin=1,status='active',key_version=key_version+1 WHERE id=?", id)
 	case "suspend", "restore":
 		status, label = "active", "恢复管理员"
 		if action == "suspend" {
@@ -219,8 +252,12 @@ func (s *Store) ChangeAdministrator(id, action, actor string) error {
 		}
 		if action == "revoke" {
 			label = "撤销管理员权限"
-			if _, err = demoteAdministratorTx(tx, id, now); err != nil {
-				return err
+			retained, e := demoteAdministratorTx(tx, id, now)
+			if e != nil {
+				return e
+			}
+			if !retained {
+				status = "suspended"
 			}
 			_, err = tx.Exec("UPDATE tenants SET is_admin=0 WHERE id=?", id)
 		}
@@ -236,7 +273,15 @@ func (s *Store) ChangeAdministrator(id, action, actor string) error {
 	if err = s.recordAuditTx(tx, id, actor, label, "tenant", id, "", now); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if action == "reset" {
+		return tx.Commit()
+	}
+	change.Suspended = status == "suspended" && action != "grant"
+	change.Devices, err = reconcilePoolGrantsTx(tx, id, "", now)
+	if err != nil {
+		return err
+	}
+	return s.commitTenantChange(tx, id, kind == UserKindExclusive)
 }
 
 func markAdminLogin(q interface {

@@ -36,7 +36,12 @@ func (s *Server) listAdministrators(w http.ResponseWriter, r *http.Request, a au
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": list})
+	former, err := s.store.FormerAdministrators()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": list, "former": former})
 }
 func (s *Server) createAdministrator(w http.ResponseWriter, r *http.Request, a authCtx) {
 	var body struct{ Name, Username string }
@@ -52,16 +57,25 @@ func (s *Server) createAdministrator(w http.ResponseWriter, r *http.Request, a a
 }
 func (s *Server) changeAdministrator(w http.ResponseWriter, r *http.Request, a authCtx) {
 	id, action := r.PathValue("id"), r.PathValue("action")
-	if err := s.store.ChangeAdministrator(id, action, a.actor()); err != nil {
+	if action == "resume" {
+		password, err := s.store.ResumeAdministrator(id, a.actor())
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"password": password, "validHours": 24})
+		return
+	}
+	change, err := s.store.ChangeAdministratorWithSync(id, action, a.actor())
+	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	if action == "suspend" {
-		s.endEgressTenant(id)
+	if action == "reset" {
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return
 	}
-	s.syncTenantAccess(id)
-	s.coord.NotifyTenantDevices(id)
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	s.finishTenantChange(w, id, change.Devices, change.Suspended)
 }
 
 func (s *Server) ownMethods(w http.ResponseWriter, a authCtx) (store.LoginMethods, bool) {
@@ -116,13 +130,28 @@ func (s *Server) newPrompt(w http.ResponseWriter, r *http.Request, purpose strin
 		return nil
 	}
 	src := s.loginSource(r)
-	if !s.keyLimit(w, "passkey-options:"+src, 60) {
+	bucket := "passkey-options:" + src
+	if purpose != "login" {
+		bucket = "passkey-member:" + a.selfTenantID
+	}
+	fallback := purpose == "password" && m.TOTP
+	wait, err := s.store.Hit(bucket, 60, 5*time.Minute)
+	if err != nil || wait > 0 {
+		if !fallback {
+			if err != nil {
+				writeStoreErr(w, err)
+			} else {
+				tooMany(w, wait)
+			}
+		}
 		return nil
 	}
-	v := ceremony{Purpose: purpose, Session: a.session, Tenant: a.selfTenantID, Version: m.Version, Source: src, Challenge: store.NewSecret(), RP: rp}
+	v := ceremony{Purpose: purpose, Session: a.session, Tenant: a.selfTenantID, Version: m.Version, Challenge: store.NewSecret(), RP: rp}
 	attempt := s.ceremonies.issue(v, s.store.Now())
 	if attempt == "" {
-		tooMany(w, 60)
+		if !fallback {
+			tooMany(w, 60)
+		}
 		return nil
 	}
 	ids := []string{}
@@ -195,7 +224,7 @@ func (s *Server) finishPrompt(w http.ResponseWriter, r *http.Request, a authCtx,
 	fail := func() { writeCode(w, 403, "passkey_invalid", "通行密钥验证失败，请重试") }
 	v, ok := s.ceremonies.take(in.Attempt, s.store.Now())
 	rp, valid := s.relyingParty(r)
-	if !ok || !valid || v.RP != rp || v.Source != source || v.Session != a.session || v.Purpose != purpose && !(purpose == "login" && v.Purpose == "password") || purpose != "login" && (v.Tenant != a.selfTenantID || a.selfTenantID == "") {
+	if !ok || !valid || v.RP != rp || v.Session != a.session || v.Purpose != purpose && !(purpose == "login" && v.Purpose == "password") || purpose != "login" && (v.Tenant != a.selfTenantID || a.selfTenantID == "") {
 		fail()
 		return
 	}

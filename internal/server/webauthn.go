@@ -54,10 +54,11 @@ func (s *Server) relyingParty(r *http.Request) (relyingParty, bool) {
 }
 
 type ceremony struct {
-	Purpose, Session, Tenant, Source, Challenge string
-	Version                                     int64
-	RP                                          relyingParty
-	Expires                                     time.Time
+	Purpose, Session, Tenant, Challenge string
+	sequence                            uint64
+	Version                             int64
+	RP                                  relyingParty
+	Expires                             time.Time
 }
 
 // A restart discards outstanding prompts. The attempt id is separate from
@@ -65,6 +66,7 @@ type ceremony struct {
 type ceremonies struct {
 	mu      sync.Mutex
 	pending map[string]ceremony
+	next    uint64
 }
 
 func (c *ceremonies) issue(v ceremony, now time.Time) string {
@@ -73,14 +75,32 @@ func (c *ceremonies) issue(v ceremony, now time.Time) string {
 	if c.pending == nil {
 		c.pending = make(map[string]ceremony)
 	}
+	// Anonymous conditional requests must not crowd out password or session
+	// prompts, even when many users are behind the same proxy.
+	anonymous := v.Purpose == "login"
+	var oldest string
+	count := 0
 	for id, old := range c.pending {
 		if !now.Before(old.Expires) {
 			delete(c.pending, id)
+			continue
+		}
+		if (old.Purpose == "login") != anonymous {
+			continue
+		}
+		count++
+		if anonymous && (oldest == "" || old.sequence < c.pending[oldest].sequence) {
+			oldest = id
 		}
 	}
-	if len(c.pending) >= 4096 {
-		return ""
+	if count >= 4096 {
+		if !anonymous {
+			return ""
+		}
+		delete(c.pending, oldest)
 	}
+	c.next++
+	v.sequence = c.next
 	id := store.NewSecret()
 	v.Expires = now.Add(5 * time.Minute)
 	c.pending[id] = v

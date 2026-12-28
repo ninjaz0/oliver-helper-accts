@@ -11,11 +11,11 @@ const input = (id, title, value = '', max = 64) => `<label class="field"><span c
   <input class="input" id="${id}" required maxlength="${max}" autocomplete="off" value="${esc(value)}"></label>`;
 const actionLabels = { suspend: '停用', restore: '恢复', revoke: '撤销管理员权限', reset: '重置登录方式', password: '重置密码' };
 
-export function createAdministrators({ workspace, showInventory, openModal, closeModal, dialogs, openConfirmDialog, toast, refreshState, signedIn, snap }) {
-  let current, items = [];
+export function createAdministrators({ workspace, showInventory, openPasswordReset, useExisting, openModal, closeModal, dialogs, openConfirmDialog, toast, refreshState, signedIn, snap }) {
+  let current, items = [], former = [];
   const read = createLatestRequest();
   const $ = selector => document.querySelector(selector);
-  function close() { current = null; items = []; read.abort(); }
+  function close() { current = null; items = []; former = []; read.abort(); }
   async function show(state) {
     if (!state || current === state) return;
     current = state;
@@ -25,6 +25,7 @@ export function createAdministrators({ workspace, showInventory, openModal, clos
       const result = await api.administrators(task);
       if (!read.isCurrent(task)) return;
       items = result.items;
+      former = result.former || [];
       const tools = state.selfTenantId ? '<div class="tools tools--end"><button class="link-btn" data-own-keys>我的通行密钥<svg class="icon"><use href="#i-chevron"></use></svg></button></div>' : '';
       const table = !items.length ? '<div class="empty">还没有管理员</div>' : labelled(`<div class="table-wrap"><table class="list-table manager-list">
         <thead><tr><th>名字</th><th>登录账号</th><th>名下账号</th><th>电脑</th><th>登录方式</th><th>最近登录</th><th>状态</th><th class="actions-heading"><span class="sr-only">操作</span></th></tr></thead>
@@ -52,10 +53,45 @@ export function createAdministrators({ workspace, showInventory, openModal, clos
     $('#copy-temporary').onclick = e => copyFrom(e.currentTarget, result.password);
   }
 
+  async function bootstrap() {
+    const initial = snap();
+    try {
+      const result = await api.administrators();
+      if (!current || initial.loginInstance !== snap()?.loginInstance || document.querySelector('dialog[open]')) return;
+      former = result.former || [];
+      const pending = result.items.filter(p => p.status === 'active' && !p.totp && !p.passkeys);
+      if (!pending.length) { add(true); return; }
+      const options = pending.map(p => `<option value="${esc(p.id)}">${esc(p.name)} · ${esc(p.username)}</option>`).join('');
+      openModal('继续设置管理员', `<form id="manager-form" class="form-stack">
+        <label class="field"><span class="field__label">账号</span><select class="select" id="resume-person">${options}</select></label>
+        <p class="review-copy" id="resume-warning">继续后原临时密码失效。</p></form>`, submit('继续'));
+      const select = $('#resume-person');
+      const chosen = () => pending.find(p => p.id === select.value);
+      select.onchange = () => { $('#resume-warning').hidden = !chosen().pending; };
+      select.onchange();
+      $('#manager-form').onsubmit = async e => {
+        e.preventDefault();
+        const person = chosen();
+        if (!person.pending) {
+          closeModal();
+          await useExisting(person.username);
+          return;
+        }
+        const result = await dialogs.runPending(() => api.changeAdministrator(person.id, 'resume'));
+        if (result?.ok) await continueSetup(person, result.result);
+      };
+    } catch (err) { if (snap() === initial) toast(err.message, 'error'); }
+  }
+  async function continueSetup(person, result) {
+    try {
+      const login = await signIn({ username: person.username, password: result.password });
+      signedIn(login, result.password);
+    } catch { temporary(person, result); }
+  }
   function add(first = false) {
-    const people = snap().tenants.filter(t => !t.isAdmin && t.status === 'active' && t.hasPassword && t.username);
+    const people = snap().tenants.filter(t => !t.isAdmin && t.status === 'active' && t.hasPassword && t.username).concat(former);
     openModal(first ? '创建首位管理员' : '添加管理员', `<form class="form-stack" id="manager-form">
-      ${!first && people.length ? `<div class="segmented segmented--fill">
+      ${people.length && (!first || former.length) ? `<div class="segmented segmented--fill">
         <label class="segmented__item"><input type="radio" name="source" value="new" checked><span>新建账号</span></label>
         <label class="segmented__item"><input type="radio" name="source" value="existing"><span>已有用户</span></label></div>
         <label class="field" hidden><span class="field__label">选择用户</span><select class="select" id="manager-existing" disabled required>
@@ -76,32 +112,21 @@ export function createAdministrators({ workspace, showInventory, openModal, clos
       const id = existing && !existing.disabled && existing.value;
       const result = await dialogs.runPending(() => id ? api.changeAdministrator(id, 'grant') : api.newAdministrator(person));
       if (!result?.ok) return;
-      if (first) {
-        try {
-          const password = result.result.password;
-          signedIn(await signIn({ username: person.username, password }), password);
-          return;
-        } catch { temporary(person, result.result); }
-      } else if (!id) temporary(person, result.result);
+      if (first && !id) { await continueSetup(person, result.result); return; }
+      if (!id) temporary(person, result.result);
       await refreshState();
     };
   }
 
   function change(person, action) {
+    if (action === 'password') return openPasswordReset({ ...person, isAdmin: true });
     const messages = {
       suspend: '此账号会退出所有网页，停用期间无法登录。',
-      restore: '恢复后，此账号可以再次登录后台。',
-      revoke: '撤销后会退出所有网页，名下有有效账号或电脑的保留客户身份，否则停用。',
+      revoke: '撤销后会退出所有网页，名下有账号、电脑或余额的保留客户身份，否则停用。',
       reset: '此账号会退出所有网页，已绑定的验证器和通行密钥都会移除。',
-      password: '原密码立即失效，此账号会退出所有网页。',
     };
     openConfirmDialog({ title: actionLabels[action] + ' · ' + person.name, message: messages[action], confirmLabel: actionLabels[action],
-      danger: action !== 'restore', onConfirm: async () => {
-        if (action === 'password') {
-          const res = await api.resetPassword(person.id, false);
-          setTimeout(() => { if (current) temporary(person, res); });
-        } else await api.changeAdministrator(person.id, action);
-      } });
+      danger: action !== 'restore', onConfirm: () => api.changeAdministrator(person.id, action) });
   }
 
   function keyForm(key) {
@@ -161,5 +186,5 @@ export function createAdministrators({ workspace, showInventory, openModal, clos
     const person = btn && items.find(t => t.id === btn.dataset.person);
     if (person) change(person, btn.dataset.managerAction);
   });
-  return { show, add, close };
+  return { show, add, close, bootstrap };
 }

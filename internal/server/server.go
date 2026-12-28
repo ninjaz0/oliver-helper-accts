@@ -551,10 +551,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			if len(methods.Keys) > 0 {
 				if _, ok := s.relyingParty(r); ok {
 					options := s.newPrompt(w, r, "password", authCtx{selfTenantID: tid}, methods)
-					if options == nil {
+					if options != nil {
+						reply["passkey"] = options
+					} else if !methods.TOTP {
 						return
 					}
-					reply["passkey"] = options
 				}
 				if !methods.TOTP {
 					reply["error"] = "请使用通行密钥登录"
@@ -1221,7 +1222,11 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		writeStoreErr(w, err)
 		return
 	}
-	if body.Status == "suspended" {
+	s.finishTenantChange(w, id, devices, body.Status == "suspended")
+}
+
+func (s *Server) finishTenantChange(w http.ResponseWriter, id string, devices []string, suspended bool) {
+	if suspended {
 		s.endEgressTenant(id)
 	}
 	if !s.applyPoolChange(w, devices) {

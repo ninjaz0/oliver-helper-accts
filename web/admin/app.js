@@ -332,7 +332,8 @@ const overview = createOverview({ visits: visits.summary, checks: exclusive.chec
   $('#nav-todo-count').hidden = !n;
 } });
 // A session opened with the management key has no two-step codes.
-setVerifyHandler(createVerifier(() => !state.snap?.selfTenantId));
+const verifyIdentity = createVerifier(() => !state.snap?.selfTenantId);
+setVerifyHandler(verifyIdentity);
 const egress = createEgressAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, refreshState });
 const ip = createIPAdmin({ workspace: $('#workspace'), snapshot: () => state.snap, egress, preserveView, onHead: pageHead, redraw: renderAll, openModal, closeModal, dialogs, runRow, toast });
 /** A page below another one has a title of its own and a way back. */
@@ -362,10 +363,19 @@ const budgets = createBudgetAdmin({
   },
 });
 
-const administrators = createAdministrators({ workspace: $('#workspace'), showInventory, openModal, closeModal, dialogs,
-  openConfirmDialog, toast, refreshState, signedIn, snap: () => state.snap });
+const administrators = createAdministrators({ workspace: $('#workspace'), showInventory, openPasswordReset, openModal, closeModal, dialogs,
+  openConfirmDialog, toast, refreshState, signedIn, snap: () => state.snap,
+  async useExisting(username) {
+    await api.logout();
+    returnToLogin();
+    prepareLogin('account');
+    $('#login-user').value = username;
+    $('#login-pass').focus();
+  },
+});
 
 function resetWorkspace() {
+  verifyIdentity.cancel?.();
   administrators.close();
   workspaceGeneration++;
   pendingRows.clear();
@@ -455,26 +465,67 @@ function setLoginMode(mode) {
   else $('#login-submit').focus();
 }
 
-async function prepareLogin() {
+let conditionalDue = 0;
+function prepareLogin(mode = recover ? 'key' : 'account') {
   consoleConfig = {};
-  setLoginMode(recover ? 'key' : 'account');
-  const task = login.next('prepare');
-  try {
-    const config = await api.consoleOptions(task);
-    if (!login.isCurrent(task)) return;
-    consoleConfig = config;
-    if (loginMode !== 'account') return;
-    $('#login-recovery').hidden = !consoleConfig.bootstrap && !recover;
-    $('#login-passkey').hidden = !allowKeys();
-    if (allowKeys() && await PublicKeyCredential.isConditionalMediationAvailable?.() && login.isCurrent(task)) {
-      const result = await useKey({ conditional: true, signal: task.signal });
-      if (login.isCurrent(task)) signedIn(result);
-    }
-  } catch { /* Password sign-in and explicit recovery work independently. */ }
+  setLoginMode(mode);
+  startSuggestions();
 }
 
+async function readConfig(task) {
+  const config = await api.consoleOptions({ signal: task.signal, timeoutMs: 5000 });
+  if (!login.isCurrent(task)) return false;
+  consoleConfig = config;
+  if (loginMode === 'account') {
+    $('#login-recovery').hidden = !config.bootstrap && !recover;
+    $('#login-passkey').hidden = !allowKeys();
+  }
+  return true;
+}
+
+// Conditional requests can outlive their challenge while a tab is asleep.
+// Restart only the suggestion, leaving anything typed into the form intact.
+async function startSuggestions() {
+  const task = login.next('prepare');
+  let timer;
+  const later = delay => {
+    clearTimeout(timer);
+    conditionalDue = Date.now() + delay;
+    timer = setTimeout(() => {
+      if (!document.hidden && login.isCurrent(task)) startSuggestions();
+    }, delay);
+  };
+  task.signal.addEventListener('abort', () => { clearTimeout(timer); conditionalDue = 0; }, { once: true });
+  try {
+    if (consoleConfig.origin == null && !await readConfig(task)) return;
+  } catch {
+    if (login.isCurrent(task)) later(3000);
+    return;
+  }
+  if (loginMode !== 'account' || !allowKeys()) return;
+  try {
+    if (!await PublicKeyCredential.isConditionalMediationAvailable?.() || !login.isCurrent(task)) return;
+  } catch { return; }
+  later(270000);
+  try {
+    const result = await useKey({ conditional: true, signal: task.signal });
+    if (login.isCurrent(task)) signedIn(result);
+  } catch (err) {
+    if (!login.isCurrent(task) || cancelled(err)) return;
+    if (err.code === 'passkey_invalid' || err.status === 401 || err.name === 'APIError' && err.status !== 429) {
+      $('#login-error').textContent = err.message;
+      $('#login-error').hidden = false;
+    }
+    later(err.status === 429 ? 60000 : 3000);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && conditionalDue && Date.now() >= conditionalDue) startSuggestions();
+});
+
 $('#login-recovery').onclick = () => setLoginMode('key');
-$('#login-return').onclick = () => { setLoginMode('account'); };
+$('#login-return').onclick = () => prepareLogin('account');
 $('#login-alternate').onclick = () => setLoginMode(loginMode === 'code' ? 'passkey' : 'code');
 $('#login-passkey').onclick = () => submitLogin(true);
 
@@ -524,6 +575,7 @@ async function boot() {
   } catch (err) {
     if (err.status === 401) return;
     if (needsStep(err)) {
+      if (recover) { returnToLogin(); return; }
       finishSteps(err.code === 'totp_setup_required' ? 'totp' : 'password');
       return;
     }
@@ -560,13 +612,28 @@ async function submitLogin(discover) {
   loginBusy(true);
   try {
     let result;
+    if (loginMode === 'account' && consoleConfig.origin == null) {
+      try { if (!await readConfig(task)) return; }
+      catch {
+        if (!login.isCurrent(task)) return;
+        loginBusy(false);
+        error.textContent = '登录选项加载失败，请重试';
+        error.hidden = false;
+        startSuggestions();
+        return;
+      }
+    }
     if (discover || loginMode === 'passkey') {
       result = await useKey({ options: discover ? undefined : second.passkey, signal: task.signal });
     } else if (loginMode === 'key') result = await api.login(key, task);
     else result = await signIn({ username, password, ...(code && { code }) }, task);
     if (login.isCurrent(task)) signedIn(result);
   } catch (err) {
-    if (!login.isCurrent(task) || cancelled(err)) return;
+    if (!login.isCurrent(task)) return;
+    if (cancelled(err)) {
+      if (discover) { loginBusy(false); startSuggestions(); }
+      return;
+    }
     $('#login-code').value = '';
     if (err.code === 'totp_required') {
       second = err;
@@ -584,11 +651,15 @@ async function submitLogin(discover) {
     error.textContent = err.message || '登录失败';
     error.hidden = false;
   } finally {
-    if (login.isCurrent(task)) loginBusy(false);
+    if (login.isCurrent(task)) {
+      loginBusy(false);
+      if (loginMode === 'account') startSuggestions();
+    }
   }
 }
 
 function signedIn(result, temporary) {
+  login.abort();
   if (state.snap) { poller.stop(); resetWorkspace(); }
   loginBusy(false);
   resetSensitiveFields();
@@ -618,10 +689,10 @@ $('#btn-logout').addEventListener('click', async (e) => {
 function enterApp() {
   const snap = state.snap;
   if (!snap.selfTenantId) api.consoleOptions().then(config => {
-    if (state.snap !== snap || !config.bootstrap || modal.open) return;
+    if (state.snap?.loginInstance !== snap.loginInstance || !config.bootstrap || modal.open) return;
     state.tab = 'administrators';
     renderAll();
-    administrators.add(true);
+    administrators.bootstrap();
   }).catch(() => {});
   $('#toast-region').replaceChildren();
   showView('app');
@@ -649,7 +720,7 @@ function finishSteps(restricted, temporary) {
       try { consoleConfig = await api.consoleOptions(); } catch { /* The authenticator still works. */ }
     }
     if ($('#auth-step').hidden) return;
-    return showSteps($('#auth-step'), restricted, {
+    await showSteps($('#auth-step'), restricted, {
       temporary, allowKey: allowKeys(),
       async leave() {
         try { await api.logout(); } catch { /* the session expires by itself */ }
@@ -658,6 +729,19 @@ function finishSteps(restricted, temporary) {
       },
       done() { end(); boot(); },
     });
+    const leave = $('#auth-step [data-leave]');
+    if (restricted !== 'password' || !leave) return;
+    leave.className = 'link-btn';
+    if (!temporary && consoleConfig.bootstrap && $('#step-old')) {
+      const resume = document.createElement('a');
+      resume.className = 'link-btn';
+      resume.textContent = '用管理密钥继续设置';
+      resume.href = '/admin/?recover';
+      const links = document.createElement('div');
+      links.className = 'setup-links';
+      leave.before(links);
+      links.append(resume, leave);
+    }
   };
   steps().catch((err) => {
     if (err.status === 401) return;
@@ -2358,7 +2442,7 @@ const SWAP_TRIGGERS = [
 function openPasswordReset(t) {
   openConfirmDialog({
     title: `重置密码 · ${t.name}`, confirmLabel: '生成临时密码',
-    message: '请先核对对方最近的订单号、充值时间和金额，确认是本人。临时密码 24 小时内有效，登录后必须修改。',
+    message: t.isAdmin ? '原密码立即失效，此账号会退出所有网页。' : '请先核对对方最近的订单号、充值时间和金额，确认是本人。临时密码 24 小时内有效，登录后必须修改。',
     fields: `<label class="checkbox-row"><input type="checkbox" id="reset-devices" checked><span>同时退出全部电脑</span></label>`,
     onConfirm: async () => {
       const res = await api.resetPassword(t.id, $('#reset-devices').checked);
@@ -3034,7 +3118,7 @@ function openConfirmDialog({ title, message, confirmLabel, danger = true, withRe
     title,
     `
       <div class="form-stack">
-        <p class="review-copy">${esc(message)}</p>
+        ${message ? `<p class="review-copy">${esc(message)}</p>` : ''}
         ${fields}
         ${withReason ? `<div class="field"><label class="field__label" for="cfm-reason">原因说明（可选）</label><input id="cfm-reason" class="input" placeholder="记录到审计日志"><span class="field__hint" id="reason-size"></span></div>` : ''}
       </div>

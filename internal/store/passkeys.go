@@ -180,6 +180,9 @@ func (s *Store) EditPasskey(id, session, credential, label string, remove bool) 
 		if _, err = tx.Exec("UPDATE tenants SET key_version=key_version+1 WHERE id=?", id); err != nil {
 			return err
 		}
+		if _, err = tx.Exec("DELETE FROM sessions WHERE tenant_id=? AND token_hash<>?", id, session); err != nil {
+			return err
+		}
 		label = ""
 	} else {
 		label = strings.TrimSpace(label)

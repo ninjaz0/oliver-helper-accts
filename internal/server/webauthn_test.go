@@ -223,6 +223,7 @@ func TestWebAuthnHTTP(t *testing.T) {
 		t.Fatal("disclosed accounts")
 	}
 	proof := response(public, false)
+	b.ip = "192.0.2.6"
 	b.do("POST", login, proof, 200)
 	b.do("POST", login, proof, 403)
 	proof = response(b.do("POST", get, nil, 200), false)
@@ -243,6 +244,20 @@ func TestWebAuthnHTTP(t *testing.T) {
 	if r := a.do("GET", "/api/auth/me", nil, 200); r["selfTenantId"] != id {
 		t.Fatal("existing session lost")
 	}
+	a.do("POST", confirm, response(a.do("POST", verify, nil, 200), false), 200)
+	seed := a.do("POST", "/api/auth/totp/start", nil, 200)["secret"].(string)
+	a.do("POST", "/api/auth/totp/confirm", map[string]string{"code": testTOTP(t, seed, f.now)}, 200)
+	for range 60 {
+		if _, err := f.store.Hit("passkey-member:"+id, 60, 5*time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fallback := b.login("manager", "right-password", 401)
+	if fallback["totp"] != true || fallback["passkey"] != nil {
+		t.Fatal("missing authenticator fallback")
+	}
+	f.now = f.now.Add(time.Minute)
+	b.do("POST", "/api/auth/login", map[string]string{"username": "manager", "password": "right-password", "code": testTOTP(t, seed, f.now)}, 200)
 }
 func TestWebAuthnOriginsAndLimits(t *testing.T) {
 	f := newAuthFixture(t)
@@ -337,4 +352,76 @@ func TestAdministratorDirectoryAndSessions(t *testing.T) {
 	manager.do("POST", base+"/"+id+"/grant", nil, 403)
 	manager.do("POST", "/api/auth/verify", map[string]string{"key": "test-admin"}, 200)
 	manager.do("POST", base+"/"+id+"/grant", nil, 200)
+}
+
+func TestAdministratorEmergencyReenrollment(t *testing.T) {
+	f := newAuthFixture(t)
+	k := f.at(t, "192.0.2.1")
+	k.do("POST", "/api/auth/login", map[string]string{"key": "test-admin"}, 200)
+	const base = "/api/admin/administrators"
+	item := k.do("POST", base, map[string]string{"name": "One", "username": "first"}, 200)
+	id := item["id"].(string)
+	a := f.at(t, "192.0.2.3")
+	a.login("first", item["password"].(string), 200)
+	renewed := k.do("POST", base+"/"+id+"/resume", nil, 200)
+	a.do("GET", "/api/auth/me", nil, 401)
+	a.login("first", item["password"].(string), 401)
+	a.login("first", renewed["password"].(string), 200)
+	a.do("POST", "/api/auth/password", map[string]string{"old": renewed["password"].(string), "new": "operator-password"}, 200)
+	k.do("POST", base+"/"+id+"/resume", nil, 409)
+	seed := a.do("POST", "/api/auth/totp/start", nil, 200)["secret"].(string)
+	a.do("POST", "/api/auth/totp/confirm", map[string]string{"code": testTOTP(t, seed, f.now)}, 200)
+	a.do("POST", base+"/"+id+"/reset", nil, 409)
+	for _, action := range []string{"suspend", "revoke"} {
+		k.do("POST", base+"/"+id+"/"+action, nil, 409)
+	}
+	k.do("POST", base+"/"+id+"/reset", nil, 200)
+	if k.do("GET", "/api/auth/console", nil, 200)["bootstrap"] != true {
+		t.Fatal("no recovery after reset")
+	}
+	a.do("GET", "/api/auth/me", nil, 401)
+}
+func TestWebAuthnAnonymousCapacity(t *testing.T) {
+	var c ceremonies
+	now := time.Now()
+	protected := c.issue(ceremony{Purpose: "password", Tenant: "one"}, now)
+	first := c.issue(ceremony{Purpose: "login"}, now)
+	var last string
+	for i := range 4096 {
+		last = c.issue(ceremony{Purpose: "login"}, now.Add(time.Duration(i+1)))
+	}
+	if last == "" {
+		t.Fatal("full public queue rejected new prompt")
+	}
+	if _, ok := c.take(first, now); ok {
+		t.Fatal("oldest not evicted")
+	}
+	if _, ok := c.take(protected, now); !ok {
+		t.Fatal("public queue evicted authenticated challenge")
+	}
+}
+
+func TestAdministratorDeviceBoundaryAndPasswordReset(t *testing.T) {
+	f := newAuthFixture(t)
+	id := f.user(t, "operator", true)
+	_, _, token, err := f.store.BindDevice(id, "Sample", "", "", "", store.AppInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := f.at(t, "192.0.2.21")
+	device.cookie = token
+	device.do("GET", "/api/admin/administrators", nil, 401)
+	device.do("POST", "/api/admin/administrators", map[string]string{"name": "Sample", "username": "sample"}, 401)
+	k := f.at(t, "192.0.2.20")
+	k.do("POST", "/api/auth/login", map[string]string{"key": "test-admin"}, 200)
+	for _, logout := range []bool{false, true} {
+		reply := k.do("POST", "/api/tenants/"+id+"/reset-password", map[string]bool{"logoutDevices": logout}, 200)
+		if _, _, _, err := f.store.LoginDevice("operator", reply["password"].(string), "New", "", "", "", store.AppInfo{}); err == nil {
+			t.Fatal("temporary password accepted by desktop")
+		}
+		_, err = f.store.LookupActiveDeviceByTokenHash(store.HashSHA256(token))
+		if (err == nil) == logout {
+			t.Fatalf("logout=%v, lookup=%v", logout, err)
+		}
+	}
 }

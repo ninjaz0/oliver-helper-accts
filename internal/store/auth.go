@@ -328,6 +328,19 @@ func temporaryPassword() (string, error) {
 
 // ResetPassword returns a temporary password, shown just once.
 func (s *Store) ResetPassword(tenant, actor string) (string, error) {
+	return s.resetPassword(tenant, actor, false)
+}
+
+// Continue only a pending first sign-in with a still-temporary password.
+// The key holder confirms the target. A concurrent enrollment wins.
+func (s *Store) ResumeAdministrator(tenant, actor string) (string, error) {
+	if actor != "platform_key" {
+		return "", ErrForbidden
+	}
+	return s.resetPassword(tenant, actor, true)
+}
+
+func (s *Store) resetPassword(tenant, actor string, resume bool) (string, error) {
 	temp, err := temporaryPassword()
 	if err != nil {
 		return "", err
@@ -342,6 +355,15 @@ func (s *Store) ResetPassword(tenant, actor string) (string, error) {
 	}
 	defer tx.Rollback()
 	now := s.Now().Unix()
+	if resume {
+		var pending bool
+		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE id=? AND is_admin=1 AND status='active' AND temp_password_until>0 AND totp_ready=0 AND NOT EXISTS(SELECT 1 FROM administrator_passkeys WHERE tenant_id=t.id)) AND NOT EXISTS(SELECT 1 FROM tenants WHERE `+usableAdmin+")", tenant, now).Scan(&pending); err != nil {
+			return "", err
+		}
+		if !pending {
+			return "", conflict("setup_changed", "设置状态已改变，请重新登录")
+		}
+	}
 	res, err := tx.Exec(`UPDATE tenants SET password_hash=?,key_version=key_version+1,temp_password_until=? WHERE id=? AND username<>''`, hash, now+tempPasswordTTL, tenant)
 	if err != nil {
 		return "", err

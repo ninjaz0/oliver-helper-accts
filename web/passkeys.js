@@ -7,7 +7,18 @@ export const canEnroll = () => supportsKeys() && Boolean(navigator.credentials.c
   globalThis.AuthenticatorAttestationResponse?.prototype.getPublicKey && AuthenticatorAttestationResponse.prototype.getAuthenticatorData);
 export const cancelled = err => ['NotAllowedError', 'AbortError'].includes(err?.name);
 
-export async function useKey({ purpose = 'login', options, conditional = false, signal, label = '' } = {}) {
+export async function useKey(options) {
+  try { return await requestKey(options); }
+  catch (err) {
+    if (cancelled(err) || err.name === 'APIError') throw err;
+    if (err.name === 'InvalidStateError') throw new Error('这台设备已添加通行密钥，请换一台设备。');
+    if (err.name === 'SecurityError') throw new Error('请从管理后台的正式网址使用通行密钥。');
+    if (err.name === 'NotSupportedError') throw new Error('请换用支持通行密钥的浏览器或设备。');
+    throw new Error('无法使用通行密钥，请重试或换一台设备。');
+  }
+}
+
+async function requestKey({ purpose = 'login', options, conditional = false, signal, label = '' } = {}) {
   const create = purpose === 'create';
   const prompt = options || await api.keyOptions(purpose, { signal });
   signal?.throwIfAborted();

@@ -90,17 +90,41 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await wait('[data-enroll-key]');
     };
     try {
+      let configRequests = 0;
+      await page.route('**/api/auth/console', route => {
+        if (++configRequests === 1) return route.abort();
+        return route.continue();
+      });
       await go();
       await click('#login-recovery');
+      assert.ok(configRequests >= 2);
       await fill('#login-key', 'test-admin');
       await click('#login-submit');
       await fill('#manager-name', '林舟');
       await fill('#manager-user', 'linzhou');
       await click('[form=manager-form]');
+      await wait('#step-new');
+      await page.reload();
+      await wait('#step-old');
+      await wait('#auth-step a[href*=recover]');
+      assert.equal(await $('#auth-step [data-leave]').evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
+      await shot('resume-login');
+      await click('#auth-step a[href*=recover]');
+      await fill('#login-key', 'test-admin');
+      await click('#login-submit');
+      await wait('#resume-person');
+      assert.match(await $('#resume-person').innerText(), /linzhou/);
+      await shot('resume-setup');
+      await click('[form=manager-form]');
+      await wait('#step-new');
+      assert.equal(await $('#step-old').count(), 0);
       await replace();
       assert.equal(await $('#auth-step [data-leave]').evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
       await shot('setup');
       await click('[data-enroll-key]');
+      await wait('#btn-logout');
+      await checkDelayedConfig(browser, base, password);
+      await go();
       await list();
       await click('#btn-primary-cta');
       await fill('#manager-name', '陈雨');
@@ -158,6 +182,15 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await click('[data-own-keys]');
       await click('#add-passkey');
       await fill('#key-label', '备用电脑');
+      await page.evaluate(() => {
+        const create = navigator.credentials.create.bind(navigator.credentials);
+        navigator.credentials.create = (...args) => {
+          navigator.credentials.create = create;
+          return Promise.reject(new DOMException('Already registered', 'InvalidStateError'));
+        };
+      });
+      await click('[form=manager-form]');
+      await wait('dialog[open] :text("这台设备已添加通行密钥")');
       await click('[form=manager-form]');
       await click('[data-rename-key="1"]');
       await fill('#key-label', '办公室电脑');
@@ -215,6 +248,12 @@ test('console enrollment, discoverable login, step-up and a second administrator
       async function change(action) {
         await click('.manager-list tr:has-text("江月") [popovertarget]');
         await click(`.manager-list tr:has-text("江月") [data-manager-action="${action}"]`);
+        if (action === 'password') {
+          assert.equal(await $('#reset-devices').isChecked(), true);
+          await shot('reset-password');
+          await $('#reset-devices').uncheck();
+        }
+        if (action === 'restore') assert.equal(await $('dialog[open] .review-copy').count(), 0);
         await click('#cfm-ok');
         await wait('#cfm-ok', { state: 'detached' });
       }
@@ -260,7 +299,41 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await wait('#login-user');
       await page.goto(base + '/admin/?recover');
       await wait('#login-key');
+      await fill('#login-key', 'test-admin');
+      await click('#login-submit');
+      await wait('#sidebar-nav');
+      await click('#sidebar-nav [data-tab=tenants]');
+      await click('[data-tab=administrators]');
+      await wait('.manager-list tr:has-text("林舟")');
+      await click('.manager-list tr:has-text("林舟") [popovertarget]');
+      await click('.manager-list tr:has-text("林舟") [data-manager-action="revoke"]');
+      await click('#cfm-ok');
+      await wait('.manager-list tr:has-text("林舟")', { state: 'detached' });
+      await click('#btn-primary-cta');
+      await click('[name=source][value=existing]');
+      await $('#manager-existing').selectOption({ label: '林舟 · linzhou' });
+      await click('[form=manager-form]');
+      await wait('.manager-list tr:has-text("林舟")');
+      await page.goto(base + '/admin/');
+      await wait('#btn-logout');
+      // End a pending verification from a different request's 401.
+      await advance();
+      await click('#sidebar-nav [data-tab=tenants]');
+      await click('[data-tab=administrators]');
+      await wait('.manager-list tr:has-text("林舟")');
+      await click('.manager-list tr:has-text("林舟") [popovertarget]');
+      await click('.manager-list tr:has-text("林舟") [data-manager-action="reset"]');
+      await click('#cfm-ok');
+      await wait('dialog[aria-label="验证身份"]');
+      await page.route('**/api/state', route => route.fulfill({ status: 401, json: {} }));
+      await page.evaluate(async () => {
+        const {api} = await import('/api.js');
+        await api.state().catch(() => {});
+      });
+      await wait('#login-user');
+      await wait('dialog[aria-label="验证身份"]', { state: 'detached' });
       assert.deepEqual(errors, []);
+      await checkSuggestions(browser, base);
     } catch (err) {
       console.error(errors, await page.locator('.form-error:visible,.modal__live:visible').allTextContents());
       throw err;
@@ -271,3 +344,68 @@ test('console enrollment, discoverable login, step-up and a second administrator
     assert.equal((await exit)[0], 0);
   }
 });
+
+// No system prompt is needed to check tab lifetime or error recovery.
+async function checkSuggestions(browser, base) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(10000);
+  await page.route('**/*', route => new URL(route.request().url()).origin === base ? route.continue() : route.abort());
+  await page.addInitScript(() => {
+    window.promptCount = 0;
+    window.stopped = 0;
+    const later = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => {
+      if (ms === 270000) window.renewPrompt = fn;
+      return later(fn, ms, ...args);
+    };
+    PublicKeyCredential.isConditionalMediationAvailable = async () => true;
+    navigator.credentials.get = async ({ signal, mediation }) => {
+      if (mediation !== 'conditional') throw new Error('unexpected prompt');
+      window.promptCount++;
+      if (window.promptCount === 3) {
+        const bytes = new Uint8Array([1]);
+        return { type: 'public-key', rawId: bytes, response: { clientDataJSON: bytes, authenticatorData: bytes, signature: bytes } };
+      }
+      return new Promise((_, reject) => signal.addEventListener('abort', () => {
+        window.stopped++;
+        reject(new DOMException('', 'AbortError'));
+      }));
+    };
+  });
+  try {
+    await page.goto(base + '/admin/');
+    await page.waitForFunction(() => window.promptCount === 1);
+    await page.fill('#login-user', 'someone');
+    await page.evaluate(() => window.renewPrompt());
+    await page.waitForFunction(() => window.promptCount === 2 && window.stopped === 1);
+    await page.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 301000;
+      document.dispatchEvent(new Event('visibilitychange'));
+      Date.now = now;
+    });
+    await page.waitForSelector('#login-error:not([hidden])');
+    await page.waitForFunction(() => window.promptCount === 4 && window.stopped === 2);
+    assert.equal(await page.inputValue('#login-user'), 'someone');
+  } finally { await page.close(); }
+}
+
+async function checkDelayedConfig(browser, base, password) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(10000);
+  let calls = 0;
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) return route.abort();
+    if (url.pathname === '/api/auth/console' && ++calls === 1) return;
+    return route.continue();
+  });
+  try {
+    await page.goto(base + '/admin/');
+    await page.fill('#login-user', 'linzhou');
+    await page.fill('#login-pass', password);
+    await page.click('#login-submit');
+    await page.waitForSelector('#login-submit:text("用通行密钥验证")');
+    assert.equal(calls, 2);
+  } finally { await page.close(); }
+}

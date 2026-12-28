@@ -75,11 +75,11 @@
 | `GET /api/admin/methods` | 本人的 `username, totp, keys[]`，每项含 `id, label, added, used` |
 | `POST /api/admin/passkeys/{purpose}/options`、`/finish` | `create` 登记，`verify` 重新验证。登记选项另含 `user`，已有编号用于排除重复登记。验证时编号限定为本人凭据 |
 | `POST /api/admin/passkeys/edit` | `{id,label}` 改名，`{id,remove:true}` 删除。至少保留一种第二步验证方式 |
-| `GET /api/admin/administrators` | `items[]` 包含 `id, name, username, status, accounts, devices, totp, passkeys, lastLogin`，其中 `accounts` 为有效账号去重数，`devices` 为未移除的电脑数 |
+| `GET /api/admin/administrators` | `items[]` 包含 `id, name, username, status, accounts, devices, totp, passkeys, lastLogin`，其中 `accounts` 为有效账号去重数，`devices` 为未移除的电脑数。临时密码尚未修改时有 `pending: true`，另有 `former[]` 供选择已撤权的专用身份 |
 | `POST /api/admin/administrators` | 提交 `name, username`，只在这次响应中返回 `id, password, validHours` |
-| `POST /api/admin/administrators/{id}/{action}` | `grant` 授权已有用户，`suspend` 停用，`restore` 恢复，`reset` 清除两种登录方式，`revoke` 撤权。密码重置沿用 `POST /api/tenants/{id}/reset-password` |
+| `POST /api/admin/administrators/{id}/{action}` | `grant` 授权已有用户，`suspend` 停用，`restore` 恢复，`reset` 清除两种登录方式，`revoke` 撤权，`resume` 仅供应急会话继续未完成的首次设置，重发临时密码。密码重置沿用 `POST /api/tenants/{id}/reset-password` |
 
-通行密钥响应提交 `attempt, type, id, clientData, authenticatorData`。登记补充 `publicKey`（SPKI）及可选的 `label`。验证补充 `signature` 和认证器返回的 `userHandle`，无账号登录必须带后者。二进制字段用不带填充的 base64url。质询 5 分钟内只能提交一次，验证失败返回 403 `passkey_invalid`，限流返回 429。管理员变更和登录方式管理需要最近 10 分钟的验证，首次设置使用受限会话。旧版 `reset-totp` 入口也执行登录方式重置及最后一人保护。
+通行密钥响应提交 `attempt, type, id, clientData, authenticatorData`。登记补充 `publicKey`（SPKI）及可选的 `label`。验证补充 `signature` 和认证器返回的 `userHandle`，无账号登录必须带后者。二进制字段用不带填充的 base64url。质询 5 分钟内只能提交一次，验证失败返回 403 `passkey_invalid`，限流返回 429。管理员变更和登录方式管理需要最近 10 分钟的验证，首次设置使用受限会话。旧版 `reset-totp` 同样清除两种登录方式。只有管理密钥会话可以重置最后一人的登录方式。删除通行密钥会结束本人的其他网页会话。
 
 ### `POST /api/auth/logout`
 - 请求：`{}`

@@ -273,7 +273,7 @@ func TestAdminSecondFactorAndFreshness(t *testing.T) {
 	c.do("GET", "/api/auth/me", nil, 401)
 	k := f.at(t, "198.51.100.9")
 	k.do("POST", "/api/auth/login", map[string]string{"key": "test-admin"}, 200)
-	k.do("POST", "/api/tenants/"+boss+"/reset-totp", nil, 409)
+	k.do("POST", "/api/tenants/"+boss+"/reset-totp", nil, 200)
 	f.user(t, "otherboss", true)
 	other := f.at(t, "198.51.100.11")
 	other.login("otherboss", "right-password", 200)

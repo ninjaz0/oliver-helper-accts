@@ -623,6 +623,7 @@ dialog.modal:has(.ann-layout) { width: min(980px, 100vw - 24px); }
 .person-name { padding: 0; border: 0; background: none; color: var(--ink); font: inherit; font-size: .9375rem; font-weight: 600; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
 .person-name:hover { text-decoration: underline; text-underline-offset: 3px; }
 #manager-form .segmented__item { justify-content: center; }
+.setup-links { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 #login-return, #auth-step [data-leave] { justify-self: center; align-self: center; justify-content: center; min-height: 44px; }
 .manager-list td { overflow-wrap: anywhere; }
 .manager-list td:nth-child(-n+2) { max-width: 18rem; }

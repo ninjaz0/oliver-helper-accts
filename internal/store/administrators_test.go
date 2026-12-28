@@ -33,7 +33,7 @@ func TestAdministratorGuards(t *testing.T) {
 	s := openTestStore(t)
 	a := readyAdministrator(t, s, "alice")
 	for _, action := range []string{"reset", "suspend", "revoke"} {
-		if err := s.ChangeAdministrator(a, action, "platform_key"); !errors.Is(err, ErrConflict) {
+		if err := s.ChangeAdministrator(a, action, "admin:"+a); !errors.Is(err, ErrConflict) {
 			t.Fatal(action, err)
 		}
 	}
@@ -227,6 +227,55 @@ func TestAdministratorCountsAndDemotion(t *testing.T) {
 		var active, dedicated, admin bool
 		if err := s.db.QueryRow("SELECT status='active',dedicated,is_admin FROM tenants JOIN administrator_directory ON tenant_id=id WHERE id=?", id).Scan(&active, &dedicated, &admin); err != nil || active != c.active || dedicated != (c.accounts+c.devices == 0) || admin {
 			t.Fatal(c.name, err, active, dedicated, admin)
+		}
+	}
+}
+
+func TestAdministratorRemovalSessions(t *testing.T) {
+	s := openTestStore(t)
+	id := readyAdministrator(t, s, "primary")
+	m, err := s.LoginMethods(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.CreateAdminTenantSession("other", id, m.Version, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.AddPasskey(id, "primary", "more", "another", []byte("fiction"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EditPasskey(id, "primary", "more", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = s.LookupSession("other"); !errors.Is(err, ErrNotFound) {
+		t.Fatal("other session retained")
+	}
+	if _, _, _, err = s.LookupSession("primary"); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestAdministratorBalanceAndRegrant(t *testing.T) {
+	s := openTestStore(t)
+	readyAdministrator(t, s, "staff")
+	for _, name := range []string{"retired", "funded"} {
+		id, _, err := s.CreateAdministrator(name, name, "platform_key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "funded" {
+			if _, err = s.AdjustWallet(id, 100, 0, "sample", "sample", "platform_key"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = s.ChangeAdministrator(id, "revoke", "platform_key"); err != nil {
+			t.Fatal(err)
+		}
+		var active bool
+		if err = s.db.QueryRow("SELECT status='active' FROM tenants WHERE id=?", id).Scan(&active); err != nil || active != (name == "funded") {
+			t.Fatal(name, err, active)
+		}
+		if err = s.ChangeAdministrator(id, "grant", "platform_key"); err != nil {
+			t.Errorf("%s regrant: %v", name, err)
 		}
 	}
 }

@@ -1233,10 +1233,14 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return nil, err
 	}
-	if oldKind == UserKindExclusive || in.UserKind == UserKindExclusive {
-		return devices, s.commitExclusive(tx, id, "", true)
+	return devices, s.commitTenantChange(tx, id, oldKind == UserKindExclusive || in.UserKind == UserKindExclusive)
+}
+
+func (s *Store) commitTenantChange(tx *sql.Tx, id string, exclusive bool) error {
+	if exclusive {
+		return s.commitExclusive(tx, id, "", true)
 	}
-	return devices, tx.Commit()
+	return tx.Commit()
 }
 
 func (s *Store) CreatePool(name, desc string, accountIDs []string, actor string) (string, error) {

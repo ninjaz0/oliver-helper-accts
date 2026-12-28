@@ -171,7 +171,7 @@ export async function showSteps(root, restricted, { done, leave, temporary, auth
  */
 export function createVerifier(byKey) {
   let open;
-  return () => open ??= new Promise((resolve) => {
+  const verify = () => open ??= new Promise((resolve) => {
     const key = byKey(), dialog = document.createElement('dialog');
     dialog.className = 'modal modal--compact';
     dialog.setAttribute('aria-label', '验证身份');
@@ -191,6 +191,7 @@ export function createVerifier(byKey) {
       life.abort();
       prompt?.abort();
       open = undefined;
+      verify.cancel = undefined;
       input.value = '';
       dialog.querySelector('.toast-live').replaceChildren();
       fadeAway(dialog);
@@ -198,6 +199,7 @@ export function createVerifier(byKey) {
       dialog.remove();
       resolve(ok);
     };
+    verify.cancel = () => finish(false);
     document.body.append(dialog);
     fluid(dialog);
     const form = dialog.querySelector('form'), error = form.querySelector('[data-error]');
@@ -264,11 +266,13 @@ export function createVerifier(byKey) {
           await useKey({ purpose: 'verify', signal: prompt.signal });
           if (!byCode) finish(true);
         } catch (err) {
+          if (err.status === 401) { finish(false); return; }
           if (!finished && !byCode && !cancelled(err)) { error.textContent = err.message; error.hidden = false; }
         } finally { setBusy(use, false); }
       };
       choose(false);
       use.click();
-    }).catch(() => { /* The existing code form remains available. */ });
+    }).catch(err => { if (err.status === 401) finish(false); });
   });
+  return verify;
 }
