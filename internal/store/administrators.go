@@ -1,0 +1,212 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Ownership is still tenants.is_admin. The directory remembers which accounts
+// were created solely for the console, even after their role is removed.
+const administratorSchema = `
+CREATE TABLE IF NOT EXISTS administrator_directory (
+ tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+ dedicated INTEGER NOT NULL DEFAULT 0,
+ last_login INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS administrator_passkeys (
+ credential TEXT PRIMARY KEY,
+ tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+ label TEXT NOT NULL,
+ public_key BLOB NOT NULL,
+ counter INTEGER NOT NULL,
+ added INTEGER NOT NULL,
+ used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS administrator_keys_owner ON administrator_passkeys(tenant_id);
+`
+
+const customerTenant = ` NOT IN (SELECT tenant_id FROM administrator_directory WHERE dedicated=1) `
+const usableAdmin = `is_admin=1 AND status='active' AND password_hash<>'' AND username<>'' AND
+ (temp_password_until=0 OR temp_password_until>?) AND
+ (totp_ready=1 OR EXISTS(SELECT 1 FROM administrator_passkeys WHERE tenant_id=tenants.id))`
+
+func (s *Store) HasAdministrator() (bool, error) {
+	var ready bool
+	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM tenants WHERE "+usableAdmin+")", s.Now().Unix()).Scan(&ready)
+	return ready, err
+}
+
+// Called before the change while the SQLite immediate write transaction is held.
+func guardAdminTx(tx *sql.Tx, id, actor string, now int64, leaving bool) error {
+	if leaving && actor == "admin:"+id {
+		return conflict("self_lockout", "不能停用自己或撤销自己的管理员权限")
+	}
+	var last bool
+	if err := tx.QueryRow("SELECT count(*)=1 AND coalesce(max(id=?),0) FROM tenants WHERE "+usableAdmin, id, now).Scan(&last); err != nil {
+		return err
+	}
+	if last {
+		return conflict("last_admin", "请先让另一位管理员完成登录设置")
+	}
+	return nil
+}
+
+type Administrator struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Username  string `json:"username"`
+	Status    string `json:"status"`
+	TOTP      bool   `json:"totp"`
+	Passkeys  int    `json:"passkeys"`
+	LastLogin string `json:"lastLogin"`
+}
+
+func (s *Store) Administrators() ([]Administrator, error) {
+	out := []Administrator{}
+	err := eachRow(s.db, `SELECT t.id,t.name,t.username,t.status,t.totp_ready,
+ (SELECT count(*) FROM administrator_passkeys WHERE tenant_id=t.id),
+ coalesce(d.last_login,(SELECT max(at) FROM auth_events WHERE tenant_id=t.id AND ok=1 AND kind='web'),0)
+ FROM tenants t LEFT JOIN administrator_directory d ON d.tenant_id=t.id WHERE t.is_admin=1 ORDER BY t.created_at,t.id`, func(rows *sql.Rows) error {
+		var a Administrator
+		var at int64
+		if err := rows.Scan(&a.ID, &a.Name, &a.Username, &a.Status, &a.TOTP, &a.Passkeys, &at); err != nil {
+			return err
+		}
+		a.LastLogin = FormatTime(at)
+		out = append(out, a)
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) CreateAdministrator(name, username, actor string) (string, string, error) {
+	name = strings.TrimSpace(name)
+	u, err := validateUsername(username)
+	if err != nil {
+		return "", "", err
+	}
+	if name == "" || len([]rune(name)) > 64 || u == "" {
+		return "", "", fmt.Errorf("%w: 请填写名字和账号，名字最多 64 个字", ErrInvalid)
+	}
+	temp, err := temporaryPassword()
+	if err != nil {
+		return "", "", err
+	}
+	hash, err := HashPassword(temp)
+	if err != nil {
+		return "", "", err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback()
+	now, id := s.Now().Unix(), NewID("ten")
+	if _, err = tx.Exec(`INSERT INTO tenants(id,name,username,password_hash,temp_password_until,is_admin,created_at) VALUES(?,?,?,?,?,1,?)`, id, name, u, hash, now+tempPasswordTTL, now); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return "", "", fmt.Errorf("%w: 名字或账号已被占用", ErrConflict)
+		}
+		return "", "", err
+	}
+	if _, err = tx.Exec("INSERT INTO administrator_directory(tenant_id,dedicated) VALUES(?,1)", id); err != nil {
+		return "", "", err
+	}
+	if err = s.recordAuditTx(tx, id, actor, "添加管理员", "tenant", id, name, now); err != nil {
+		return "", "", err
+	}
+	return id, temp, tx.Commit()
+}
+
+func clearMethodsTx(tx *sql.Tx, id string) error {
+	if _, err := tx.Exec("DELETE FROM administrator_passkeys WHERE tenant_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM auth_limits WHERE key=?", totpKey(id)); err != nil {
+		return err
+	}
+	return requireOneRow(tx.Exec("UPDATE tenants SET totp_ready=0,enc_totp=NULL,totp_last=0,key_version=key_version+1 WHERE id=?", id))
+}
+
+func (s *Store) ChangeAdministrator(id, action, actor string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var admin, dedicated, configured bool
+	var status string
+	err = tx.QueryRow(`SELECT t.is_admin,t.status,coalesce(d.dedicated,0),t.username<>'' AND t.password_hash<>'' FROM tenants t LEFT JOIN administrator_directory d ON d.tenant_id=t.id WHERE t.id=?`, id).Scan(&admin, &status, &dedicated, &configured)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	now := s.Now().Unix()
+	if admin == (action == "grant") {
+		return conflict("role_changed", "管理员权限已变更，请刷新")
+	}
+	if action == "suspend" || action == "revoke" || action == "reset" {
+		if err = guardAdminTx(tx, id, actor, now, action != "reset"); err != nil {
+			return err
+		}
+	}
+	var label string
+	switch action {
+	case "grant":
+		if !configured || status != "active" || dedicated {
+			return fmt.Errorf("%w: 请选择已启用并设有密码的用户", ErrInvalid)
+		}
+		if err = openOrderTx(tx, id); err != nil {
+			return err
+		}
+		var mixed bool
+		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND ends_at>?)", id, now).Scan(&mixed); err != nil {
+			return err
+		}
+		if mixed {
+			return conflict("exclusive_active", "该用户仍有有效的独享账号")
+		}
+		label = "授予管理员权限"
+		_, err = tx.Exec("UPDATE tenants SET is_admin=1,key_version=key_version+1 WHERE id=?", id)
+	case "suspend", "restore":
+		status, label = "active", "恢复管理员"
+		if action == "suspend" {
+			status, label = "suspended", "停用管理员"
+			if err = cancelBudgetResumesTx(tx, id); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Exec("UPDATE tenants SET status=?,key_version=key_version+1 WHERE id=?", status, id)
+	case "reset", "revoke":
+		label = "重置登录方式"
+		if err = clearMethodsTx(tx, id); err != nil {
+			return err
+		}
+		if action == "revoke" {
+			label = "撤销管理员权限"
+			_, err = tx.Exec("UPDATE tenants SET is_admin=0,status=CASE WHEN ? THEN 'suspended' ELSE status END WHERE id=?", dedicated, id)
+		}
+	default:
+		return ErrInvalid
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec("DELETE FROM sessions WHERE tenant_id=?", id); err != nil {
+		return err
+	}
+	if err = s.recordAuditTx(tx, id, actor, label, "tenant", id, "", now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func markAdminLogin(q interface {
+	Exec(string, ...any) (sql.Result, error)
+}, id string, now int64) error {
+	_, err := q.Exec(`INSERT INTO administrator_directory(tenant_id,last_login) VALUES(?,?) ON CONFLICT(tenant_id) DO UPDATE SET last_login=excluded.last_login`, id, now)
+	return err
+}

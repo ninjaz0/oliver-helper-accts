@@ -117,6 +117,7 @@ type Server struct {
 	egress              *egressServer
 	ip                  *ipServer
 	puzzles             *puzzles
+	ceremonies          ceremonies
 	pay                 PaymentChannel
 	publicURL           string
 	proofs              proofs
@@ -532,18 +533,34 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	role, restricted, verified := "tenant", "", false
 	if admin {
 		role = "platform"
-		ready, err := s.store.HasTOTP(tid)
+		methods, err := s.store.LoginMethods(tid)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
 		}
 		switch {
-		case !ready:
+		case methods.Version != version:
+			writeErr(w, 401, "登录状态已变更，请重新登录")
+			return
+		case !methods.TOTP && len(methods.Keys) == 0:
 			restricted = store.RestrictTOTP
-		case strings.TrimSpace(body.Code) == "":
+		case !methods.TOTP || strings.TrimSpace(body.Code) == "":
 			// The password was right. The attempt stays counted until the
 			// code is right too, so codes cannot be guessed freely.
-			writeCode(w, http.StatusUnauthorized, "totp_required", "请输入两步验证码")
+			reply := map[string]any{"code": "totp_required", "error": "请输入两步验证码", "totp": methods.TOTP}
+			if len(methods.Keys) > 0 {
+				if _, ok := s.relyingParty(r); ok {
+					options := s.newPrompt(w, r, "password", authCtx{selfTenantID: tid}, methods)
+					if options == nil {
+						return
+					}
+					reply["passkey"] = options
+				}
+				if !methods.TOTP {
+					reply["error"] = "请使用通行密钥登录"
+				}
+			}
+			writeJSON(w, http.StatusUnauthorized, reply)
 			return
 		default:
 			wait, err := s.store.CheckTOTP(tid, body.Code)
@@ -1168,16 +1185,6 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if body.Password != "" || body.IsAdmin != nil {
-		admin, err := s.store.IsAdmin(id)
-		if err != nil {
-			writeStoreErr(w, err)
-			return
-		}
-		if (body.Password != "" || *body.IsAdmin != admin) && !s.fresh(w, a) {
-			return
-		}
-	}
 	// Missing review data never authorizes removing an existing binding.
 	if pools != nil && body.UnbindDigests == nil {
 		body.UnbindDigests = map[string]string{}
@@ -1193,6 +1200,7 @@ func (s *Server) handleTenantUpdate(w http.ResponseWriter, r *http.Request, a au
 		}
 	}
 	devices, err := s.store.UpdateTenantWithSync(id, store.TenantInput{
+		RequireAdminProof:   !a.info.Fresh(s.store.Now().Unix()),
 		UserKind:            body.UserKind,
 		ExclusiveAutoSwitch: body.ExclusiveAutoSwitch,
 		IsAdmin:             body.IsAdmin,

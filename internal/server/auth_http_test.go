@@ -217,7 +217,7 @@ func TestAdminKeyLimitAndAlert(t *testing.T) {
 	f.now = f.now.Add(15 * time.Minute)
 	b.do("POST", "/api/auth/login", map[string]string{"key": "test-admin"}, 200)
 	out := b.do("GET", "/api/admin/alerts", nil, 200)
-	if n := len(out["alerts"].([]any)); n != 2 {
+	if n := len(out["alerts"].([]any)); n != 1 {
 		t.Fatal(out)
 	}
 }
@@ -273,6 +273,12 @@ func TestAdminSecondFactorAndFreshness(t *testing.T) {
 	c.do("GET", "/api/auth/me", nil, 401)
 	k := f.at(t, "198.51.100.9")
 	k.do("POST", "/api/auth/login", map[string]string{"key": "test-admin"}, 200)
+	k.do("POST", "/api/tenants/"+boss+"/reset-totp", nil, 409)
+	f.user(t, "otherboss", true)
+	other := f.at(t, "198.51.100.11")
+	other.login("otherboss", "right-password", 200)
+	seed := other.do("POST", "/api/auth/totp/start", nil, 200)["secret"].(string)
+	other.do("POST", "/api/auth/totp/confirm", map[string]string{"code": testTOTP(t, seed, f.now)}, 200)
 	k.do("POST", "/api/tenants/"+boss+"/reset-totp", nil, 200)
 	if out := f.at(t, "198.51.100.7").login("boss", "right-password", 200); out["restricted"] != "totp" {
 		t.Fatal(out)

@@ -24,7 +24,7 @@ type ChurnFacts struct {
 }
 
 func (s *Store) ChurnIDs(ctx context.Context, after string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tenants WHERE id>? ORDER BY id LIMIT 64`, after)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tenants WHERE id`+customerTenant+` AND id>? ORDER BY id LIMIT 64`, after)
 	if err != nil {
 		return nil, err
 	}

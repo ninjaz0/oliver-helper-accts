@@ -400,7 +400,7 @@ func eachRow(q reader, query string, scan func(*sql.Rows) error, args ...any) er
 
 func levelUsers(q reader, levels []Level) ([]LevelUser, error) {
 	rows, err := q.Query(`SELECT t.id,COALESCE(s.spent,0),COALESCE(m.at_least,0) FROM tenants t LEFT JOIN (` + spentSQL + ` GROUP BY tenant_id) s ON s.tenant_id=t.id
- LEFT JOIN member_users m ON m.tenant_id=t.id WHERE t.is_admin=0 ORDER BY t.created_at,t.id`)
+ LEFT JOIN member_users m ON m.tenant_id=t.id WHERE t.is_admin=0 AND t.id` + customerTenant + ` ORDER BY t.created_at,t.id`)
 	if err != nil {
 		return nil, err
 	}

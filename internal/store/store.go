@@ -850,6 +850,9 @@ type TenantPoolInput struct {
 // TenantInput carries tenant settings. Tenants themselves never expire: each
 // pool binding carries its own expiry. A nil Pools leaves bindings untouched.
 type TenantInput struct {
+	// A browser without a recent proof cannot change credentials, privileges
+	// or an administrator's status. Check the current role inside the write.
+	RequireAdminProof   bool
 	UserKind            string
 	ExclusiveAutoSwitch *bool
 	Name                string
@@ -1038,7 +1041,8 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 
 	var curUser, curPW, oldMode, oldSingle, oldKind string
 	var curAdmin bool
-	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin, user_kind FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin, &oldKind); errors.Is(err, sql.ErrNoRows) {
+	var oldStatus string
+	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin, user_kind,status FROM tenants WHERE id=? AND id`+customerTenant, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin, &oldKind, &oldStatus); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -1096,6 +1100,19 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if in.IsAdmin != nil {
 		isAdmin = *in.IsAdmin
 	}
+	if in.RequireAdminProof && (newPWHash != "" || isAdmin != curAdmin || curAdmin && in.Status != oldStatus) {
+		return nil, coded(ErrForbidden, "verify_required", "此操作需要重新验证身份")
+	}
+	if curAdmin && (!isAdmin || in.Status == "suspended" && oldStatus == "active") {
+		if err := guardAdminTx(tx, id, actor, now, true); err != nil {
+			return nil, err
+		}
+		if !isAdmin {
+			if err := clearMethodsTx(tx, id); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if isAdmin && !curAdmin {
 		if err := openOrderTx(tx, id); err != nil {
 			return nil, err
@@ -1103,8 +1120,8 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	}
 	// A confirmed password must not outlast a suspension, however short.
 	res, err := tx.Exec(
-		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=key_version+(?<>'' OR status='active' AND ?<>'active') WHERE id=?`,
-		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, in.Status, id,
+		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=key_version+(is_admin<>? OR ?<>'' OR status='active' AND ?<>'active') WHERE id=?`,
+		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, isAdmin, newPWHash, in.Status, id,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {

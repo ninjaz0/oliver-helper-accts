@@ -148,6 +148,7 @@ func (p *puzzles) solved(token, answer string) bool {
 
 // The few things a restricted session may still do.
 var restrictedRoutes = map[string]bool{
+	"POST /api/admin/passkeys/create/options": true, "POST /api/admin/passkeys/create/finish": true,
 	"GET /api/auth/me": true, "POST /api/auth/password": true, "POST /api/auth/totp/start": true, "POST /api/auth/totp/confirm": true,
 }
 
@@ -193,6 +194,7 @@ func (s *Server) requireFresh(next func(http.ResponseWriter, *http.Request, auth
 }
 
 func (s *Server) registerAuthRoutes(mux *http.ServeMux) {
+	s.registerAdministratorRoutes(mux)
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	mux.HandleFunc("POST /api/auth/password", s.requireAuth(false, s.handlePassword))
 	mux.HandleFunc("GET /api/auth/sessions", s.requireAuth(false, s.handleSessions))
@@ -505,11 +507,14 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request, a authCtx)
 }
 
 func (s *Server) handleTOTPStart(w http.ResponseWriter, r *http.Request, a authCtx) {
+	if a.info.Restricted != store.RestrictTOTP && !s.fresh(w, a) {
+		return
+	}
 	if a.selfTenantID == "" {
 		writeErr(w, http.StatusBadRequest, "请使用管理员账号登录后设置两步验证")
 		return
 	}
-	seed, err := s.store.StartTOTP(a.selfTenantID)
+	seed, err := s.store.StartTOTP(a.selfTenantID, a.session)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -523,6 +528,9 @@ func (s *Server) handleTOTPConfirm(w http.ResponseWriter, r *http.Request, a aut
 		Code string `json:"code"`
 	}
 	if !decodeStrictJSON(w, r, &in, "请输入两步验证码") {
+		return
+	}
+	if a.info.Restricted != store.RestrictTOTP && !s.fresh(w, a) {
 		return
 	}
 	if a.selfTenantID == "" {
@@ -565,7 +573,7 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request, a a
 }
 
 func (s *Server) handleResetTOTP(w http.ResponseWriter, r *http.Request, a authCtx) {
-	if err := s.store.ResetTOTP(r.PathValue("id"), a.actor()); err != nil {
+	if err := s.store.ChangeAdministrator(r.PathValue("id"), "reset", a.actor()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
