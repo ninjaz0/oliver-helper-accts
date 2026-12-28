@@ -51,6 +51,7 @@ type FinanceCard struct {
 	Deleted    bool            `json:"deleted"`
 	Order      string          `json:"order,omitempty"`
 	Direct     bool            `json:"direct,omitempty"`
+	SelfUse    bool            `json:"selfUse,omitempty"`
 	Stock      bool            `json:"stock,omitempty"`
 	Missing    bool            `json:"missing,omitempty"`
 	Cost       FinanceRecord   `json:"cost"`
@@ -260,6 +261,11 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 			if i == 0 {
 				sale = direct
 			}
+			if d.selfUse {
+				// Its cost is part of the direct accounts, so it is listed there.
+				f.SelfUse = f.SelfUse || i == 0
+				continue
+			}
 			e := b.records["sale:"+d.ref]
 			e.Ref, e.Day = d.ref, finDay(d.at)
 			f.Direct = true
@@ -392,7 +398,7 @@ func (r *FinanceReport) Accounts(filter, id string, offset int) ([]FinanceCard, 
 	var page []FinanceCard
 	total := 0
 	for _, c := range r.cards {
-		if id != "" && c.ID != id || filter == "missing" && !c.Missing || filter == "blank" && c.Cost.Amount != nil || filter == "stock" && !c.Stock || filter == "direct" && !c.Direct {
+		if id != "" && c.ID != id || filter == "missing" && !c.Missing || filter == "blank" && c.Cost.Amount != nil || filter == "stock" && !c.Stock || filter == "direct" && !c.Direct && !c.SelfUse {
 			continue
 		}
 		if total >= offset && len(page) < 50 {

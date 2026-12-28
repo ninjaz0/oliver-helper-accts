@@ -66,7 +66,7 @@ const actionText = {
 };
 const alertNames = {
   order_help: '用户申请售后', auto_reissue_limit: '自动补发已达上限', product_unlisted: '商品已下架', coupon_twice: '一张优惠券用了两次', gift_guessing: '兑换码被反复尝试', team_payment: '拼团付款没能下单，钱已留在余额',
-  account_guessing: '账号被反复尝试登录', totp_guessing: '两步验证码多次输错', admin_key_used: '使用了管理密钥', admin_key_failed: '管理密钥登录失败', signup_burst: '邀请码短时间大量注册', large_adjust: '大额手动加款',
+  account_guessing: '账号被反复尝试登录', totp_guessing: '两步验证码多次输错', passkey_counter: '通行密钥计数异常', admin_key_used: '使用了管理密钥', admin_key_failed: '管理密钥登录失败', signup_burst: '邀请码短时间大量注册', large_adjust: '大额手动加款',
   payment_foreign: '收到其他站点的支付通知', payment_mismatch: '付款与充值单不一致', payment_unknown: '付款找不到充值单', refund_unclear: '退款结果不明确', wallet_mismatch: '钱包与流水不一致',
 };
 const views = [['overview', '概览'], ['orders', '订单'], ['products', '商品'], ['users', '余额'], ['topups', '充值'], ['entries', '流水'], ['invites', '邀请'], ['groups', '优惠'], ['alerts', '提醒'], ['settings', '设置']];
@@ -918,7 +918,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
 
   function editInvite(v) {
     const mine = v?.tenantId;
-    edit(v ? '编辑邀请码 ' + v.code : '新建邀请码', `${v ? '' : field('i-owner', '归属', `<select class="select" id="i-owner"><option value="">官方邀请码（不产生返利）</option>${(snapshot()?.tenants || []).filter(t => !t.isAdmin).map(t =>
+    edit(v ? '编辑邀请码 ' + v.code : '新建邀请码', `${v ? '' : field('i-owner', '归属', `<select class="select" id="i-owner"><option value="">官方邀请码（不产生返利）</option>${(snapshot()?.tenants || []).filter(t => !t.isAdmin && !t.staff).map(t =>
         `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}</select>`, '为用户新建会替换其原邀请码，已有邀请关系不变')}
       ${field('i-note', '备注', input('i-note', v?.note, 'maxlength="100"'))}
       <div class="form-grid">${field('i-max', '人数上限', input('i-max', v?.maxUses || 0, 'type="number" min="0"'), '0 为不限')}${field('i-end', '有效期至', input('i-end', v?.expiresAt ? localDay(v.expiresAt) : '', 'type="date"'), '留空为长期')}</div>

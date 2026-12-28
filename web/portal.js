@@ -1,3 +1,4 @@
+import { useKey, supportsKeys, cancelled } from './passkeys.js';
 import {
   api, consumeSessionChangeNotice, createLatestRequest, createServerClock,
   createStatePoller, setUnauthorizedHandler, watchSessionChanges,
@@ -148,6 +149,7 @@ function startPortal() {
   $('#btn-reg-toggle').onclick = () => reveal($('#btn-reg-toggle'), $('#reg-pass'), $('#reg-pass').type === 'password');
   $('#portal-login-form').onsubmit = login;
   $('#portal-login-form').oninput = e => {
+    if (['portal-key', 'portal-user'].includes(e.target.id)) clearAdminPrompt();
     if (e.target.value.trim() || (e.target.id === 'portal-key' && e.target.value)) clearInvalid(e.target);
     if (!$('#portal-login-form [aria-invalid]')) $('#portal-login-error').hidden = true;
   };
@@ -452,8 +454,15 @@ function clearRegister() {
   forgetLook();
 }
 
+let adminPrompt;
+function clearAdminPrompt() {
+  adminPrompt?.remove();
+  adminPrompt = null;
+}
+
 function resetLogin() {
   $('#portal-login-form').reset();
+  clearAdminPrompt();
   clearRegister();
   $('#portal-code-field').hidden = true;
   $('#register-error').hidden = true;
@@ -590,8 +599,36 @@ async function login(e) {
   } catch (err) {
     if (epoch !== state.epoch) return;
     if (err.code === 'totp_required') {
-      $('#portal-code-field').hidden = false;
-      setTimeout(() => $('#portal-code').focus());
+      const canUseCode = err.totp !== false;
+      $('#portal-code-field').hidden = !canUseCode;
+      clearAdminPrompt();
+      if (err.passkey && supportsKeys()) {
+        const use = document.createElement('button');
+        use.type = 'button';
+        adminPrompt = use;
+        use.id = 'portal-passkey';
+        use.className = 'btn btn--block btn--lg';
+        use.textContent = '用通行密钥验证';
+        btn.before(use);
+        use.onclick = async () => {
+          error.hidden = true;
+          setBusy(use, true, '等待验证…');
+          btn.disabled = true;
+          try {
+            await useKey({ options: err.passkey });
+            if (epoch === state.epoch) { resetLogin(); window.location.href = '/admin/'; }
+          } catch (problem) {
+            if (!cancelled(problem)) {
+              clearAdminPrompt();
+              error.textContent = problem.message;
+              error.hidden = false;
+            }
+          } finally { setBusy(use, false); btn.disabled = false; }
+        };
+        use.focus();
+        return;
+      }
+      if (canUseCode) setTimeout(() => $('#portal-code').focus());
     }
     $('#portal-code').value = '';
     error.textContent = err.message;

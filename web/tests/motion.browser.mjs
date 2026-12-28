@@ -1307,7 +1307,7 @@ test('a device that disappeared while asking cannot be switched', async () => {
   assert.equal(requests.some(([url]) => url.endsWith('/exclusive/current')), false);
 });
 
-test('the console remembers the successful method but drops all login fields on sign-out', async () => {
+test('the console defaults to account login and drops all fields on sign-out', async () => {
   page.setDefaultTimeout(4000);
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.route('https://motion.test/admin/', route => route.fulfill({ path: new URL('../admin/index.html', import.meta.url).pathname }));
@@ -1321,14 +1321,14 @@ test('the console remembers the successful method but drops all login fields on 
       pools: [], devices: [], tenants: [], accounts: [], grants: [], tokenEvents: [], auditLogs: [], swapRequests: [] } });
   });
   await page.goto('https://motion.test/admin/');
-  await page.locator('[data-login-mode=account]').click();
+  assert.equal(await page.locator('#login-key').isVisible(), false);
   await page.locator('#login-user').fill('example-user');
   await page.locator('#login-pass').fill('example-password');
   await page.locator('#login-submit').click();
   await page.locator('#btn-logout').click();
   await page.locator('#view-login').waitFor();
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('#login-form input')].map(el => el.value)), ['', '', '', '']);
-  assert.deepEqual(await page.evaluate(() => ({ ...localStorage })), { 'accts-login-mode': 'account' });
+  assert.deepEqual(await page.evaluate(() => ({ ...localStorage })), {});
   await page.reload();
   await page.locator('#login-user').waitFor();
   assert.equal(await page.evaluate(() => document.activeElement.id), 'login-user');
@@ -2372,6 +2372,7 @@ test('a gift that was accepted before opens in front of the team, not instead of
   await page.locator('#register-form [type=submit]').click();
   await page.locator('#portal-modal[open]').waitFor();
   assert.match(await page.locator('#portal-modal').textContent(), /兑换/);
+  await page.locator('[data-team-join]').waitFor({ state: 'attached' }); // its own request may answer later
   assert.equal(await page.locator('[data-team-join]').count(), 1);
 });
 

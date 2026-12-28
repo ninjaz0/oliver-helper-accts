@@ -50,22 +50,22 @@ const windows = [{ name: '5 小时', seconds: five, remaining: 57, resetAt: iso(
 test('the chart says the numbers of now, marks old ones, and names days only for a month', () => {
   const html = quotaChart({ windows, now });
   assert.match(html, /19:00 重置<strong class="num">57%/);
-  assert.match(html, /qc__now is-old">2 小时前<strong class="num">&lt;1%/);
+  assert.match(html, /trace__now is-old">2 小时前<strong class="num">&lt;1%/);
   assert.match(html, /aria-valuetext="5 小时还剩 57%，本周还剩 &lt;1%"/);
-  assert.equal(html.match(/qc__dot is-old/g).length, 1);
+  assert.equal(html.match(/trace__dot is-old/g).length, 1);
   assert.match(quotaChart({ windows: [{ ...windows[0], resetAt: iso(now + 7 * H) }], now }), />01:00 重置</, 'an hour, although it is tomorrow');
   assert.match(quotaChart({ windows: [{ ...windows[1], resetAt: iso(now + 7 * H), old: undefined, remaining: 5 }], now }), />12 月 25 日 重置</);
-  assert.doesNotMatch(html, /每天最低|qc__bar|NaN|Infinity|undefined/);
+  assert.doesNotMatch(html, /每天最低|trace__bar|NaN|Infinity|undefined/);
   const month = quotaChart({ windows, now, range: 'month' });
   assert.equal(month.match(/每天最低/g).length, 1, 'not for the week');
-  assert.equal(month.match(/class="qc__bar"/g).length, 1);
+  assert.equal(month.match(/class="trace__bar"/g).length, 1);
   assert.match(quotaChart({ windows: [{ name: '5 小时', seconds: five, remaining: null, resetAt: iso(now - H), old: { remaining: null, age: '' }, rows: [] }], now }), /17:00 已重置/);
   assert.match(quotaChart({ windows: [{ ...windows[0], name: '<b>', rows: [] }], now, failed: true }), /&lt;b&gt;[^]*图表读取失败[^]*data-quota-retry/);
 });
 
 test('a lone reading between two gaps is a spot', () => {
   const one = quotaChart({ now, windows: [{ ...windows[0], rows: [[now - 9 * H, now - 9 * H, 80, now - 5 * H], [now - H, now, 57, now + H]] }] });
-  assert.equal(one.match(/qc__spot/g).length, 1);
+  assert.equal(one.match(/trace__spot/g).length, 1);
 });
 
 const card = { id: 'e', email: 'a@example.test', planType: 'plus', status: 'assigned', tenantId: 'u', createdAt: iso(now - DAY), endsAt: iso(now + 9 * DAY), quotaValidUntil: iso(now + H), quotaUpdatedAt: iso(now - 60),
@@ -77,12 +77,12 @@ test('the pane asks once for each reading and shows what it knows meanwhile', as
   const chart = createQuotaChart({ clock, load: (id, from, { signal }) => { asked.push([id, from, signal]); return answer(); }, changed: () => { drawn++; } });
   const pane = (over = {}) => accountDetail(accountItems({ exclusiveAccounts: [{ ...card, ...over }] }, { clock })[0], { clock, chart: chart.html });
   const settle = () => new Promise(r => setTimeout(r, 5));
-  assert.match(pane(), /data-key="quota-chart"[^]*70%[^]*41%/);
+  assert.match(pane(), /data-key="remaining"[^]*70%[^]*41%/);
   assert.doesNotMatch(pane(), /detail__windows|读取失败/);
   assert.equal(asked.length, 1, 'drawing again asks nobody');
   await settle();
   assert.equal(drawn, 1);
-  assert.equal(pane().match(/qc__line/g).length, 3, 'the history, and the newest reading of both');
+  assert.equal(pane().match(/trace__line/g).length, 3, 'the history, and the newest reading of both');
   chart.choose('week');
   assert.match(pane(), /aria-pressed="true" data-quota-range="week"/);
   assert.equal(asked.length, 2, 'more days');
@@ -95,7 +95,7 @@ test('the pane asks once for each reading and shows what it knows meanwhile', as
   await settle();
   const failed = pane({ quotaUpdatedAt: iso(now - 30) });
   assert.match(failed, /图表读取失败/);
-  assert.equal(failed.match(/qc__line/g).length, 3, 'what was there stays');
+  assert.equal(failed.match(/trace__line/g).length, 3, 'what was there stays');
   assert.equal(asked.length, 3, 'not over and over');
   chart.retry(); pane({ quotaUpdatedAt: iso(now - 30) });
   assert.equal(asked.length, 4);
@@ -140,7 +140,7 @@ test('leaving the chart restores the accessible current reading', t => {
   const area = { contains: () => false, setAttribute: (k, v) => { attrs[k] = String(v); } };
   const root = {
     classList: { toggle() {} }, querySelectorAll: () => [],
-    querySelector: sel => sel === '.qc__area' ? area : cross,
+    querySelector: sel => sel === '.trace__area' ? area : cross,
     addEventListener: (key, fn) => { handlers[key] = fn; },
   };
   globalThis.document = { querySelector: () => root };
@@ -171,11 +171,11 @@ test('a failed chart leaves hourly data usable and offers retry', async () => {
   const item = { id: 'test', windows, raw: card };
   chart.html(item);
   await Promise.resolve();
-  const lines = chart.html(item).match(/qc__line/g).length;
+  const lines = chart.html(item).match(/trace__line/g).length;
   answer = { available: true, chartFailed: true, points: [{}], windows: [] };
   const later = { ...item, raw: { ...card, quotaUpdatedAt: iso(now) } };
   chart.html(later);
   await Promise.resolve();
   assert.match(chart.html(later), /图表读取失败[^]*data-quota-retry/);
-  assert.equal(chart.html(later).match(/qc__line/g).length, lines, 'what was there stays');
+  assert.equal(chart.html(later).match(/trace__line/g).length, lines, 'what was there stays');
 });

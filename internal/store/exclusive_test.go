@@ -302,12 +302,6 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 		t.Fatal("pool added to exclusive user", err)
 	}
 	update.Pools = nil
-	admin := true
-	update.IsAdmin = &admin
-	if err := s.UpdateTenant(u, update, "platform"); !errors.Is(err, ErrConflict) {
-		t.Fatal("exclusive owner promoted to admin", err)
-	}
-	update.IsAdmin = nil
 	if err := s.UpdateTenant(u, update, "platform"); err != nil {
 		t.Fatal("unrelated user update failed or pool update was not rolled back", err)
 	}
@@ -352,9 +346,8 @@ func TestExclusiveAllocationFreshnessScopeAndExpiry(t *testing.T) {
 		t.Fatal("expiry must not enable legacy grants", err)
 	}
 	update.UserKind = UserKindPool
-	update.IsAdmin = &admin
 	if err := s.UpdateTenant(u, update, "platform"); err != nil {
-		t.Fatal("expired assignments blocked user promotion", err)
+		t.Fatal("expired assignments blocked another kind of user", err)
 	}
 }
 

@@ -20,7 +20,7 @@ func (b *financeBook) addCard(id string, amount, at int64) {
 }
 func (b *financeBook) event(action, actor, target string, at int64) string {
 	id := fmt.Sprint(len(b.audit) + 1)
-	b.audit = append(b.audit, finAudit{id, action, actor, target, at})
+	b.audit = append(b.audit, finAudit{id: id, action: action, actor: actor, target: target, at: at})
 	return id
 }
 

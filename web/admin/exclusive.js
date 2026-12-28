@@ -25,11 +25,13 @@ export function intakePreview(line) {
 
 export function eligibleUsers(snap) {
   return snap.tenants.filter((t) => t.userKind === 'exclusive' && t.status === 'active' &&
-    !t.isAdmin && t.username && t.hasPassword);
+    t.username && t.hasPassword);
 }
 
 const cancel = '<button type="button" class="btn" id="exclusive-cancel">取消</button>';
 const errorBox = '<div class="form-error" role="alert" id="exclusive-error" hidden></div>';
+
+const userOption = (u) => `${u.name}${u.isAdmin ? '（管理员）' : ''} · ${u.username}`;
 
 export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModal, toast, refreshState,
   openLogin, setModalLocked, showList, redraw }) {
@@ -288,7 +290,21 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     }
   }
 
-  function assign(a) {
+  // From a person: choose the account first, then the same dialog as in the list.
+  function assignTo(person) {
+    const cards = (snapshot().exclusiveAccounts || []).filter((a) => a.canAssign && a.status !== 'expired');
+    openModal('分配账号 · ' + person.name, cards.length ? `<ul class="login-list">${cards.map((a) => `<li class="login-row">
+      <div><div class="cell-main">${esc(a.email)}</div><div class="cell-sub">${esc([exclusivePlan(a), `${a.serviceDays} 天`, a.note].filter(Boolean).join('，'))}</div></div>
+      <button type="button" class="btn btn--sm" data-choose-card="${esc(a.id)}" aria-label="选择 ${esc(a.email)}">选择</button></li>`).join('')}</ul>`
+      : '<div class="empty"><div class="empty__title">没有可分配的账号</div></div>',
+    `${cancel}${cards.length ? '' : '<button type="button" class="btn btn--primary" id="exclusive-first">添加账号</button>'}`);
+    $('#exclusive-cancel').onclick = closeModal;
+    const first = $('#exclusive-first');
+    if (first) first.onclick = add;
+    for (const el of document.querySelectorAll('[data-choose-card]')) el.onclick = () => assign(cards.find((a) => a.id === el.dataset.chooseCard), person.id);
+  }
+
+  function assign(a, person = '') {
     let users = eligibleUsers(snapshot());
     openModal('分配独享账号', `<form id="exclusive-assign" class="form-stack">
       <div class="cell-note"><strong>${esc(a.email)}</strong> · ${esc(exclusivePlan(a))}<div class="cell-sub">从分配时开始计算 ${a.serviceDays} 天</div></div>
@@ -308,6 +324,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     const agree = $('#exclusive-agree', form);
     const err = $('#exclusive-error', form);
     const cancelBtn = $('#exclusive-cancel');
+    const sale = $('input[name="sale"]', form);
     let submitting = false;
     cancelBtn.onclick = closeModal;
     // Paid orders wait for the same cards. Say so before one is given away.
@@ -321,14 +338,16 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     }).catch(() => {});
     function review() {
       const user = users.find((u) => u.id === owner.value);
+      // What an administrator uses is not sold.
+      if (sale) sale.disabled = sale.parentElement.hidden = !!user?.isAdmin;
       $('#exclusive-review', form).textContent = `${a.email} 将归属 ${user ? `${user.name}（${user.username}）` : '所选用户'}，服务 ${a.serviceDays} 天。` +
         '分配后归属不可撤回，重新授权不会更改服务期限。';
     }
     function fillUsers(selected = '') {
-      owner.replaceChildren(new Option('选择用户', ''), ...users.map((u) => new Option(`${u.name} · ${u.username}`, u.id)));
+      owner.replaceChildren(new Option('选择用户', ''), ...users.map((u) => new Option(userOption(u), u.id)));
       owner.value = users.some((u) => u.id === selected) ? selected : '';
       $('#exclusive-users-hint', form).textContent = users.length
-        ? '只显示可登录、非管理员的个人独享用户。' : '先在用户管理新建「个人独享」用户。';
+        ? '只显示可登录的个人独享用户。' : '先在用户管理新建「个人独享」用户。';
       agree.checked = false;
       review();
     }
@@ -338,21 +357,21 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       setBusy(btn, submitting, '分配中…');
       if (!submitting) btn.disabled = !users.length;
     }
-    fillUsers();
+    fillUsers(person);
     sync();
     owner.onchange = () => { agree.checked = false; err.hidden = true; review(); };
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (btn.disabled || submitting) return;
-      const sale = amountOf($('input[name="sale"]', form));
-      if (Number.isNaN(sale)) { showError(err, invalidMoney); return; }
+      const amount = sale?.disabled ? null : amountOf(sale);
+      if (Number.isNaN(amount)) { showError(err, invalidMoney); return; }
       submitting = true;
       err.hidden = true;
       sync();
       const chosen = owner.value;
       try {
         await api.assignExclusive(a.id, chosen, a.serviceDays);
-        if (sale != null) await recordAmount('sale', a.id, sale, toast);
+        if (amount != null) await recordAmount('sale', a.id, amount, toast);
         if (!form.isConnected) return;
         submitting = false;
         sync();
@@ -409,5 +428,5 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
     if (action === 'manage') logins.manage(a);
     if (action === 'assign' && a.canAssign) assign(a);
   });
-  return { add, reset, checks };
+  return { add, assignTo, reset, checks };
 }

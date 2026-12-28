@@ -684,7 +684,7 @@ func (s *Store) becomeExclusiveTx(tx *sql.Tx, tenant, kind, actor string, now in
 
 // exclusiveOwnerSQL is true for a user (alias t) who may receive a card. It
 // takes one parameter: now.
-const exclusiveOwnerSQL = `t.status='active' AND t.is_admin=0 AND t.username<>'' AND t.password_hash<>'' AND t.user_kind='exclusive'
+const exclusiveOwnerSQL = `t.status='active' AND t.username<>'' AND t.password_hash<>'' AND t.user_kind='exclusive'
  AND NOT EXISTS(SELECT 1 FROM tenant_pools WHERE tenant_id=t.id AND (expires_at=0 OR expires_at>?))
  AND NOT EXISTS(SELECT 1 FROM grants g JOIN accounts a ON a.id=g.account_id WHERE a.exclusive_id IS NULL AND g.tenant_id=t.id AND g.status IN ('active','standby','returning'))`
 

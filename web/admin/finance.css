@@ -14,13 +14,13 @@
 .fin-warn { color: var(--warn-ink); min-height: 24px; margin-top: 5px; font-size: var(--text-sm); }
 .fin-duo { display: grid; grid-template-columns: minmax(0,1.85fr) minmax(270px,1fr); gap: clamp(32px,4vw,82px); }
 .finance > section + section { border-top: 1px solid var(--border); padding-top: 24px; }
-.finance .qc { --ground: var(--surface-1); margin: 0; }
-.finance .qc__plot { height: 171px; margin: 10px 6px 0 56px; touch-action: pan-y; cursor: crosshair; box-shadow: none; }
-.finance .qc__plot::before { display: none; }
+.finance .trace { --ground: var(--surface-1); margin: 0; }
+.finance .trace__plot { height: 171px; margin: 10px 6px 0 56px; touch-action: pan-y; cursor: crosshair; box-shadow: none; }
+.finance .trace__plot::before { display: none; }
 .fin-grid { position: absolute; inset-inline: 0; height: 1px; background: var(--border); }
 .fin-zero { background: color-mix(in srgb, var(--ink-muted) 65%, transparent); }
 .fin-zero .fin-scale { color: var(--ink-secondary); }
-.finance .qc__axis { margin-inline: 56px 6px; }
+.finance .trace__axis { margin-inline: 56px 6px; }
 .fin-scale { position: absolute; right: calc(100% + 9px); font-size: var(--text-xs); color: var(--ink-muted); transform: translateY(-50%); white-space: nowrap; }
 .finance .fin-prior { stroke: var(--ink-muted); stroke-dasharray: 4 5; stroke-width: 1.5; opacity: .8; }
 .finance .fin-point { background: var(--ink-muted); }
@@ -65,7 +65,7 @@
   .fin-metrics strong { font-size: clamp(21px,6.5vw,31px); }
   .fin-metrics { gap: 16px 12px; }
   .fin-warn { white-space: normal; text-align: left; }
-  .finance .qc__plot { height: 136px; }
+  .finance .trace__plot { height: 136px; }
   .fin-legend { gap: 8px; }
   .fin-legend span { gap: 4px; }
   .fin-legend span::before { width: 12px; }

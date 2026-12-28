@@ -219,6 +219,12 @@ func (s *Store) AdminKeyResult(source string, ok bool) error {
 			return err
 		}
 	}
+	if ok {
+		if _, err = tx.Exec(`INSERT INTO security_alerts(kind,subject,detail,first_at,last_at) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM tenants WHERE `+usableAdmin+")", kind, source, detail, now, now, now); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	if err = alertTx(tx, kind, source, detail, now); err != nil {
 		return err
 	}
@@ -293,8 +299,13 @@ func (s *Store) ChangePassword(tenant, session, old, next string) error {
 		return err
 	}
 	// An administrator without two-step codes sets them up next.
-	if _, err = tx.Exec(`UPDATE sessions SET restricted=CASE WHEN EXISTS(SELECT 1 FROM tenants WHERE id=? AND is_admin=1 AND totp_ready=0) THEN 'totp' ELSE '' END
+	if _, err = tx.Exec(`UPDATE sessions SET restricted=CASE WHEN EXISTS(SELECT 1 FROM tenants WHERE id=? AND is_admin=1 AND totp_ready=0 AND NOT EXISTS(SELECT 1 FROM administrator_passkeys WHERE tenant_id=tenants.id)) THEN 'totp' ELSE '' END
  WHERE token_hash=? AND restricted='password'`, tenant, session); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO administrator_directory(tenant_id,last_login)
+ SELECT tenant_id,? FROM sessions WHERE token_hash=? AND role='platform' AND restricted='' AND verified_at>0
+ ON CONFLICT(tenant_id) DO NOTHING`, s.Now().Unix(), session); err != nil {
 		return err
 	}
 	if err = s.recordAuditTx(tx, tenant, "tenant:"+tenant, "修改密码", "tenant", tenant, "", s.Now().Unix()); err != nil {
@@ -303,9 +314,7 @@ func (s *Store) ChangePassword(tenant, session, old, next string) error {
 	return tx.Commit()
 }
 
-// ResetPassword returns a password for one day that must be replaced at the
-// next sign-in. It is shown to the administrator once.
-func (s *Store) ResetPassword(tenant, actor string) (string, error) {
+func temporaryPassword() (string, error) {
 	b := make([]byte, 14)
 	for i := range b {
 		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(inviteAlphabet))))
@@ -314,7 +323,28 @@ func (s *Store) ResetPassword(tenant, actor string) (string, error) {
 		}
 		b[i] = inviteAlphabet[n.Int64()]
 	}
-	temp := string(b)
+	return string(b), nil
+}
+
+// ResetPassword returns a temporary password, shown just once.
+func (s *Store) ResetPassword(tenant, actor string) (string, error) {
+	return s.resetPassword(tenant, actor, false)
+}
+
+// Continue only a pending first sign-in with a still-temporary password.
+// The key holder confirms the target. A concurrent enrollment wins.
+func (s *Store) ResumeAdministrator(tenant, actor string) (string, error) {
+	if actor != "platform_key" {
+		return "", ErrForbidden
+	}
+	return s.resetPassword(tenant, actor, true)
+}
+
+func (s *Store) resetPassword(tenant, actor string, resume bool) (string, error) {
+	temp, err := temporaryPassword()
+	if err != nil {
+		return "", err
+	}
 	hash, err := HashPassword(temp)
 	if err != nil {
 		return "", err
@@ -325,6 +355,15 @@ func (s *Store) ResetPassword(tenant, actor string) (string, error) {
 	}
 	defer tx.Rollback()
 	now := s.Now().Unix()
+	if resume {
+		var pending bool
+		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants t WHERE id=? AND is_admin=1 AND status='active' AND temp_password_until>0 AND totp_ready=0 AND NOT EXISTS(SELECT 1 FROM administrator_passkeys WHERE tenant_id=t.id)) AND NOT EXISTS(SELECT 1 FROM tenants WHERE `+usableAdmin+")", tenant, now).Scan(&pending); err != nil {
+			return "", err
+		}
+		if !pending {
+			return "", conflict("setup_changed", "设置状态已改变，请重新登录")
+		}
+	}
 	res, err := tx.Exec(`UPDATE tenants SET password_hash=?,key_version=key_version+1,temp_password_until=? WHERE id=? AND username<>''`, hash, now+tempPasswordTTL, tenant)
 	if err != nil {
 		return "", err
@@ -379,6 +418,9 @@ func (s *Store) DescribeSession(hash, ip, agent, restricted string, verified boo
 		at = now
 	}
 	_, err := s.db.Exec(`UPDATE sessions SET ip=?,agent=?,restricted=?,verified_at=?,created_at=?,seen_at=? WHERE token_hash=?`, ip, clip(agent, 200), restricted, at, now, now, hash)
+	if err == nil && verified && restricted == "" {
+		_, err = s.db.Exec(`INSERT INTO administrator_directory(tenant_id,last_login) SELECT tenant_id,? FROM sessions WHERE token_hash=? AND role='platform' AND tenant_id<>'' ON CONFLICT(tenant_id) DO UPDATE SET last_login=excluded.last_login`, now, hash)
+	}
 	return err
 }
 
@@ -511,7 +553,7 @@ func (s *Store) HasTOTP(tenant string) (bool, error) {
 }
 
 // StartTOTP stores a new secret that counts only after ConfirmTOTP.
-func (s *Store) StartTOTP(tenant string) (string, error) {
+func (s *Store) StartTOTP(tenant, session string) (string, error) {
 	ready, err := s.HasTOTP(tenant)
 	if err != nil {
 		return "", err
@@ -528,7 +570,18 @@ func (s *Store) StartTOTP(tenant string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return seed, requireOneRow(s.db.Exec(`UPDATE tenants SET enc_totp=?,totp_last=0 WHERE id=? AND is_admin=1 AND totp_ready=0`, sealed, tenant))
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, err = adminSessionTx(tx, tenant, session, s.Now().Unix()); err != nil {
+		return "", err
+	}
+	if err = requireOneRow(tx.Exec(`UPDATE tenants SET enc_totp=?,totp_last=0 WHERE id=? AND is_admin=1 AND totp_ready=0`, sealed, tenant)); err != nil {
+		return "", err
+	}
+	return seed, tx.Commit()
 }
 
 // Wrong two-step codes of one administrator within totpWindow seconds, from
@@ -558,6 +611,13 @@ func (s *Store) CheckTOTP(tenant, code string) (wait int64, err error) {
 	}
 	if n >= totpMax {
 		return since + totpWindow - now, nil
+	}
+	var ready bool
+	if err = tx.QueryRow("SELECT totp_ready FROM tenants WHERE id=?", tenant).Scan(&ready); err != nil {
+		return 0, err
+	}
+	if !ready {
+		return 0, errTOTP
 	}
 	wrong := s.checkTOTPTx(tx, tenant, code)
 	switch {
@@ -614,11 +674,14 @@ func (s *Store) ConfirmTOTP(tenant, session, code string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err = adminSessionTx(tx, tenant, session, s.Now().Unix()); err != nil {
+		return err
+	}
 	if err = s.checkTOTPTx(tx, tenant, code); err != nil {
 		return err
 	}
 	now := s.Now().Unix()
-	if err = requireOneRow(tx.Exec(`UPDATE tenants SET totp_ready=1 WHERE id=? AND is_admin=1`, tenant)); err != nil {
+	if err = requireOneRow(tx.Exec(`UPDATE tenants SET totp_ready=1,key_version=key_version+1 WHERE id=? AND is_admin=1 AND totp_ready=0`, tenant)); err != nil {
 		return err
 	}
 	// Other sessions were opened without the second factor.
@@ -628,28 +691,10 @@ func (s *Store) ConfirmTOTP(tenant, session, code string) error {
 	if _, err = tx.Exec(`UPDATE sessions SET restricted='',verified_at=? WHERE token_hash=?`, now, session); err != nil {
 		return err
 	}
+	if err = markAdminLogin(tx, tenant, now); err != nil {
+		return err
+	}
 	if err = s.recordAuditTx(tx, tenant, "tenant:"+tenant, "设置两步验证", "tenant", tenant, "", now); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *Store) ResetTOTP(tenant, actor string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = requireOneRow(tx.Exec(`UPDATE tenants SET totp_ready=0,enc_totp=NULL,totp_last=0 WHERE id=?`, tenant)); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(`DELETE FROM sessions WHERE tenant_id=?`, tenant); err != nil {
-		return err
-	}
-	if _, err = tx.Exec(`DELETE FROM auth_limits WHERE key=?`, totpKey(tenant)); err != nil {
-		return err
-	}
-	if err = s.recordAuditTx(tx, tenant, actor, "重置两步验证", "tenant", tenant, "", s.Now().Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()

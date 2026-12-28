@@ -17,12 +17,12 @@
   - 时间默认使用 RFC3339 UTC 字符串。用量、额度、预演和反馈的数字时间见各接口。部分错误额外返回 `code`，应按该字段处理冲突。批量操作还需检查逐项结果。
 - **双端入口**：
   - **用户门户**：`/`（`web/index.html` + `portal.js` / `portal.css`，租户客户自助查看配额、管理本租户设备、查看当前授权/租约、发起归还、下载客户端）。
-  - **管理控制台**：`/admin/`（`web/admin/index.html` + `admin/app.js`；`/admin` 302 跳转到 `/admin/`）。登录方式：管理密钥，或 `is_admin` 账号的账号密码。
+  - **管理控制台**：`/admin/`（`web/admin/index.html` + `admin/app.js`；`/admin` 302 跳转到 `/admin/`）。支持通行密钥和账号密码加第二步验证，首次设置与恢复见[管理员登录](admin-login.md)。
   - 共享静态资源位于根路径：`/styles.css`、`/motion.js`、`/api.js`、`/format.js`、`/favicon.svg`。
 - **管理员双身份**：
-  - 租户可设置 `isAdmin`（「同时具备平台管理员权限」）。该账号通过 `POST /api/auth/login`（`username + password`）登录时获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
-  - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ok, role, tenantId, tenantName, selfTenantId, actor}`。平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。
-  - 撤销 `isAdmin`、修改密码或暂停该租户会立即使其全部网页会话失效。
+  - 管理员权限沿用 `isAdmin`。完成登录验证后获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
+  - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ok, role, tenantId, tenantName, selfTenantId, actor}`。平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。平台会话的 `tenants` 包含全部用户，只为管理后台新建的账号带 `staff: true`，不计入 `summary.totalTenants`，客户列表也不显示。
+  - 撤销 `isAdmin`、重置登录方式、重置密码或暂停账号会结束全部网页会话。本人改密保留当前会话。
   - 租户可设置 `insider`（「内测用户」），创建和 `PATCH /api/tenants/{id}` 都接受，省略表示不改。改动需要最近验证过身份，并写入审计 `tenant.insider`。只有管理员的列表里能看到这一项。
   - `POST /agent/v1/login`（桌面客户端设备登录）始终按普通租户授权，`isAdmin` 永不赋予设备任何管理权限。
 - **公开健康检查** `GET /healthz` 返回 `{ok, usageEnabled, usageHealthy, usageError}`。只有主库探测失败才返回 503 和 `ok:false`。用量库不可用、探测忙或超时（250 ms）时，主库正常仍返回 200，`usageHealthy:false`。采集已启用或有用量库时，失败原因显示「用量库不可用」。采集关闭且未连接用量库时原因留空。
@@ -47,7 +47,7 @@
 ## 1. 认证接口（管理端与客户门户共用）
 
 ### `POST /api/auth/login`
-- 平台管理员请求：`{"key": "平台管理密钥"}`（仅校验 `admin.key`）
+- 应急登录请求：`{"key": "平台管理密钥"}`（仅校验 `admin.key`）
 - 租户请求：`{"username": "登录账号", "password": "登录密码"}`（租户不再支持密钥登录）
 - 响应 `200`：
   ```json
@@ -63,6 +63,23 @@
   - 平台密钥登录时 `role` 为 `platform`，`tenantId` 为空。管理员账号登录时角色相同，`tenantId` 为本人 ID。
   - 租户管理员/客户：`role: "tenant"`, `tenantId: "t_..."`, `tenantName: "研发团队"`
   - 用户（租户）账号长期有效、没有到期日：即使没有任何号池或号池已全部过期，仍可登录门户与桌面客户端、保持设备绑定并查看历史；仅当管理员将 `status` 设为 `suspended` 时返回 `403`「该账号已被暂停，请联系管理员」。
+
+### 管理员登录和通行密钥
+
+`GET /api/auth/console` 返回 `bootstrap`（尚无能用的管理员）和 `origin`（未配置时可能为空）。不接收账号。账号密码正确后，需要第二步的管理员收到 401 `totp_required`，附 `totp` 布尔值及可选的 `passkey` 质询。可按原接口加 `code` 提交 6 位验证码，或提交通行密钥响应。未设置登录方式的管理员只得到 `restricted=totp` 的设置会话，需修改临时密码时先返回 `restricted=password`。
+
+| 接口 | 用法 |
+| --- | --- |
+| `POST /api/auth/passkey/options` | 无账号登录，返回 `attempt, challenge, rpId, ids`，其中 `ids` 为空数组 |
+| `POST /api/auth/passkey/login` | 直接登录或完成密码后的通行密钥验证。成功返回与登录相同的会话信息 |
+| `GET /api/admin/methods` | 本人的 `username, totp, keys[]`，每项含 `id, label, added, used` |
+| `POST /api/admin/passkeys/{purpose}/options`、`/finish` | `create` 登记，`verify` 重新验证。登记选项另含 `user`，已有编号用于排除重复登记。验证时编号限定为本人凭据 |
+| `POST /api/admin/passkeys/edit` | `{id,label}` 改名，`{id,remove:true}` 删除。至少保留一种第二步验证方式 |
+| `GET /api/admin/administrators` | `items[]` 包含 `id, name, username, status, accounts, devices, totp, passkeys, lastLogin`，其中 `accounts` 为有效账号去重数，`devices` 为未移除的电脑数。临时密码尚未修改时有 `pending: true`，撤权后会停用时有 `retires: true`，另有 `former[]` 供选择已撤权的专用身份 |
+| `POST /api/admin/administrators` | 提交 `name, username`，只在这次响应中返回 `id, password, validHours` |
+| `POST /api/admin/administrators/{id}/{action}` | `grant` 授权已有用户，`suspend` 停用，`restore` 恢复，`reset` 清除两种登录方式，`revoke` 撤权，`resume` 仅供应急会话继续未完成的首次设置，重发临时密码。密码重置沿用 `POST /api/tenants/{id}/reset-password` |
+
+通行密钥响应提交 `attempt, type, id, clientData, authenticatorData`。登记补充 `publicKey`（SPKI）及可选的 `label`。验证补充 `signature` 和认证器返回的 `userHandle`，无账号登录必须带后者。二进制字段用不带填充的 base64url。质询 5 分钟内只能提交一次，验证失败返回 403 `passkey_invalid`，限流返回 429。管理员变更和登录方式管理需要最近 10 分钟的验证，首次设置使用受限会话。旧版 `reset-totp` 同样清除两种登录方式。只有管理密钥会话可以重置最后一人的登录方式。删除通行密钥会结束本人的其他网页会话。
 
 ### `POST /api/auth/logout`
 - 请求：`{}`
@@ -1011,7 +1028,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 仅平台管理员网页会话可用，响应为 `Cache-Control: no-store`。客户、设备和公开接口不返回财务记录。算法、补发判定和算例见[财务分析](finance.md)。
 
 - `GET /api/admin/finance?from=2026-01-01&to=2026-01-31`。日期均为北京时间，含首尾日，截止日不晚于今天。可传 `prev`、`prevTo` 指定上一期间，默认紧邻的等长区间。返回 `from, to, total, days, missing, previous, products, inventory, unpriced, losses, issues, entries, categories, rates`。金额为整数分，`income` 含其他收入，`loss` 已减赔回，`cost` 含净货损，`profit` 为收入减总成本。`missing` 是影响本期成本的未填账号数，库存缺项单列 `unpriced`。`issues` 列待核对的补发，每条的 `choices` 给出本单可选旧号的 `id, assigned, deleted`，无分配日期时省略 `assigned`。已核对的货损行用 `match` 返回可重新选择的账号及版本，`link` 是原记录。重复货损标 `noCharge:true`，当次损失为 0。
-- 同一查询加 `view=accounts` 返回 `{cards,total}`，支持 `id`、`offset`（从 0 开始，每页 50 条）和 `filter`（`missing` 本期缺项、`blank` 全部缺项、`stock` 期末库存、`direct` 直接分配）。加 `view=csv` 下载 UTF-8 CSV。
+- 同一查询加 `view=accounts` 返回 `{cards,total}`，支持 `id`、`offset`（从 0 开始，每页 50 条）和 `filter`（`missing` 本期缺项、`blank` 全部缺项、`stock` 期末库存、`direct` 直接分配，含首次交付即为管理员自用的账号，这类账号带 `selfUse: true`，没有售价）。加 `view=csv` 下载 UTF-8 CSV。
 - `POST /api/admin/finance` 传 `{"items":[{"kind":"cost","account":"example","amount":0,"version":0}]}`。一次 1 至 200 条，同事务成功返回 `{"ok":true}`。版本从 0 新增，改动携带当前版本，冲突返回 409，非法输入返回 400。每次成功后重新读取。收支或赔回可传 `fin_` 加 32 位十六进制随机编号作为 `id` 防重，编辑沿用原编号。删除这些记录传原记录加 `deleted:true`。
 - `cost`、`sale` 传 `account,amount`，售价仅限直接分配。账号的 `sales` 按交付顺序列出直接分配的 `ref,day,amount,version`，`sale` 兼容返回最近一次。补录或编辑时传该次分配的 `ref`，省略时只尝试最后一次交付。留空不新增，清空已有金额传 `null`，0 代表已填。
 - `expense`、`income` 新增时传 `name,category,amount,day`（完整日期），可带 `note,repeat`。周期留空、`month` 或 `year`，创建后不可改。一次性收支编辑时仍传完整日期。

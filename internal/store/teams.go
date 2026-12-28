@@ -611,13 +611,13 @@ func newTeamCode() (string, error) {
 }
 
 // fillTeamTx makes the orders if everybody is there. Whoever cannot get an account
-// any more, suspended or in a pool by now, is paid back first and leaves a place.
+// any more, suspended, an administrator or in a pool by now, is paid back first and leaves a place.
 func (s *Store) fillTeamTx(tx *sql.Tx, t team, now int64) error {
 	seats, err := seatsWhere(tx, `WHERE s.team_id=? AND s.status='waiting' ORDER BY s.seq`, t.id)
 	if err != nil || int64(len(seats)) < t.need {
 		return err
 	}
-	lost, err := seatsWhere(tx, `WHERE s.team_id=? AND s.status='waiting' AND NOT (`+exclusiveOwnerSQL+`) ORDER BY s.seq`, t.id, now)
+	lost, err := seatsWhere(tx, `WHERE s.team_id=? AND s.status='waiting' AND NOT (t.is_admin=0 AND `+exclusiveOwnerSQL+`) ORDER BY s.seq`, t.id, now)
 	if err != nil {
 		return err
 	}

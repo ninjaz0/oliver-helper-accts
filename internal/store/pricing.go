@@ -413,13 +413,13 @@ func (s *Store) AddGroupMembers(group string, m GroupMembers, actor string) (int
 	}
 	return s.changeMembers(group, actor, func(tx *sql.Tx) (int64, error) {
 		if len(m.IDs) == 0 {
-			res, err := tx.Exec(`UPDATE tenants SET price_group=?1 WHERE is_admin=0 AND price_group='' AND created_at>=?2 AND (?3=0 OR created_at<?3)`, group, m.RegisteredFrom, m.RegisteredTo)
+			res, err := tx.Exec(`UPDATE tenants SET price_group=?1 WHERE is_admin=0 AND id`+customerTenant+` AND price_group='' AND created_at>=?2 AND (?3=0 OR created_at<?3)`, group, m.RegisteredFrom, m.RegisteredTo)
 			if err != nil {
 				return 0, err
 			}
 			return res.RowsAffected()
 		}
-		return eachMember(tx, m.IDs, `UPDATE tenants SET price_group=?1 WHERE id=?2 AND is_admin=0 AND price_group<>?1`, group)
+		return eachMember(tx, m.IDs, `UPDATE tenants SET price_group=?1 WHERE id=?2 AND is_admin=0 AND id`+customerTenant+` AND price_group<>?1`, group)
 	})
 }
 
@@ -477,7 +477,7 @@ func (s *Store) keepOldPriceTx(tx *sql.Tx, p Product, old int64, actor string, n
 		return err
 	}
 	var loose bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE price_group='' AND is_admin=0)`).Scan(&loose); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tenants WHERE price_group='' AND is_admin=0 AND id` + customerTenant + `)`).Scan(&loose); err != nil {
 		return err
 	}
 	detail := fmt.Sprintf("%s 保留原价 %s 元", p.Name, Yuan(old))
@@ -491,7 +491,7 @@ func (s *Store) keepOldPriceTx(tx *sql.Tx, p Product, old int64, actor string, n
 		if _, err := tx.Exec(`INSERT INTO group_prices(group_id,product_id,price) VALUES(?,?,?)`, id, p.ID, old); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE tenants SET price_group=? WHERE price_group='' AND is_admin=0`, id)
+		res, err := tx.Exec(`UPDATE tenants SET price_group=? WHERE price_group='' AND is_admin=0 AND id`+customerTenant, id)
 		if err != nil {
 			return err
 		}
@@ -515,7 +515,7 @@ type ShopUser struct {
 
 func (s *Store) GroupsOfUsers() ([]ShopUser, error) {
 	rows, err := s.db.Query(`SELECT t.id,t.name,t.price_group,t.created_at,COALESCE(i.name,''),t.invite_code,COALESCE(w.cash,0),COALESCE(w.bonus,0)
- FROM tenants t LEFT JOIN tenants i ON i.id=t.invited_by LEFT JOIN wallets w ON w.tenant_id=t.id WHERE t.is_admin=0 ORDER BY t.created_at DESC,t.id`)
+ FROM tenants t LEFT JOIN tenants i ON i.id=t.invited_by LEFT JOIN wallets w ON w.tenant_id=t.id WHERE t.is_admin=0 AND t.id` + customerTenant + ` ORDER BY t.created_at DESC,t.id`)
 	if err != nil {
 		return nil, err
 	}

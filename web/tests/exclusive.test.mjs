@@ -50,11 +50,13 @@ test('HTTP loopback never opens the private intake form, even if the browser con
   assert.match(warning, /HTTPS/);
 });
 
-test('assignment requires explicit personal ownership and an active non-admin login', () => {
-  const candidates = [{ isAdmin: true }, { status: 'suspended' }, { hasPassword: false }, { username: '' },
+test('assignment requires explicit personal ownership and an active login', () => {
+  const candidates = [{ status: 'suspended' }, { hasPassword: false }, { username: '' },
     { userKind: 'pool' }, { userKind: undefined }, { userKind: 'other' }]
     .map((overrides, id) => ({ ...user, id: String(id), ...overrides }));
   assert.deepEqual(eligibleUsers({ tenants: [...candidates, user], exclusiveAccounts: [{ ...card, tenantId: 'u' }] }), [user]);
+  const admin = { ...user, id: 'a', isAdmin: true };
+  assert.deepEqual(eligibleUsers({ tenants: [admin, user] }), [admin, user], 'administrators use accounts too');
 });
 
 test('admin only sees allowed operations and untrusted labels are escaped', () => {
@@ -106,6 +108,7 @@ function assignmentDialog(t, first, refreshed) {
     isConnected: true, dataset: {}, focus() {}, querySelector: sel => (ui.controls[sel] ??= node()),
     replaceChildren(...children) { this.children = children; },
     get firstElementChild() { return this.first ??= node(); },
+    get parentElement() { return this.parent ??= node(); },
   });
   const workspace = {
     addEventListener(_, fn) { click = fn; },
@@ -158,6 +161,29 @@ test('a card is assigned without a quota reading, and says who is waiting for on
   assert.deepEqual(calls, [[card.id, 'u', 28]]);
   assert.equal(ui.locked, false);
   assert.match(ui.toasts.at(-1), /已分配给 demo/);
+});
+
+test('an administrator is marked in the list, and no price is asked or saved', async (t) => {
+  const calls = [];
+  t.mock.method(api, 'shopAdmin', async () => ({ overview: {} }));
+  t.mock.method(api, 'assignExclusive', async (...args) => { calls.push(args); });
+  const saved = t.mock.method(api, 'saveFinance', async () => {});
+  const admin = { ...second, isAdmin: true };
+  const ui = assignmentDialog(t, { role: 'platform', tenants: [user, admin], exclusiveAccounts: [ready] }, snap => snap);
+  ui.open();
+  const price = ui.controls['input[name="sale"]'];
+  assert.equal(ui.at('owner').children[2].text, '乙（管理员） · other');
+  price.value = '88';
+  ui.at('owner').value = admin.id;
+  ui.at('owner').onchange();
+  assert.equal(price.parentElement.hidden, true);
+  await ui.submit();
+  assert.deepEqual(calls, [[card.id, 'new', 28]]);
+  assert.equal(saved.mock.callCount(), 0);
+  ui.open();
+  ui.at('owner').value = user.id;
+  ui.at('owner').onchange();
+  assert.equal(ui.controls['input[name="sale"]'].parentElement.hidden, false);
 });
 
 test('a card with fewer days takes nothing from the orders that wait', async (t) => {

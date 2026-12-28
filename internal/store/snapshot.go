@@ -56,10 +56,13 @@ type TenantSnapshot struct {
 	Status              string `json:"status"`
 	IsAdmin             bool   `json:"isAdmin"`
 	Insider             bool   `json:"insider,omitempty"` // only told to administrators
-	PlanName            string `json:"planName"`
-	MaxDevices          int    `json:"maxDevices"`
-	MaxSharedGrants     int    `json:"maxSharedGrants"`
-	MaxLeases           int    `json:"maxLeases"`
+	// Staff marks an account made for the console. It is no customer, so lists
+	// and counts of customers leave it out. Only told to administrators.
+	Staff           bool   `json:"staff,omitempty"`
+	PlanName        string `json:"planName"`
+	MaxDevices      int    `json:"maxDevices"`
+	MaxSharedGrants int    `json:"maxSharedGrants"`
+	MaxLeases       int    `json:"maxLeases"`
 	// PoolIDs lists only the currently unexpired pools.
 	PoolIDs []string `json:"poolIds"`
 	// Pools lists every bound pool including expired ones.
@@ -323,8 +326,9 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.rental=0 AND g.status IN ('active','standby','returning')),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND (g.kind='lease' OR g.rental=1) AND g.status IN ('active','returning')),
-		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.insider
-		 FROM tenants t WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
+		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.insider, coalesce(dir.dedicated,0)
+		 FROM tenants t LEFT JOIN administrator_directory dir ON dir.tenant_id=t.id
+		 WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
 	)
 	if err != nil {
 		return snap, err
@@ -333,7 +337,7 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 		var ts TenantSnapshot
 		var created int64
 		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.IsAdmin, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
-			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.Insider); err != nil {
+			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.Insider, &ts.Staff); err != nil {
 			tRows.Close()
 			return snap, err
 		}
@@ -343,6 +347,10 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 		ts.Pools = tenantPoolViews[ts.ID]
 		if ts.Pools == nil {
 			ts.Pools = []TenantPoolSnapshot{}
+		}
+		ts.Staff = ts.Staff && role == "platform"
+		if !ts.Staff {
+			snap.Summary.TotalTenants++
 		}
 		snap.Tenants = append(snap.Tenants, ts)
 	}
@@ -354,7 +362,6 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 			return snap, err
 		}
 	}
-	snap.Summary.TotalTenants = len(snap.Tenants)
 
 	// Pools
 	var pRows *sql.Rows

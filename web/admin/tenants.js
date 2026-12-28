@@ -60,7 +60,7 @@ export function migrationWarnings(tenant, grants, now = Date.now()) {
 }
 
 export function validateTenant(payload, self) {
-  if (self && (!payload.isAdmin || payload.status !== 'active')) return '不能停用本人或取消自己的管理员权限';
+  if (self && (payload.isAdmin === false || payload.status !== 'active')) return '不能停用本人或取消自己的管理员权限';
   if (!Number.isSafeInteger(payload.maxDevices) || payload.maxDevices < 1) return '设备上限必须是正整数';
   if (payload.password) {
     const length = new TextEncoder().encode(payload.password).length;

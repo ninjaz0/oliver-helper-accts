@@ -279,9 +279,9 @@ try {
   assert.equal(await page.locator('.fin-metrics strong').first().innerText(), '¥4,100.00');
   await page.locator('[data-grain]').selectOption({ label: '按月' });
   await page.locator('[data-grain]').selectOption({ label: '按天' });
-  await page.locator('.qc__plot').press('ArrowLeft');
-  await page.locator('.qc__plot').press('Escape');
-  await page.locator('.qc__plot').blur();
+  await page.locator('.trace__plot').press('ArrowLeft');
+  await page.locator('.trace__plot').press('Escape');
+  await page.locator('.trace__plot').blur();
   await page.emulateMedia({ colorScheme: 'dark' });
   await shot('dark', true);
   await page.emulateMedia({ colorScheme: 'light' });

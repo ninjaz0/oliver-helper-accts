@@ -324,6 +324,9 @@ func (s *Store) initialize() (err error) {
 			return err
 		}
 	}
+	if err := adoptCustomersTx(tx); err != nil {
+		return err
+	}
 	if err := guardExclusiveCarriers(tx, s.now().Unix()); err != nil {
 		return err
 	}
@@ -681,6 +684,15 @@ func boolToInt(b bool) int {
 }
 
 func (s *Store) recordAuditTx(tx *sql.Tx, tenantID, actor, action, targetType, targetID, detail string, at int64) error {
+	if action == "exclusive.assign" && tenantID != "" && !strings.HasPrefix(actor, "shop:") {
+		var selfUse bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM tenants WHERE id=? AND is_admin=1)", tenantID).Scan(&selfUse); err != nil {
+			return err
+		}
+		if selfUse {
+			detail = selfUseDetail + detail
+		}
+	}
 	_, err := tx.Exec(
 		`INSERT INTO audit_logs(id, tenant_id, actor, action, target_type, target_id, detail, at) VALUES(?,?,?,?,?,?,?,?)`,
 		NewID("aud"), tenantID, actor, action, targetType, targetID, detail, at,
@@ -850,6 +862,9 @@ type TenantPoolInput struct {
 // TenantInput carries tenant settings. Tenants themselves never expire: each
 // pool binding carries its own expiry. A nil Pools leaves bindings untouched.
 type TenantInput struct {
+	// A browser without a recent proof cannot change credentials, privileges
+	// or an administrator's status. Check the current role inside the write.
+	RequireAdminProof   bool
 	UserKind            string
 	ExclusiveAutoSwitch *bool
 	Name                string
@@ -1038,7 +1053,8 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 
 	var curUser, curPW, oldMode, oldSingle, oldKind string
 	var curAdmin bool
-	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin, user_kind FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin, &oldKind); errors.Is(err, sql.ErrNoRows) {
+	var oldStatus string
+	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin, user_kind,status FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin, &oldKind, &oldStatus); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -1096,15 +1112,26 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if in.IsAdmin != nil {
 		isAdmin = *in.IsAdmin
 	}
-	if isAdmin && !curAdmin {
-		if err := openOrderTx(tx, id); err != nil {
+	if in.RequireAdminProof && (newPWHash != "" || isAdmin != curAdmin || curAdmin && in.Status != oldStatus) {
+		return nil, coded(ErrForbidden, "verify_required", "此操作需要重新验证身份")
+	}
+	if curAdmin && (!isAdmin || in.Status == "suspended" && oldStatus == "active") {
+		if err := guardAdminTx(tx, id, actor, now, true); err != nil {
 			return nil, err
+		}
+		if !isAdmin {
+			if oldStatus == "suspended" {
+				in.Status = "suspended"
+			}
+			if err := clearMethodsTx(tx, id); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// A confirmed password must not outlast a suspension, however short.
 	res, err := tx.Exec(
-		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=key_version+(?<>'' OR status='active' AND ?<>'active') WHERE id=?`,
-		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, newPWHash, in.Status, id,
+		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=key_version+(is_admin<>? OR ?<>'' OR status='active' AND ?<>'active') WHERE id=?`,
+		name, username, pwHash, in.Status, strings.TrimSpace(in.PlanName), in.MaxDevices, in.MaxSharedGrants, in.MaxLeases, isAdmin, isAdmin, newPWHash, in.Status, id,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -1148,12 +1175,26 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	}
 	var mixed bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts x JOIN tenants t ON x.tenant_id=t.id
-		WHERE t.id=? AND x.ends_at>? AND (t.is_admin<>0 OR t.access_mode<>'pool_free' OR EXISTS(
+		WHERE t.id=? AND x.ends_at>? AND (t.access_mode<>'pool_free' OR EXISTS(
 			SELECT 1 FROM tenant_pools p WHERE p.tenant_id=t.id AND (p.expires_at=0 OR p.expires_at>?))))`, id, now, now).Scan(&mixed); err != nil {
 		return nil, err
 	}
 	if mixed {
-		return nil, fmt.Errorf("%w: 该用户仍有有效的独享账号，不能设为管理员或同时绑定号池、旧单账号", ErrConflict)
+		return nil, fmt.Errorf("%w: 该用户仍有有效的独享账号，不能同时绑定号池、旧单账号", ErrConflict)
+	}
+	if curAdmin && !isAdmin {
+		retained, err := demoteAdministratorTx(tx, id, now)
+		if err != nil {
+			return nil, err
+		}
+		if !retained {
+			in.Status = "suspended"
+		}
+	}
+	if !isAdmin && in.Status == "active" {
+		if err := becomeCustomerTx(tx, id); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateBudgetPools(tx, now); err != nil {
 		return nil, err
@@ -1195,10 +1236,14 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	if err := s.setInsiderTx(tx, id, in.Insider, actor, now); err != nil {
 		return nil, err
 	}
-	if oldKind == UserKindExclusive || in.UserKind == UserKindExclusive {
-		return devices, s.commitExclusive(tx, id, "", true)
+	return devices, s.commitTenantChange(tx, id, oldKind == UserKindExclusive || in.UserKind == UserKindExclusive)
+}
+
+func (s *Store) commitTenantChange(tx *sql.Tx, id string, exclusive bool) error {
+	if exclusive {
+		return s.commitExclusive(tx, id, "", true)
 	}
-	return devices, tx.Commit()
+	return tx.Commit()
 }
 
 func (s *Store) CreatePool(name, desc string, accountIDs []string, actor string) (string, error) {

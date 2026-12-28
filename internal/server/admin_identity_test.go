@@ -233,6 +233,18 @@ func TestAdminUserDualIdentityAndDesktopBoundary(t *testing.T) {
 	if stateOf(ops) != 200 {
 		t.Fatal("unrelated tenant edit must keep the admin session")
 	}
+	if code, _ := send(admin, "PATCH", "/api/tenants/"+opsID, map[string]any{"name": "Ops", "username": "ops", "maxDevices": 3, "isAdmin": false}); code != 409 {
+		t.Fatal("removed last administrator")
+	}
+	if _, err := f.store.CreateTenant(store.TenantInput{Name: "Backup", Username: "backup", Password: "backup-password", IsAdmin: &yes}, "platform"); err != nil {
+		t.Fatal(err)
+	}
+	backup := newClient()
+	send(backup, "POST", "/api/auth/login", map[string]string{"username": "backup", "password": "backup-password"})
+	_, second := send(backup, "POST", "/api/auth/totp/start", nil)
+	if code, _ := send(backup, "POST", "/api/auth/totp/confirm", map[string]string{"code": testTOTP(t, second["secret"].(string), time.Now())}); code != 200 {
+		t.Fatal("backup setup")
+	}
 	patch(map[string]any{"isAdmin": false})
 	if stateOf(ops) != http.StatusUnauthorized {
 		t.Fatal("revoking is_admin must invalidate the admin session immediately")

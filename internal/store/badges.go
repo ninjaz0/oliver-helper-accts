@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS badge_awards (
 `
 
 const badgeModeSQL = "COALESCE((SELECT CAST(value AS TEXT) FROM meta WHERE key='badge_mode'),'off')"
-const badgeAudience = "t.status='active' AND (" + badgeModeSQL + "='all' OR (" + badgeModeSQL + "='test' AND t.insider=1))"
+const badgeAudience = "t.id" + customerTenant + " AND t.status='active' AND (" + badgeModeSQL + "='all' OR (" + badgeModeSQL + "='test' AND t.insider=1))"
 
 func (s *Store) BadgeMode() (string, error) {
 	var mode string
