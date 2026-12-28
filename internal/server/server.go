@@ -620,7 +620,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, a authCtx) {
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request, a authCtx) {
-	snap, err := s.store.BuildSnapshot(a.role, a.tenantID, s.hub.IsOnline)
+	snap, err := s.store.BuildViewerSnapshot(a.role, a.tenantID, a.selfTenantID, s.hub.IsOnline)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

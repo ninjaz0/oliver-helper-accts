@@ -171,3 +171,62 @@ func TestAdministratorSchemaUpgrade(t *testing.T) {
 		}
 	}
 }
+
+func TestAdministratorCountsAndDemotion(t *testing.T) {
+	s := openTestStore(t)
+	readyAdministrator(t, s, "staff")
+	now := s.Now().Unix()
+	run := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("INSERT INTO pools(id,name,created_at) VALUES('one','one',0),('two','two',0),('old','old',0)")
+	run("INSERT INTO accounts(id,label,enc_tokens,created_at,updated_at,deleted_at) VALUES('a','a',x'00',1,1,0),('b','b',x'00',1,1,0)")
+	run("INSERT INTO pool_accounts VALUES('one','a'),('two','a'),('old','b')")
+	for _, c := range []struct {
+		name              string
+		accounts, devices int
+		active            bool
+	}{
+		{"blank", 0, 0, false}, {"computer", 0, 1, true}, {"stock", 1, 0, true}, {"past", 0, 0, false}, {"blocked", 0, 1, false}, {"private", 1, 0, true},
+	} {
+		id, _, err := s.CreateAdministrator(c.name, c.name, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch c.name {
+		case "computer", "blocked":
+			run("INSERT INTO devices(id,tenant_id,name,created_at) VALUES(?,?,?,1)", c.name, id, c.name)
+			if c.name == "blocked" {
+				run("UPDATE tenants SET status='suspended' WHERE id=?", id)
+			}
+		case "stock":
+			run("INSERT INTO tenant_pools VALUES(?1,'one',0),(?1,'two',0),(?1,'old',?2)", id, now-1)
+		case "private", "past":
+			end := now + 3600
+			if c.name == "past" {
+				end = now - 1
+				run("INSERT INTO devices(id,tenant_id,name,status,created_at) VALUES('gone',?,'gone','revoked',1)", id)
+			}
+			run("INSERT INTO exclusive_accounts(id,email,enc_profile,created_at,ends_at,tenant_id) VALUES(?1,?1,x'00',1,?2,?3)", c.name, end, id)
+		}
+		list, err := s.Administrators()
+		if err != nil || len(list) != 2 {
+			t.Fatal(list, err)
+		}
+		for _, a := range list {
+			if a.ID == id && (a.Accounts != c.accounts || a.Devices != c.devices) {
+				t.Fatal(c.name, a)
+			}
+		}
+		if err := s.ChangeAdministrator(id, "revoke", "platform_key"); err != nil {
+			t.Fatal(err)
+		}
+		var active, dedicated, admin bool
+		if err := s.db.QueryRow("SELECT status='active',dedicated,is_admin FROM tenants JOIN administrator_directory ON tenant_id=id WHERE id=?", id).Scan(&active, &dedicated, &admin); err != nil || active != c.active || dedicated != (c.accounts+c.devices == 0) || admin {
+			t.Fatal(c.name, err, active, dedicated, admin)
+		}
+	}
+}

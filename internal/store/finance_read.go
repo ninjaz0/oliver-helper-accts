@@ -65,11 +65,17 @@ type finMoment struct {
 	order string
 	at    int64
 }
+
+// Preserve the classification at delivery, even if the recipient changes role.
+const selfUseDetail = "管理员自用，"
+
 type finAudit struct {
+	selfUse                   bool
 	id, action, actor, target string
 	at                        int64
 }
 type finDelivery struct {
+	selfUse    bool
 	ref, order string
 	at         int64
 }
@@ -277,9 +283,9 @@ func (s *Store) loadFinance(ctx context.Context, z financeStamp) (*financeBook, 
 		b.auto[k] = append(b.auto[k], id)
 		return nil
 	})
-	read("audit_logs", "id,action,actor,target_id,at", `AND (action IN ('exclusive.add','exclusive.assign','shop.reissue') OR (action='exclusive.fault' AND detail='`+NoteBlocked+`'))`, z.audit, func(row *sql.Rows) error {
+	read("audit_logs", "id,action,actor,target_id,at,instr(detail,'"+selfUseDetail+"')=1", `AND (action IN ('exclusive.add','exclusive.assign','shop.reissue') OR (action='exclusive.fault' AND detail='`+NoteBlocked+`'))`, z.audit, func(row *sql.Rows) error {
 		var a finAudit
-		if err := row.Scan(&a.id, &a.action, &a.actor, &a.target, &a.at); err != nil {
+		if err := row.Scan(&a.id, &a.action, &a.actor, &a.target, &a.at, &a.selfUse); err != nil {
 			return err
 		}
 		b.audit = append(b.audit, a)
@@ -324,7 +330,7 @@ func (b *financeBook) reconcile() {
 			if len(c.deliveries) == 0 {
 				c.order, c.delivered = order, a.at
 			}
-			c.deliveries = append(c.deliveries, finDelivery{a.id, order, a.at})
+			c.deliveries = append(c.deliveries, finDelivery{ref: a.id, order: order, at: a.at, selfUse: !shop && a.selfUse})
 		}
 	}
 	for id, o := range b.orders {

@@ -18,6 +18,7 @@ type DashboardSnapshot struct {
 	ServerTime        string            `json:"serverTime"`
 	Summary           SummarySnapshot   `json:"summary"`
 	Tenants           []TenantSnapshot  `json:"tenants"`
+	SelfTenant        *TenantSnapshot   `json:"selfTenant,omitempty"`
 	Pools             []PoolSnapshot    `json:"pools"`
 	Accounts          []AccountSnapshot `json:"accounts"`
 	ExclusiveAccounts []ExclusiveCard   `json:"exclusiveAccounts,omitempty"`
@@ -209,6 +210,15 @@ type AuditLogView struct {
 
 // BuildSnapshot constructs a role-scoped state snapshot without ever exposing encrypted or plain tokens.
 func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID string) bool) (DashboardSnapshot, error) {
+	return s.BuildViewerSnapshot(role, tenantID, "", onlineFn)
+}
+
+// BuildViewerSnapshot keeps the signed-in administrator's own portal profile
+// separate from the customer directory. Only the authenticated session sets self.
+func (s *Store) BuildViewerSnapshot(role, tenantID, self string, onlineFn func(string) bool) (DashboardSnapshot, error) {
+	if role != "platform" {
+		self = ""
+	}
 	current := s.now()
 	now := current.Unix()
 	onlineCutoff := now - 45
@@ -318,22 +328,25 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 		}
 	}
 	// Tenants
+	selfIndex := -1
 	tRows, err := tx.Query(
 		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.is_admin, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND g.account_id NOT IN (SELECT id FROM accounts WHERE exclusive_id IS NOT NULL) AND g.kind='share' AND g.rental=0 AND g.status IN ('active','standby','returning')),
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND (g.kind='lease' OR g.rental=1) AND g.status IN ('active','returning')),
-		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.insider
-		 FROM tenants t WHERE t.id`+customerTenant+` AND (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
+		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.insider, coalesce(dir.dedicated,0)
+		 FROM tenants t LEFT JOIN administrator_directory dir ON dir.tenant_id=t.id
+         WHERE (coalesce(dir.dedicated,0)=0 OR t.id=?) AND (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, self, tenantID, tenantID,
 	)
 	if err != nil {
 		return snap, err
 	}
 	for tRows.Next() {
 		var ts TenantSnapshot
+		var dedicated bool
 		var created int64
 		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.IsAdmin, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
-			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.Insider); err != nil {
+			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.Insider, &dedicated); err != nil {
 			tRows.Close()
 			return snap, err
 		}
@@ -343,6 +356,9 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 		ts.Pools = tenantPoolViews[ts.ID]
 		if ts.Pools == nil {
 			ts.Pools = []TenantPoolSnapshot{}
+		}
+		if dedicated {
+			selfIndex = len(snap.Tenants)
 		}
 		snap.Tenants = append(snap.Tenants, ts)
 	}
@@ -694,6 +710,12 @@ func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID stri
 	}
 	if err := s.decorateSnapshotTx(tx, &snap, tenantID); err != nil {
 		return snap, err
+	}
+	if selfIndex >= 0 {
+		selfProfile := snap.Tenants[selfIndex]
+		snap.SelfTenant = &selfProfile
+		snap.Tenants = append(snap.Tenants[:selfIndex], snap.Tenants[selfIndex+1:]...)
+		snap.Summary.TotalTenants = len(snap.Tenants)
 	}
 	return snap, nil
 }

@@ -362,7 +362,7 @@ const budgets = createBudgetAdmin({
   },
 });
 
-const administrators = createAdministrators({ workspace: $('#workspace'), openModal, closeModal, dialogs,
+const administrators = createAdministrators({ workspace: $('#workspace'), showInventory, openModal, closeModal, dialogs,
   openConfirmDialog, toast, refreshState, signedIn, snap: () => state.snap });
 
 function resetWorkspace() {
@@ -1866,6 +1866,33 @@ $('#btn-badge-mode').onclick = async () => {
   }
 };
 
+// One read-only summary for both directories. Keep credentials and sign-in
+// actions out of this view, including when an administrator opens their own.
+function showInventory(person) {
+  const snap = state.snap;
+  if (snap?.role !== 'platform') return;
+  const owner = snap.tenants.find(t => t.id === person.id) || (snap.selfTenant?.id === person.id ? snap.selfTenant : null);
+  const devices = snap.devices.filter(d => d.tenantId === person.id && d.status === 'active');
+  const now = Date.parse(snap.serverTime) || Date.now();
+  const cards = (snap.exclusiveAccounts || []).filter(a => a.tenantId === person.id && Date.parse(a.endsAt) > now);
+  const pools = (owner?.pools || []).filter(p => !p.expired && (!p.expiresAt || Date.parse(p.expiresAt) > now));
+  const groups = new Set(pools.map(p => p.poolId));
+  const shared = (snap.accounts || []).filter(a => owner?.accessMode === 'single'
+    ? a.id === owner.singleAccountId : a.poolIds?.some(id => groups.has(id)));
+  const count = person.accounts ?? (cards.length + shared.length);
+  const row = (name, value) => `<li class="login-row"><div class="cell-main">${esc(name)}</div><span>${esc(value)}</span></li>`;
+  const accounts = [
+    ...cards.map(a => row(fmtPlan(a.planType) || '独享账号', '至 ' + fmtDate(a.endsAt))),
+    ...pools.map(p => row(p.poolName, p.expiresAt ? '至 ' + fmtDate(p.expiresAt) : '长期')),
+    ...(owner?.accessMode === 'single' && shared.length ? [row('固定账号', '1 个')] : []),
+  ];
+  openModal([person.name, person.username].filter(Boolean).join(' · '), `<div class="form-stack" data-person-inventory>
+    <section><div class="field__label">名下账号 · ${esc(count)}</div>
+      ${accounts.length ? `<ul class="login-list">${accounts.join('')}</ul>` : ''}</section>
+    <section><div class="field__label">电脑 · ${devices.length}</div>
+      ${devices.length ? `<ul class="login-list">${devices.map(d => row(d.name, d.online ? '在线' : '离线')).join('')}</ul>` : ''}</section></div>`);
+}
+
 function renderTenants(snap) {
   const counts = new Map();
   const now = Date.parse(snap.serverTime) || Date.now();
@@ -1891,7 +1918,7 @@ function renderTenants(snap) {
         const more = (t.username && !t.isAdmin ? menuItem(`data-tenant-reset="${esc(t.id)}"`, '重置密码', { icon: 'i-key' }) : '') +
           (personal ? '' : menuItem(`data-budget-tenant="${esc(t.id)}"`, '个人额度', { icon: 'i-budget' }));
         return `<tr data-key="${esc(t.id)}">
-          <td><div class="cell-main">${esc(t.name)}</div><div class="cell-sub">${esc(about)}</div></td>
+          <td><button type="button" class="person-name" data-customer-info="${esc(t.id)}">${esc(t.name)}</button><div class="cell-sub">${esc(about)}</div></td>
           <td>${esc(uses)}${what ? `<div class="cell-sub">${esc(what)}</div>` : ''}${pools.length ? `<div class="cell-sub">${pools.join('，')}</div>` : ''}</td>
           <td class="num">${esc(t.activeDevices)} / ${esc(t.maxDevices)}${personal || !(t.activeShared || t.activeLeases) ? '' : `<div class="cell-sub">${[t.activeShared && `共享 ${t.activeShared}`, t.activeLeases && `租用 ${t.activeLeases}`].filter(Boolean).join('，')}</div>`}</td>
           <td>${t.status === 'active' ? '' : '<span class="badge badge--danger">已暂停</span>'}</td>
@@ -3369,6 +3396,12 @@ $('#workspace').addEventListener('click', async (e) => {
   }
 
   // Tenant & Pool actions
+  const customer = e.target.closest('[data-customer-info]');
+  if (customer) {
+    const person = snap.tenants.find(t => t.id === customer.dataset.customerInfo);
+    if (person) showInventory(person);
+    return;
+  }
   const tenEditBtn = e.target.closest('[data-tenant-edit]');
   if (tenEditBtn) {
     const t = snap.tenants.find((x) => x.id === tenEditBtn.dataset.tenantEdit);

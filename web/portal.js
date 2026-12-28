@@ -522,6 +522,10 @@ async function boot() {
         return false;
       }
       const first = !state.snap;
+      if (snap.role === 'platform' && snap.selfTenant?.id && snap.selfTenant.id === snap.tenantId &&
+          !snap.tenants.some(t => t.id === snap.tenantId)) {
+        snap = { ...snap, tenants: [snap.selfTenant, ...snap.tenants] };
+      }
       if (first) state.selectedTenantId = snap.tenantId || '';
       state.snap = snap;
       if (sentMs >= bannersSince && !document.hidden && navigator.onLine !== false) banners.show(snap, clock);

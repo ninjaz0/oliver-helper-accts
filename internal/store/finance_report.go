@@ -260,6 +260,9 @@ func (b *financeBook) report(start, a, z time.Time, prevTo string) *FinanceRepor
 			if i == 0 {
 				sale = direct
 			}
+			if d.selfUse {
+				continue
+			}
 			e := b.records["sale:"+d.ref]
 			e.Ref, e.Day = d.ref, finDay(d.at)
 			f.Direct = true

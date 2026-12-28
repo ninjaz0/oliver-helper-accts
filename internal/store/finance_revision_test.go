@@ -176,3 +176,33 @@ func TestFinanceRecoverWithoutLoss(t *testing.T) {
 		t.Fatal(r.Total)
 	}
 }
+
+func TestFinanceAdministratorHistory(t *testing.T) {
+	f := newShop(t)
+	id := f.readyCard("work", "plus").ID
+	person := readyAdministrator(t, f.st, "operator")
+	// Only the classification recorded at the time of an event counts.
+	financeAudit(t, f, "old", "exclusive.assign", "platform", id, "")
+	exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{{Kind: "cost", Account: id, Amount: finAmount(3000)}, {Kind: "sale", Account: id, Ref: "old", Amount: finAmount(7500)}}, "platform"))
+	clean := f.readyCard("office", "plus").ID
+	exclusiveOK(t, f.st.SaveFinance(t.Context(), []FinanceRecord{{Kind: "cost", Account: clean, Amount: finAmount(2000)}}, "platform"))
+	for _, card := range []string{id, clean} {
+		exclusiveOK(t, f.st.RecordAudit(person, "platform", "exclusive.assign", "exclusive", card, "测试"))
+		if err := f.st.SaveFinance(t.Context(), []FinanceRecord{{Kind: "sale", Account: card, Amount: finAmount(100)}}, "platform"); err == nil {
+			t.Fatal("self use accepted sale")
+		}
+	}
+	for range 2 {
+		r := financeRange(t, f, "2026-12-01", finDay(f.now.Unix()))
+		if r.Total.Income != 7500 || r.Total.Account != 5000 || r.Total.Sold != 1 {
+			t.Fatal(r.Total)
+		}
+		cards, n := r.Accounts("direct", "", 0)
+		if n != 1 || cards[0].ID != id || len(cards[0].Sales) != 1 || cards[0].Sales[0].Ref != "old" {
+			t.Fatal(cards)
+		}
+		_, err := f.st.db.Exec("UPDATE tenants SET is_admin=0 WHERE id=?", person)
+		exclusiveOK(t, err)
+		exclusiveOK(t, f.st.RecordAudit(person, "platform", "测试", "tenant", person, ""))
+	}
+}

@@ -21,7 +21,7 @@
   - 共享静态资源位于根路径：`/styles.css`、`/motion.js`、`/api.js`、`/format.js`、`/favicon.svg`。
 - **管理员双身份**：
   - 管理员权限沿用 `isAdmin`。完成登录验证后获得 `role: "platform"` 会话，并记录其本人 `tenantId`。
-  - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ok, role, tenantId, tenantName, selfTenantId, actor}`。平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。
+  - `POST /api/auth/login` 与 `GET /api/auth/me` 返回 `{ok, role, tenantId, tenantName, selfTenantId, actor}`。平台会话下 `tenantId` 仅标识管理员本人账号（管理密钥登录时为 `""`），不限制数据范围。`GET /api/state` 的 `tenantId` / `tenantName` 同理。专用管理员本人另有 `selfTenant`，供门户选中本人，未计入 `tenants` 和 `summary.totalTenants`。应急登录不返回此字段。
   - 撤销 `isAdmin`、重置登录方式、重置密码或暂停账号会结束全部网页会话。本人改密保留当前会话。
   - 租户可设置 `insider`（「内测用户」），创建和 `PATCH /api/tenants/{id}` 都接受，省略表示不改。改动需要最近验证过身份，并写入审计 `tenant.insider`。只有管理员的列表里能看到这一项。
   - `POST /agent/v1/login`（桌面客户端设备登录）始终按普通租户授权，`isAdmin` 永不赋予设备任何管理权限。
@@ -75,7 +75,7 @@
 | `GET /api/admin/methods` | 本人的 `username, totp, keys[]`，每项含 `id, label, added, used` |
 | `POST /api/admin/passkeys/{purpose}/options`、`/finish` | `create` 登记，`verify` 重新验证。登记选项另含 `user`，已有编号用于排除重复登记。验证时编号限定为本人凭据 |
 | `POST /api/admin/passkeys/edit` | `{id,label}` 改名，`{id,remove:true}` 删除。至少保留一种第二步验证方式 |
-| `GET /api/admin/administrators` | `items[]` 包含 `id, name, username, status, totp, passkeys, lastLogin` |
+| `GET /api/admin/administrators` | `items[]` 包含 `id, name, username, status, accounts, devices, totp, passkeys, lastLogin`，其中 `accounts` 为有效账号去重数，`devices` 为未移除的电脑数 |
 | `POST /api/admin/administrators` | 提交 `name, username`，只在这次响应中返回 `id, password, validHours` |
 | `POST /api/admin/administrators/{id}/{action}` | `grant` 授权已有用户，`suspend` 停用，`restore` 恢复，`reset` 清除两种登录方式，`revoke` 撤权。密码重置沿用 `POST /api/tenants/{id}/reset-password` |
 

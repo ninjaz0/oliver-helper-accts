@@ -97,7 +97,7 @@ export function passwordProblem(next, again) {
 export async function showSteps(root, restricted, { done, leave, temporary, authenticator = false, allowKey = true, inDialog = false }) {
   if (!restricted) { root.replaceChildren(); done(); return; }
   const again = async () => showSteps(root, (await api.me()).restricted, { done, leave, allowKey });
-  const foot = `<button type="button" class="btn" data-leave>${inDialog ? '取消' : '退出登录'}</button>`;
+  const foot = `<button type="button" class="${restricted === 'totp' && !inDialog ? 'link-btn' : 'btn'}" data-leave>${inDialog ? '取消' : '退出登录'}</button>`;
   if (restricted === 'password') {
     root.innerHTML = `<form class="form-stack"><h2 class="auth-title">修改临时密码</h2>
       ${temporary ? '' : field('step-old', '临时密码', 'type="password" autocomplete="current-password"')}

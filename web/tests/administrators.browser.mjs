@@ -98,12 +98,17 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await fill('#manager-user', 'linzhou');
       await click('[form=manager-form]');
       await replace();
+      assert.equal(await $('#auth-step [data-leave]').evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
       await shot('setup');
       await click('[data-enroll-key]');
       await list();
       await click('#btn-primary-cta');
       await fill('#manager-name', '陈雨');
       await fill('#manager-user', 'chenyu');
+      assert.ok(await $('#manager-form .segmented__item').evaluateAll(labels => labels.length === 2 && labels.every(label => {
+        const box = label.getBoundingClientRect(), text = label.querySelector('span').getBoundingClientRect();
+        return Math.abs(box.left + box.width / 2 - text.left - text.width / 2) < 1;
+      })));
       await shot('add');
       await click('[form=manager-form]');
       const temporary = await $('#temp-password').innerText();
@@ -173,6 +178,7 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await login('linzhou', password);
       await wait('#login-alternate');
       if (process.env.CONSOLE_SHOTS) await wait('#toast-region > *', { state: 'detached', timeout: 10000 });
+      assert.equal(await $('#login-return').evaluate(el => getComputedStyle(el).backgroundColor), 'rgba(0, 0, 0, 0)');
       await shot('second');
       await click('#login-submit');
       await click('#btn-logout');
@@ -189,15 +195,26 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await fill('#step-code', totp(otherSeed, await advance()));
       await click('#auth-step [type=submit]');
       await list();
-      await variants('administrators');
+      await wait('.manager-list th:has-text("名下账号")');
       await click('#btn-primary-cta');
       await click('[name=source][value=existing]');
       await $('#manager-existing').selectOption({ index: 1 });
       await click('[form=manager-form]');
-      await wait('.manager-list tr:has-text("Gateway")');
+      await wait('.manager-list tr:has-text("江月")');
+      await variants('administrators');
+      await click('.manager-list [data-manager-info]:has-text("江月")');
+      await wait('[data-person-inventory]:has-text("设计组")');
+      assert.match(await $('[data-person-inventory]').innerText(), /名下账号 · 1/);
+      assert.match(await $('[data-person-inventory]').innerText(), /办公室电脑/);
+      const inventory = await $('[data-person-inventory]').innerText();
+      await shot('administrator-detail');
+      await click('#modal-close');
+      await click('.manager-list [data-manager-info]:has-text("陈雨")');
+      assert.doesNotMatch(await $('[data-person-inventory]').innerText(), /设计组|办公室电脑/);
+      await click('#modal-close');
       async function change(action) {
-        await click('.manager-list tr:has-text("Gateway") [popovertarget]');
-        await click(`.manager-list tr:has-text("Gateway") [data-manager-action="${action}"]`);
+        await click('.manager-list tr:has-text("江月") [popovertarget]');
+        await click(`.manager-list tr:has-text("江月") [data-manager-action="${action}"]`);
         await click('#cfm-ok');
         await wait('#cfm-ok', { state: 'detached' });
       }
@@ -210,7 +227,11 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await click('#modal-close');
       await change('reset');
       await change('revoke');
-      await wait('.manager-list tr:has-text("Gateway")', { state: 'detached' });
+      await wait('.manager-list tr:has-text("江月")', { state: 'detached' });
+      await click('#sidebar-nav [data-tab=tenants]');
+      await click('[data-customer-info]:has-text("江月")');
+      assert.equal(await $('[data-person-inventory]').innerText(), inventory);
+      await click('#modal-close');
       await click('#btn-logout');
       await wait('#login-user');
       await page.goto(base + '/');
@@ -219,6 +240,11 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await click('#portal-login-submit');
       await click('#portal-passkey');
       await page.waitForURL(base + '/admin/');
+      await wait('#btn-logout');
+      await page.goto(base + '/');
+      await wait('#preview-target:has-text("本人")');
+      assert.match(await $('#preview-target').innerText(), /林舟/);
+      await go();
       await wait('#btn-logout');
       await page.evaluate(() => { PublicKeyCredential.isConditionalMediationAvailable = async () => false; });
       await click('#btn-logout');

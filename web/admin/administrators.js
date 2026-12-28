@@ -11,7 +11,7 @@ const input = (id, title, value = '', max = 64) => `<label class="field"><span c
   <input class="input" id="${id}" required maxlength="${max}" autocomplete="off" value="${esc(value)}"></label>`;
 const actionLabels = { suspend: '停用', restore: '恢复', revoke: '撤销管理员权限', reset: '重置登录方式', password: '重置密码' };
 
-export function createAdministrators({ workspace, openModal, closeModal, dialogs, openConfirmDialog, toast, refreshState, signedIn, snap }) {
+export function createAdministrators({ workspace, showInventory, openModal, closeModal, dialogs, openConfirmDialog, toast, refreshState, signedIn, snap }) {
   let current, items = [];
   const read = createLatestRequest();
   const $ = selector => document.querySelector(selector);
@@ -27,15 +27,15 @@ export function createAdministrators({ workspace, openModal, closeModal, dialogs
       items = result.items;
       const tools = state.selfTenantId ? '<div class="tools tools--end"><button class="link-btn" data-own-keys>我的通行密钥<svg class="icon"><use href="#i-chevron"></use></svg></button></div>' : '';
       const table = !items.length ? '<div class="empty">还没有管理员</div>' : labelled(`<div class="table-wrap"><table class="list-table manager-list">
-        <thead><tr><th>名字</th><th>账号</th><th>登录方式</th><th>最近登录</th><th>状态</th><th class="actions-heading"><span class="sr-only">操作</span></th></tr></thead>
+        <thead><tr><th>名字</th><th>登录账号</th><th>名下账号</th><th>电脑</th><th>登录方式</th><th>最近登录</th><th>状态</th><th class="actions-heading"><span class="sr-only">操作</span></th></tr></thead>
         <tbody>${items.map(person => {
           const self = person.id === state.selfTenantId, active = person.status === 'active';
           const methods = [person.passkeys && '通行密钥', person.totp && '手机验证器'].filter(Boolean).join('、');
           const more = self ? '' : menu('manager-' + person.id, person.name + ' 的更多操作',
             ['password', 'reset', active ? 'suspend' : 'restore', 'revoke'].map(action =>
               menuItem(`data-manager-action="${action}" data-person="${esc(person.id)}"`, actionLabels[action], { danger: action === 'revoke' })).join(''));
-          return `<tr data-key="${esc(person.id)}"><td><div class="cell-main">${esc(person.name)}${self ? '（我）' : ''}</div></td>
-            <td>${esc(person.username)}</td><td>${methods || '待设置'}</td><td>${fmtDateTime(person.lastLogin)}</td>
+          return `<tr data-key="${esc(person.id)}"><td><button type="button" class="person-name" data-manager-info="${esc(person.id)}">${esc(person.name)}${self ? '（我）' : ''}</button></td>
+            <td>${esc(person.username)}</td><td class="num">${esc(person.accounts ?? 0)}</td><td class="num">${esc(person.devices ?? 0)}</td><td>${methods || '待设置'}</td><td>${fmtDateTime(person.lastLogin)}</td>
             <td>${active ? '正常' : '<span class="badge badge--danger">已停用</span>'}</td><td><div class="row-actions">${more}</div></td></tr>`;
         }).join('')}</tbody></table></div>`);
       morph(workspace, `<div>${tools}${table}</div>`);
@@ -91,7 +91,7 @@ export function createAdministrators({ workspace, openModal, closeModal, dialogs
     const messages = {
       suspend: '此账号会退出所有网页，停用期间无法登录。',
       restore: '恢复后，此账号可以再次登录后台。',
-      revoke: '此账号会退出所有网页，并移除管理员的登录方式。',
+      revoke: '撤销后会退出所有网页，名下有有效账号或电脑的保留客户身份，否则停用。',
       reset: '此账号会退出所有网页，已绑定的验证器和通行密钥都会移除。',
       password: '原密码立即失效，此账号会退出所有网页。',
     };
@@ -149,6 +149,12 @@ export function createAdministrators({ workspace, openModal, closeModal, dialogs
   }
 
   workspace.addEventListener('click', e => {
+    const info = e.target.closest('[data-manager-info]');
+    if (info) {
+      const person = items.find(t => t.id === info.dataset.managerInfo);
+      if (person) showInventory(person);
+      return;
+    }
     if (e.target.closest('[data-own-keys]')) keys();
     if (e.target.closest('[data-retry-people]')) { current = null; show(snap()); }
     const btn = e.target.closest('[data-manager-action]');

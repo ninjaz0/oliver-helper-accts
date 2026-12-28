@@ -53,7 +53,39 @@ func guardAdminTx(tx *sql.Tx, id, actor string, now int64, leaving bool) error {
 	return nil
 }
 
+// Report current inventory, independent of past sales and expired bindings.
+// The same pool account may be visible through several bindings.
+const administratorAccounts = `(
+ (SELECT count(*) FROM exclusive_accounts x WHERE x.tenant_id=t.id AND x.ends_at>?1)
+ + (SELECT count(*) FROM accounts a WHERE a.deleted_at=0 AND a.exclusive_id IS NULL AND a.id IN (
+   SELECT pa.account_id FROM tenant_pools tp JOIN pool_accounts pa ON pa.pool_id=tp.pool_id
+   WHERE tp.tenant_id=t.id AND (tp.expires_at=0 OR tp.expires_at>?1)
+   UNION SELECT t.single_account_id WHERE t.access_mode='single'
+ ))
+)`
+const administratorDevices = `(SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active')`
+
+// This runs under the same write transaction as the role change. Never
+// restore a suspended identity as a side effect of removing privileges.
+func demoteAdministratorTx(tx *sql.Tx, id string, now int64) (bool, error) {
+	var retained bool
+	if err := tx.QueryRow("SELECT "+administratorDevices+" > 0 OR "+administratorAccounts+" > 0 FROM tenants t WHERE t.id=?2", now, id).Scan(&retained); err != nil {
+		return false, err
+	}
+	if !retained {
+		if err := cancelBudgetResumesTx(tx, id); err != nil {
+			return false, err
+		}
+		_, err := tx.Exec("UPDATE tenants SET status='suspended' WHERE id=?", id)
+		return false, err
+	}
+	_, err := tx.Exec("UPDATE administrator_directory SET dedicated=0 WHERE tenant_id=?", id)
+	return true, err
+}
+
 type Administrator struct {
+	Accounts  int    `json:"accounts"`
+	Devices   int    `json:"devices"`
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	Username  string `json:"username"`
@@ -65,19 +97,19 @@ type Administrator struct {
 
 func (s *Store) Administrators() ([]Administrator, error) {
 	out := []Administrator{}
-	err := eachRow(s.db, `SELECT t.id,t.name,t.username,t.status,t.totp_ready,
+	err := eachRow(s.db, `SELECT t.id,t.name,t.username,t.status,t.totp_ready,`+administratorAccounts+","+administratorDevices+`,
  (SELECT count(*) FROM administrator_passkeys WHERE tenant_id=t.id),
  coalesce(d.last_login,(SELECT max(at) FROM auth_events WHERE tenant_id=t.id AND ok=1 AND kind='web'),0)
  FROM tenants t LEFT JOIN administrator_directory d ON d.tenant_id=t.id WHERE t.is_admin=1 ORDER BY t.created_at,t.id`, func(rows *sql.Rows) error {
 		var a Administrator
 		var at int64
-		if err := rows.Scan(&a.ID, &a.Name, &a.Username, &a.Status, &a.TOTP, &a.Passkeys, &at); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Username, &a.Status, &a.TOTP, &a.Accounts, &a.Devices, &a.Passkeys, &at); err != nil {
 			return err
 		}
 		a.LastLogin = FormatTime(at)
 		out = append(out, a)
 		return nil
-	})
+	}, s.Now().Unix())
 	return out, err
 }
 
@@ -187,7 +219,10 @@ func (s *Store) ChangeAdministrator(id, action, actor string) error {
 		}
 		if action == "revoke" {
 			label = "撤销管理员权限"
-			_, err = tx.Exec("UPDATE tenants SET is_admin=0,status=CASE WHEN ? THEN 'suspended' ELSE status END WHERE id=?", dedicated, id)
+			if _, err = demoteAdministratorTx(tx, id, now); err != nil {
+				return err
+			}
+			_, err = tx.Exec("UPDATE tenants SET is_admin=0 WHERE id=?", id)
 		}
 	default:
 		return ErrInvalid

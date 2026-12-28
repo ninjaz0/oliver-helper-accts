@@ -274,6 +274,9 @@ func TestAdministratorDirectoryAndSessions(t *testing.T) {
 	manager := f.at(t, "192.0.2.2")
 	manager.do("POST", "/api/auth/login", map[string]string{"key": "test-admin"}, 200)
 	id := f.user(t, "customer", false)
+	if _, _, _, err := f.store.BindDevice(id, "Office", "", "", "", store.AppInfo{}); err != nil {
+		t.Fatal(err)
+	}
 	user := f.at(t, "192.0.2.5")
 	user.login("customer", "right-password", 200)
 	const base = "/api/admin/administrators"
@@ -309,6 +312,15 @@ func TestAdministratorDirectoryAndSessions(t *testing.T) {
 	}
 	if out := manager.do("GET", "/api/state", nil, 200); len(out["tenants"].([]any)) != 2 {
 		t.Fatal("dedicated account counted as customer")
+	}
+	if out := second.do("GET", "/api/state", nil, 200); out["selfTenant"].(map[string]any)["id"] != next["id"] || len(out["tenants"].([]any)) != 2 || out["summary"].(map[string]any)["totalTenants"] != float64(2) {
+		t.Fatal("own portal profile must stay outside customers")
+	}
+	if out := manager.do("GET", "/api/state", nil, 200); out["selfTenant"] != nil {
+		t.Fatal("key session got personal portal profile")
+	}
+	if out := user.do("GET", "/api/state", nil, 200); out["selfTenant"] != nil {
+		t.Fatal("dual identity duplicated in portal")
 	}
 	manager.do("POST", base+"/"+id+"/suspend", nil, 200)
 	user.do("GET", "/api/auth/me", nil, 401)

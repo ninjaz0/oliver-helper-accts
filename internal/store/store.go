@@ -681,6 +681,15 @@ func boolToInt(b bool) int {
 }
 
 func (s *Store) recordAuditTx(tx *sql.Tx, tenantID, actor, action, targetType, targetID, detail string, at int64) error {
+	if action == "exclusive.assign" && tenantID != "" && !strings.HasPrefix(actor, "shop:") {
+		var selfUse bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM tenants WHERE id=? AND is_admin=1)", tenantID).Scan(&selfUse); err != nil {
+			return err
+		}
+		if selfUse {
+			detail = selfUseDetail + detail
+		}
+	}
 	_, err := tx.Exec(
 		`INSERT INTO audit_logs(id, tenant_id, actor, action, target_type, target_id, detail, at) VALUES(?,?,?,?,?,?,?,?)`,
 		NewID("aud"), tenantID, actor, action, targetType, targetID, detail, at,
@@ -1108,6 +1117,9 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 			return nil, err
 		}
 		if !isAdmin {
+			if oldStatus == "suspended" {
+				in.Status = "suspended"
+			}
 			if err := clearMethodsTx(tx, id); err != nil {
 				return nil, err
 			}
@@ -1171,6 +1183,15 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	}
 	if mixed {
 		return nil, fmt.Errorf("%w: 该用户仍有有效的独享账号，不能设为管理员或同时绑定号池、旧单账号", ErrConflict)
+	}
+	if curAdmin && !isAdmin {
+		retained, err := demoteAdministratorTx(tx, id, now)
+		if err != nil {
+			return nil, err
+		}
+		if !retained {
+			in.Status = "suspended"
+		}
 	}
 	if err := validateBudgetPools(tx, now); err != nil {
 		return nil, err

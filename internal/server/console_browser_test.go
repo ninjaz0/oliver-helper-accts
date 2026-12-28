@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"database/sql"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,24 @@ func TestConsoleBrowserFixture(t *testing.T) {
 		t.Skip("browser fixture")
 	}
 	f := newGatewayFixture(t, nil)
+	// Plain inventory metadata only, without any usable login material.
+	db, err := sql.Open("sqlite", f.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, query := range []string{
+		"UPDATE tenants SET name='江月',username='jiangyue' WHERE name='Gateway'",
+		"UPDATE devices SET name='办公室电脑'",
+		"INSERT INTO pools(id,name,created_at) VALUES('example','设计组',1)",
+		"INSERT INTO accounts(id,label,enc_tokens,created_at,updated_at) VALUES('sample','演示',x'00',1,1)",
+		"INSERT INTO pool_accounts(pool_id,account_id) VALUES('example','sample')",
+		"INSERT INTO tenant_pools(tenant_id,pool_id) SELECT id,'example' FROM tenants WHERE username='jiangyue'",
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var offset atomic.Int64
 	f.store.SetClock(func() time.Time { return time.Now().Add(time.Duration(offset.Load()) * time.Second) })
 	server := httptest.NewServer(f.Handler())

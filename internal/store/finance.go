@@ -275,7 +275,7 @@ func (b *financeBook) directSale(r *FinanceRecord) error {
 			if r.Ref != "" && r.Ref != d.ref {
 				continue
 			}
-			if d.order != "" {
+			if d.order != "" || d.selfUse {
 				break
 			}
 			r.Ref = d.ref
