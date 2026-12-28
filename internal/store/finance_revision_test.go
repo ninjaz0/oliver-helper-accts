@@ -198,8 +198,19 @@ func TestFinanceAdministratorHistory(t *testing.T) {
 			t.Fatal(r.Total)
 		}
 		cards, n := r.Accounts("direct", "", 0)
-		if n != 1 || cards[0].ID != id || len(cards[0].Sales) != 1 || cards[0].Sales[0].Ref != "old" {
+		if n != 2 {
 			t.Fatal(cards)
+		}
+		// The list adds up to the total, and nothing asks for a price.
+		cost := int64(0)
+		for _, c := range cards {
+			cost += *c.Cost.Amount
+			if c.ID == id && (c.SelfUse || len(c.Sales) != 1 || c.Sales[0].Ref != "old") || c.ID == clean && (!c.SelfUse || c.Direct || c.Sale != nil || c.Sales != nil) {
+				t.Fatal(c)
+			}
+		}
+		if cost != 5000 || r.Products["direct"].Account != cost {
+			t.Fatal(cost, r.Products["direct"])
 		}
 		_, err := f.st.db.Exec("UPDATE tenants SET is_admin=0 WHERE id=?", person)
 		exclusiveOK(t, err)

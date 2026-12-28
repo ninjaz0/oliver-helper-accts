@@ -77,7 +77,7 @@ func TestAdministratorGuards(t *testing.T) {
 		}
 	}
 	snap, err := s.BuildSnapshot("platform", "", func(string) bool { return false })
-	if err != nil || len(snap.Tenants) != 0 || snap.Summary.TotalTenants != 0 {
+	if err != nil || len(snap.Tenants) != 2 || !snap.Tenants[0].Staff || !snap.Tenants[1].Staff || snap.Summary.TotalTenants != 0 {
 		t.Fatal(err, snap.Tenants)
 	}
 }

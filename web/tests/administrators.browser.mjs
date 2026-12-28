@@ -137,9 +137,11 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await click('[form=manager-form]');
       const temporary = await $('#temp-password').innerText();
       await click('dialog[open] [data-modal-cancel]');
+      // Chromium's virtual authenticator accepts a conditional prompt immediately,
+      // so the login page may be gone before anybody sees it.
+      const again = page.waitForResponse(r => r.url().endsWith('/api/auth/passkey/login') && r.ok());
       await click('#btn-logout');
-      // Chromium's virtual authenticator accepts a conditional prompt immediately.
-      await wait('#view-login');
+      await again;
       await wait('#btn-logout');
       await page.evaluate(() => { PublicKeyCredential.isConditionalMediationAvailable = async () => false; });
       await click('#btn-logout');
@@ -236,15 +238,54 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await wait('.manager-list tr:has-text("江月")');
       await variants('administrators');
       await click('.manager-list [data-manager-info]:has-text("江月")');
-      await wait('[data-person-inventory]:has-text("设计组")');
-      assert.match(await $('[data-person-inventory]').innerText(), /名下账号 · 1/);
-      assert.match(await $('[data-person-inventory]').innerText(), /办公室电脑/);
-      const inventory = await $('[data-person-inventory]').innerText();
-      await shot('administrator-detail');
+      await wait('[data-person-detail]:has-text("设计组")');
+      const detail = await $('[data-person-detail]').innerText();
+      assert.match(detail, /办公室电脑/);
+      await click('#person-pool');
+      await wait('#tenant-form [name=poolIds]:checked');
+      assert.equal(await $('#tf-name').inputValue(), '江月');
       await click('#modal-close');
       await click('.manager-list [data-manager-info]:has-text("陈雨")');
-      assert.doesNotMatch(await $('[data-person-inventory]').innerText(), /设计组|办公室电脑/);
-      await click('#modal-close');
+      assert.doesNotMatch(await $('[data-person-detail]').innerText(), /设计组|办公室电脑/);
+      // An account of one's own, used on a computer and seen in the portal.
+      await click('#person-assign');
+      await shot('choose-account');
+      await click('.login-row:has-text("studio@example.test") [data-choose-card]');
+      assert.equal(await $('#exclusive-owner option:checked').innerText(), '陈雨（管理员） · chenyu');
+      assert.equal(await $('#exclusive-assign [name=sale]').isVisible(), false);
+      await shot('assign');
+      await $('#exclusive-agree').check();
+      await click('#exclusive-confirm');
+      await wait('.manager-list tr:has-text("陈雨") td.num:text-is("1")');
+      const reply = await fetch(base + '/agent/v1/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Accts-Build': '705' },
+        body: JSON.stringify({ username: 'chenyu', password, name: '陈雨的 MacBook', os: 'darwin', arch: 'arm64' }) });
+      assert.equal(reply.status, 200, await reply.clone().text());
+      await page.reload();
+      await list();
+      await click('.manager-list [data-manager-info]:has-text("陈雨")');
+      await wait('[data-person-detail]:has-text("陈雨的 MacBook")');
+      assert.match(await $('[data-person-detail]').innerText(), /studio@example\.test/);
+      assert.equal(await $('#person-pool').count(), 0);
+      await variants('administrator-detail');
+      await click('#person-edit');
+      await fill('#tf-name', '陈小雨');
+      await click('#tf-save');
+      await wait('.manager-list tr:has-text("陈小雨")');
+      await click('#sidebar-nav [data-tab=accounts]');
+      await wait('#account-list:has-text("陈小雨")');
+      await click('#sidebar-nav [data-tab=devices]');
+      await wait('.device-table tr:has-text("陈雨的 MacBook"):has-text("陈小雨")');
+      await click('#sidebar-nav [data-tab=tenants]');
+      await wait('[data-customer-info]:has-text("江月")');
+      assert.equal(await $('[data-customer-info]:has-text("陈小雨")').count(), 0);
+      await page.goto(base + '/');
+      await wait('#preview-target:has-text("本人 · 陈小雨")');
+      await wait('#portal-content:has-text("studio@example.test")');
+      assert.match(await $('#portal-content').innerText(), /陈雨的 MacBook/);
+      await shot('portal');
+      await go();
+      await wait('#btn-logout');
+      await list();
       async function change(action) {
         await click('.manager-list tr:has-text("江月") [popovertarget]');
         await click(`.manager-list tr:has-text("江月") [data-manager-action="${action}"]`);
@@ -253,6 +294,7 @@ test('console enrollment, discoverable login, step-up and a second administrator
           await shot('reset-password');
           await $('#reset-devices').uncheck();
         }
+        if (action === 'revoke') assert.doesNotMatch(await $('dialog[open] .review-copy').innerText(), /停用/);
         if (action === 'restore') assert.equal(await $('dialog[open] .review-copy').count(), 0);
         await click('#cfm-ok');
         await wait('#cfm-ok', { state: 'detached' });
@@ -269,8 +311,9 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await wait('.manager-list tr:has-text("江月")', { state: 'detached' });
       await click('#sidebar-nav [data-tab=tenants]');
       await click('[data-customer-info]:has-text("江月")');
-      assert.equal(await $('[data-person-inventory]').innerText(), inventory);
+      assert.equal(await $('[data-person-detail]').innerText(), detail);
       await click('#modal-close');
+      await page.evaluate(() => { PublicKeyCredential.isConditionalMediationAvailable = async () => false; });
       await click('#btn-logout');
       await wait('#login-user');
       await page.goto(base + '/');
@@ -307,6 +350,7 @@ test('console enrollment, discoverable login, step-up and a second administrator
       await wait('.manager-list tr:has-text("林舟")');
       await click('.manager-list tr:has-text("林舟") [popovertarget]');
       await click('.manager-list tr:has-text("林舟") [data-manager-action="revoke"]');
+      assert.match(await $('dialog[open] .review-copy').innerText(), /停用/);
       await click('#cfm-ok');
       await wait('.manager-list tr:has-text("林舟")', { state: 'detached' });
       await click('#btn-primary-cta');

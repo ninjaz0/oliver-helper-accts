@@ -918,7 +918,7 @@ export function createShopAdmin({ workspace, snapshot, openModal, closeModal, di
 
   function editInvite(v) {
     const mine = v?.tenantId;
-    edit(v ? '编辑邀请码 ' + v.code : '新建邀请码', `${v ? '' : field('i-owner', '归属', `<select class="select" id="i-owner"><option value="">官方邀请码（不产生返利）</option>${(snapshot()?.tenants || []).filter(t => !t.isAdmin).map(t =>
+    edit(v ? '编辑邀请码 ' + v.code : '新建邀请码', `${v ? '' : field('i-owner', '归属', `<select class="select" id="i-owner"><option value="">官方邀请码（不产生返利）</option>${(snapshot()?.tenants || []).filter(t => !t.isAdmin && !t.staff).map(t =>
         `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')}</select>`, '为用户新建会替换其原邀请码，已有邀请关系不变')}
       ${field('i-note', '备注', input('i-note', v?.note, 'maxlength="100"'))}
       <div class="form-grid">${field('i-max', '人数上限', input('i-max', v?.maxUses || 0, 'type="number" min="0"'), '0 为不限')}${field('i-end', '有效期至', input('i-end', v?.expiresAt ? localDay(v.expiresAt) : '', 'type="date"'), '留空为长期')}</div>

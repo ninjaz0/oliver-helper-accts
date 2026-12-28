@@ -18,6 +18,7 @@ import { createAnnouncementAdmin } from './announcements.js';
 import { createIncidentAdmin } from './openai-status.js';
 import { createClientUpdates } from './client-updates.js';
 import { createExclusiveAdmin } from './exclusive.js';
+import { exclusiveForUser, exclusivePlan } from '../exclusive.js';
 import { accountDetail, accountItems, accountList, accountStates, chooseAccounts } from './accounts.js';
 import { createQuotaChart } from './quota-chart.js';
 import { reportReads } from './report-reads.js';
@@ -363,7 +364,7 @@ const budgets = createBudgetAdmin({
   },
 });
 
-const administrators = createAdministrators({ workspace: $('#workspace'), showInventory, openPasswordReset, openModal, closeModal, dialogs,
+const administrators = createAdministrators({ workspace: $('#workspace'), openPerson, openPasswordReset, openModal, closeModal, dialogs,
   openConfirmDialog, toast, refreshState, signedIn, snap: () => state.snap,
   async useExisting(username) {
     await api.logout();
@@ -1950,31 +1951,37 @@ $('#btn-badge-mode').onclick = async () => {
   }
 };
 
-// One read-only summary for both directories. Keep credentials and sign-in
-// actions out of this view, including when an administrator opens their own.
-function showInventory(person) {
+// What a person has, the same for customers and administrators, and the way
+// to give them more.
+function openPerson(id) {
   const snap = state.snap;
-  if (snap?.role !== 'platform') return;
-  const owner = snap.tenants.find(t => t.id === person.id) || (snap.selfTenant?.id === person.id ? snap.selfTenant : null);
-  const devices = snap.devices.filter(d => d.tenantId === person.id && d.status === 'active');
-  const now = Date.parse(snap.serverTime) || Date.now();
-  const cards = (snap.exclusiveAccounts || []).filter(a => a.tenantId === person.id && Date.parse(a.endsAt) > now);
-  const pools = (owner?.pools || []).filter(p => !p.expired && (!p.expiresAt || Date.parse(p.expiresAt) > now));
-  const groups = new Set(pools.map(p => p.poolId));
-  const shared = (snap.accounts || []).filter(a => owner?.accessMode === 'single'
-    ? a.id === owner.singleAccountId : a.poolIds?.some(id => groups.has(id)));
-  const count = person.accounts ?? (cards.length + shared.length);
-  const row = (name, value) => `<li class="login-row"><div class="cell-main">${esc(name)}</div><span>${esc(value)}</span></li>`;
+  const person = snap?.role === 'platform' && snap.tenants.find(t => t.id === id);
+  if (!person) return;
+  const personal = person.userKind === 'exclusive', active = person.status === 'active';
+  const devices = snap.devices.filter(d => d.tenantId === id && d.status === 'active');
+  const cards = exclusiveForUser(snap, id, clock);
+  const pools = personal || person.accessMode === 'single' ? [] : person.pools || [];
+  const over = b => b.expired || fmtPoolExpiry(b.expiresAt).expired;
+  const row = (name, value, about = '') => `<li class="login-row"><div><div class="cell-main">${esc(name)}</div>${about ? `<div class="cell-sub">${esc(about)}</div>` : ''}</div><span>${esc(value)}</span></li>`;
   const accounts = [
-    ...cards.map(a => row(fmtPlan(a.planType) || '独享账号', '至 ' + fmtDate(a.endsAt))),
-    ...pools.map(p => row(p.poolName, p.expiresAt ? '至 ' + fmtDate(p.expiresAt) : '长期')),
-    ...(owner?.accessMode === 'single' && shared.length ? [row('固定账号', '1 个')] : []),
+    ...cards.map(a => row(a.email, a.endsAt ? '至 ' + fmtDate(a.endsAt) : '已暂停计时', exclusivePlan(a))),
+    ...pools.map(b => row(b.poolName || b.poolId, over(b) ? '已到期' : b.expiresAt ? '至 ' + fmtDate(b.expiresAt) : '长期', '号池')),
+    ...(person.accessMode === 'single' && person.singleAccountId ? [row(person.singleAccountLabel || '固定账号', '长期', '固定账号')] : []),
   ];
-  openModal([person.name, person.username].filter(Boolean).join(' · '), `<div class="form-stack" data-person-inventory>
-    <section><div class="field__label">名下账号 · ${esc(count)}</div>
-      ${accounts.length ? `<ul class="login-list">${accounts.join('')}</ul>` : ''}</section>
-    <section><div class="field__label">电脑 · ${devices.length}</div>
-      ${devices.length ? `<ul class="login-list">${devices.map(d => row(d.name, d.online ? '在线' : '离线')).join('')}</ul>` : ''}</section></div>`);
+  const using = d => personal ? cards.find(a => a.id === d.exclusiveCurrentId)?.email
+    : snap.grants.find(g => g.deviceId === d.id && g.status !== 'standby')?.accountLabel;
+  const section = (title, rows) => `<section><div class="field__label">${title}</div>${rows.length ? `<ul class="login-list">${rows.join('')}</ul>` : ''}</section>`;
+  openModal([person.name, person.username].filter(Boolean).join(' · '), `<div class="form-stack" data-person-detail>
+    ${section(accounts.length ? '账号' : '还没有账号', accounts)}
+    ${section(devices.length ? '电脑' : '还没有电脑', devices.map(d => row(formatDeviceLabel(d, snap.devices), d.online ? '在线' : '离线', using(d))))}</div>`,
+  `<button type="button" class="btn" id="person-edit">编辑</button>
+    ${active && (!personal || !cards.length) ? `<button type="button" class="btn ${personal ? '' : 'btn--primary'}" id="person-pool">绑定号池</button>` : ''}
+    ${active && personal ? '<button type="button" class="btn btn--primary" id="person-assign">分配账号</button>' : ''}`);
+  const latest = () => state.snap.tenants.find(t => t.id === id) || person;
+  $('#person-edit').onclick = () => openTenantModal(latest());
+  for (const [button, act] of [['#person-pool', () => openTenantModal(latest(), 'pool')], ['#person-assign', () => exclusive.assignTo(latest())]]) {
+    if ($(button)) $(button).onclick = act;
+  }
 }
 
 function renderTenants(snap) {
@@ -1987,10 +1994,11 @@ function renderTenants(snap) {
   }
   const poolsById = new Map(snap.pools.map((p) => [p.id, p]));
 
-  if (!snap.tenants.length) return '<div class="empty"><div class="empty__title">还没有用户</div><button type="button" class="btn btn--primary" data-action="new-tenant">新建用户</button></div>';
+  const customers = snap.tenants.filter(t => !t.staff);
+  if (!customers.length) return '<div class="empty"><div class="empty__title">还没有用户</div><button type="button" class="btn btn--primary" data-action="new-tenant">新建用户</button></div>';
   return labelled(`<div class="table-wrap"><table class="list-table">
       <thead><tr><th>用户</th><th>账号</th><th>电脑</th><th></th><th class="actions-heading"><span class="sr-only">操作</span></th></tr></thead>
-      <tbody>${snap.tenants.map((t) => {
+      <tbody>${customers.map((t) => {
         const bindings = t.pools || [], personal = t.userKind === 'exclusive', n = counts.get(t.id) || 0;
         const about = [t.username, !personal && t.planName, t.isAdmin && '管理员', t.insider && '内测'].filter(Boolean).join('，');
         const uses = personal ? n ? `${n} 个独享账号` : '没有账号' : { pool_free: '自己选号池账号', pool_managed: '管理员分配', single: '固定账号' }[t.accessMode] || userModeLabel(t);
@@ -2459,10 +2467,10 @@ function openPasswordReset(t) {
   });
 }
 
-function openTenantModal(existing = null) {
+function openTenantModal(existing = null, kind = initialUserKind(existing)) {
   const pools = state.snap.pools || [];
   const accounts = state.snap.accounts || [];
-  let userKind = initialUserKind(existing);
+  let userKind = kind;
   let mode = existing?.accessMode || 'pool_free';
   const triggers = new Set(existing ? (existing.swapAutoTriggers || []) : ['banned', 'auth_invalid', 'downgraded']);
   const swapPolicy = existing?.swapPolicy === 'auto' ? 'auto' : 'manual';
@@ -3482,8 +3490,7 @@ $('#workspace').addEventListener('click', async (e) => {
   // Tenant & Pool actions
   const customer = e.target.closest('[data-customer-info]');
   if (customer) {
-    const person = snap.tenants.find(t => t.id === customer.dataset.customerInfo);
-    if (person) showInventory(person);
+    openPerson(customer.dataset.customerInfo);
     return;
   }
   const tenEditBtn = e.target.closest('[data-tenant-edit]');

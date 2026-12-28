@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ninjaz0/oliver-helper-accts/internal/store"
+	"github.com/ninjaz0/oliver-helper-accts/internal/vault"
 )
 
 // Run by web/tests/administrators.browser.mjs. No scheduler or external
@@ -33,6 +37,24 @@ func TestConsoleBrowserFixture(t *testing.T) {
 		"INSERT INTO tenant_pools(tenant_id,pool_id) SELECT id,'example' FROM tenants WHERE username='jiangyue'",
 	} {
 		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, email := range []string{"studio@example.test", "office@example.test"} {
+		id, err := f.store.CreateExclusive(store.ExclusiveInput{Line: strings.Replace(fakeProfile, "example@example.test", email, 1), ValidDays: 28}, "platform")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = f.store.SaveExclusiveLogin(id, 0, store.AccountUpsertInput{Email: email, PlanType: "plus", ChatGPTAccountID: id, ChatGPTUserID: id, ATExpiresAt: time.Now().Add(240 * time.Hour).Unix(),
+			Bundle: vault.TokenBundle{AccessToken: "fake", RefreshToken: "fake-" + id, ChatGPTAccountID: id}, SourceKind: "login", Actor: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		a, err := f.store.Exclusive(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.store.SaveExclusiveQuota(a, "plus", store.QuotaSnapshot{HasPrimaryWindow: true, PrimaryUsedPercent: 24, PrimaryWindowSeconds: 18000,
+			HasSecondaryWindow: true, SecondaryUsedPercent: 41, SecondaryWindowSeconds: 604800}, "", false); err != nil {
 			t.Fatal(err)
 		}
 	}

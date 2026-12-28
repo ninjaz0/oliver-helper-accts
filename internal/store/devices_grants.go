@@ -66,9 +66,7 @@ func (s *Store) LoginDeviceVersion(username, password, name, osName, arch, hostn
 	defer tx.Rollback()
 	// The password may have been changed since it was checked.
 	var now int64
-	if err = tx.QueryRow(`SELECT key_version FROM tenants WHERE id=? AND id`+customerTenant, tenantID).Scan(&now); errors.Is(err, sql.ErrNoRows) {
-		return Device{}, "", "", 0, fmt.Errorf("%w: 该账号仅用于管理后台", ErrForbidden)
-	} else if err != nil {
+	if err = tx.QueryRow(`SELECT key_version FROM tenants WHERE id=?`, tenantID).Scan(&now); err != nil {
 		return Device{}, "", "", 0, err
 	}
 	if now != version {

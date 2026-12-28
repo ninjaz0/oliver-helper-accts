@@ -325,17 +325,19 @@ func TestAdministratorDirectoryAndSessions(t *testing.T) {
 	if out := manager.do("GET", base, nil, 200); len(out["items"].([]any)) != 2 {
 		t.Fatal("missing administrator")
 	}
-	if out := manager.do("GET", "/api/state", nil, 200); len(out["tenants"].([]any)) != 2 {
+	if out := manager.do("GET", "/api/state", nil, 200); out["summary"].(map[string]any)["totalTenants"] != float64(2) {
 		t.Fatal("dedicated account counted as customer")
 	}
-	if out := second.do("GET", "/api/state", nil, 200); out["selfTenant"].(map[string]any)["id"] != next["id"] || len(out["tenants"].([]any)) != 2 || out["summary"].(map[string]any)["totalTenants"] != float64(2) {
-		t.Fatal("own portal profile must stay outside customers")
+	marked := 0
+	for _, v := range second.do("GET", "/api/state", nil, 200)["tenants"].([]any) {
+		if v := v.(map[string]any); v["staff"] == true && v["id"] == next["id"] {
+			marked++
+		} else if v["staff"] != nil {
+			t.Fatal("customer marked as staff", v)
+		}
 	}
-	if out := manager.do("GET", "/api/state", nil, 200); out["selfTenant"] != nil {
-		t.Fatal("key session got personal portal profile")
-	}
-	if out := user.do("GET", "/api/state", nil, 200); out["selfTenant"] != nil {
-		t.Fatal("dual identity duplicated in portal")
+	if marked != 1 {
+		t.Fatal("own portal profile is missing")
 	}
 	manager.do("POST", base+"/"+id+"/suspend", nil, 200)
 	user.do("GET", "/api/auth/me", nil, 401)

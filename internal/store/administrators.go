@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS administrator_passkeys (
  used INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS administrator_keys_owner ON administrator_passkeys(tenant_id);
+-- An earlier server that took somebody's role away left them out of the customers.
+UPDATE administrator_directory SET dedicated=0 WHERE dedicated=1 AND tenant_id IN (SELECT id FROM tenants WHERE is_admin=0 AND status='active');
 `
 
 const customerTenant = ` NOT IN (SELECT tenant_id FROM administrator_directory WHERE dedicated=1) `
@@ -65,11 +67,27 @@ const administratorAccounts = `(
 )`
 const administratorDevices = `(SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active')`
 
+// What somebody bought before they became an administrator: a paid order that
+// waits, runs or is in after-sales, or a place in a team.
+const administratorPurchases = `(EXISTS(SELECT 1 FROM shop_orders o WHERE o.tenant_id=t.id AND o.status IN ('queued','active','aftersale'))
+ OR EXISTS(SELECT 1 FROM team_seats s WHERE s.tenant_id=t.id AND s.status='waiting'))`
+
+// Whether somebody is a customer without the role: they were one before, or
+// something is theirs. Others only had the console and are suspended.
+const administratorStays = "(NOT EXISTS(SELECT 1 FROM administrator_directory own WHERE own.tenant_id=t.id AND own.dedicated=1) OR " +
+	administratorDevices + " > 0 OR " + administratorAccounts + " > 0 OR " + administratorPurchases +
+	" OR EXISTS(SELECT 1 FROM wallets WHERE tenant_id=t.id AND (cash<>0 OR bonus<>0 OR owed<>0)))"
+
+func becomeCustomerTx(tx *sql.Tx, id string) error {
+	_, err := tx.Exec("UPDATE administrator_directory SET dedicated=0 WHERE tenant_id=? AND dedicated=1", id)
+	return err
+}
+
 // This runs under the same write transaction as the role change. Never
 // restore a suspended identity as a side effect of removing privileges.
 func demoteAdministratorTx(tx *sql.Tx, id string, now int64) (bool, error) {
 	var retained bool
-	if err := tx.QueryRow("SELECT "+administratorDevices+" > 0 OR "+administratorAccounts+" > 0 OR EXISTS(SELECT 1 FROM wallets WHERE tenant_id=t.id AND (cash<>0 OR bonus<>0 OR owed<>0)) FROM tenants t WHERE t.id=?2", now, id).Scan(&retained); err != nil {
+	if err := tx.QueryRow("SELECT "+administratorStays+" FROM tenants t WHERE t.id=?2", now, id).Scan(&retained); err != nil {
 		return false, err
 	}
 	if !retained {
@@ -79,12 +97,13 @@ func demoteAdministratorTx(tx *sql.Tx, id string, now int64) (bool, error) {
 		_, err := tx.Exec("UPDATE tenants SET status='suspended' WHERE id=?", id)
 		return false, err
 	}
-	_, err := tx.Exec("UPDATE administrator_directory SET dedicated=0 WHERE tenant_id=?", id)
-	return true, err
+	return true, becomeCustomerTx(tx, id)
 }
 
 type Administrator struct {
-	Pending   bool   `json:"pending,omitempty"`
+	Pending bool `json:"pending,omitempty"`
+	// Retires: taking the role away also suspends them.
+	Retires   bool   `json:"retires,omitempty"`
 	Accounts  int    `json:"accounts"`
 	Devices   int    `json:"devices"`
 	ID        string `json:"id"`
@@ -98,13 +117,13 @@ type Administrator struct {
 
 func (s *Store) Administrators() ([]Administrator, error) {
 	out := []Administrator{}
-	err := eachRow(s.db, `SELECT t.id,t.name,t.username,t.status,t.totp_ready,t.temp_password_until>0,`+administratorAccounts+","+administratorDevices+`,
+	err := eachRow(s.db, `SELECT t.id,t.name,t.username,t.status,t.totp_ready,t.temp_password_until>0,`+administratorAccounts+","+administratorDevices+",NOT "+administratorStays+`,
  (SELECT count(*) FROM administrator_passkeys WHERE tenant_id=t.id),
  coalesce(d.last_login,(SELECT max(at) FROM auth_events WHERE tenant_id=t.id AND ok=1 AND kind='web'),0)
  FROM tenants t LEFT JOIN administrator_directory d ON d.tenant_id=t.id WHERE t.is_admin=1 ORDER BY t.created_at,t.id`, func(rows *sql.Rows) error {
 		var a Administrator
 		var at int64
-		if err := rows.Scan(&a.ID, &a.Name, &a.Username, &a.Status, &a.TOTP, &a.Pending, &a.Accounts, &a.Devices, &a.Passkeys, &at); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Username, &a.Status, &a.TOTP, &a.Pending, &a.Accounts, &a.Devices, &a.Retires, &a.Passkeys, &at); err != nil {
 			return err
 		}
 		a.LastLogin = FormatTime(at)
@@ -137,7 +156,7 @@ func (s *Store) CreateAdministrator(name, username, actor string) (string, strin
 	}
 	defer tx.Rollback()
 	now, id := s.Now().Unix(), NewID("ten")
-	if _, err = tx.Exec(`INSERT INTO tenants(id,name,username,password_hash,temp_password_until,is_admin,created_at) VALUES(?,?,?,?,?,1,?)`, id, name, u, hash, now+tempPasswordTTL, now); err != nil {
+	if _, err = tx.Exec(`INSERT INTO tenants(id,name,username,password_hash,temp_password_until,is_admin,user_kind,created_at) VALUES(?,?,?,?,?,1,'exclusive',?)`, id, name, u, hash, now+tempPasswordTTL, now); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return "", "", fmt.Errorf("%w: 名字或账号已被占用", ErrConflict)
 		}
@@ -223,16 +242,6 @@ func (s *Store) updateAdministrator(id, action, actor string, change *Administra
 	case "grant":
 		if !configured || status != "active" && !dedicated {
 			return fmt.Errorf("%w: 请选择已启用并设有密码的用户", ErrInvalid)
-		}
-		if err = openOrderTx(tx, id); err != nil {
-			return err
-		}
-		var mixed bool
-		if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM exclusive_accounts WHERE tenant_id=? AND ends_at>?)", id, now).Scan(&mixed); err != nil {
-			return err
-		}
-		if mixed {
-			return conflict("exclusive_active", "该用户仍有有效的独享账号")
 		}
 		label = "授予管理员权限"
 		_, err = tx.Exec("UPDATE tenants SET is_admin=1,status='active',key_version=key_version+1 WHERE id=?", id)

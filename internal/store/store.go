@@ -1051,7 +1051,7 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	var curUser, curPW, oldMode, oldSingle, oldKind string
 	var curAdmin bool
 	var oldStatus string
-	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin, user_kind,status FROM tenants WHERE id=? AND id`+customerTenant, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin, &oldKind, &oldStatus); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRow(`SELECT username, password_hash, access_mode, single_account_id, is_admin, user_kind,status FROM tenants WHERE id=?`, id).Scan(&curUser, &curPW, &oldMode, &oldSingle, &curAdmin, &oldKind, &oldStatus); errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
@@ -1125,11 +1125,6 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 			}
 		}
 	}
-	if isAdmin && !curAdmin {
-		if err := openOrderTx(tx, id); err != nil {
-			return nil, err
-		}
-	}
 	// A confirmed password must not outlast a suspension, however short.
 	res, err := tx.Exec(
 		`UPDATE tenants SET name=?, username=?, password_hash=?, status=?, plan_name=?, max_devices=?, max_shared_grants=?, max_leases=?, is_admin=?, key_version=key_version+(is_admin<>? OR ?<>'' OR status='active' AND ?<>'active') WHERE id=?`,
@@ -1177,12 +1172,12 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 	}
 	var mixed bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM exclusive_accounts x JOIN tenants t ON x.tenant_id=t.id
-		WHERE t.id=? AND x.ends_at>? AND (t.is_admin<>0 OR t.access_mode<>'pool_free' OR EXISTS(
+		WHERE t.id=? AND x.ends_at>? AND (t.access_mode<>'pool_free' OR EXISTS(
 			SELECT 1 FROM tenant_pools p WHERE p.tenant_id=t.id AND (p.expires_at=0 OR p.expires_at>?))))`, id, now, now).Scan(&mixed); err != nil {
 		return nil, err
 	}
 	if mixed {
-		return nil, fmt.Errorf("%w: 该用户仍有有效的独享账号，不能设为管理员或同时绑定号池、旧单账号", ErrConflict)
+		return nil, fmt.Errorf("%w: 该用户仍有有效的独享账号，不能同时绑定号池、旧单账号", ErrConflict)
 	}
 	if curAdmin && !isAdmin {
 		retained, err := demoteAdministratorTx(tx, id, now)
@@ -1191,6 +1186,11 @@ func (s *Store) UpdateTenantWithSync(id string, in TenantInput, actor string) ([
 		}
 		if !retained {
 			in.Status = "suspended"
+		}
+	}
+	if !isAdmin && in.Status == "active" {
+		if err := becomeCustomerTx(tx, id); err != nil {
+			return nil, err
 		}
 	}
 	if err := validateBudgetPools(tx, now); err != nil {

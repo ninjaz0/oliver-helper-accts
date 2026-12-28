@@ -18,7 +18,6 @@ type DashboardSnapshot struct {
 	ServerTime        string            `json:"serverTime"`
 	Summary           SummarySnapshot   `json:"summary"`
 	Tenants           []TenantSnapshot  `json:"tenants"`
-	SelfTenant        *TenantSnapshot   `json:"selfTenant,omitempty"`
 	Pools             []PoolSnapshot    `json:"pools"`
 	Accounts          []AccountSnapshot `json:"accounts"`
 	ExclusiveAccounts []ExclusiveCard   `json:"exclusiveAccounts,omitempty"`
@@ -57,10 +56,13 @@ type TenantSnapshot struct {
 	Status              string `json:"status"`
 	IsAdmin             bool   `json:"isAdmin"`
 	Insider             bool   `json:"insider,omitempty"` // only told to administrators
-	PlanName            string `json:"planName"`
-	MaxDevices          int    `json:"maxDevices"`
-	MaxSharedGrants     int    `json:"maxSharedGrants"`
-	MaxLeases           int    `json:"maxLeases"`
+	// Staff marks an account made for the console. It is no customer, so lists
+	// and counts of customers leave it out. Only told to administrators.
+	Staff           bool   `json:"staff,omitempty"`
+	PlanName        string `json:"planName"`
+	MaxDevices      int    `json:"maxDevices"`
+	MaxSharedGrants int    `json:"maxSharedGrants"`
+	MaxLeases       int    `json:"maxLeases"`
 	// PoolIDs lists only the currently unexpired pools.
 	PoolIDs []string `json:"poolIds"`
 	// Pools lists every bound pool including expired ones.
@@ -210,15 +212,6 @@ type AuditLogView struct {
 
 // BuildSnapshot constructs a role-scoped state snapshot without ever exposing encrypted or plain tokens.
 func (s *Store) BuildSnapshot(role, tenantID string, onlineFn func(deviceID string) bool) (DashboardSnapshot, error) {
-	return s.BuildViewerSnapshot(role, tenantID, "", onlineFn)
-}
-
-// BuildViewerSnapshot keeps the signed-in administrator's own portal profile
-// separate from the customer directory. Only the authenticated session sets self.
-func (s *Store) BuildViewerSnapshot(role, tenantID, self string, onlineFn func(string) bool) (DashboardSnapshot, error) {
-	if role != "platform" {
-		self = ""
-	}
 	current := s.now()
 	now := current.Unix()
 	onlineCutoff := now - 45
@@ -328,7 +321,6 @@ func (s *Store) BuildViewerSnapshot(role, tenantID, self string, onlineFn func(s
 		}
 	}
 	// Tenants
-	selfIndex := -1
 	tRows, err := tx.Query(
 		`SELECT t.id, t.name, t.username, (t.password_hash <> ''), t.status, t.is_admin, t.plan_name, t.max_devices, t.max_shared_grants, t.max_leases, t.created_at,
 		        (SELECT count(*) FROM devices d WHERE d.tenant_id=t.id AND d.status='active'),
@@ -336,17 +328,16 @@ func (s *Store) BuildViewerSnapshot(role, tenantID, self string, onlineFn func(s
 		        (SELECT count(*) FROM grants g WHERE g.tenant_id=t.id AND (g.kind='lease' OR g.rental=1) AND g.status IN ('active','returning')),
 		        EXISTS(SELECT 1 FROM exclusive_accounts x WHERE x.tenant_id=t.id), t.user_kind, t.exclusive_auto_switch, t.insider, coalesce(dir.dedicated,0)
 		 FROM tenants t LEFT JOIN administrator_directory dir ON dir.tenant_id=t.id
-         WHERE (coalesce(dir.dedicated,0)=0 OR t.id=?) AND (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, self, tenantID, tenantID,
+		 WHERE (? = '' OR t.id = ?) ORDER BY t.created_at DESC`, tenantID, tenantID,
 	)
 	if err != nil {
 		return snap, err
 	}
 	for tRows.Next() {
 		var ts TenantSnapshot
-		var dedicated bool
 		var created int64
 		if err := tRows.Scan(&ts.ID, &ts.Name, &ts.Username, &ts.HasPassword, &ts.Status, &ts.IsAdmin, &ts.PlanName, &ts.MaxDevices, &ts.MaxSharedGrants, &ts.MaxLeases, &created,
-			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.Insider, &dedicated); err != nil {
+			&ts.ActiveDevices, &ts.ActiveShared, &ts.ActiveLeases, &ts.HasExclusiveHistory, &ts.UserKind, &ts.ExclusiveAutoSwitch, &ts.Insider, &ts.Staff); err != nil {
 			tRows.Close()
 			return snap, err
 		}
@@ -357,8 +348,9 @@ func (s *Store) BuildViewerSnapshot(role, tenantID, self string, onlineFn func(s
 		if ts.Pools == nil {
 			ts.Pools = []TenantPoolSnapshot{}
 		}
-		if dedicated {
-			selfIndex = len(snap.Tenants)
+		ts.Staff = ts.Staff && role == "platform"
+		if !ts.Staff {
+			snap.Summary.TotalTenants++
 		}
 		snap.Tenants = append(snap.Tenants, ts)
 	}
@@ -370,7 +362,6 @@ func (s *Store) BuildViewerSnapshot(role, tenantID, self string, onlineFn func(s
 			return snap, err
 		}
 	}
-	snap.Summary.TotalTenants = len(snap.Tenants)
 
 	// Pools
 	var pRows *sql.Rows
@@ -710,12 +701,6 @@ func (s *Store) BuildViewerSnapshot(role, tenantID, self string, onlineFn func(s
 	}
 	if err := s.decorateSnapshotTx(tx, &snap, tenantID); err != nil {
 		return snap, err
-	}
-	if selfIndex >= 0 {
-		selfProfile := snap.Tenants[selfIndex]
-		snap.SelfTenant = &selfProfile
-		snap.Tenants = append(snap.Tenants[:selfIndex], snap.Tenants[selfIndex+1:]...)
-		snap.Summary.TotalTenants = len(snap.Tenants)
 	}
 	return snap, nil
 }

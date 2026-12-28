@@ -11,7 +11,7 @@ const input = (id, title, value = '', max = 64) => `<label class="field"><span c
   <input class="input" id="${id}" required maxlength="${max}" autocomplete="off" value="${esc(value)}"></label>`;
 const actionLabels = { suspend: '停用', restore: '恢复', revoke: '撤销管理员权限', reset: '重置登录方式', password: '重置密码' };
 
-export function createAdministrators({ workspace, showInventory, openPasswordReset, useExisting, openModal, closeModal, dialogs, openConfirmDialog, toast, refreshState, signedIn, snap }) {
+export function createAdministrators({ workspace, openPerson, openPasswordReset, useExisting, openModal, closeModal, dialogs, openConfirmDialog, toast, refreshState, signedIn, snap }) {
   let current, items = [], former = [];
   const read = createLatestRequest();
   const $ = selector => document.querySelector(selector);
@@ -122,7 +122,7 @@ export function createAdministrators({ workspace, showInventory, openPasswordRes
     if (action === 'password') return openPasswordReset({ ...person, isAdmin: true });
     const messages = {
       suspend: '此账号会退出所有网页，停用期间无法登录。',
-      revoke: '撤销后会退出所有网页，名下有账号、电脑或余额的保留客户身份，否则停用。',
+      revoke: person.retires && person.status === 'active' ? '此账号会退出所有网页并停用。' : '此账号会退出所有网页。',
       reset: '此账号会退出所有网页，已绑定的验证器和通行密钥都会移除。',
     };
     openConfirmDialog({ title: actionLabels[action] + ' · ' + person.name, message: messages[action], confirmLabel: actionLabels[action],
@@ -176,8 +176,7 @@ export function createAdministrators({ workspace, showInventory, openPasswordRes
   workspace.addEventListener('click', e => {
     const info = e.target.closest('[data-manager-info]');
     if (info) {
-      const person = items.find(t => t.id === info.dataset.managerInfo);
-      if (person) showInventory(person);
+      openPerson(info.dataset.managerInfo);
       return;
     }
     if (e.target.closest('[data-own-keys]')) keys();

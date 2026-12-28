@@ -63,10 +63,9 @@ func TestRenewalIgnoresTheLimitOfNewAccounts(t *testing.T) {
 // reads which order it is and what to do.
 func TestUnsettledOrderKeepsTheUser(t *testing.T) {
 	f, u, _, o, r := renewed(t)
-	admin := true
 	refused := func(id, what string) {
 		t.Helper()
-		for _, in := range []TenantInput{{Name: "alice", MaxDevices: 2, IsAdmin: &admin}, {Name: "alice", MaxDevices: 2, UserKind: UserKindPool}} {
+		for _, in := range []TenantInput{{Name: "alice", MaxDevices: 2, UserKind: UserKindPool}} {
 			err := f.st.UpdateTenant(u, in, "platform")
 			if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "…"+id[len(id)-8:]+"（"+f.order(id).Name+"）") || !strings.Contains(err.Error(), what) {
 				t.Fatal(err)
@@ -81,5 +80,5 @@ func TestUnsettledOrderKeepsTheUser(t *testing.T) {
 	exclusiveOK(t, f.st.ShopPass())
 	refused(r.ID, "请先取消")
 	exclusiveOK(t, f.st.CancelOrder(r.ID, "", "platform", ""))
-	exclusiveOK(t, f.st.UpdateTenant(u, TenantInput{Name: "alice", MaxDevices: 2, IsAdmin: &admin}, "platform"))
+	exclusiveOK(t, f.st.UpdateTenant(u, TenantInput{Name: "alice", MaxDevices: 2, UserKind: UserKindPool}, "platform"))
 }

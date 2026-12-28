@@ -2372,6 +2372,7 @@ test('a gift that was accepted before opens in front of the team, not instead of
   await page.locator('#register-form [type=submit]').click();
   await page.locator('#portal-modal[open]').waitFor();
   assert.match(await page.locator('#portal-modal').textContent(), /兑换/);
+  await page.locator('[data-team-join]').waitFor({ state: 'attached' }); // its own request may answer later
   assert.equal(await page.locator('[data-team-join]').count(), 1);
 });
 

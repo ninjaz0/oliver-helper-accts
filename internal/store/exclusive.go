@@ -796,7 +796,7 @@ func (s *Store) AssignExclusiveDays(id, tenantID string, days int64, actor strin
 		return err
 	}
 	if !eligible {
-		return conflict("tenant_ineligible", "请选择可登录、没有旧授权的个人独享普通用户")
+		return conflict("tenant_ineligible", "请选择可登录、没有旧授权的个人独享用户")
 	}
 	if a.TenantID != "" {
 		if a.TenantID == tenantID && a.Status != "expired" {
