@@ -273,6 +273,14 @@ func TestACodeFromBeforeTheSigninWithoutAComparison(t *testing.T) {
 	if code, _ := f.ask(); code != "" {
 		t.Fatal("the code of an earlier sign-in", code)
 	}
+	// Another server only knows the second in which the sign-in began.
+	f.at(0)
+	f.start()
+	f.signins = signinFlows{}
+	f.setMail("111111", f.base.Truncate(time.Second).UTC().Format(time.RFC3339Nano))
+	if code, _ := f.ask(); code != "" {
+		t.Fatal("the code of an earlier sign-in after a restart", code)
+	}
 	f.setMail("222222", time.Now().Add(5*time.Second).UTC().Format(time.RFC3339))
 	if code, _ := f.ask(); code != "222222" {
 		t.Fatal(code)
@@ -326,6 +334,10 @@ func TestAPageWithOneAddressIsOpenedOnlyForACode(t *testing.T) {
 	}
 	if list, _ := f.waits(""); calls.Load() != 1 || len(list) != 1 {
 		t.Fatal(calls.Load(), list)
+	}
+	// Not only because it was asked a moment ago.
+	if !f.signins.open[f.device.ID].closed {
+		t.Fatal("it would be asked again")
 	}
 }
 
