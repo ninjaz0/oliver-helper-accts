@@ -35,6 +35,8 @@
 
 取信网页也可以直接当取信链接用，形如 `https://主机/quick/#/open/qm_…/邮箱`。`#` 后面的邮箱必须和账号一致。服务器用里面的钥匙换会话，再读邮件列表，做法见 [internal/inbox/quick.go](../../internal/inbox/quick.go)。只认 OpenAI 发来的邮件，包括苹果「隐藏邮件地址」转发的，取其中最新的带验证码的一封。同一个邮箱最快 5 秒问一次。
 
+另一种取信网页也直接粘贴，形如 `https://主机/messages/邮箱?token=64 位十六进制`，链接里的邮箱必须和账号一致，做法见 [internal/inbox/messages.go](../../internal/inbox/messages.go)。认邮件和问的频率同上。这类链接的有效期可能从第一次打开时算起，所以录入时服务器不去打开，只在登录要验证码时才问。已过期、母号封禁或邮箱停用时网站只给旧邮件，这时马上转给管理员。
+
 #### 取码网站
 
 网站写在 [internal/inbox/websites.go](../../internal/inbox/websites.go) 的一张表里，每个网站就是「取码渠道」里的一个选项，后台不用填。渠道的名字只有管理员能看到。现在有两种取法：
