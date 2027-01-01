@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	fiveHours = 18000
-	oneWeek   = 604800
+	quotaLowPercent = 20
+	fiveHours       = 18000
+	oneWeek         = 604800
 )
 
 type quotaReminders struct {

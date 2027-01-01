@@ -97,8 +97,8 @@ func TestTrayIconsWindows(t *testing.T) {
 				}
 			}
 		}
-		if bytes.Equal(set.Icon, set.DarkIcon) {
-			t.Errorf("%s: light and dark taskbar icons are identical", tone)
+		if bytes.Equal(set.Icon, set.DarkIcon) != (tone == toneYellow || tone == toneRed) {
+			t.Errorf("%s: only the warning glyphs keep their colour on both taskbars", tone)
 		}
 	}
 }

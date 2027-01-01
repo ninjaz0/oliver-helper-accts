@@ -166,14 +166,14 @@ const lifeHandlers = {
     .catch((e) => notices.error(e.message)),
 };
 
-// Keep the account card and controls untouched while the eyes blink.
+// Keep the account card and controls untouched when only the gauge changes.
 const plainMark = brand(24);
-const moodMark = h('img', { class: 'brand-mark brand-mark--mood', alt: '', 'aria-hidden': 'true' });
+const gaugeMark = h('img', { class: 'brand-mark brand-mark--gauge', alt: '', 'aria-hidden': 'true' });
 function headerMark() {
   const image = session.trayMood?.image;
   if (!image) return plainMark;
-  if (moodMark.getAttribute('src') !== image) moodMark.setAttribute('src', image);
-  return moodMark;
+  if (gaugeMark.getAttribute('src') !== image) gaugeMark.setAttribute('src', image);
+  return gaugeMark;
 }
 session.onTrayMood = () => {
   const mark = headerMark();

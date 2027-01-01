@@ -88,8 +88,8 @@ type Shell struct {
 	trayFrame  trayVisual
 	trayStatus string
 	trayView   trayView
-	moods      trayMoods
-	trayIcons  map[trayVisual]trayIconSet
+	gauge      trayGauge
+	trayIcons  trayIconCache
 	trayMu     sync.Mutex
 
 	popHeight    int
@@ -140,12 +140,12 @@ func run() int {
 		stopWatch: make(chan struct{}),
 		popHeight: popoverInitialHeight,
 		trayFrame: visualForTone(toneGray),
-		trayIcons: make(map[trayVisual]trayIconSet),
+		trayIcons: make(trayIconCache),
 		shown:     make(chan struct{}),
 		start:     start,
 		theme:     normalizeTheme(core.Snapshot().Config.Theme),
 	}
-	s.moods.reading.visual = s.trayFrame
+	s.gauge.reading.tone = s.trayFrame.tone
 	s.coreCtx, s.coreCancel = context.WithCancel(context.Background())
 	s.updates = newUpdateController(shellWorld{s, dir}, in, rt, func(st updateState) {
 		s.queue.push(pushEvent{Event: "update_state", Data: st})
@@ -370,12 +370,12 @@ func (s *Shell) deliver(ev pushEvent) {
 	case "tray_wake", "tray_refresh":
 		// A one-shot timer may have fired before the wall-clock deadline.
 		// Forget it so the same deadline can be armed again.
-		s.moods.schedule(time.Time{}, nil)
-		s.refreshMood()
+		s.gauge.schedule(time.Time{}, nil)
+		s.refreshTray()
 		return
 	case "core_error", "background_state":
 		if bg, ok := ev.Data.(backgroundState); !ok || !bg.Connected {
-			s.clearMood()
+			s.clearGauge()
 		}
 	case "update_state":
 	default:

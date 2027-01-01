@@ -62,7 +62,7 @@ button { font: inherit; color: inherit; cursor: default; -webkit-tap-highlight-c
 /* ---------- 3.1 品牌 ---------- */
 .brand-mark { flex: none; display: block; color: var(--brand-tile); stroke: var(--brand-ring); fill: var(--brand-dot);
               stroke-linecap: butt; }
-.brand-mark--mood { width: 28px; height: 28px; padding: 3px; border-radius: 7px; background: var(--brand-tile); }
+.brand-mark--gauge { width: 28px; height: 28px; padding: 5px; border-radius: 7px; background: var(--brand-tile); }
 .brand-mark--24 { width: 24px; height: 24px; border-radius: 5.625px; }
 .brand-mark--40 { width: 40px; height: 40px; border-radius: 9.375px; }
 .brand-mark--48 { width: 48px; height: 48px; border-radius: 11.25px; }

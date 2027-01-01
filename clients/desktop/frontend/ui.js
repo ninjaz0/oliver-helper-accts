@@ -1384,7 +1384,7 @@ export function createSession(render) {
   onWindow('ui:hidden', () => { s.visible = false; invalidate(); });
   onWindow('ui:reset', invalidate);
   onWindow('ui:shown', () => { s.visible = true; watchAddress(); });
-  // A desktop read can arrive after a newer blink, timeout or switch.
+  // A desktop read can arrive after a newer reading, timeout or switch.
   function takeTrayMood(next) {
     if (!Number.isSafeInteger(next?.serial) || next.serial <= (s.trayMood?.serial || 0)) return;
     s.trayMood = next;
