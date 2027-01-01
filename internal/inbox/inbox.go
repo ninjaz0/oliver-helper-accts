@@ -68,7 +68,7 @@ func (m Mail) Since(before Mail, start time.Time) bool {
 
 // CheckURL accepts the link as the administrator enters it.
 func CheckURL(raw string) (string, error) {
-	if q, ok := parseQuick(raw); ok {
+	if q, ok := parsePage(raw); ok {
 		return q.link, nil
 	}
 	u, err := url.Parse(strings.TrimSpace(raw))
@@ -101,6 +101,7 @@ func Client() *http.Client {
 			if len(via) > 3 || r.URL.Scheme != "https" {
 				return http.ErrUseLastResponse
 			}
+			r.Header.Del("Referer") // it is the link, key and all
 			return nil
 		},
 	}
@@ -110,7 +111,7 @@ var sharedSpace = netip.MustParsePrefix("100.64.0.0/10")
 
 // Read returns the latest mail. An empty mailbox is a Mail without a code.
 func Read(ctx context.Context, hc *http.Client, link, address string) (Mail, error) {
-	if q, ok := parseQuick(link); ok {
+	if q, ok := parsePage(link); ok {
 		return q.read(ctx, hc, address)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)

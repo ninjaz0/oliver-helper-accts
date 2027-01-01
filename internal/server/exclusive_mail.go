@@ -372,7 +372,8 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 	f, ok := s.signins.ask(d.ID, flow, box, in, now)
 	if !ok {
 		// This server may have been started since, and the page of OpenAI still waits.
-		if began, err := s.store.SigninBegan(d.ID, card, flow); err == nil && s.signins.add(d.ID, signinFlow{id: flow, card: card, device: d.Name, start: began, blind: true}) {
+		// The time is noted in seconds. A mail from the same one is from before.
+		if began, err := s.store.SigninBegan(d.ID, card, flow); err == nil && s.signins.add(d.ID, signinFlow{id: flow, card: card, device: d.Name, start: began.Add(time.Second), blind: true}) {
 			f, ok = s.signins.ask(d.ID, flow, box, in, now)
 		}
 	}

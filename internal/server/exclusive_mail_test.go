@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -256,6 +259,85 @@ func TestMailboxComesFirst(t *testing.T) {
 	f.ask()
 	if list, _ := f.waits(""); len(list) != 1 || list[0].Wrong {
 		t.Fatalf("%+v", list)
+	}
+}
+
+func TestACodeFromBeforeTheSigninWithoutAComparison(t *testing.T) {
+	f := newMailFixture(t, true)
+	good := *f.mail.Load()
+	broken := "not json"
+	f.mail.Store(&broken)
+	f.start() // the mailbox does not answer
+	f.mail.Store(&good)
+	f.setMail("111111", time.Now().Add(-20*time.Second).UTC().Format(time.RFC3339))
+	if code, _ := f.ask(); code != "" {
+		t.Fatal("the code of an earlier sign-in", code)
+	}
+	// Another server only knows the second in which the sign-in began.
+	f.at(0)
+	f.start()
+	f.signins = signinFlows{}
+	f.setMail("111111", f.base.Truncate(time.Second).UTC().Format(time.RFC3339Nano))
+	if code, _ := f.ask(); code != "" {
+		t.Fatal("the code of an earlier sign-in after a restart", code)
+	}
+	f.setMail("222222", time.Now().Add(5*time.Second).UTC().Format(time.RFC3339))
+	if code, _ := f.ask(); code != "222222" {
+		t.Fatal(code)
+	}
+}
+
+// The time of such a link may count from the first time that it is opened.
+func TestAPageWithOneAddressIsOpenedOnlyForACode(t *testing.T) {
+	f := newMailFixture(t, false)
+	var calls atomic.Int32
+	status, mails := 200, ""
+	site := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `{"ok":true,"data":{"aliasEmail":%q,"shareStatus":"active","notices":[],"emails":[%s]}}`, r.URL.Query().Get("alias_email"), mails)
+	}))
+	t.Cleanup(site.Close)
+	f.Server.inbox = site.Client()
+	mail := func(code string, at time.Time) string {
+		return fmt.Sprintf(`{"id":1,"fromAddress":"noreply@tm.openai.com","subject":"Your ChatGPT code is %s","receivedAt":%q}`, code, at.UTC().Format(time.RFC3339Nano))
+	}
+	email := f.agentCall("exclusive/login/start", map[string]any{"id": f.id}, 200)["email"].(string)
+	link := func(key string) {
+		t.Helper()
+		exclusiveRequest(t, f.gatewayFixture, "PATCH", "/api/admin/exclusive/"+f.id+"/profile", "admin-session", map[string]any{"mailSource": "link", "inboxUrl": site.URL + "/messages/" + url.PathEscape(email) + "?token=" + strings.Repeat(key, 32)}, 200)
+		f.start()
+		if n := calls.Load(); n != 0 {
+			t.Fatal("opened before a code was needed", n)
+		}
+	}
+	link("5e")
+	mails = mail("111111", time.Now().Add(-20*time.Second))
+	if code, _ := f.ask(); code != "" || calls.Load() != 1 {
+		t.Fatal(code, calls.Load())
+	}
+	// It is asked again only after a while, so this is another link.
+	calls.Store(0)
+	link("6e")
+	mails = mail("222222", time.Now().Add(time.Second))
+	if code, _ := f.ask(); code != "222222" {
+		t.Fatal(code)
+	}
+	// Once the website says no, this sign-in is for the administrator.
+	calls.Store(0)
+	link("7e")
+	status = 401
+	for range 3 {
+		if code, _ := f.ask(); code != "" {
+			t.Fatal(code)
+		}
+	}
+	if list, _ := f.waits(""); calls.Load() != 1 || len(list) != 1 {
+		t.Fatal(calls.Load(), list)
+	}
+	// Not only because it was asked a moment ago.
+	if !f.signins.open[f.device.ID].closed {
+		t.Fatal("it would be asked again")
 	}
 }
 

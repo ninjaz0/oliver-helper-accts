@@ -59,7 +59,18 @@ var (
 	errQuickClosed  = errors.New("取信链接打不开这个邮箱，可能已经失效")
 )
 
-type quickLink struct{ link, api, key, email string }
+type quickLink struct {
+	link, api, key, email string
+	latest                func(*quickBox, context.Context, *http.Client, quickLink) (Mail, error)
+}
+
+// parsePage knows the links that are for a person's browser.
+func parsePage(raw string) (quickLink, bool) {
+	if q, ok := parseQuick(raw); ok {
+		return q, true
+	}
+	return parseMessages(raw)
+}
 
 func parseQuick(raw string) (quickLink, bool) {
 	raw = strings.TrimSpace(raw)
@@ -75,12 +86,12 @@ func parseQuick(raw string) (quickLink, bool) {
 	if err != nil || !strings.Contains(email, "@") {
 		return quickLink{}, false
 	}
-	return quickLink{link: u.String(), api: "https://" + u.Host + "/quick/api", key: found[1], email: email}, true
+	return quickLink{link: u.String(), api: "https://" + u.Host + "/quick/api", key: found[1], email: email, latest: (*quickBox).latest}, true
 }
 
 // CheckOwner refuses a link that says itself that it is for another mailbox.
 func CheckOwner(link, address string) error {
-	if q, ok := parseQuick(link); ok && !sameAddress(q.email, address) {
+	if q, ok := parsePage(link); ok && !sameAddress(q.email, address) {
 		return errOtherMailbox
 	}
 	return nil
@@ -145,10 +156,10 @@ func (q quickLink) read(ctx context.Context, hc *http.Client, address string) (M
 		return b.mail, b.err
 	}
 	had := b.jar != nil
-	m, err := b.latest(ctx, hc, q)
+	m, err := q.latest(b, ctx, hc, q)
 	var status quickStatus
 	if had && errors.As(err, &status) && status.refused() {
-		m, err = b.latest(ctx, hc, q) // the cookie was too old
+		m, err = q.latest(b, ctx, hc, q) // the cookie was too old
 	}
 	if err != nil && ctx.Err() != nil {
 		return Mail{}, err // says nothing about the website
@@ -181,22 +192,7 @@ func (b *quickBox) latest(ctx context.Context, hc *http.Client, q quickLink) (m 
 	if err = q.call(ctx, hc, b.jar, path+query, nil, &list, quickListMax); err != nil {
 		return Mail{}, err
 	}
-	var mails []quickMail
-	undated := false
-	for _, m := range list.Data {
-		var direct bool
-		if direct, m.relayed = fromOpenAI(string(m.Sender)); !direct && !m.relayed {
-			continue
-		}
-		// Without its time, an old code could pass for the one just asked for.
-		if m.at = quickTime(string(m.ReceivedAt), time.Now()); m.at.IsZero() {
-			undated = true
-			continue
-		}
-		mails = append(mails, m)
-	}
-	slices.SortStableFunc(mails, func(a, b quickMail) int { return b.at.Compare(a.at) })
-	mails = mails[:min(len(mails), quickMails)]
+	mails, undated := openAIMails(list.Data)
 	opened := map[string]string{}
 	defer func() { b.codes = opened }()
 	for _, m := range mails {
@@ -220,14 +216,38 @@ func (b *quickBox) latest(ctx context.Context, hc *http.Client, q quickLink) (m 
 			return Mail{Address: b.address, Subject: string(m.Subject), SentAt: m.sentAt(), Digits: code}, nil
 		}
 	}
+	return withoutCode(b.address, mails, undated)
+}
+
+// openAIMails keeps the latest mails from OpenAI, the newest first. undated
+// says that there are more, without a time.
+func openAIMails(list []quickMail) (mails []quickMail, undated bool) {
+	for _, m := range list {
+		var direct bool
+		if direct, m.relayed = fromOpenAI(string(m.Sender)); !direct && !m.relayed {
+			continue
+		}
+		// Without its time, an old code could pass for the one just asked for.
+		if m.at = quickTime(string(m.ReceivedAt), time.Now()); m.at.IsZero() {
+			undated = true
+			continue
+		}
+		mails = append(mails, m)
+	}
+	slices.SortStableFunc(mails, func(a, b quickMail) int { return b.at.Compare(a.at) })
+	return mails[:min(len(mails), quickMails)], undated
+}
+
+// withoutCode is the answer if none of the mails has one.
+func withoutCode(address string, mails []quickMail, undated bool) (Mail, error) {
 	if undated {
 		return Mail{}, errQuickFormat
 	}
 	if len(mails) > 0 {
 		// Without its subject, in which Mail.Code would look for one again.
-		return Mail{Address: b.address, SentAt: mails[0].sentAt()}, nil
+		return Mail{Address: address, SentAt: mails[0].sentAt()}, nil
 	}
-	return Mail{Address: b.address}, nil
+	return Mail{Address: address}, nil
 }
 
 func (b *quickBox) open(ctx context.Context, hc *http.Client, q quickLink) error {
