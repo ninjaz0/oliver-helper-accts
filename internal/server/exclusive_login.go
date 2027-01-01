@@ -136,11 +136,14 @@ func (f *signinFlow) isNew(m inbox.Mail) bool {
 	if !m.Since(f.seen, f.start) {
 		return false
 	}
+	// Since allows for clocks that differ. Without a mail to compare with, that
+	// would take the code of a sign-in that was a moment ago. Some links give no
+	// time at all.
+	if f.blind && m.Sent().Before(f.start) && (f.owner.Kind == inbox.Proof || !m.Sent().IsZero()) {
+		return false
+	}
 	if f.owner.Kind != inbox.Proof {
 		return true
-	}
-	if f.blind && m.Sent().Before(f.start) {
-		return false
 	}
 	for _, u := range slices.Backward(f.used) {
 		if u.code == m.Code() {
@@ -180,8 +183,14 @@ func (s *Server) beginSignin(ctx context.Context, device string, f signinFlow, f
 	defer cancel()
 	fresh := inbox.MethodOf(from.Kind).Fresh
 	if fresh == nil {
-		if readsMail(from.Kind) {
-			f.seen, _ = s.readInbox(ctx, from)
+		switch {
+		case !readsMail(from.Kind):
+		case from.Kind == inbox.Link && inbox.CountsFromOpening(from.URL):
+			f.blind = true // most sign-ins need no code
+		default:
+			var err error
+			f.seen, err = s.readInbox(ctx, from)
+			f.blind = err != nil
 		}
 		s.signins.set(device, f)
 		return f

@@ -101,6 +101,7 @@ func Client() *http.Client {
 			if len(via) > 3 || r.URL.Scheme != "https" {
 				return http.ErrUseLastResponse
 			}
+			r.Header.Del("Referer") // it is the link, key and all
 			return nil
 		},
 	}
