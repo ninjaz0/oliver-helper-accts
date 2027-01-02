@@ -175,7 +175,7 @@ func (v *SnapshotView) statusText(s LocalSnapshot) string {
 	switch s.ConnectionState {
 	case "online":
 		if s.ActiveAccount.Source == "cloud" && !s.OfflineWiped {
-			return "托管中"
+			return "连接成功"
 		}
 		return "连接中"
 	case "connecting":

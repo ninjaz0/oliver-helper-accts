@@ -7,7 +7,6 @@ import "unsafe"
 // Fallbacks for CGO_ENABLED=0 (Wails "purego" builds, cross type-checking). Release
 // builds always use cgo (scripts/build-macos.sh).
 
-func reduceTrayMotion() bool   { return true }
 func reduceTransparency() bool { return false }
 
 func setAppAppearance(int) {}

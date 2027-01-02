@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"image"
 	"image/color"
 
@@ -16,7 +17,7 @@ const (
 	toneRed    = "red"    // revoked
 )
 
-// trayIconSet is everything SystemTray needs for one tone.
+// trayIconSet is everything SystemTray needs for one visual.
 type trayIconSet struct {
 	// Template marks Icon as a macOS template image (alpha only, tinted by the menu bar).
 	Template bool
@@ -50,32 +51,43 @@ func normalizeTone(tone string) string {
 	}
 }
 
-// toneBadge returns the §3.2 overlay colour for abnormal tones.
-func toneBadge(tone string) color.NRGBA {
-	switch tone {
-	case toneYellow:
-		return brand.BadgeWarn
-	case toneRed:
-		return brand.BadgeDanger
-	}
-	return color.NRGBA{}
-}
+// A gauge is independent of the normal status colour. Its integer percentage
+// is part of the icon cache key, never the raw reading or its timestamp.
+const toneGauge = "gauge"
 
 type trayVisual struct {
-	tone string
-	face brand.Face
+	tone    string
+	percent int
+}
+
+func visualForTone(tone string) trayVisual {
+	return trayVisual{tone: normalizeTone(tone)}
+}
+
+func (v trayVisual) panelImage() string {
+	if v.tone != toneGauge && v.tone != toneYellow && v.tone != toneRed {
+		return ""
+	}
+	img := v.draw(54, false, inkWhite, color.NRGBA{})
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(brand.PNG(img))
 }
 
 func (v trayVisual) draw(size int, mac bool, ink, dot color.NRGBA) image.Image {
-	if v.face != brand.Plain {
-		inset := 0
-		if mac {
-			inset = 4
-			dot = ink
-		} else if v.face == brand.Attention {
-			dot = toneBadge(v.tone)
+	inset := 0
+	if mac {
+		inset = 4 // 18 pt inside the 22 pt status bar, at 2x
+	}
+	switch v.tone {
+	case toneGauge:
+		return brand.GaugeIcon(size, inset, v.percent, ink)
+	case toneYellow, toneRed:
+		if !mac {
+			ink = brand.BadgeWarn
+			if v.tone == toneRed {
+				ink = brand.BadgeDanger
+			}
 		}
-		return brand.FaceIcon(size, inset, v.face, ink, dot)
+		return brand.AttentionIcon(size, inset, ink)
 	}
 	opts := brand.TrayOptions{Size: size, Ink: ink, Dot: dot}
 	if mac {
@@ -117,4 +129,22 @@ func (v trayVisual) render(platform string) trayIconSet {
 		Icon:     render(inkTaskLight, dotLight),
 		DarkIcon: render(inkWhite, dotDark),
 	}
+}
+
+// Keep a small working set even if the user visits every percentage.
+// The platform is fixed for the lifetime of a shell.
+const maxTrayIcons = 16
+
+type trayIconCache map[trayVisual]trayIconSet
+
+func (cache trayIconCache) get(frame trayVisual, platform string) trayIconSet {
+	if set, ok := cache[frame]; ok {
+		return set
+	}
+	if len(cache) >= maxTrayIcons {
+		clear(cache)
+	}
+	set := frame.render(platform)
+	cache[frame] = set
+	return set
 }

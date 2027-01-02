@@ -5,7 +5,6 @@ package main
 import (
 	"time"
 
-	"github.com/ninjaz0/oliver-helper-accts/clients/desktop/internal/brand"
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
@@ -14,19 +13,18 @@ func (s *Shell) requestTrayRefresh() {
 }
 
 func (s *Shell) observeTray(r trayReading) {
-	if r.grant != "" && platformName == "mac" && !s.core.background().Connected {
+	if !r.until.IsZero() && platformName == "mac" && !s.core.background().Connected {
 		r.unavailable = true
 	}
-	s.moods.observe(r, time.Now(), s.bridge.trayPref.get(), reduceTrayMotion)
-	s.refreshMood()
+	s.gauge.observe(r)
+	s.refreshTray()
 }
 
-func (s *Shell) clearMood() {
-	r := &s.moods.reading
-	if r.grant != "" {
-		r.grant = ""
-		r.visual.face = brand.Plain
-		s.refreshMood()
+func (s *Shell) clearGauge() {
+	r := &s.gauge.reading
+	if !r.until.IsZero() {
+		r.until = time.Time{}
+		s.refreshTray()
 	}
 }
 
@@ -38,14 +36,14 @@ func (s *Shell) currentTrayView() trayView {
 
 // Called on the event queue only. Reuse the status item, its attached window,
 // tooltip, click handlers and native menu for every frame, including warnings.
-func (s *Shell) refreshMood() {
+func (s *Shell) refreshTray() {
 	if s.quitting.Load() {
 		return
 	}
 	enabled := s.bridge.trayPref.get()
-	frame, deadline := s.moods.frame(time.Now(), enabled)
-	s.moods.schedule(deadline, s.requestTrayRefresh)
-	status := s.moods.reading.status
+	frame, deadline := s.gauge.frame(time.Now(), enabled)
+	s.gauge.schedule(deadline, s.requestTrayRefresh)
+	status := s.gauge.reading.status
 	s.trayMu.Lock()
 	changed := s.trayFrame != frame
 	if s.trayStatus != status {
@@ -78,11 +76,7 @@ func (s *Shell) trayTooltip() string {
 }
 
 func (s *Shell) applyTrayIcons(tray *application.SystemTray, frame trayVisual) {
-	set, ok := s.trayIcons[frame]
-	if !ok {
-		set = frame.render(platformName)
-		s.trayIcons[frame] = set
-	}
+	set := s.trayIcons.get(frame, platformName)
 	if set.Template {
 		tray.SetTemplateIcon(set.Icon)
 	} else {

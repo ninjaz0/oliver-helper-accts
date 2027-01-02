@@ -16,14 +16,6 @@ static void acctsRunOnMain(void (^block)(void)) {
 	}
 }
 
-static int acctsReduceMotion(void) {
-	__block BOOL reduce = YES;
-	acctsRunOnMain(^{
-		reduce = [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
-	});
-	return reduce ? 1 : 0;
-}
-
 static int acctsReduceTransparency(void) {
 	__block BOOL reduce = NO;
 	acctsRunOnMain(^{
@@ -104,7 +96,6 @@ import "C"
 
 import "unsafe"
 
-func reduceTrayMotion() bool   { return C.acctsReduceMotion() != 0 }
 func reduceTransparency() bool { return C.acctsReduceTransparency() != 0 }
 
 func setAppAppearance(mode int) { C.acctsSetAppAppearance(C.int(mode)) }

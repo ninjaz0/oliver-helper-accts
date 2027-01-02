@@ -657,17 +657,17 @@ const crashRow = settingRow({ title: '待处理的崩溃报告',
   end: btn({ label: '查看…', variant: 'secondary', size: 'sm', onClick: () => feedbackDialog({ kind: 'crash' }) }) });
 // Neither is worth a line while it is empty.
 outboxSection.hidden = crashRow.hidden = true;
-const moodToggle = toggle({ checked: true, disabled: true, labelledby: 'pref-mood', fkey: 'pref:mood',
+const gaugeToggle = toggle({ checked: true, disabled: true, labelledby: 'pref-gauge', fkey: 'pref:gauge',
   onChange: async (enabled, revert) => {
-    toggleBusy(moodToggle, true);
+    toggleBusy(gaugeToggle, true);
     try { await call('set_tray_mood', { enabled }); }
     catch (e) { revert(); notices.error(e.message); }
-    finally { toggleBusy(moodToggle, false); }
+    finally { toggleBusy(gaugeToggle, false); }
   } });
-const moodRow = toggleRow(isMac() ? '菜单栏显示额度表情' : '任务栏显示额度表情', 'pref-mood', null, moodToggle);
+const gaugeRow = toggleRow(isMac() ? '菜单栏显示额度' : '任务栏显示额度', 'pref-gauge', null, gaugeToggle);
 session.onTrayMood = ({ enabled }) => {
-  moodToggle.disabled = false;
-  if (!moodToggle.hasAttribute('aria-disabled')) moodToggle.setAttribute('aria-checked', String(enabled));
+  gaugeToggle.disabled = false;
+  if (!gaugeToggle.hasAttribute('aria-disabled')) gaugeToggle.setAttribute('aria-checked', String(enabled));
 };
 
 const themeHint = h('div', { class: 'setting-row__desc' });
@@ -683,7 +683,7 @@ const privacySection = section('用量统计与隐私', null, h('div', { class: 
     desc: '登录期间记录公网 IP，并向 CleanIP 查询评分，保留 180 天' })));
 
 pages.general.append(slots.general,
-  section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', desc: themeHint, end: themeSeg }), moodRow)),
+  section('外观', null, h('div', { class: 'card' }, settingRow({ title: '主题', id: 'pref-theme', desc: themeHint, end: themeSeg }), gaugeRow)),
   section('偏好', null, h('div', { class: 'card' },
     launchRow,
     bgRow,

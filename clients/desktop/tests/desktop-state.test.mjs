@@ -47,11 +47,11 @@ test('tray preference and expiry win over a delayed desktop read', async () => {
   respond = () => new Promise(resolve => { finish = resolve; });
   const pending = session.refreshDesktop();
   const push = data => events.get('ui:tray-mood')({ data });
-  push({ serial: 2, enabled: true, image: 'sleepy' });
+  push({ serial: 2, enabled: true, image: 'gauge-14' });
   push({ serial: 3, enabled: false });
-  finish({ trayMood: { serial: 1, enabled: true, image: 'happy' } });
+  finish({ trayMood: { serial: 1, enabled: true, image: 'gauge-82' } });
   await pending;
-  push({ serial: 2, enabled: true, image: 'sleepy' });
+  push({ serial: 2, enabled: true, image: 'gauge-14' });
   assert.deepEqual(seen, [2, 3]);
   assert.deepEqual(session.trayMood, { serial: 3, enabled: false });
 });

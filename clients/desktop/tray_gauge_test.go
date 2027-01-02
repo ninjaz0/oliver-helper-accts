@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,7 +17,7 @@ import (
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-func moodSnapshot() desktopSnapshot {
+func gaugeSnapshot() desktopSnapshot {
 	s := desktopSnapshot{HostRevision: 1}
 	s.Enrolled = true
 	s.ConnectionState = "online"
@@ -29,34 +33,41 @@ func moodSnapshot() desktopSnapshot {
 	return s
 }
 
-func TestTrayThresholds(t *testing.T) {
+func TestTrayQuota(t *testing.T) {
 	now := time.Now()
 	for _, tc := range []struct {
 		left float64
-		face brand.Face
+		want int
 	}{
-		{100, brand.Happy}, {60, brand.Happy}, {59.99, brand.Awake}, {20.1, brand.Awake}, {20, brand.Sleepy}, {.01, brand.Sleepy}, {0, brand.Asleep},
-		{-1, brand.Plain}, {101, brand.Plain}, {math.NaN(), brand.Plain}} {
+		{0, 0}, {.01, 1}, {.1, 1}, {14, 14}, {20, 20}, {20.1, 20}, {45, 45},
+		{59.99, 60}, {60, 60}, {82, 82}, {99.6, 100}, {100, 100},
+		{-1, -1}, {101, -1}, {math.NaN(), -1},
+	} {
 		for i := range 2 {
-			s := moodSnapshot()
+			s := gaugeSnapshot()
 			q := s.ExclusiveAccounts[1].Quota
 			q[i].Remaining = tc.left
 			q[1-i].Remaining = 100
 			r := readTray(s, now)
-			if r.visual.face != tc.face {
-				t.Errorf("%d %v: %v", i, tc, r.visual)
+			if tc.want < 0 {
+				if !r.until.IsZero() {
+					t.Errorf("invalid quota accepted: %v", tc.left)
+				}
+				continue
 			}
-			if tc.face != brand.Plain && r.until.Sub(now) != 25*time.Minute {
-				t.Error(r.until)
+			if r.percent != tc.want || r.until.Sub(now) != 25*time.Minute {
+				t.Errorf("window %d, %v: %v", i, tc, r)
 			}
 		}
 	}
-	s := moodSnapshot()
+	s := gaugeSnapshot()
 	a := &s.ExclusiveAccounts[1]
 	a.PlanType = "pro"
-	a.Quota = a.Quota[:1]
-	if got := readTray(s, now); got.visual.face != brand.Happy || got.until.Sub(now) != 30*time.Minute {
-		t.Fatal(got)
+	for _, q := range [][]store.ExclusiveWindow{a.Quota, a.Quota[:1]} {
+		a.Quota = q
+		if got := readTray(s, now); got.percent != 78 || got.until.Sub(now) != 30*time.Minute {
+			t.Fatal(got)
+		}
 	}
 }
 
@@ -91,9 +102,9 @@ func TestTrayUncertain(t *testing.T) {
 		"missing":   func(_ *desktopSnapshot, a *store.ExclusiveCard) { a.Quota = a.Quota[:1] },
 		"duplicate": func(_ *desktopSnapshot, a *store.ExclusiveCard) { a.Quota = append(a.Quota, a.Quota[0]) },
 	} {
-		s := moodSnapshot()
+		s := gaugeSnapshot()
 		change(&s, &s.ExclusiveAccounts[1])
-		if r := readTray(s, time.Now()); r.visual.face != brand.Plain || !r.until.IsZero() {
+		if r := readTray(s, time.Now()); !r.until.IsZero() {
 			t.Error(name, r)
 		}
 	}
@@ -101,69 +112,61 @@ func TestTrayUncertain(t *testing.T) {
 
 func TestTrayFrameOrder(t *testing.T) {
 	now := time.Now()
-	var m trayMoods
-	s := moodSnapshot()
-	reduce := false
-	observe := func() { m.observe(readTray(s, now), now, true, func() bool { return reduce }) }
-	check := func(enabled bool, want brand.Face) {
+	var m trayGauge
+	s := gaugeSnapshot()
+	observe := func() { m.observe(readTray(s, now)) }
+	check := func(enabled bool, want trayVisual) {
 		t.Helper()
-		v, _ := m.frame(now, enabled)
-		if v.face != want {
-			t.Fatalf("rev %d: got %v want %v", s.HostRevision, v, want)
+		v, end := m.frame(now, enabled)
+		if v != want || end.IsZero() != (want.tone != toneGauge) {
+			t.Fatalf("rev %d: got %v until %v, want %v", s.HostRevision, v, end, want)
 		}
 	}
 	observe()
-	check(true, brand.Sleepy)
-	check(false, brand.Plain)
-	s.HostRevision++
-	s.ExclusiveAccounts[1].Quota[1].Remaining = 90
-	observe()
-	check(true, brand.Blink)
-	now = now.Add(60 * time.Millisecond)
-	s.HostRevision++
-	observe() // unchanged updates must not restart the blink
-	now = now.Add(60 * time.Millisecond)
-	check(true, brand.Happy)
-	reduce = true
-	s.HostRevision++
-	s.ExclusiveAccounts[1].Quota[1].Remaining = 0
-	observe()
-	check(true, brand.Asleep)
-	reduce = false
+	check(true, trayVisual{toneGauge, 8})
+	check(false, visualForTone(toneBlue))
+	s.ExclusiveAutoSwitch = true
+	for _, tc := range []struct {
+		left float64
+		want int
+	}{
+		{8.49, 8}, {8.5, 9}, {9.1, 9}, {.1, 1},
+	} {
+		s.HostRevision++
+		s.ExclusiveAccounts[1].Quota[1].Remaining = tc.left
+		observe()
+		check(true, trayVisual{toneGauge, tc.want})
+	}
 	s.HostRevision++
 	s.Grant.GrantID = "next"
 	s.ActiveAccount.ID = "next"
 	s.ExclusiveAccounts[1].Quota[1].Remaining = 45
 	observe()
-	check(true, brand.Awake)
-	s.HostRevision++
-	s.ExclusiveAccounts[1].Quota[1].Remaining = 5
-	observe()
-	check(true, brand.Blink)
-	s.HostRevision++
-	s.View.TrayTone = toneYellow
-	observe()
-	check(false, brand.Attention)
-	now = now.Add(time.Second)
-	s.HostRevision--
-	s.View.TrayTone = toneBlue
-	observe()
-	check(true, brand.Attention)
-	s.HostRevision += 2
-	observe()
-	check(true, brand.Sleepy)
-	now = now.Add(25 * time.Minute)
-	check(true, brand.Plain)
-	if _, wake := m.frame(now, true); !wake.IsZero() {
-		t.Fatal(wake)
+	check(true, trayVisual{toneGauge, 45})
+	for _, tone := range []string{toneYellow, toneRed} {
+		s.HostRevision++
+		s.View.TrayTone = tone
+		observe()
+		check(true, visualForTone(tone))
+		check(false, visualForTone(tone))
+		s.HostRevision--
+		s.View.TrayTone = toneBlue
+		observe()
+		check(true, visualForTone(tone))
+		s.HostRevision++
 	}
+	s.HostRevision++
+	observe()
+	check(true, trayVisual{toneGauge, 45})
+	now = now.Add(25 * time.Minute)
+	check(true, visualForTone(toneBlue))
 }
 
 func TestTrayExpiryAfterWake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		now := time.Now()
-		var m trayMoods
-		m.observe(readTray(moodSnapshot(), now), now, true, func() bool { return false })
+		var m trayGauge
+		m.observe(readTray(gaugeSnapshot(), now))
 		_, end := m.frame(now, true)
 		ticks := make(chan struct{}, 2)
 		refresh := func() { ticks <- struct{}{} }
@@ -176,7 +179,7 @@ func TestTrayExpiryAfterWake(t *testing.T) {
 		time.Sleep(10 * time.Minute)
 		m.schedule(time.Time{}, nil)
 		v, rearmed := m.frame(time.Now(), true)
-		if v.face != brand.Sleepy || !rearmed.Equal(end) {
+		if v != (trayVisual{toneGauge, 8}) || !rearmed.Equal(end) {
 			t.Fatal("wake extended the reading")
 		}
 		m.schedule(rearmed, refresh)
@@ -184,23 +187,23 @@ func TestTrayExpiryAfterWake(t *testing.T) {
 		synctest.Wait()
 		v, end = m.frame(time.Now(), true)
 		m.schedule(end, refresh)
-		if len(ticks) != 1 || v.face != brand.Plain || m.timer != nil {
-			t.Fatal("expiry must clear the face once and stop")
+		if len(ticks) != 1 || v != visualForTone(toneBlue) || m.timer != nil {
+			t.Fatal("expiry must clear the gauge once and stop")
 		}
 	})
 }
 
 func TestTrayCachedIdle(t *testing.T) {
 	now := time.Now()
-	for _, previous := range []string{"托管中", "重连中", "启动时未托管"} {
+	for _, previous := range []string{"连接成功", "重连中", "启动时未托管"} {
 		t.Run(previous, func(t *testing.T) {
-			var m trayMoods
-			m.reading.visual = visualForTone(toneGray)
+			var m trayGauge
+			m.reading.tone = toneGray
 			observe := func(s desktopSnapshot) {
-				m.observe(readTray(s, now), now, true, func() bool { return false })
+				m.observe(readTray(s, now))
 			}
 			if previous != "启动时未托管" {
-				s := moodSnapshot()
+				s := gaugeSnapshot()
 				s.View.StatusText = previous
 				if previous == "重连中" {
 					s.ConnectionState = "reconnecting"
@@ -223,16 +226,14 @@ func TestTrayCachedIdle(t *testing.T) {
 
 func TestTrayFailedRead(t *testing.T) {
 	b, c, _ := newTestBridge(t)
-	var m trayMoods
-	b.trayRead = func(r trayReading) {
-		m.observe(r, time.Now(), true, func() bool { return false })
-	}
+	var m trayGauge
+	b.trayRead = m.observe
 	for _, tone := range []string{toneGreen, toneRed} {
-		s := moodSnapshot()
+		s := gaugeSnapshot()
 		s.View.TrayTone = tone
 		c.results["get_snapshot"] = s.LocalSnapshot
 		delete(c.errs, "get_snapshot")
-		if _, err := bcall(t, b, "get_snapshot", ""); err != nil || m.reading.visual.face == brand.Plain {
+		if _, err := bcall(t, b, "get_snapshot", ""); err != nil || m.reading.tone != tone || (tone == toneGreen && m.reading.until.IsZero()) {
 			t.Fatal(err, m.reading)
 		}
 		c.errs["get_snapshot"] = errors.New("unavailable")
@@ -241,7 +242,7 @@ func TestTrayFailedRead(t *testing.T) {
 		}
 		v, end := m.frame(time.Now(), true)
 		if v != visualForTone(tone) || !end.IsZero() {
-			t.Fatal("failure should clear only the face", v, end)
+			t.Fatal("failure should clear only the gauge", v, end)
 		}
 	}
 }
@@ -265,7 +266,7 @@ func TestTrayPreferenceLocal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if count != 1 || newTrayPreference(dir, nil).get() {
+	if _, err := os.Stat(filepath.Join(dir, "tray-mood.off")); err != nil || count != 1 || newTrayPreference(dir, nil).get() {
 		t.Fatal("opt-out lost")
 	}
 	if err := set(`{"enabled":true}`); err != nil {
@@ -276,34 +277,102 @@ func TestTrayPreferenceLocal(t *testing.T) {
 	}
 }
 
-func TestTrayFacesAllSizes(t *testing.T) {
-	seen := map[string]bool{}
-	for _, face := range []brand.Face{brand.Happy, brand.Awake, brand.Sleepy, brand.Asleep, brand.Attention, brand.Blink} {
-		v := trayVisual{toneBlue, face}
-		if face == brand.Attention {
-			v.tone = toneRed
-		}
-		mac := v.render("mac")
+func TestTrayGaugeImages(t *testing.T) {
+	cache := make(trayIconCache)
+	for _, left := range []float64{0, .1, 14, 20, 45, 60, 82, 99.6, 100} {
+		s := gaugeSnapshot()
+		q := s.ExclusiveAccounts[1].Quota
+		q[0].Remaining, q[1].Remaining = 100, left
+		now := time.Now()
+		var m trayGauge
+		m.observe(readTray(s, now))
+		v, _ := m.frame(now, true)
+		mac := cache.get(v, "mac")
 		img := decodePNG(t, mac.Icon)
-		if !mac.Template || maxAlpha(img) != 255 || img.Bounds().Dx() != 44 || seen[string(mac.Icon)] {
-			t.Fatal(face)
+		if !mac.Template || img.Bounds().Dx() != macTrayPixels || v.panelImage() == "" {
+			t.Fatal(left)
 		}
-		seen[string(mac.Icon)] = true
+		// Sample the ring centreline clockwise, away from the two round caps.
+		for degree := 0; degree < 360; degree += 5 {
+			a := float64(degree) * math.Pi / 180
+			x, y := int(22+13*math.Sin(a)), int(22-13*math.Cos(a))
+			alpha := img.NRGBAAt(x, y).A
+			inside := float64(degree) <= left*3.6
+			switch {
+			case left == 0:
+				if alpha != 71 {
+					t.Fatalf("empty: alpha %d at %d°", alpha, degree)
+				}
+			case inside || left >= 99.5:
+				if alpha != 255 {
+					t.Fatalf("%g%%: alpha %d at %d°", left, alpha, degree)
+				}
+			case float64(degree) > left*3.6+18 && degree < 342:
+				if alpha != 71 {
+					t.Fatalf("%g%%: track alpha %d at %d°", left, alpha, degree)
+				}
+			}
+		}
 		win := v.render("windows")
+		if bytes.Equal(win.Icon, win.DarkIcon) {
+			t.Fatal(left)
+		}
 		for _, b := range [][]byte{win.Icon, win.DarkIcon} {
 			entries, err := brand.ParseICO(b)
-			if err != nil || len(entries) != len(windowsTraySizes) || seen[string(b)] {
-				t.Fatal(face, err)
+			if err != nil || len(entries) != len(windowsTraySizes) {
+				t.Fatal(left, err)
 			}
-			seen[string(b)] = true
 			for i, e := range entries {
 				if e.Width != windowsTraySizes[i] || e.Height != e.Width {
 					t.Fatal(e)
 				}
 			}
 		}
-		if bytes.Equal(win.Icon, win.DarkIcon) || v.panelImage() == "" {
-			t.Fatal(face)
+	}
+}
+
+func TestTrayGaugeCache(t *testing.T) {
+	cache := make(trayIconCache)
+	a := trayVisual{toneGauge, 45}
+	b := trayVisual{toneGauge, 46}
+	first := cache.get(a, "mac").Icon
+	if &first[0] != &cache.get(a, "mac").Icon[0] || bytes.Equal(first, cache.get(b, "mac").Icon) {
+		t.Fatal("expected reuse only at the same percentage")
+	}
+	for i := 0; i <= 100; i++ {
+		cache.get(trayVisual{toneGauge, i}, "mac")
+		if len(cache) > maxTrayIcons {
+			t.Fatal(len(cache))
+		}
+	}
+}
+
+func TestTrayAttention(t *testing.T) {
+	for _, tone := range []string{toneYellow, toneRed} {
+		v := visualForTone(tone)
+		want := brand.BadgeWarn
+		if tone == toneRed {
+			want = brand.BadgeDanger
+		}
+		b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(v.panelImage(), "data:image/png;base64,"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasColor(decodePNG(t, b), want) {
+			t.Fatal(tone)
+		}
+		for _, size := range windowsTraySizes {
+			img := v.draw(size, false, inkTaskLight, brand.DotCobalt)
+			mid := size / 2
+			if img.At(mid/2, mid) != want {
+				t.Fatalf("%s at %d px: missing disk", tone, size)
+			}
+			for _, y := range []int{size / 3, size * 13 / 18} {
+				_, _, _, a := img.At(mid, y).RGBA()
+				if a > 0x4000 {
+					t.Fatalf("%s at %d px: exclamation mark obscured at %d", tone, size, y)
+				}
+			}
 		}
 	}
 }

@@ -1,46 +1,30 @@
 package main
 
 import (
-	"encoding/base64"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
-	"github.com/ninjaz0/oliver-helper-accts/clients/desktop/internal/brand"
 	"github.com/ninjaz0/oliver-helper-accts/internal/agent"
 	"github.com/ninjaz0/oliver-helper-accts/internal/store"
 )
 
-const (
-	// The tray face and the low-quota reminder change at the same point.
-	quotaLowPercent   = 20
-	trayHappyPercent  = 60
-	trayBlinkDuration = 120 * time.Millisecond
-)
-
-func visualForTone(tone string) trayVisual {
-	v := trayVisual{tone: normalizeTone(tone)}
-	if v.tone == toneRed || v.tone == toneYellow {
-		v.face = brand.Attention
-	}
-	return v
-}
-
-// Keep only the identity needed to suppress a blink on switches, never a card
-// or a copy of the snapshot. Deadlines are local, derived from the server clock.
+// Deadlines are local, derived from the server clock. A zero deadline
+// means no current reading, distinct from a valid empty gauge.
 type trayReading struct {
-	visual      trayVisual
+	tone        string
 	status      string
-	grant       string
+	percent     int
 	until       time.Time
 	revision    uint64
 	unavailable bool
 }
 
 func readTray(s desktopSnapshot, now time.Time) trayReading {
-	r := trayReading{visual: visualForTone(s.View.TrayTone), status: s.View.StatusText, revision: s.HostRevision}
-	if r.visual.face == brand.Attention {
+	r := trayReading{tone: normalizeTone(s.View.TrayTone), status: s.View.StatusText, revision: s.HostRevision}
+	if r.tone == toneRed || r.tone == toneYellow {
 		return r
 	}
 	if s.Stale || s.Busy {
@@ -52,11 +36,11 @@ func readTray(s desktopSnapshot, now time.Time) trayReading {
 		return r
 	}
 	if !s.Enrolled || s.ActiveAccount.Source != "cloud" {
-		r.visual.tone = toneGray
+		r.tone = toneGray
 		return r
 	}
 	g, l := s.Grant, s.Lifecycle
-	if s.ConnectionState != "online" || r.visual.tone == toneGray ||
+	if s.ConnectionState != "online" || r.tone == toneGray ||
 		s.ExclusiveState == nil || s.UserKind != store.UserKindExclusive || g.GrantID == "" || s.ActiveAccount.ID != g.GrantID ||
 		g.AccountID == "" || g.AccountID != s.ExclusiveCurrentID || s.PersonalSwitch || s.OfflineWiped || g.OfflineWiped || g.ReturnWiped || g.Returning || g.PausedCloud ||
 		l.Intent != "session" && l.Intent != "auto" || l.ExclusiveHold || l.PendingReturn != nil || l.StopProgress != "" || l.DesktopPhase != "" || len(l.Conflicts) > 0 ||
@@ -81,36 +65,36 @@ func readTray(s desktopSnapshot, now time.Time) trayReading {
 	if !ok || server.IsZero() {
 		return r
 	}
-	face, left := cardFace(*card, server)
-	if face == brand.Asleep && s.ExclusiveAutoSwitch && !s.ExclusiveAllExhausted {
-		return r // wait for the replacement account to be installed
+	left, ttl := cardQuota(*card, server)
+	if ttl <= 0 || left == 0 && s.ExclusiveAutoSwitch && !s.ExclusiveAllExhausted {
+		return r
 	}
-	if face != brand.Plain {
-		r.grant = g.GrantID
-		r.visual.face = face
-		r.until = now.Add(left)
+	r.until = now.Add(ttl)
+	if left > 0 {
+		// A positive fraction must never be drawn as exhausted.
+		r.percent = max(1, int(math.Round(left)))
 	}
 	return r
 }
 
-func cardFace(a store.ExclusiveCard, server time.Time) (brand.Face, time.Duration) {
+func cardQuota(a store.ExclusiveCard, server time.Time) (float64, time.Duration) {
 	sampled, ok := agent.ParseISO8601(a.QuotaUpdatedAt)
 	if !ok || sampled.After(server) || a.PlanType != "plus" && a.PlanType != "pro" {
-		return brand.Plain, 0
+		return 0, 0
 	}
 	until := sampled.Add(45 * time.Minute)
 	for _, t := range []string{a.QuotaValidUntil, a.EndsAt} {
 		deadline, ok := agent.ParseISO8601(t)
 		if !ok || !deadline.After(server) {
-			return brand.Plain, 0
+			return 0, 0
 		}
 		if deadline.Before(until) {
 			until = deadline
 		}
 	}
 	left := 100.0
-	for _, seconds := range []int64{18000, 604800} {
-		if a.PlanType == "pro" && seconds == 18000 {
+	for _, seconds := range []int64{fiveHours, oneWeek} {
+		if a.PlanType == "pro" && seconds == fiveHours {
 			continue
 		}
 		found := false
@@ -119,14 +103,14 @@ func cardFace(a store.ExclusiveCard, server time.Time) (brand.Face, time.Duratio
 				continue
 			}
 			if found || !(w.Remaining >= 0 && w.Remaining <= 100) {
-				return brand.Plain, 0
+				return 0, 0
 			}
 			found = true
 			left = min(left, w.Remaining)
 			if w.ResetAt != "" || w.Remaining <= quotaLowPercent {
 				reset, ok := agent.ParseISO8601(w.ResetAt)
 				if !ok {
-					return brand.Plain, 0
+					return 0, 0
 				}
 				if reset.Before(until) {
 					until = reset
@@ -134,22 +118,10 @@ func cardFace(a store.ExclusiveCard, server time.Time) (brand.Face, time.Duratio
 			}
 		}
 		if !found {
-			return brand.Plain, 0
+			return 0, 0
 		}
 	}
-	ttl := until.Sub(server)
-	switch {
-	case ttl <= 0:
-		return brand.Plain, 0
-	case left == 0:
-		return brand.Asleep, ttl
-	case left <= quotaLowPercent:
-		return brand.Sleepy, ttl
-	case left >= trayHappyPercent:
-		return brand.Happy, ttl
-	default:
-		return brand.Awake, ttl
-	}
+	return left, until.Sub(server)
 }
 
 // Only this small view crosses into the webview. Its serial also orders
@@ -160,79 +132,44 @@ type trayView struct {
 	Image   string `json:"image,omitempty"`
 }
 
-func (v trayVisual) panelImage() string {
-	if v.face == brand.Plain {
-		return ""
-	}
-	dot := brand.DotCobalt
-	if v.face == brand.Attention {
-		dot = toneBadge(v.tone)
-	}
-	img := brand.FaceIcon(66, 0, v.face, inkWhite, dot)
-	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(brand.PNG(img))
-}
-
 // Owned by the shell event queue. Timer callbacks only enqueue a recheck,
 // never a frame, so they cannot bring back a replaced account or hide an alert.
-type trayMoods struct {
-	reading    trayReading
-	blinkUntil time.Time
-	timer      *time.Timer
-	deadline   time.Time
+type trayGauge struct {
+	reading  trayReading
+	timer    *time.Timer
+	deadline time.Time
 }
 
-func (m *trayMoods) observe(r trayReading, now time.Time, enabled bool, reduce func() bool) {
+func (m *trayGauge) observe(r trayReading) {
 	prev := m.reading
 	if r.revision <= prev.revision {
 		return
 	}
 	if r.unavailable {
 		// A failed local read is not evidence that a warning has been resolved.
-		r = trayReading{revision: r.revision, visual: visualForTone(prev.visual.tone), status: prev.status}
+		r = trayReading{revision: r.revision, tone: prev.tone, status: prev.status}
 	}
 	m.reading = r
-	if r.visual == prev.visual && r.grant == prev.grant {
-		return
-	}
-	m.blinkUntil = time.Time{}
-	if enabled && r.grant != "" && r.grant == prev.grant && trayRemaining(prev.until, now) > 0 && trayRemaining(r.until, now) > 0 && !reduce() {
-		m.blinkUntil = now.Add(trayBlinkDuration)
-	}
 }
 
 // The monotonic clock can pause during sleep. The shorter of both clocks
-// prevents sleep or a backwards wall clock adjustment from extending a face.
+// prevents sleep or a backwards wall clock adjustment from extending a reading.
 func trayRemaining(until, now time.Time) time.Duration {
 	return min(until.Sub(now), until.Round(0).Sub(now.Round(0)))
 }
 
-func (m *trayMoods) frame(now time.Time, enabled bool) (trayVisual, time.Time) {
+func (m *trayGauge) frame(now time.Time, enabled bool) (trayVisual, time.Time) {
 	r := &m.reading
-	v := r.visual
-	if r.grant == "" {
-		return v, time.Time{}
+	if !r.until.IsZero() && trayRemaining(r.until, now) <= 0 {
+		r.until = time.Time{}
 	}
-	if trayRemaining(r.until, now) <= 0 {
-		r.visual.face = brand.Plain
-		r.grant = ""
-		m.blinkUntil = time.Time{}
-		return r.visual, time.Time{}
+	if enabled && !r.until.IsZero() {
+		return trayVisual{tone: toneGauge, percent: r.percent}, r.until
 	}
-	if !enabled {
-		m.blinkUntil = time.Time{}
-		v.face = brand.Plain
-		return v, time.Time{}
-	}
-	if trayRemaining(m.blinkUntil, now) > 0 {
-		v.face = brand.Blink
-		if m.blinkUntil.Before(r.until) {
-			return v, m.blinkUntil
-		}
-	}
-	return v, r.until
+	return visualForTone(r.tone), time.Time{}
 }
 
-func (m *trayMoods) schedule(deadline time.Time, refresh func()) {
+func (m *trayGauge) schedule(deadline time.Time, refresh func()) {
 	if m.deadline.Equal(deadline) {
 		return
 	}
