@@ -28,6 +28,7 @@ const (
 )
 
 func (s *Server) registerUsageRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/admin/usage/gaps", s.requireAuth(true, s.handleUsageGaps))
 	mux.HandleFunc("GET /api/usage/report", s.requireAuth(false, s.handleUsageBreakdown))
 	mux.HandleFunc("GET /api/usage/summary", s.requireAuth(false, s.handleUsageSummary))
 	mux.HandleFunc("GET /api/usage/series", s.requireAuth(false, s.handleUsageSeries))
@@ -35,6 +36,20 @@ func (s *Server) registerUsageRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/usage/devices", s.requireAuth(false, s.handleUsageDevices))
 	mux.HandleFunc("GET /api/admin/accounts/{id}/quota-history", s.requireAuth(true, s.handleAdminAccountQuotaHistory))
 	mux.HandleFunc("POST /api/admin/tenants/{id}/usage/erase", s.requireAuth(true, s.handleAdminTenantUsageErase))
+}
+
+func (s *Server) handleUsageGaps(w http.ResponseWriter, r *http.Request, a authCtx) {
+	if s.usageStore == nil {
+		writeErr(w, http.StatusServiceUnavailable, "用量服务不可用")
+		return
+	}
+	days, err := s.usageStore.PlatformGapDays()
+	if err != nil {
+		writeUsageErr(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"days": days})
 }
 
 func (s *Server) usageNow() time.Time {

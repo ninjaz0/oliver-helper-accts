@@ -833,10 +833,41 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则。只能为号池用户启用规则，个人独享用户返回 400，已有规则仍可停用 |
 | POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, contributions, planSources}`，`contributions` 逐账号给出合格周样本数 `samples` 和没有贡献的 `reason`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
 | POST | `/api/admin/budgets/retry-start` | 仅平台管理员。使用 `GET /api/budgets` 的 `failedStarts` 中的 `deviceId` 和 `firstAt` 重新核准一次采集启动。仅适用于首次采集已超时且已下发的 A 授权已关闭的设备。过期或重复请求返回 409 |
-| POST | `/agent/v1/usage/batches` | 设备的共享授权高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
+| GET | `/agent/v1/usage/config` | 启用时可返回服务器 Unix 毫秒时间 `serverTimeMs` 和原设备凭据 `originReceipt`。旧服务器没有这两个字段，客户端可用响应中的 HTTP Date 校时 |
+| POST | `/agent/v1/usage/batches` | `loggedMs` 按采集时段校时。同一用户重新登录后补传旧设备队列时，整批带该设备的 `originReceipt`，仍须当前设备认证。服务端核验用户、原设备、授权和事件时间，按原设备记账。共享授权的高可信事件在 5 分钟容差内超前时，`deferred` 列出暂缓入账的 EID。客户端保留原事件重试 |
+| POST | `/agent/v1/usage/status` | 可带 `gaps` 和 `days`。服务端按设备保存状态和每日快照，重复发送不累加。旧客户端可省略，旧服务器忽略新增字段 |
 | POST | `/api/admin/budgets/refresh-radar` | 仅平台管理员。空对象触发同步公开周估算与匹配价表，成功返回 `{ok:true}`。30 秒内重复刷新返回 429，公开来源失败返回 502，原缓存不被覆盖。周估算要求的价表与公开价表版本不同时，502 附 `code:"price_version_conflict"` 和 `details:{required, public}` |
 | GET | `/agent/v1/state` | 设备会收到 `budgets` 和 `budgetCleanup`。仅在服务端允许原设备继续时附带 `budgetResumeId`。个人独享用户的 `budgets` 为空 |
 | POST | `/agent/v1/budget-cleanup` | 仅相应设备。传入任务的 `id`、`grantId`、`deviceSeq` 和 `status`（`clean` 或 `conflict`）。相同结果可以重试 |
+
+#### 用量状态中的 gaps
+
+`reason` 可省略，取值为 `inactive`、`sync_error`、`awaiting_config`、`unconfirmed_coverage`、`previous_account`、`closing_incomplete`、`file_unreadable`、`scan_budget`、`parse_gap`、`compressed_in_window`。计数为非负整数，按本机用量库中的用户与设备隔离。
+
+| 字段 | 口径 |
+| --- | --- |
+| `previous_account` | 历史托管对话的累计回复条数 |
+| `unconfirmed_time` | 各次托管期间身份已确认、时间段未确认的累计回复条数 |
+| `clock` | 时间异常，累计条数 |
+| `format` | 已确认托管来源的格式异常，累计记录条数 |
+| `unconfirmed_homes` | 本次未确认的目录数，不读取其中的会话来推算回复数 |
+| `pending_upload` | 当前设备队列待传的回复条数 |
+
+每次只统计本次托管开始后出现的时间缺口。客户端未运行、停止托管、交还账号或切换登录期间的回复不计入缺口。各类计数的单位不同，不能相加推算消耗。
+
+#### 每日采集统计
+
+平台管理员可用 `GET /api/admin/usage/gaps` 读取最近 35 个 UTC 自然日（含今天）的 `days`，按日期升序返回有数据的天。每一项是所有上报设备的合计。接口不返回客户、设备或对话标识。状态上报中的 `days` 采用相同格式，表示本设备的每日累计值。
+
+| 字段 | 含义 |
+| --- | --- |
+| `start_ms` | 当日最早一条统计记录的 Unix 毫秒时间 |
+| `matched`、`matched_tokens` | 当前托管对话的回复数和 Token 合计 |
+| `previous_account`、`previous_tokens` | 历史托管对话的回复数和 Token 合计 |
+| `other`、`other_tokens` | 其他旧对话的回复数和 Token 合计 |
+| `unconfirmed_time`、`unconfirmed_tokens` | 当日各次托管期间可识别的时间缺口回复数和 Token 合计 |
+
+省略的计数为零。Token 合计为输入与输出之和。旧对话占比为后两类旧对话之和除以前三类合计，条数和 Token 分开算。分母为零时占比未知。自动审查、时间缺口和估算记录不参与占比。多天合并时先汇总再计算。统计仅描述客户端观测到的样本，不能用于结算。
 
 ### 套餐计价来源
 

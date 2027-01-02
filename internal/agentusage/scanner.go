@@ -50,6 +50,12 @@ func fingerprint(f *os.File, off int64) ([]byte, []byte, error) {
 	return head[:], tail[:], nil
 }
 
+// A reply already covered on the preceding clock is ready to checkpoint
+// now. Re-reading it later could put it in the new clock's overlap.
+func (h home) waitForProbe(ms int64) bool {
+	return h.closedAt == 0 && ms > max(h.to, h.beforeRollback) && ms <= h.to+5000
+}
+
 func (r *round) file(j *candidate) error {
 	h, key, path := j.h, j.key, j.path
 	var c cursor
@@ -211,7 +217,7 @@ func (r *round) file(j *candidate) error {
 		// Keep the original checkpoint until the next probe confirms the tail.
 		// Far-future events are excluded instead of permanently pinning a file.
 		for _, e := range events {
-			if h.closedAt == 0 && e.LoggedMs > h.to && e.LoggedMs <= h.to+5000 {
+			if h.waitForProbe(e.LoggedMs) {
 				return r.rotate(j)
 			}
 		}
@@ -233,11 +239,12 @@ func (r *round) commit(j *candidate, c cursor, events []usage.ParsedEvent) error
 		return err
 	}
 	defer tx.Rollback()
+	var gaps usage.GapCounts
 	for _, e := range events {
 		if err := r.check(); err != nil {
 			return err
 		}
-		w, err := r.attributeEvent(tx, h, e)
+		w, err := r.attributeEvent(tx, h, e, &gaps, false)
 		if err != nil {
 			return err
 		}
@@ -255,13 +262,13 @@ func (r *round) commit(j *candidate, c cursor, events []usage.ParsedEvent) error
 	if c.state.PendingLegacy != nil {
 		tmp := c.state
 		if pending := usage.FlushPending(&tmp, h.to, true); pending != nil {
-			if h.closedAt == 0 && pending.LoggedMs > h.to && pending.LoggedMs <= h.to+5000 {
+			if h.waitForProbe(pending.LoggedMs) {
 				if err = tx.Rollback(); err != nil {
 					return err
 				}
 				return r.rotate(j)
 			}
-			w, err := r.attributeEvent(tx, h, *pending)
+			w, err := r.attributeEvent(tx, h, *pending, &gaps, true)
 			if err != nil {
 				return err
 			}
@@ -281,6 +288,14 @@ func (r *round) commit(j *candidate, c cursor, events []usage.ParsedEvent) error
 	owned := m.CreatorAccountID == r.prev.ChatGPTAccountID && m.CreatorUserID == r.prev.ChatGPTUserID
 	legacy := m.CreatorAccountID == "" && m.CreatorUserID == "" && c.state.MetaStatus == usage.MetaOK &&
 		r.estimate(h, usage.ParsedEvent{Originator: m.Originator, IsDerived: m.IsDerived, LoggedMs: h.to})
+	if owned {
+		gaps.Format = oversize + unknown + anomalies
+	} else {
+		oversize, unknown, anomalies = 0, 0, 0
+	}
+	if err = r.addGaps(tx, gaps); err != nil {
+		return err
+	}
 	if !owned && !legacy {
 		status := usage.MetaInit
 		if c.state.MetaStatus == usage.MetaUnreadable {

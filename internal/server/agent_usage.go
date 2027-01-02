@@ -28,7 +28,7 @@ import (
 
 const (
 	usageMinIntervalSeconds = 30
-	usageStatusMaxBytes     = 8 << 10
+	usageStatusMaxBytes     = 16 << 10
 	usageDisabledRetryAfter = 300
 
 	usageLimitWindow       = 10 * time.Minute
@@ -157,9 +157,20 @@ func (s *Server) handleAgentUsageConfig(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "服务端内部错误")
 		return
 	}
+	receipt, err := s.vault.SealSecret("usage-origin", s.usageOriginScope(dev.TenantID, keyVer), dev.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "服务端内部错误")
+		return
+	}
+	resp.OriginReceipt = base64.RawURLEncoding.EncodeToString(receipt)
+	resp.ServerTimeMs = s.usageNow().UnixMilli()
 	resp.Enabled = true
 	resp.DedupKey = base64.StdEncoding.EncodeToString(key)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) usageOriginScope(tenant string, version int) string {
+	return s.store.InstallationID() + "|" + tenant + "|" + strconv.Itoa(version)
 }
 
 func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request) {
@@ -203,6 +214,31 @@ func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "单批事件数量必须为 1 到 "+strconv.Itoa(usage.MaxBatchEvents))
 		return
 	}
+	// A receipt identifies an earlier enrollment. It never authenticates
+	// a request or supplies the tenant, account, grant or time window.
+	origin := dev.ID
+	var late []usage.RejectedEvent
+	if req.OriginReceipt != "" {
+		sealed, err := base64.RawURLEncoding.Strict().DecodeString(req.OriginReceipt)
+		if err != nil || s.vault == nil {
+			writeErr(w, http.StatusForbidden, "用量来源无效")
+			return
+		}
+		origin, err = s.vault.OpenSecret("usage-origin", s.usageOriginScope(dev.TenantID, req.KeyVersion), sealed)
+		if err != nil || origin == "" || origin == dev.ID {
+			writeErr(w, http.StatusForbidden, "用量来源无效")
+			return
+		}
+		eligible := req.Events[:0]
+		for _, event := range req.Events {
+			if event.LoggedMs >= (dev.CreatedAt+1)*1000 {
+				late = append(late, usage.RejectedEvent{EID: event.EID, Reason: usagestore.RejectOutsideGrantWindow})
+				continue
+			}
+			eligible = append(eligible, event)
+		}
+		req.Events = eligible
+	}
 	seen := make(map[string]struct{}, usage.MaxBatchGrants)
 	grantIDs := make([]string, 0, usage.MaxBatchGrants)
 	for _, ev := range req.Events {
@@ -220,12 +256,12 @@ func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	// One read against accts.db; the connection is released before usage.db is written.
-	infos, err := s.store.LookupGrantsForUsage(dev.ID, grantIDs)
+	infos, err := s.store.LookupGrantsForUsage(origin, grantIDs)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	coverage, err := s.store.LookupBudgetCoverage(dev.ID, grantIDs)
+	coverage, err := s.store.LookupBudgetCoverage(origin, grantIDs)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -237,13 +273,13 @@ func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request)
 	}
 	grants := make(map[string]usagestore.GrantAuth, len(infos))
 	for id, g := range infos {
-		if g.TenantID != dev.TenantID || g.DeviceID != dev.ID {
+		if g.TenantID != dev.TenantID || g.DeviceID != origin {
 			continue
 		}
 		c := coverage[id]
 		grants[id] = usagestore.GrantAuth{Kind: g.Kind, PoolID: c.PoolID, ActiveRanges: c.Ranges, AccountID: g.AccountID, StartsAt: g.StartsAt, EndsAt: g.EndsAt, ClosedAt: g.ClosedAt}
 	}
-	resp, err := s.usageStore.IngestBatch(dev.TenantID, dev.ID, req, grants)
+	resp, err := s.usageStore.IngestBatch(dev.TenantID, origin, req, grants)
 	if err != nil {
 		if rw, ok := w.(*responseStatus); ok {
 			rw.msg = "usage ingest: " + err.Error()
@@ -252,6 +288,7 @@ func (s *Server) handleAgentUsageBatches(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, "用量入库失败，请稍后重试")
 		return
 	}
+	resp.Rejected = append(resp.Rejected, late...)
 	if len(resp.Accepted) > 0 {
 		s.signalBudget()
 	}

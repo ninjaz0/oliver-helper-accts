@@ -3,6 +3,7 @@ package agentusage
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,8 @@ import (
 )
 
 type uploader struct {
+	canReplay                                 bool
+	sample                                    clockSample
 	ns                                        string
 	key                                       []byte
 	version, limit                            int
@@ -98,6 +101,7 @@ func (s *session) request(ctx context.Context, c HTTPClientSnapshot, now time.Ti
 	}
 	client := *c.Client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	sent := s.cfg.Steady()
 	resp, err := client.Do(req)
 	if err != nil {
 		fail("network", "")
@@ -111,6 +115,12 @@ func (s *session) request(ctx context.Context, c HTTPClientSnapshot, now time.Ti
 			if err != nil || len(b) > usage.MaxBatchBytes || json.Unmarshal(b, out) != nil {
 				fail("invalid_reply", "")
 				return 0
+			}
+		}
+		if endpoint == "config" {
+			// Older servers already return an HTTP Date, at whole-second precision.
+			if date, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+				s.syncClock(date, sent, time.Second)
 			}
 		}
 		if endpoint != "status" {
@@ -136,8 +146,12 @@ func (s *session) config(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 		usage.UsageConfigResponse
 		Enabled *bool `json:"enabled"`
 	}
+	sent := s.cfg.Steady()
 	if s.request(ctx, c, now, "config", nil, &cfg) != http.StatusOK {
 		return nil
+	}
+	if cfg.ServerTimeMs > 0 {
+		s.syncClock(time.UnixMilli(cfg.ServerTimeMs), sent, 0)
 	}
 	if cfg.Enabled == nil {
 		s.deferUpload(now, "invalid_config", "")
@@ -166,6 +180,17 @@ func (s *session) config(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 		return err
 	}
 	if *cfg.Enabled {
+		if _, err = tx.Exec("INSERT OR IGNORE INTO queue_origins(target_ns,owner,receipt,key_version) VALUES(?,?,?,?)", s.ns, ownerKey(c), "", cfg.KeyVersion); err != nil {
+			return err
+		}
+		if cfg.OriginReceipt != "" {
+			if _, err = tx.Exec(`INSERT OR REPLACE INTO queue_origins(target_ns,owner,receipt,key_version) VALUES(?,?,?,?)`, s.ns, ownerKey(c), cfg.OriginReceipt, cfg.KeyVersion); err != nil {
+				return err
+			}
+		}
+		if err = s.recordClock(tx); err != nil {
+			return err
+		}
 		if err = drop(tx, "target_ns=? AND key_version<>?", s.ns, cfg.KeyVersion); err != nil {
 			return err
 		}
@@ -179,6 +204,7 @@ func (s *session) config(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	s.canReplay = cfg.OriginReceipt != ""
 	s.status.EnabledByServer = *cfg.Enabled
 	s.key, s.version = key, cfg.KeyVersion
 	s.limit = usage.MaxBatchEvents
@@ -191,7 +217,11 @@ func (s *session) config(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 }
 
 func (s *session) batch() (usage.UsageBatchRequest, []byte, error) {
-	b := usage.UsageBatchRequest{KeyVersion: s.version}
+	return s.batchWithOrigin("")
+}
+
+func (s *session) batchWithOrigin(receipt string) (usage.UsageBatchRequest, []byte, error) {
+	b := usage.UsageBatchRequest{KeyVersion: s.version, OriginReceipt: receipt}
 	rows, err := s.db.Query(`SELECT payload FROM usage_outbox WHERE state=0 AND target_ns=? AND key_version=? ORDER BY logged_ms,rowid LIMIT ?`, s.ns, s.version, s.limit)
 	if err != nil {
 		return b, nil, err
@@ -233,6 +263,7 @@ func (s *session) batch() (usage.UsageBatchRequest, []byte, error) {
 // directly. If an ACK is lost, the same EID is safe to send again.
 func (s *session) acknowledge(sent []usage.WireUsageEvent, res usage.UsageBatchResponse) error {
 	accepted := map[string]bool{}
+	reasons := map[string]string{}
 	for _, id := range res.Accepted {
 		accepted[id] = true
 	}
@@ -242,6 +273,7 @@ func (s *session) acknowledge(sent []usage.WireUsageEvent, res usage.UsageBatchR
 	for _, item := range res.Rejected {
 		if !accepted[item.EID] {
 			accepted[item.EID] = false
+			reasons[item.EID] = item.Reason
 		}
 	}
 	tx, err := s.db.Begin()
@@ -249,6 +281,7 @@ func (s *session) acknowledge(sent []usage.WireUsageEvent, res usage.UsageBatchR
 		return err
 	}
 	defer tx.Rollback()
+	var gaps usage.GapCounts
 	for _, e := range sent {
 		ok, answered := accepted[e.EID]
 		if !answered {
@@ -257,18 +290,49 @@ func (s *session) acknowledge(sent []usage.WireUsageEvent, res usage.UsageBatchR
 		if ok {
 			_, err = tx.Exec("DELETE FROM usage_outbox WHERE target_ns=? AND eid=?", s.ns, e.EID)
 		} else {
+			switch reasons[e.EID] {
+			case "out_of_window":
+				if s.sample.server.IsZero() || e.LoggedMs > s.serverNow(s.cfg.Now()).UnixMilli() {
+					continue
+				}
+				gaps.Clock++
+			case "outside_grant_window":
+				gaps.UnconfirmedTime++
+			case "invalid_event":
+				gaps.Format++
+			}
 			err = drop(tx, "target_ns=? AND eid=?", s.ns, e.EID)
 		}
 		if err != nil {
 			return err
 		}
 	}
+	if err = s.addGaps(tx, gaps); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
 func (s *session) upload(ctx context.Context, c HTTPClientSnapshot, now time.Time) error {
 	for len(s.key) > 0 && !now.Before(s.retry) {
-		b, body, err := s.batch()
+		queue := *s
+		b, body, err := queue.batch()
+		if err == nil && len(b.Events) == 0 && s.canReplay {
+			// The current client authenticates the request, but both the read
+			// and the ACK are scoped to the original device's queue.
+			var receipt string
+			err = s.db.QueryRow(`SELECT o.target_ns,o.receipt FROM queue_origins o
+    JOIN usage_outbox q ON q.target_ns=o.target_ns AND q.key_version=o.key_version
+    WHERE o.owner=? AND o.receipt<>'' AND o.target_ns<>? AND o.key_version=? AND q.state=0 ORDER BY q.logged_ms LIMIT 1`,
+				ownerKey(c), s.ns, s.version).Scan(&queue.ns, &receipt)
+			if err == sql.ErrNoRows {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			b, body, err = queue.batchWithOrigin(receipt)
+		}
 		if err != nil || len(b.Events) == 0 {
 			return err
 		}
@@ -276,6 +340,14 @@ func (s *session) upload(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 		code := http.StatusRequestEntityTooLarge
 		if body != nil {
 			code = s.request(ctx, c, now, "batches", body, &res)
+		}
+		if queue.ns != s.ns && (code == http.StatusBadRequest || code == http.StatusForbidden) {
+			// A rollback can make a receipt temporarily unsupported. Retain
+			// that queue and negotiate support again at the next config fetch.
+			s.retry, s.backoff = queue.retry, queue.backoff
+			s.canReplay = false
+			s.status.LastError = queue.status.LastError
+			return nil
 		}
 		switch code {
 		case http.StatusServiceUnavailable:
@@ -297,14 +369,14 @@ func (s *session) upload(ctx context.Context, c HTTPClientSnapshot, now time.Tim
 				s.deferUpload(now, "invalid_ack", "")
 				return nil
 			}
-			if len(res.Accepted)+len(res.Duplicate) > 0 {
+			if queue.ns == s.ns && len(res.Accepted)+len(res.Duplicate) > 0 {
 				s.status.LastSyncAt = now.UTC().Format(time.RFC3339)
 			}
 		default:
 			return nil
 		}
 		s.nextUpload = now.Add(s.interval)
-		return s.acknowledge(b.Events, res)
+		return queue.acknowledge(b.Events, res)
 	}
 	return nil
 }
@@ -332,7 +404,20 @@ func (s *session) sendStatus(ctx context.Context, c HTTPClientSnapshot, now time
 	// since the last ACK so one damaged line cannot poison future samples.
 	report := usage.UsageStatusRequest{State: st.State, CollectorVersion: st.CollectorVersion, CoveredSeconds24h: st.CoveredSeconds24h,
 		GapNotManagedMin: int64(s.gap / time.Minute), OversizeLines: st.OversizeLines - s.reportedOversize, UnknownFormat: st.UnknownFormat - s.reportedUnknown, DroppedOutbox: st.DroppedOutbox}
+	gaps, err := s.gaps()
+	if err != nil {
+		return
+	}
+	report.Gaps = gaps
+	report.Days, err = s.dailyObservations(now)
+	if err != nil {
+		return
+	}
 	body, _ := json.Marshal(report)
+	if !s.canReplay && len(body) > 8192 {
+		report.Days = nil
+		body, _ = json.Marshal(report)
+	}
 	ev := s.ev.Load()
 	// Failed reports use the independent status retry timer. Treating an
 	// attempt as a receipt could lose the full activation grace period.
@@ -344,7 +429,7 @@ func (s *session) sendStatus(ctx context.Context, c HTTPClientSnapshot, now time
 		s.lastState, s.lastGrant, s.lastReason = st.State, grant, st.PartialReason
 		// A final idle report is useful to the server but must not erase
 		// the last collection result when exporting diagnostics after a stop.
-		if ev.valid(now, s.cfg.NowMono()) && namespace(ev.ServerURL, ev.TenantID, ev.DeviceID) == s.ns {
+		if s.valid(ev, now) && namespace(ev.ServerURL, ev.TenantID, ev.DeviceID) == s.ns {
 			s.status.LastManagedState = st.State
 			s.status.LastManagedReason = st.PartialReason
 			s.status.LastManagedReportAt = now.UTC().Format(time.RFC3339)

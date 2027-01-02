@@ -503,3 +503,35 @@ func TestUsageStaleProcess(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageRefreshKeepsOnlyVerifiedContinuity(t *testing.T) {
+	for _, mode := range []string{"share", "lease"} {
+		t.Run(mode, func(t *testing.T) {
+			s, m := usageStream(t, mode, false)
+			c := s.core
+			if _, err := s.apply(t.Context(), m); err != nil {
+				t.Fatal(err)
+			}
+			initial := c.usageEvidence
+			c.pauseUsage(initial.GrantID)
+			if c.usageEvidence.Active || !c.usageEvidence.OpInProgress {
+				t.Fatal("expected a suspended observation")
+			}
+			if mode == "lease" {
+				m.Type = "grant_state"
+			}
+			if _, err := s.apply(t.Context(), m); err != nil {
+				t.Fatal(err)
+			}
+			next := c.usageEvidence
+			if !next.Active || next.Revision != initial.Revision+1 || next.DeadlineSteady.IsZero() {
+				t.Fatal("unexpected interruption", next.Revision)
+			}
+			writeTestFile(t, filepath.Join(next.Homes[0], "auth.json"), "{}")
+			c.pauseUsage(next.GrantID)
+			if c.usageEvidence.OpInProgress || c.usageEvidence.Active || c.usageEvidence.Revision <= next.Revision {
+				t.Fatal("unverified refresh")
+			}
+		})
+	}
+}

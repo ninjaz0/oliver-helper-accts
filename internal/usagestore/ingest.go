@@ -412,6 +412,17 @@ func (s *Store) UpsertDeviceStatus(tenantID, deviceID string, req usage.UsageSta
 	if err != nil {
 		return err
 	}
+	if err = saveGapDays(tx, tenantID, deviceID, req.Days, nowMs); err != nil {
+		return err
+	}
+	if g := req.Gaps; g != nil {
+		_, err = tx.Exec(`INSERT OR REPLACE INTO usage_device_gaps
+  (device_id,tenant_id,reason,previous_account,unconfirmed_time,clock,format,unconfirmed_homes,pending_upload,reported_at)
+  VALUES(?,?,?,?,?,?,?,?,?,?)`, deviceID, tenantID, g.Reason, g.PreviousAccount, g.UnconfirmedTime, g.Clock, g.Format, g.UnconfirmedHomes, g.PendingUpload, nowSec)
+		if err != nil {
+			return err
+		}
+	}
 	// Only explicit collector reports are coverage evidence. A batch arriving
 	// after the fact must never stand in for live collection at event time.
 	valid := req.State == usage.StateActive && req.CoveredSeconds24h > 0 && req.OversizeLines == 0 && req.UnknownFormat == 0 && req.DroppedOutbox == 0
@@ -433,4 +444,58 @@ func (s *Store) TouchDeviceSync(tenantID, deviceID string) error {
 	_, err := s.db.Exec("UPDATE usage_device_status SET last_sync_at = ?, updated_at = ? WHERE device_id = ? AND tenant_id = ?",
 		nowSec, nowSec, deviceID, tenantID)
 	return err
+}
+
+// Each device sends a cumulative snapshot per UTC day. Accept retries and
+// late delivery without rolling any category back or adding a snapshot twice.
+func saveGapDays(tx *sql.Tx, tenant, device string, days []usage.UsageDay, now int64) error {
+	first := usage.FirstGapDay(now)
+	if _, err := tx.Exec("DELETE FROM usage_gap_day WHERE day<?", first); err != nil {
+		return err
+	}
+	if len(days) == 0 {
+		return nil
+	}
+	var erased int64
+	if err := tx.QueryRow("SELECT coalesce((SELECT erased_before_ms FROM tenant_erasure_tombstones WHERE tenant_id=?),0)", tenant).Scan(&erased); err != nil {
+		return err
+	}
+	for _, d := range days {
+		day := d.StartMs / usage.DayMs
+		if day < first || d.StartMs > now+futureSkewMs || day > now/usage.DayMs || d.StartMs <= erased {
+			continue
+		}
+		_, err := tx.Exec(`INSERT INTO usage_gap_day(day,device_id,tenant_id,start_ms,matched,matched_tokens,previous_account,previous_tokens,other,other_tokens,unconfirmed_time,unconfirmed_tokens)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(day,device_id) DO UPDATE SET
+ start_ms=min(start_ms,excluded.start_ms),matched=max(matched,excluded.matched),matched_tokens=max(matched_tokens,excluded.matched_tokens),
+ previous_account=max(previous_account,excluded.previous_account),previous_tokens=max(previous_tokens,excluded.previous_tokens),
+ other=max(other,excluded.other),other_tokens=max(other_tokens,excluded.other_tokens),
+ unconfirmed_time=max(unconfirmed_time,excluded.unconfirmed_time),unconfirmed_tokens=max(unconfirmed_tokens,excluded.unconfirmed_tokens)
+ WHERE tenant_id=excluded.tenant_id`, day, device, tenant, d.StartMs, d.Matched, d.MatchedTokens, d.PreviousAccount, d.PreviousTokens, d.Other, d.OtherTokens, d.UnconfirmedTime, d.UnconfirmedTokens)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PlatformGapDays returns only totals, never device or account identifiers.
+func (s *Store) PlatformGapDays() ([]usage.UsageDay, error) {
+	now := s.Now().UnixMilli()
+	rows, err := s.db.Query(`SELECT min(start_ms),sum(matched),sum(matched_tokens),sum(previous_account),sum(previous_tokens),sum(other),sum(other_tokens),sum(unconfirmed_time),sum(unconfirmed_tokens)
+ FROM usage_gap_day WHERE day BETWEEN ? AND ? GROUP BY day ORDER BY day`, usage.FirstGapDay(now), now/usage.DayMs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	days := make([]usage.UsageDay, 0, usage.GapDays)
+	for rows.Next() {
+		var d usage.UsageDay
+		if err := rows.Scan(&d.StartMs, &d.Matched, &d.MatchedTokens, &d.PreviousAccount, &d.PreviousTokens, &d.Other, &d.OtherTokens, &d.UnconfirmedTime, &d.UnconfirmedTokens); err != nil {
+			return nil, err
+		}
+		days = append(days, d)
+	}
+	return days, rows.Err()
 }

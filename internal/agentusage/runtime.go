@@ -18,6 +18,7 @@ import (
 type Runtime struct {
 	cfg       Config
 	ev        atomic.Pointer[Evidence]
+	lastEnd   atomic.Pointer[endObservation]
 	opts      atomic.Pointer[LocalOptions]
 	published atomic.Pointer[StatusSnapshot]
 	started   atomic.Bool
@@ -27,6 +28,7 @@ type Runtime struct {
 	done      chan struct{}
 	wake      chan struct{}
 	changes   chan struct{}
+	flush     chan flushRequest
 }
 
 type session struct {
@@ -45,6 +47,7 @@ type session struct {
 	processEvidence     *Evidence
 	processSafeSince    time.Time
 	lastProbe, nextScan time.Time
+	lastSteady          time.Time
 	gap                 time.Duration
 	identityGap         struct {
 		grant             string
@@ -58,6 +61,9 @@ func New(cfg Config) *Runtime {
 	}
 	if cfg.NowMono == nil {
 		cfg.NowMono = time.Now
+	}
+	if cfg.Steady == nil {
+		cfg.Steady = cfg.NowMono
 	}
 	if cfg.ProbeInterval <= 0 {
 		cfg.ProbeInterval = 15 * time.Second
@@ -79,7 +85,7 @@ func New(cfg Config) *Runtime {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Runtime{cfg: cfg, ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		wake: make(chan struct{}, 1), changes: make(chan struct{}, 1)}
+		flush: make(chan flushRequest), wake: make(chan struct{}, 1), changes: make(chan struct{}, 1)}
 	st := r.initial()
 	r.published.Store(&st)
 	return r
@@ -93,6 +99,18 @@ func (r *Runtime) initial() StatusSnapshot {
 
 func (r *Runtime) PublishEvidence(ev Evidence) {
 	ev.Homes = slices.Clone(ev.Homes)
+	if prev := r.ev.Load(); prev != nil && !ev.Active && !ev.OpInProgress && prev.RunID == ev.RunID && ev.end == nil {
+		if prev.Active {
+			ev.end = r.observeEnd(prev)
+		} else if prev.end != nil && prev.end.homes != nil {
+			// Only Core's explicit pre-release probe can identify a repeated
+			// cleanup. A new idle revision otherwise invalidates frozen work.
+			ev.end = prev.end
+		}
+	}
+	if ev.end != nil {
+		r.lastEnd.Store(ev.end)
+	}
 	if prev := r.ev.Swap(&ev); !sameEvidence(prev, &ev) {
 		notify(r.wake)
 	}
@@ -256,6 +274,8 @@ func (r *Runtime) serve(ctx context.Context, panics *int) (panicked bool) {
 		case <-ctx.Done():
 			return false
 		case <-r.wake:
+		case req := <-r.flush:
+			s.drain(req)
 		case <-time.After(delay):
 		}
 	}
@@ -274,7 +294,7 @@ func (s *session) guardRun() error {
 	if _, err := s.db.Exec("CREATE TEMP TABLE usage_writer AS SELECT v AS id FROM main.meta WHERE k='run_id'"); err != nil {
 		return err
 	}
-	for _, table := range []string{"ns_stats", "usage_outbox", "scan_queue", "rollout_cursors", "rollout_checks", "auth_coverage", "home_flags", "meta"} {
+	for _, table := range []string{"observation_days", "observation_seen", "gap_counts", "queue_origins", "coverage_clock", "ns_stats", "usage_outbox", "scan_queue", "rollout_cursors", "rollout_checks", "auth_coverage", "home_flags", "meta"} {
 		for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
 			if _, err := s.db.Exec(`CREATE TEMP TRIGGER guard_` + table + "_" + op + ` BEFORE ` + op + ` ON main.` + table + `
  WHEN NOT EXISTS (SELECT 1 FROM main.meta WHERE k='run_id' AND v=(SELECT id FROM usage_writer))
@@ -307,7 +327,7 @@ func (s *session) tick(ctx context.Context) error {
 		}
 	}
 	settleDue := s.settle != nil && !s.cfg.Now().Before(s.settle.Due)
-	grant := prior != nil || evNow.valid(s.cfg.Now(), s.cfg.NowMono())
+	grant := prior != nil || s.valid(evNow, s.cfg.Now())
 	var pending bool
 	if !grant && s.cfg.HTTPProvider != nil {
 		if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM usage_outbox WHERE state=0)").Scan(&pending); err != nil {
@@ -326,7 +346,8 @@ func (s *session) tick(ctx context.Context) error {
 		}
 		c.OK = enrolled != ""
 		if c.OK && !grant && !(settleDue && enrolled == s.settle.Namespace) {
-			if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM usage_outbox WHERE target_ns=? AND state=0)", enrolled).Scan(&c.OK); err != nil {
+			if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM usage_outbox WHERE state=0 AND (target_ns=? OR target_ns IN
+    (SELECT target_ns FROM queue_origins WHERE owner=?)))`, enrolled, ownerKey(c)).Scan(&c.OK); err != nil {
 				return err
 			}
 		}
@@ -348,9 +369,18 @@ func (s *session) tick(ctx context.Context) error {
 		s.prev = nil
 	}
 	ev := s.ev.Load()
+	if ev != nil && ev.OpInProgress && !ev.Active && s.prev != nil && s.valid(s.prev, now) && now.Sub(s.lastProbe) <= 2*s.cfg.ProbeInterval {
+		return nil
+	}
+	if err := s.extendEnd(ev); err != nil {
+		return err
+	}
+	if s.clockChanged(now, s.cfg.Steady()) {
+		s.resetTimers(now)
+	}
 	scan := recheck || !now.Before(s.nextScan)
 	var homes []home
-	if scan || !sameEvidence(ev, s.prev) || !now.Before(s.lastProbe.Add(s.cfg.ProbeInterval)) || !ev.valid(now, s.cfg.NowMono()) {
+	if scan || !sameEvidence(ev, s.prev) || !now.Before(s.lastProbe.Add(s.cfg.ProbeInterval)) || !s.valid(ev, now) {
 		var err error
 		homes, err = s.probe(now, enrolled)
 		if err != nil {
@@ -371,7 +401,7 @@ func (s *session) tick(ctx context.Context) error {
 		}
 		homes = nil
 	}
-	if prior != nil && s.prev == nil && sameEvidence(ev, s.ev.Load()) && !ev.valid(now, s.cfg.NowMono()) &&
+	if prior != nil && s.prev == nil && sameEvidence(ev, s.ev.Load()) && !s.valid(ev, now) &&
 		s.status.EnabledByServer && len(s.key) > 0 &&
 		namespace(prior.ServerURL, prior.TenantID, prior.DeviceID) == s.ns {
 		if ev == nil || !ev.Active {
@@ -398,6 +428,10 @@ func (s *session) tick(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	// A restarted, offline worker cannot date another enrollment's queue
+	// from an unchecked wall clock. Wait until configuration is available.
+	if scan && len(s.key) > 0 {
 		tx, err := s.db.Begin()
 		if err != nil {
 			return err
@@ -458,8 +492,11 @@ func (s *session) refresh(now time.Time) error {
 		return err
 	}
 	// Count the union of coverage across homes, never the sum of overlapping spans.
-	start := now.Add(-24 * time.Hour).UnixMilli()
-	rows, err = s.db.Query(`SELECT from_ms,to_ms,closed FROM auth_coverage WHERE target_ns=? AND to_ms>? AND from_ms<? ORDER BY from_ms`, s.ns, start, now.UnixMilli())
+	end := s.serverNow(now).UnixMilli()
+	start := end - (24 * time.Hour).Milliseconds()
+	rows, err = s.db.Query(`SELECT from_ms+coalesce(offset_ms,0) AS a,to_ms+coalesce(offset_ms,0) AS b,closed
+ FROM auth_coverage LEFT JOIN coverage_clock ON coverage_id=id
+ WHERE target_ns=? AND b>? AND a<? ORDER BY a`, s.ns, start, end)
 	if err != nil {
 		return err
 	}
@@ -475,7 +512,7 @@ func (s *session) refresh(now time.Time) error {
 		if !closed && b > a {
 			confirmed++
 		}
-		covered += max(0, min(b, now.UnixMilli())-max(a, start))
+		covered += max(0, min(b, end)-max(a, start))
 		start = max(start, b)
 	}
 	if err = rows.Err(); err != nil {
@@ -488,7 +525,7 @@ func (s *session) refresh(now time.Time) error {
 	switch {
 	case !st.EnabledByServer:
 		st.State = usage.StatePausedByServer
-	case !s.ev.Load().valid(now, s.cfg.NowMono()):
+	case !s.valid(s.ev.Load(), now):
 		st.PartialReason = "inactive"
 	case st.LastError != "":
 		st.PartialReason = "sync_error"
