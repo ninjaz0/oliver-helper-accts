@@ -188,3 +188,14 @@ func (w *heardScripts) Eval(_ context.Context, script string) (string, string, e
 	w.all = append(w.all, script)
 	return "", "", errors.New("no page")
 }
+
+func TestOnlyLooksReadsTheOuterCommand(t *testing.T) {
+	if !onlyLooks(`page({"centreCheck":true,"do":"look"})`) {
+		t.Fatal("missed a look with options")
+	}
+	for _, act := range []string{`page({"do":"click","holds":{"do":"look"}})`, `page({"do":"fill","value":"({\"do\":\"look\"})"})`, `page({"do":"look"}) + action()`} {
+		if onlyLooks(act) {
+			t.Fatal("replayed an action")
+		}
+	}
+}

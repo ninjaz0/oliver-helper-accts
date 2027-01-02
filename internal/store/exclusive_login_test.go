@@ -1397,7 +1397,7 @@ func TestCardsOfTheOldWebsite(t *testing.T) {
 		if got := m.Website.ID; got != start.Mail.Website.ID || m.Kind != start.Mail.Kind || got != channel && channel != inbox.Person {
 			t.Fatal("not the same everywhere", channel, got, start.Mail.Website.ID)
 		}
-		email, password, secret, err := s.MailVisit(user, laptop, id, true, true)
+		email, password, secret, err := s.MailVisit(user, laptop, id, "", true, true)
 		if allowed := channel != inbox.Person; allowed != (err == nil) || allowed != (email+password+secret != "") {
 			t.Fatal("what the card has", channel, err)
 		}

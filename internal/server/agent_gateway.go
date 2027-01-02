@@ -56,6 +56,7 @@ func (s *Server) registerAgentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agent/v1/ip/continue", wrap(s.handleAgentIPContinue))
 	mux.HandleFunc("POST /agent/v1/exclusive/refresh", wrap(s.handleAgentExclusiveRefresh))
 	mux.HandleFunc("POST /agent/v1/exclusive/login/start", wrap(s.handleLoginStart))
+	mux.HandleFunc("POST /agent/v1/exclusive/login/close", wrap(s.handleLoginClose))
 	mux.HandleFunc("POST /agent/v1/exclusive/login/result", wrap(s.handleLoginResult))
 	mux.HandleFunc("POST /agent/v1/exclusive/login/tokens", wrap(s.handleLoginTokens))
 	mux.HandleFunc("POST /agent/v1/exclusive/login/fetch", wrap(s.handleLoginFetch))
@@ -239,6 +240,18 @@ func (s *Server) handleAgentState(w http.ResponseWriter, r *http.Request) {
 		resp["exclusiveCurrentId"] = state.ExclusiveCurrentID
 		resp["exclusiveAllExhausted"] = state.ExclusiveAllExhausted
 		s.addQuotaForecasts(state.ExclusiveAccounts, dev.TenantID, nil)
+		if !hasFeature(r, featureHiddenInfo) {
+			for i := range state.ExclusiveAccounts {
+				card := &state.ExclusiveAccounts[i]
+				if card.HideInfo && card.Status == "assigned" {
+					// Keep login and version for local renewal and recovery.
+					card.Status = "update_required"
+					// Older shells compare the cached email to determine whether
+					// a switch is pending. Keep the actual choice in currentId.
+					card.IsCurrent = false
+				}
+			}
+		}
 		resp["exclusiveAccounts"] = state.ExclusiveAccounts
 		resp["exclusiveClientLogin"] = state.ExclusiveClientLogin
 		if err := s.addRenewals(resp, dev); err != nil {

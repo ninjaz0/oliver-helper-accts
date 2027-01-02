@@ -25,6 +25,11 @@ import (
 //go:embed page.js
 var pageScript string
 
+//go:embed private.js
+var privateVisit string
+
+var coveredScript = "(function (cmd) { return (" + privateVisit + ")(" + pageScript + ", cmd); })"
+
 // Site says where the website is and how to use it, as CSS selectors. Which ones
 // there are is in inbox.Websites. What it does not name never gets to the
 // website, nor to a computer.
@@ -50,6 +55,7 @@ func (s Site) NeedsSecret() bool   { return s.Secret != "" || s.Line != "" }
 
 // Job is what a computer needs for one visit.
 type Job struct {
+	HideInfo bool   `json:"hideInfo,omitempty"`
 	Site     Site   `json:"site"`
 	Email    string `json:"email"`
 	Password string `json:"password,omitempty"`
@@ -124,14 +130,18 @@ type Check struct {
 	Whole  bool        `json:"whole"` // all of it is in the part of the page that shows
 }
 
-func do(ctx context.Context, w signin.Window, cmd map[string]any, out any) (origin string, err error) {
+func do(ctx context.Context, w signin.Window, private bool, cmd map[string]any, out any) (origin string, err error) {
 	raw, err := json.Marshal(cmd)
 	if err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	text, origin, err := w.Eval(ctx, strings.TrimRight(strings.TrimSpace(pageScript), ";")+"("+string(raw)+")")
+	script := pageScript
+	if private {
+		script = coveredScript
+	}
+	text, origin, err := w.Eval(ctx, strings.TrimRight(strings.TrimSpace(script), ";")+"("+string(raw)+")")
 	if err != nil {
 		return "", err
 	}
@@ -143,13 +153,13 @@ func do(ctx context.Context, w signin.Window, cmd map[string]any, out any) (orig
 
 // Look describes the page that is showing. origin is the window's own word.
 func Look(ctx context.Context, w signin.Window, s Site) (p Page, origin string, err error) {
-	origin, err = do(ctx, w, map[string]any{"do": "look", "site": s}, &p)
+	origin, err = do(ctx, w, false, map[string]any{"do": "look", "site": s}, &p)
 	return p, origin, err
 }
 
 // Centre scrolls to the check.
 func Centre(ctx context.Context, w signin.Window) error {
-	_, err := do(ctx, w, map[string]any{"do": "centre"}, &struct{}{})
+	_, err := do(ctx, w, false, map[string]any{"do": "centre"}, &struct{}{})
 	return err
 }
 
@@ -176,6 +186,7 @@ type Visitor struct {
 	presses   int
 	refreshed time.Time
 	said      signin.Status
+	filled    bool // set before sending any value, even if the website never answers
 }
 
 const (
@@ -253,6 +264,7 @@ func (v *Visitor) now() time.Time {
 // Run returns the code, or why there is none.
 func (v *Visitor) Run(ctx context.Context) (string, error) {
 	v.begin()
+	defer v.cover()
 	tick := time.NewTicker(lookEvery)
 	defer tick.Stop()
 	for {
@@ -284,8 +296,17 @@ func (v *Visitor) cover() {
 	v.say(signin.Status{Step: signin.StepMailWait, Until: v.Until.UnixMilli()})
 }
 
-func (v *Visitor) turn(ctx context.Context) (string, error) {
-	p, origin, err := Look(ctx, v.Window, v.Job.Site)
+func (v *Visitor) turn(ctx context.Context) (code string, err error) {
+	var p Page
+	origin, err := do(ctx, v.Window, v.Job.HideInfo && !v.filled, map[string]any{"do": "look", "site": v.Job.Site}, &p)
+	open := v.said.Show == signin.ShowHole
+	if v.Job.HideInfo && open {
+		defer func() {
+			if err != nil || code != "" {
+				v.cover()
+			}
+		}()
+	}
 	now := v.now()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
@@ -298,7 +319,10 @@ func (v *Visitor) turn(ctx context.Context) (string, error) {
 	}
 	// Only the website itself gets anything.
 	if err != nil || origin != v.Job.Site.origin() {
-		if now.Sub(v.known) > silentLimit {
+		if v.Job.HideInfo && !open && !v.filled && (err != nil || origin == "" || origin == "null") {
+			return "", nil // still opening, bounded by visitLimit
+		}
+		if v.Job.HideInfo && open || now.Sub(v.known) > silentLimit {
 			return "", errChanged
 		}
 		return "", nil
@@ -311,10 +335,38 @@ func (v *Visitor) turn(ctx context.Context) (string, error) {
 	}
 	if len(p.Fields) > 0 || p.Check != nil || p.Submit || p.Refresh || p.Text != "" {
 		v.known = now
-	} else if now.Sub(v.known) > silentLimit {
+	} else if (!v.Job.HideInfo || v.filled) && now.Sub(v.known) > silentLimit {
 		return "", errChanged
 	}
 	waiting := !v.pressed.IsZero() && now.Sub(v.pressed) < answerLimit
+	// With hidden details the check and the filled form must never coexist
+	// on screen. Give the native cover a full turn before sending a value.
+	if v.Job.HideInfo && !waiting {
+		if open {
+			// Some sites remove the check as soon as it passes. In that
+			// case close the hole and wait for submit to become enabled.
+			switch {
+			case p.Check == nil:
+				v.cover()
+				if len(p.Empty) == 0 || len(p.Fields) != len(p.Empty) {
+					return "", errChanged
+				}
+				return "", nil
+			case p.Check.Passed:
+				v.cover()
+				return "", nil
+			case !p.Check.Whole || p.Check.Hole != v.said.Hole:
+				return "", errChanged
+			}
+		}
+		if p.Check != nil && !p.Check.Passed {
+			return "", v.person(ctx, p.Check, now)
+		}
+		// A deferred script can disable an initially enabled button.
+		if !v.filled && (p.State != "complete" || p.Check == nil && !p.Submit) {
+			return "", nil
+		}
+	}
 	if !waiting {
 		if filled, err := v.fill(ctx, p); filled || err != nil {
 			return "", err
@@ -322,7 +374,7 @@ func (v *Visitor) turn(ctx context.Context) (string, error) {
 	}
 	// A box that has done its work may ask again. That matters only if the button
 	// has to be pressed once more.
-	if p.Check != nil && !p.Check.Passed && !waiting {
+	if !v.Job.HideInfo && p.Check != nil && !p.Check.Passed && !waiting {
 		return "", v.person(ctx, p.Check, now)
 	}
 	v.check = time.Time{}
@@ -349,8 +401,11 @@ func (v *Visitor) person(ctx context.Context, c *Check, now time.Time) error {
 	if now.Sub(v.check) <= checkPatience {
 		return nil
 	}
+	if v.Job.HideInfo && (v.filled || c.Hole.H > 160) {
+		return errOther
+	}
 	if c.Hole.W == 0 {
-		if now.Sub(v.check) > silentLimit {
+		if !v.Job.HideInfo && now.Sub(v.check) > silentLimit {
 			return errOther
 		}
 		return nil
@@ -388,7 +443,10 @@ func (v *Visitor) fill(ctx context.Context, p Page) (bool, error) {
 		if value == "" {
 			return false, errChanged
 		}
-		v.act(ctx, "fill", name, value)
+		v.filled = true
+		if !v.act(ctx, "fill", name, value) && v.Job.HideInfo {
+			return false, errChanged
+		}
 		return true, nil
 	}
 	return false, nil
@@ -396,6 +454,6 @@ func (v *Visitor) fill(ctx context.Context, p Page) (bool, error) {
 
 func (v *Visitor) act(ctx context.Context, what, name, value string) bool {
 	var r struct{ OK bool }
-	_, err := do(ctx, v.Window, map[string]any{"do": what, "name": name, "value": value, "site": v.Job.Site, "origin": v.Job.Site.origin()}, &r)
+	_, err := do(ctx, v.Window, v.Job.HideInfo, map[string]any{"do": what, "name": name, "value": value, "site": v.Job.Site, "origin": v.Job.Site.origin()}, &r)
 	return err == nil && r.OK
 }

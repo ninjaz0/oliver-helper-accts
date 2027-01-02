@@ -346,6 +346,9 @@ func (c *Core) deviceRequest(ctx context.Context, verb, path string, body, out a
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if start, ok := body.(signinStartRequest); ok && start.Private {
+		req.Header.Set("X-ACCTS-Features", "hidden-info,covered-mail")
+	}
 	res, err := hc.Do(req)
 	if err != nil {
 		return errors.New("网络连接失败，请稍后重试")

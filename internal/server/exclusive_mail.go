@@ -43,8 +43,8 @@ const (
 	mailTries = 3
 	// A computer that can look for the code itself has this long before the
 	// administrator is asked, and may get what it needs for that so often.
-	mailVisitFirst = 3 * time.Minute
-	mailVisits     = 3
+	mailVisitFirst = store.MailVisitWindow
+	mailVisits     = store.MailVisitLimit
 	// With a code, a sign-in needs a few more steps. Until this is over nobody can
 	// say that it did not succeed.
 	mailUse = 2 * time.Minute
@@ -61,6 +61,7 @@ type mailWait struct {
 	sent                 int       // times that the computer had a new mail sent
 	wrong, resent        bool      // what became of the latest code, or mail
 	refused              bool      // OpenAI did not accept the password
+	canVisit             bool      // the page asked for a visit and has not given up
 	visits               int       // times that the computer got what a visit needs
 	visited              time.Time // when it did so last, unless it says that nothing came of that
 	gave                 time.Time // when the computer got the latest code
@@ -83,7 +84,7 @@ func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, n
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, ok := s.open[device]
-	if !ok || f.id != id || f.card != box.Card || now.Sub(f.start) > signinTTL {
+	if !ok || f.id != id || f.card != box.Card || now.Sub(f.start) > signinTTL || box.HideInfo && (!f.private || now.Sub(f.start) >= store.ExclusiveSigninWindow) {
 		return f, false
 	}
 	m := &f.mail
@@ -102,6 +103,7 @@ func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, n
 		m.code = ""
 	}
 	m.polled, m.refused = now, in.Refused
+	m.canVisit = in.Visit == "able"
 	if in.Visit == "failed" {
 		m.visited = time.Time{}
 	}
@@ -117,9 +119,12 @@ func (s *signinFlows) ask(device, id string, box store.MailSource, in mailAsk, n
 }
 
 // visit allows a computer to get what it needs for the website, while it waits.
-func (s *signinFlows) visit(device, id, card string, now time.Time) (ok bool) {
+func (s *signinFlows) visit(device, id, card string, hidden bool, now time.Time) (ok bool) {
 	s.change(func(d string, f *signinFlow) bool {
 		if d != device || f.id != id || f.card != card || f.owner.Kind != inbox.Visit || !f.waiting(now) || f.mail.visits >= mailVisits {
+			return false
+		}
+		if hidden && (!f.coveredMail || !f.owner.HideInfo || !f.mail.canVisit || f.mail.code != "" || now.Sub(f.start) >= store.ExclusiveSigninWindow || now.Sub(f.mail.asked) >= mailVisitFirst) {
 			return false
 		}
 		f.mail.visits++
@@ -369,8 +374,23 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 		return
 	}
 	now := s.store.Now()
+	if box.HideInfo {
+		window, e := s.store.SigninMailWindow(d.ID, card, flow)
+		if e != nil {
+			writeCodedErr(w, http.StatusConflict, "flow_missing", "这次登录已经结束，请重新点「一键上号」", nil)
+			return
+		}
+		// A rejected code starts another wait, not another visit window.
+		if in.Visit == "able" && now.Sub(window.Asked) >= mailVisitFirst {
+			in.Visit = "failed"
+		}
+		// Rebuild only the wait. A restart cannot extend it, grant another
+		// visit, or revive a window closed on this or another card.
+		s.signins.add(d.ID, signinFlow{id: flow, card: card, device: d.Name, start: window.Began.Add(time.Second), resumed: true, private: true, coveredMail: window.CoveredMail, blind: true,
+			mail: mailWait{asked: window.Asked, until: window.Asked.Add(mailWaitTime), visits: window.Visits}})
+	}
 	f, ok := s.signins.ask(d.ID, flow, box, in, now)
-	if !ok {
+	if !ok && !box.HideInfo {
 		// This server may have been started since, and the page of OpenAI still waits.
 		// The time is noted in seconds. A mail from the same one is from before.
 		if began, err := s.store.SigninBegan(d.ID, card, flow); err == nil && s.signins.add(d.ID, signinFlow{id: flow, card: card, device: d.Name, start: began.Add(time.Second), blind: true}) {
@@ -409,7 +429,7 @@ func (s *Server) mailCode(w http.ResponseWriter, r *http.Request, d store.Device
 		reading = reading || s.gone.Err() != nil
 	}
 	entered := s.signins.entered(d.ID, flow)
-	if !entered && box.Kind == inbox.Visit && in.Visit == "able" && f.mail.visits < mailVisits && now.Sub(f.mail.asked) < mailVisitFirst {
+	if !entered && box.Kind == inbox.Visit && (!box.HideInfo || f.coveredMail) && f.mail.canVisit && f.mail.visits < mailVisits && now.Sub(f.mail.asked) < mailVisitFirst {
 		out.Visit, reading = true, true
 	}
 	if entered || found.Code() != "" {
@@ -440,12 +460,16 @@ func (s *Server) mailVisit(w http.ResponseWriter, d store.Device, card, flow str
 		return
 	}
 	site := from.Website.Rules
-	if from.Kind != inbox.Visit || !s.signins.visit(d.ID, flow, card, s.store.Now()) {
+	if from.Kind != inbox.Visit || !s.signins.visit(d.ID, flow, card, from.HideInfo, s.store.Now()) {
 		writeCodedErr(w, http.StatusConflict, "no_visit", "现在不能从取件网站取验证码", nil)
 		return
 	}
-	job := mailsite.Job{Site: site}
-	if job.Email, job.Password, job.Secret, err = s.store.MailVisit(d.TenantID, d.ID, card, site.NeedsPassword(), site.NeedsSecret()); err != nil {
+	job := mailsite.Job{Site: site, HideInfo: from.HideInfo}
+	coveredFlow := ""
+	if from.HideInfo {
+		coveredFlow = flow
+	}
+	if job.Email, job.Password, job.Secret, err = s.store.MailVisit(d.TenantID, d.ID, card, coveredFlow, site.NeedsPassword(), site.NeedsSecret()); err != nil {
 		writeStoreErr(w, err)
 		return
 	}

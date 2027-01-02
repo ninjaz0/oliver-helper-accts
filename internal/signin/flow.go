@@ -142,22 +142,24 @@ func (r *Rules) is(name, text string) bool { return r.re[name].MatchString(text)
 
 // Page is what page.js reports.
 type Page struct {
-	URL     string   `json:"url"`
-	Title   string   `json:"title"`
-	Lang    string   `json:"lang"`
-	State   string   `json:"state"`
-	Agent   string   `json:"agent"`
-	Text    string   `json:"text"`
-	Heads   []string `json:"heads"`
-	Alerts  []string `json:"alerts"`
-	Check   bool     `json:"check"`
-	Open    bool     `json:"open"`  // a check on the page has not passed yet
-	Box     bool     `json:"box"`   // and it takes room on the page
-	Busy    bool     `json:"busy"`  // the page is sending something
-	Marks   string   `json:"marks"` // what Busy was judged by
-	Born    float64  `json:"born"`  // when the page was loaded, no two are the same
-	Fields  []Field  `json:"fields"`
-	Buttons []Button `json:"buttons"`
+	URL       string   `json:"url"`
+	Title     string   `json:"title"`
+	Lang      string   `json:"lang"`
+	State     string   `json:"state"`
+	Agent     string   `json:"agent"`
+	Text      string   `json:"text"`
+	Heads     []string `json:"heads"`
+	Alerts    []string `json:"alerts"`
+	Check     bool     `json:"check"`
+	Open      bool     `json:"open"` // a check on the page has not passed yet
+	Hole      Rect     `json:"hole"`
+	Sensitive bool     `json:"sensitive"`
+	Box       bool     `json:"box"`   // and it takes room on the page
+	Busy      bool     `json:"busy"`  // the page is sending something
+	Marks     string   `json:"marks"` // what Busy was judged by
+	Born      float64  `json:"born"`  // when the page was loaded, no two are the same
+	Fields    []Field  `json:"fields"`
+	Buttons   []Button `json:"buttons"`
 }
 
 type Field struct {

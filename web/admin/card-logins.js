@@ -45,12 +45,16 @@ export const noteError = text => ([...cleanNote(text)].length > 64 ? '备注最�
 export const noteField = (id, value = '') => `<div class="field"><label class="field__label" for="${id}">备注</label>
   <input class="input" id="${id}" autocomplete="off" value="${esc(value)}"></div>`;
 
+export const visibilityField = (id, hidden = false) => `<label class="checkbox-row"><input type="checkbox" role="switch" id="${id}" ${hidden ? 'checked' : ''}><span>对用户隐藏账号信息</span></label>`;
+
 // Empty if the website that it had is not there anymore.
 const sourceOf = card => card.mailGone ? '' : card.mailSource || (card.hasInbox ? 'link' : 'manual');
 
 /** What changed in the form, or why it cannot be saved. */
 export function editPayload(card, values) {
   const body = {};
+  if (values.hideInfo !== undefined && values.hideInfo !== !!card.hideInfo) body.hideInfo = values.hideInfo;
+  if (card.status === 'expired') return 'hideInfo' in body ? { body } : { problem: '没有要保存的修改。' };
   if (values.password.trim()) body.password = values.password;
   if (values.seed.trim()) {
     if (!validTOTPSeed(values.seed)) return { problem: '请输入完整的 Base32 验证器密钥，不能使用当期验证码。' };
@@ -81,15 +85,16 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
   const find = (id) => snapshot()?.exclusiveAccounts?.find((a) => a.id === id);
 
   function manage(card) {
+    const over = card.status === 'expired';
     const planFixed = !!card.verifiedAt && card.fault !== 'plan';
     const source = sourceOf(card), sites = snapshot()?.mailWebsites || [];
     openModal('资料与登录', `<div class="form-stack">
       <div class="cell-note"><strong>${esc(card.email)}</strong> · ${esc(exclusivePlan(card))}
         ${card.loginNote ? `<div class="${card.status === 'fault' ? 'cell-error' : 'cell-sub'}">${esc(card.loginNote)}${card.faultAt ? ` · ${esc(fmtDateTime(card.faultAt))}` : ''}</div>` : ''}</div>
-      <section><h3 class="field__label">电脑上的登录</h3><div id="card-logins">${loginList(card)}</div></section>
+      ${over ? '' : `<section><h3 class="field__label">电脑上的登录</h3><div id="card-logins">${loginList(card)}</div></section>`}
       <form class="form-stack" id="card-edit" autocomplete="off">
         <h3 class="field__label">修改资料</h3>
-        <div class="field"><label class="field__label" for="card-password">密码</label>
+        ${over ? '' : `<div class="field"><label class="field__label" for="card-password">密码</label>
           <input class="input" id="card-password" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不改"></div>
         <div class="field"><label class="field__label" for="card-seed">2FA 验证器密钥</label>
           <input class="input" id="card-seed" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空表示不改"></div>
@@ -101,27 +106,35 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
           <select class="select" id="card-plan" ${planFixed ? 'disabled' : ''}>${card.planType ? '' : '<option value="">未选择</option>'}
             ${[['plus', 'Plus'], ['pro', 'Pro']].map(([id, name]) => `<option value="${id}" ${card.planType === id ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
         ${card.tenantId ? '' : daysField('card-days', card.serviceDays)}
-        ${noteField('card-note', card.note)}
+        ${noteField('card-note', card.note)}`}
+        ${visibilityField('card-hide', card.hideInfo)}
+        <div class="is-warn" role="status" id="card-viewed" hidden>用户已查看过密码，建议更换密码。</div>
         ${card.status === 'fault' ? '<div class="banner banner--info" id="card-clears"><div class="banner__body">保存后会清除异常。已经从用户那里换下来的账号，要换新密码才能重新入库。</div></div>' : ''}
         <div class="form-error" role="alert" id="card-error" hidden></div></form></div>`,
     '<button type="button" class="btn" id="card-close">关闭</button><button type="submit" form="card-edit" class="btn btn--primary" id="card-save">保存修改</button>',
     { accountId: card.id });
     const form = $('#card-edit'), save = $('#card-save'), err = $('#card-error'), list = $('#card-logins');
     const choice = $('#card-source'), address = $('#card-inbox'), hint = () => { address.placeholder = choice.value === source ? '已设置，留空表示不改' : 'https://…'; };
-    bindSource(choice, $('#card-source-field'));
-    choice.addEventListener('change', hint);
-    hint();
+    if (!over) {
+      bindSource(choice, $('#card-source-field'));
+      choice.addEventListener('change', hint);
+      hint();
+    }
     const fail = (text) => { err.textContent = text; err.hidden = false; };
     $('#card-close').onclick = closeModal;
-    // The days and the note on this page are the ones from when it was opened.
-    const edited = () => editPayload({ ...(find(card.id) || card), serviceDays: card.serviceDays, note: card.note }, {
+    // Only the name in historical orders can still change after expiry.
+    const edited = () => over ? editPayload(card, { hideInfo: $('#card-hide').checked }) : editPayload({ ...(find(card.id) || card), serviceDays: card.serviceDays, note: card.note, hideInfo: card.hideInfo }, {
       password: $('#card-password').value, seed: $('#card-seed').value, inbox: address.value, source: choice.value,
-      plan: planFixed ? '' : $('#card-plan').value, days: $('#card-days')?.value, note: $('#card-note').value });
+      plan: planFixed ? '' : $('#card-plan').value, days: $('#card-days')?.value, note: $('#card-note').value, hideInfo: $('#card-hide').checked });
     const clears = $('#card-clears');
-    form.oninput = () => {
+    form.oninput = (event) => {
       err.hidden = true;
-      // A note alone leaves the fault as it is.
-      if (clears) clears.hidden = Object.keys(edited().body || {}).join() === 'note';
+      const changes = Object.keys(edited().body || {});
+      const seen = (find(card.id) || card).passwordViewed;
+      const warning = $('#card-viewed');
+      warning.hidden = !seen || card.hideInfo || !$('#card-hide').checked || !!$('#card-password')?.value.trim();
+      if (!warning.hidden && event.target.id === 'card-hide') warning.scrollIntoView({ block: 'nearest' });
+      if (clears) clears.hidden = changes.length > 0 && changes.every(key => key === 'note' || key === 'hideInfo');
     };
     form.onsubmit = async (e) => {
       e.preventDefault();
@@ -146,6 +159,7 @@ export function createCardLogins({ snapshot, openModal, closeModal, toast, refre
         fail(error.message);
       }
     };
+    if (over) return;
     list.onclick = async (e) => {
       const btn = e.target.closest('[data-login-act]');
       if (!btn || btn.disabled) return;

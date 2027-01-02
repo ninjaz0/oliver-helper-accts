@@ -707,6 +707,11 @@ func (c *Core) readCloudGrants(ctx context.Context) (bool, grantRead, error) {
 	grantsChanged = grantsChanged || !reflect.DeepEqual(c.exclusive, remote.ExclusiveState) || c.shopOpen != remote.Shop || !maps.Equal(c.renewOrders, remote.RenewOrders)
 	c.shopOpen, c.renewOrders = remote.Shop, remote.RenewOrders
 	grantsChanged = c.quotaSyncLocked(asked, remote.ServerTime, remote.ExclusiveState != nil) || grantsChanged
+	if remote.ExclusiveState != nil && !reflect.DeepEqual(c.exclusive, remote.ExclusiveState) && c.HostMode != "none" {
+		if err := rememberCardNames(c.stateDir, remote.ExclusiveState); err != nil {
+			log.Printf("保存账号显示名失败: %s", localError(err))
+		}
+	}
 	c.exclusive, c.quotaWanted, c.cardsAsked, c.cardsSeq = remote.ExclusiveState, remote.QuotaWanted, asked, reqSeq
 	c.cards.nudge()
 	addressChanged := c.hearAddressLocked(remote.Address, remote.Pause, reqSent)
@@ -1199,6 +1204,7 @@ func (c *Core) snapshotOnce(readApps func([]string) store.AppInfo) (LocalSnapsho
 		AddressUntil:     addressUntil,
 		UpdateLocked:     updateLocked,
 	}
+	snap.useCardNames(c.stateDir)
 	snap.Version, snap.HomesVersion = snapshotVersions(cfg, snap.Grant, lifecycle)
 	snap.ServerConfirmed = confirmed
 	snap.InventoryStatus = "not_probed"
@@ -2233,4 +2239,67 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 	snap := c.Snapshot()
 	c.emit("snapshot", snap)
 	return snap, nil
+}
+
+// useCardNames matches by card ID. The installed grant can predate a change
+// of visibility, and at startup the server may not have replied yet.
+func (s *LocalSnapshot) useCardNames(dir string) {
+	if !store.IsExclusiveID(s.Grant.AccountID) {
+		return
+	}
+	if s.ExclusiveState != nil {
+		for _, a := range s.ExclusiveAccounts {
+			if a.ID == s.Grant.AccountID {
+				s.Grant.Email = a.Email
+				return
+			}
+		}
+	}
+	if names, err := offlineCardNames(dir); err != nil {
+		s.Grant.Email = store.ExclusiveAlias(s.Grant.AccountID)
+	} else if name := names[s.Grant.AccountID]; name != "" {
+		s.Grant.Email = name
+	}
+}
+
+// The installed grant may still contain an old email. Cache only the server's
+// aliases, separately from the credentials and the hosting lifecycle.
+func offlineCardNames(dir string) (map[string]string, error) {
+	names := map[string]string{}
+	raw, err := readRegularFile(filepath.Join(dir, "card-names.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return names, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(raw, &names); err != nil || names == nil {
+		return nil, errors.New("无法读取账号显示名")
+	}
+	return names, nil
+}
+
+func rememberCardNames(dir string, state *store.ExclusiveState) error {
+	names, err := offlineCardNames(dir)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for _, a := range state.ExclusiveAccounts {
+		if a.HideInfo && names[a.ID] != a.Email {
+			names[a.ID] = a.Email
+			changed = true
+		} else if !a.HideInfo && names[a.ID] != "" {
+			delete(names, a.ID)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	raw, err := json.Marshal(names)
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(filepath.Join(dir, "card-names.json"), raw, 0600)
 }
