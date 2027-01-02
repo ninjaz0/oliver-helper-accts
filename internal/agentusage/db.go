@@ -34,6 +34,27 @@ CREATE TABLE IF NOT EXISTS auth_coverage(
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS open_home ON auth_coverage(home_key) WHERE closed=0;
 CREATE INDEX IF NOT EXISTS interval_lookup ON auth_coverage(target_ns,home_key,to_ms);
+CREATE TABLE IF NOT EXISTS observation_seen(
+ eid BLOB PRIMARY KEY, day INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS observation_age ON observation_seen(day);
+CREATE TABLE IF NOT EXISTS observation_days(
+ target_ns TEXT NOT NULL, day INTEGER NOT NULL, kind INTEGER NOT NULL,
+ start_ms INTEGER NOT NULL, replies INTEGER NOT NULL, tokens INTEGER NOT NULL,
+ PRIMARY KEY(target_ns,day,kind)
+) STRICT;
+CREATE TABLE IF NOT EXISTS gap_counts(
+ target_ns TEXT PRIMARY KEY,previous_account INTEGER NOT NULL,unconfirmed_time INTEGER NOT NULL,
+ clock INTEGER NOT NULL,format INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS queue_origins(
+ target_ns TEXT PRIMARY KEY,owner TEXT NOT NULL,receipt TEXT NOT NULL,key_version INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS coverage_clock(
+ coverage_id INTEGER PRIMARY KEY, offset_ms INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS forget_clock AFTER DELETE ON auth_coverage
+BEGIN DELETE FROM coverage_clock WHERE coverage_id=OLD.id; END;
 CREATE TABLE IF NOT EXISTS scan_queue(
  seq INTEGER PRIMARY KEY, target_ns TEXT NOT NULL, home_key TEXT NOT NULL, file_key TEXT NOT NULL, since_ms INTEGER NOT NULL,
  UNIQUE(target_ns,home_key,file_key)
@@ -254,11 +275,19 @@ func (s *session) prune(tx *sql.Tx, now time.Time) error {
 	}
 	// Leave one day for retries. Each queue keeps its own server window
 	// even when another tenant is enrolled or config is unavailable.
-	const cutoff = `? - 1000 * max(86400, coalesce((SELECT accept_window_seconds FROM ns_stats WHERE target_ns=q.target_ns), ?) - 86400)`
-	if _, err := tx.Exec("DELETE FROM auth_coverage AS q WHERE closed=1 AND to_ms < "+cutoff, now.UnixMilli(), usage.AcceptWindowSeconds); err != nil {
+	serverMs := s.serverNow(now).UnixMilli()
+	first := usage.FirstGapDay(serverMs)
+	if _, err := tx.Exec("DELETE FROM observation_seen WHERE day<?", first); err != nil {
 		return err
 	}
-	if err := drop(tx, "rowid IN (SELECT rowid FROM usage_outbox AS q WHERE state=0 AND logged_ms < ? AND logged_ms < "+cutoff+")", now.Add(-24*time.Hour).UnixMilli(), now.UnixMilli(), usage.AcceptWindowSeconds); err != nil {
+	if _, err := tx.Exec("DELETE FROM observation_days WHERE day<?", first); err != nil {
+		return err
+	}
+	const cutoff = `? - 1000 * max(86400, coalesce((SELECT accept_window_seconds FROM ns_stats WHERE target_ns=q.target_ns), ?) - 86400)`
+	if _, err := tx.Exec("DELETE FROM auth_coverage AS q WHERE closed=1 AND to_ms + coalesce((SELECT offset_ms FROM coverage_clock WHERE coverage_id=q.id),0) < "+cutoff, serverMs, usage.AcceptWindowSeconds); err != nil {
+		return err
+	}
+	if err := drop(tx, "rowid IN (SELECT rowid FROM usage_outbox AS q WHERE state=0 AND logged_ms < ? AND logged_ms < "+cutoff+")", serverMs-86400000, serverMs, usage.AcceptWindowSeconds); err != nil {
 		return err
 	}
 	if err := drop(tx, "rowid IN (SELECT rowid FROM usage_outbox WHERE state=0 ORDER BY logged_ms LIMIT (SELECT max(0,count(*)-100000) FROM usage_outbox WHERE state=0))"); err != nil {

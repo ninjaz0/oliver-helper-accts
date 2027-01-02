@@ -9,6 +9,7 @@ import (
 // Evidence is a committed grant snapshot. Publishers must change Revision
 // whenever ownership is interrupted, even if the same grant resumes.
 type Evidence struct {
+	end              *endObservation
 	RunID            string
 	Revision         uint64
 	Epoch            uint64
@@ -26,6 +27,7 @@ type Evidence struct {
 	StartedAt        time.Time
 	DeadlineWall     time.Time
 	DeadlineMono     time.Time
+	DeadlineSteady   time.Time
 	Homes            []string
 }
 
@@ -86,6 +88,7 @@ type Config struct {
 	HasStaleProcess  func(startedAt time.Time) (stale bool, known bool)
 	Now              func() time.Time
 	NowMono          func() time.Time
+	Steady           func() time.Time
 	ProbeInterval    time.Duration
 	ScanInterval     time.Duration
 	UploadInterval   time.Duration

@@ -27,17 +27,24 @@ func sameEvidence(a, b *Evidence) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.RunID == b.RunID && a.Revision == b.Revision && a.Epoch == b.Epoch
+	return a.RunID == b.RunID && a.Revision == b.Revision && a.Epoch == b.Epoch && a.Active == b.Active && a.OpInProgress == b.OpInProgress
 }
 
 func (s *session) stillActive(ev *Evidence) bool {
 	latest := s.ev.Load()
-	return sameEvidence(latest, ev) && latest.valid(s.cfg.Now(), s.cfg.NowMono())
+	return sameEvidence(latest, ev) && s.valid(latest, s.cfg.Now())
 }
 
-func (e *Evidence) valid(wall, mono time.Time) bool {
-	return e != nil && e.Active && !e.OpInProgress && e.GrantID != "" && e.AccountID != "" && e.ChatGPTAccountID != "" && e.ChatGPTUserID != "" &&
-		namespace(e.ServerURL, e.TenantID, e.DeviceID) != "" && wall.Round(0).Before(e.DeadlineWall) && mono.Before(e.DeadlineMono)
+func (r *Runtime) valid(e *Evidence, wall time.Time) bool {
+	if e == nil {
+		return false
+	}
+	deadline := e.DeadlineWall
+	if !e.DeadlineSteady.IsZero() {
+		wall, deadline = r.cfg.Steady(), e.DeadlineSteady
+	}
+	return e.Active && !e.OpInProgress && e.GrantID != "" && e.AccountID != "" && e.ChatGPTAccountID != "" && e.ChatGPTUserID != "" &&
+		namespace(e.ServerURL, e.TenantID, e.DeviceID) != "" && wall.Round(0).Before(deadline) && r.cfg.NowMono().Before(e.DeadlineMono)
 }
 
 func (p ProbeResult) matches(e *Evidence) bool {
@@ -50,14 +57,15 @@ type home struct {
 	coverageID              int64
 	initialized, downgraded bool
 	from, to, closedAt      int64
+	beforeRollback          int64
 }
 
 // Never extend an interval through a missed probe, an expired prior deadline,
-// a restart, or a change of the immutable evidence generation.
+// a restart, or a change of login.
 func (s *session) probe(now time.Time, enrolled string) ([]home, error) {
 	ev := s.ev.Load()
-	mono := s.cfg.NowMono()
-	active := ev.valid(now, mono) && s.cfg.Probe != nil
+	steady := s.cfg.Steady()
+	active := s.valid(ev, now) && s.cfg.Probe != nil
 	ns := ""
 	if active {
 		ns = namespace(ev.ServerURL, ev.TenantID, ev.DeviceID)
@@ -75,10 +83,13 @@ func (s *session) probe(now time.Time, enrolled string) ([]home, error) {
 	}
 	active = active && s.status.EnabledByServer
 	prior := s.prev
-	continuous := active && prior.valid(now, mono) && sameEvidence(prior, ev) &&
-		prior.Mode == ev.Mode && prior.StartedAt.Equal(ev.StartedAt) && !now.Before(s.lastProbe) && now.Sub(s.lastProbe) <= 2*s.cfg.ProbeInterval
-	last := s.lastProbe
-	s.lastProbe = now
+	elapsed := steady.Sub(s.lastSteady)
+	changed := s.clockChanged(now, steady)
+	continuous := active && s.valid(prior, now) && elapsed >= 0 && elapsed <= 2*s.cfg.ProbeInterval &&
+		(sameEvidence(prior, ev) && prior.Mode == ev.Mode && prior.StartedAt.Equal(ev.StartedAt) || reconnect(prior, ev))
+	lastProbe := s.lastProbe
+	hadProbe := !s.lastSteady.IsZero()
+	s.lastProbe, s.lastSteady = now, steady
 	s.prev = nil
 	var homes []home
 	if active {
@@ -140,8 +151,8 @@ func (s *session) probe(now time.Time, enrolled string) ([]home, error) {
 		active = false
 		homes = nil
 	}
-	if len(homes) == 0 && !last.IsZero() && now.After(last) {
-		s.gap += now.Sub(last)
+	if len(homes) == 0 && hadProbe && elapsed > 0 {
+		s.gap += elapsed
 	}
 	if !active {
 		var open bool
@@ -185,13 +196,35 @@ func (s *session) probe(now time.Time, enrolled string) ([]home, error) {
 		h := &homes[i]
 		id := open[h.key]
 		if id != 0 && slices.ContainsFunc(s.confirmedHomes, func(old home) bool { return old.key == h.key && old.identity == h.identity }) && prior.GrantID == ev.GrantID && prior.AccountID == ev.AccountID && prior.ChatGPTAccountID == ev.ChatGPTAccountID && prior.ChatGPTUserID == ev.ChatGPTUserID {
-			h.coverageID = id
-			err = tx.QueryRow("UPDATE auth_coverage SET closed=0,to_ms=? WHERE id=? RETURNING from_ms", h.to, id).Scan(&h.from)
-		} else {
+			if changed {
+				// Keep the old mapping for earlier files. The new mapping covers at
+				// most the measured time between two successful ownership probes.
+				oldEnd := lastProbe.Add(elapsed)
+				if _, err = tx.Exec("UPDATE auth_coverage SET to_ms=? WHERE id=?", oldEnd.UnixMilli(), id); err != nil {
+					return nil, err
+				}
+				h.from = now.Add(-elapsed).UnixMilli()
+				if oldEnd.After(now) {
+					h.beforeRollback = oldEnd.UnixMilli()
+					// Stage completed replies using their original interval,
+					// then wait for another probe before sending.
+					s.nextUpload = now.Add(min(s.cfg.ScanInterval, s.cfg.ProbeInterval))
+				}
+			} else {
+				h.coverageID = id
+				err = tx.QueryRow("UPDATE auth_coverage SET closed=0,to_ms=? WHERE id=? RETURNING from_ms", h.to, id).Scan(&h.from)
+			}
+		}
+		if h.coverageID == 0 {
 			err = tx.QueryRow(`INSERT INTO auth_coverage(target_ns,home_key,revision,grant_id,account_id,cg_account_id,cg_user_id,from_ms,to_ms)
  VALUES(?,?,?,?,?,?,?,?,?) RETURNING id`, ns, h.key, strconv.FormatUint(ev.Revision, 10), ev.GrantID, ev.AccountID, ev.ChatGPTAccountID, ev.ChatGPTUserID, h.from, h.to).Scan(&h.coverageID)
 		}
 		if err != nil {
+			return nil, err
+		}
+	}
+	if active {
+		if err = s.recordClock(tx); err != nil {
 			return nil, err
 		}
 	}
@@ -255,23 +288,47 @@ func (s *session) estimate(h home, e usage.ParsedEvent) bool {
 	return sameEvidence(s.processEvidence, s.prev) && !s.processSafeSince.IsZero() && e.LoggedMs >= s.processSafeSince.UnixMilli()
 }
 
-// A nil event without an error is a local exclusion. No exclusion counters
-// or raw response/thread identifiers are passed to the uploader.
-func (s *session) attributeEvent(tx *sql.Tx, h home, e usage.ParsedEvent) (*usage.WireUsageEvent, error) {
-	if e.LoggedMs < s.horizon || e.LoggedMs > h.to || h.closedAt != 0 && (e.LoggedMs < h.from || e.LoggedMs > h.closedAt) {
+func responseKey(key []byte, e usage.ParsedEvent) ([32]byte, error) {
+	if e.ResponseID != "" {
+		return usage.EventIDForResponse(key, e.ResponseID)
+	}
+	if e.TotalTokens != nil {
+		return usage.EventIDForLegacy(key, e.ThreadID, *e.TotalTokens, e.Tokens)
+	}
+	return [32]byte{}, sql.ErrNoRows
+}
+
+func (s *session) attributeEvent(tx *sql.Tx, h home, e usage.ParsedEvent, counts *usage.GapCounts, pending bool) (*usage.WireUsageEvent, error) {
+	id, err := responseKey(s.key, e)
+	if err != nil {
 		return nil, nil
 	}
 	var grant, account, user string
-	err := tx.QueryRow(`SELECT grant_id,cg_account_id,cg_user_id FROM auth_coverage
- WHERE target_ns=? AND home_key=? AND to_ms>from_ms AND from_ms<=? AND to_ms>=? AND (?=0 OR (id=? AND closed=1 AND from_ms=? AND to_ms=?)) ORDER BY id DESC LIMIT 1`,
-		s.ns, h.key, e.LoggedMs, e.LoggedMs, h.closedAt, h.coverageID, h.from, h.closedAt).Scan(&grant, &account, &user)
+	var coverageID, offset int64
+	err = tx.QueryRow(`SELECT id,grant_id,cg_account_id,cg_user_id,coalesce((SELECT offset_ms FROM coverage_clock WHERE coverage_id=auth_coverage.id),0) FROM auth_coverage
+ WHERE target_ns=? AND home_key=? AND to_ms>from_ms AND from_ms<=? AND to_ms>=?
+ AND (?=0 OR (closed=1 AND (id<? OR (id=? AND from_ms=? AND to_ms=?)))) ORDER BY id DESC LIMIT 1`,
+		s.ns, h.key, e.LoggedMs, e.LoggedMs, h.closedAt, h.coverageID, h.coverageID, h.from, h.closedAt).Scan(&coverageID, &grant, &account, &user, &offset)
 	if err == sql.ErrNoRows {
-		return nil, nil
+		// A gap is local to one active hosting session. A matching grant
+		// across two sessions does not establish who used the login in between.
+		if h.closedAt != 0 || s.prev == nil || s.prev.StartedAt.IsZero() || e.LoggedMs < s.prev.StartedAt.UnixMilli() ||
+			e.CreatorAccountID != s.prev.ChatGPTAccountID || e.CreatorUserID != s.prev.ChatGPTUserID {
+			return nil, nil
+		}
+		if e.LoggedMs > h.to {
+			counts.Clock++
+			return nil, nil
+		}
+		if er := tx.QueryRow("SELECT coalesce((SELECT offset_ms FROM coverage_clock WHERE coverage_id=?),0)", h.coverageID).Scan(&offset); er != nil {
+			return nil, er
+		}
+		return nil, s.observeReply(tx, id, e, offset, unconfirmed, counts)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if h.closedAt != 0 && (s.prev == nil || grant != s.prev.GrantID || account != s.prev.ChatGPTAccountID || user != s.prev.ChatGPTUserID) {
+	if h.closedAt != 0 && coverageID == h.coverageID && (s.prev == nil || grant != s.prev.GrantID || account != s.prev.ChatGPTAccountID || user != s.prev.ChatGPTUserID) {
 		return nil, nil
 	}
 	tracking := s.prev != nil && s.prev.Mode == "share" && s.prev.GrantID == grant && h.closedAt == 0
@@ -280,21 +337,23 @@ func (s *session) attributeEvent(tx *sql.Tx, h home, e usage.ParsedEvent) (*usag
 		gap.grant, gap.mismatch, gap.matched = grant, 0, 0
 	}
 	if (e.CreatorAccountID != "" && e.CreatorAccountID != account) || (e.CreatorUserID != "" && e.CreatorUserID != user) {
-		// A conversation kept open through a managed replacement can still
-		// carry its original creator. Only signal a previously confirmed
-		// managed identity in this home. Ignore private sessions silently.
-		if tracking && e.CreatorAccountID != "" && e.CreatorUserID != "" && e.LoggedMs > gap.mismatch {
+		kind := other
+		if e.CreatorAccountID != "" && e.CreatorUserID != "" {
 			var known bool
-			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM auth_coverage
-				WHERE target_ns=? AND home_key=? AND closed=1 AND to_ms>from_ms AND to_ms<=?
-				AND cg_account_id=? AND cg_user_id=?)`, s.ns, h.key, e.LoggedMs, e.CreatorAccountID, e.CreatorUserID).Scan(&known); err != nil {
+			if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM auth_coverage
+ WHERE (target_ns=? OR target_ns IN (SELECT target_ns FROM queue_origins WHERE owner=(SELECT owner FROM queue_origins WHERE target_ns=?)))
+ AND home_key=? AND closed=1 AND to_ms>from_ms AND to_ms<=?
+ AND cg_account_id=? AND cg_user_id=?)`, s.ns, s.ns, h.key, e.LoggedMs, e.CreatorAccountID, e.CreatorUserID).Scan(&known); err != nil {
 				return nil, err
 			}
 			if known {
-				gap.mismatch = e.LoggedMs
+				kind = previous
+				if tracking {
+					gap.mismatch = max(gap.mismatch, e.LoggedMs)
+				}
 			}
 		}
-		return nil, nil
+		return nil, s.observeReply(tx, id, e, offset, kind, counts)
 	}
 	quality := usage.QualityObservedHigh
 	if (e.CreatorAccountID == "") != (e.CreatorUserID == "") {
@@ -306,23 +365,17 @@ func (s *session) attributeEvent(tx *sql.Tx, h home, e usage.ParsedEvent) (*usag
 		}
 		quality = usage.QualityObservedEstimated
 	}
-	var id [32]byte
-	if e.ResponseID != "" {
-		id, err = usage.EventIDForResponse(s.key, e.ResponseID)
-	} else if e.TotalTokens != nil {
-		id, err = usage.EventIDForLegacy(s.key, e.ThreadID, *e.TotalTokens, e.Tokens)
-	} else {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, nil
-	}
-	w := usage.WireUsageEvent{EID: usage.EncodeEID(id), GrantID: grant, LoggedMs: e.LoggedMs, Semantics: usage.SemanticsV1, Source: e.Source, Quality: quality, Model: e.Model, ServiceTier: e.ServiceTier, Tokens: e.Tokens}
+	w := usage.WireUsageEvent{EID: usage.EncodeEID(id), GrantID: grant, LoggedMs: e.LoggedMs + offset, Semantics: usage.SemanticsV1, Source: e.Source, Quality: quality, Model: e.Model, ServiceTier: e.ServiceTier, Tokens: e.Tokens}
 	if w.Validate() != nil || strings.Contains(w.Model, "/") {
 		return nil, nil
 	}
 	if tracking && quality == usage.QualityObservedHigh {
 		gap.matched = max(gap.matched, e.LoggedMs)
+	}
+	if !pending && quality == usage.QualityObservedHigh {
+		if err := s.observeReply(tx, id, e, offset, matched, counts); err != nil {
+			return nil, err
+		}
 	}
 	return &w, nil
 }

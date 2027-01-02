@@ -1437,8 +1437,11 @@ func (c *Core) dispatch(ctx context.Context, method string, raw json.RawMessage)
 	}
 	switch method {
 	case "login", "logout", "reset_identity":
-		c.usageChangingIdentity.Store(true)
-		defer c.usageChangingIdentity.Store(false)
+		if method == "login" {
+			c.flushUsage(ctx)
+			c.usageChangingIdentity.Store(true)
+			defer c.usageChangingIdentity.Store(false)
+		}
 		// A renewed certificate only replaces the old one at the end.
 		if method != "renew_cert" {
 			c.holdEgress(true)
@@ -1996,6 +1999,10 @@ func (c *Core) handleLogoutOrResetLocked(ctx context.Context, isLogout bool) (an
 			return nil, errors.New("当前存在未归还的独占租约，请先归还后再退出登录")
 		}
 	}
+
+	c.flushUsage(ctx)
+	c.usageChangingIdentity.Store(true)
+	defer c.usageChangingIdentity.Store(false)
 
 	// Best-effort remote logout to free device quota slot on server before clearing local credentials.
 	cloudStatus := "not_applicable"

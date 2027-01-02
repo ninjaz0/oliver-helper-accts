@@ -92,6 +92,18 @@ CREATE TABLE IF NOT EXISTS usage_device_status (
     updated_at          INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS usage_device_gaps (
+    device_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+    reason TEXT NOT NULL, previous_account INTEGER NOT NULL, unconfirmed_time INTEGER NOT NULL,
+    clock INTEGER NOT NULL, format INTEGER NOT NULL,
+    unconfirmed_homes INTEGER NOT NULL, pending_upload INTEGER NOT NULL,
+    reported_at INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS usage_gaps_cleanup AFTER DELETE ON usage_device_status
+BEGIN
+    DELETE FROM usage_device_gaps WHERE device_id=OLD.device_id;
+END;
+
 -- Latest upstream quota percentage snapshot per account per UTC hour.
 -- NULL means the window was absent; 0.0 means an explicit 0%.
 CREATE TABLE IF NOT EXISTS account_quota_hourly (
@@ -246,3 +258,25 @@ CREATE TABLE IF NOT EXISTS budget_coverage (
     UNIQUE (tenant_id,device_id,at_ms)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_bc_time ON budget_coverage(at_ms);
+
+CREATE TABLE IF NOT EXISTS usage_gap_day (
+    day INTEGER NOT NULL, device_id TEXT NOT NULL, tenant_id TEXT NOT NULL,
+    start_ms INTEGER NOT NULL, matched INTEGER NOT NULL, matched_tokens INTEGER NOT NULL,
+    previous_account INTEGER NOT NULL, previous_tokens INTEGER NOT NULL,
+    other INTEGER NOT NULL, other_tokens INTEGER NOT NULL,
+    unconfirmed_time INTEGER NOT NULL, unconfirmed_tokens INTEGER NOT NULL,
+    PRIMARY KEY(day,device_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS gap_day_owner ON usage_gap_day(tenant_id,device_id);
+CREATE TRIGGER IF NOT EXISTS usage_gap_day_cleanup AFTER DELETE ON usage_device_status
+BEGIN
+    DELETE FROM usage_gap_day WHERE tenant_id=OLD.tenant_id AND device_id=OLD.device_id;
+END;
+CREATE TRIGGER IF NOT EXISTS usage_gap_day_erase AFTER INSERT ON tenant_erasure_tombstones
+BEGIN
+    DELETE FROM usage_gap_day WHERE tenant_id=NEW.tenant_id AND start_ms<=NEW.erased_before_ms;
+END;
+CREATE TRIGGER IF NOT EXISTS usage_gap_day_reerase AFTER UPDATE OF erased_before_ms ON tenant_erasure_tombstones
+BEGIN
+    DELETE FROM usage_gap_day WHERE tenant_id=NEW.tenant_id AND start_ms<=NEW.erased_before_ms;
+END;
