@@ -193,7 +193,7 @@ func (v *SnapshotView) buildDesktop(s LocalSnapshot, now time.Time) {
 // pillTone maps the status word to the StatusPill tone (design §5.4).
 func pillTone(status string) string {
 	switch status {
-	case "托管中":
+	case "连接成功":
 		return "ok"
 	case "连接中", "重连中", "归还中", "清理中", "重开中", "切换中":
 		return "busy"

@@ -12,7 +12,7 @@ import (
 
 func TestDesktopPillTone(t *testing.T) {
 	cases := map[string]string{
-		"托管中": "ok", "连接中": "busy", "重连中": "busy", "归还中": "busy", "未登录": "idle",
+		"连接成功": "ok", "连接中": "busy", "重连中": "busy", "归还中": "busy", "未登录": "idle",
 		"已暂停": "warn", "待重试": "warn", "已暂清": "warn", "凭证过期": "danger", "已失效": "danger",
 		"未托管": "idle",
 	}
@@ -517,7 +517,7 @@ func TestDesktopShowsOneRecoveryAction(t *testing.T) {
 	}
 	s = LocalSnapshot{Enrolled: true, DesktopRunning: true, ConnectionState: "online", ActiveAccount: ActiveAccountRef{Source: "cloud", ID: "g"}, Lifecycle: LifecycleSnapshot{ProtocolVersion: 2, Phase: "active"}}
 	v = BuildSnapshotView(s, time.Now())
-	if v.StatusText != "托管中" || len(v.Notices) != 0 {
+	if v.StatusText != "连接成功" || len(v.Notices) != 0 {
 		t.Fatal("running alone produced a warning")
 	}
 }

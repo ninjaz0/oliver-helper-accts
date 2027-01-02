@@ -195,7 +195,7 @@ func TestTrayExpiryAfterWake(t *testing.T) {
 
 func TestTrayCachedIdle(t *testing.T) {
 	now := time.Now()
-	for _, previous := range []string{"托管中", "重连中", "启动时未托管"} {
+	for _, previous := range []string{"连接成功", "重连中", "启动时未托管"} {
 		t.Run(previous, func(t *testing.T) {
 			var m trayGauge
 			m.reading.tone = toneGray

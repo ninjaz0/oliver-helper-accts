@@ -47,12 +47,12 @@ func TestTraySamePercentKeepsImageAndUpdatesDeadline(t *testing.T) {
 	s.refreshTray()
 	snap.HostRevision++
 	snap.View.TrayTone = toneGreen
-	snap.View.StatusText = "托管中"
+	snap.View.StatusText = "连接成功"
 	snap.ExclusiveAccounts[1].Quota[1].Remaining = 8.4
 	snap.ExclusiveAccounts[1].QuotaValidUntil = "2026-12-26T12:05:00Z"
 	s.gauge.observe(readTray(snap, now))
 	s.refreshTray()
-	if s.trayView.Serial != 1 || s.trayTooltip() != appName+" · 托管中" || !s.gauge.deadline.Equal(now.Add(5*time.Minute)) {
+	if s.trayView.Serial != 1 || s.trayTooltip() != appName+" · 连接成功" || !s.gauge.deadline.Equal(now.Add(5*time.Minute)) {
 		t.Fatal(s.trayView, s.trayTooltip(), s.gauge.deadline)
 	}
 }
