@@ -34,18 +34,24 @@ type closingScan struct {
 	Revision, Epoch      uint64
 	Due, Expires         time.Time
 	pending, unreadable  bool
+	end                  *endObservation
 }
 
 func (t *closingScan) matches(ev *Evidence) bool {
 	if ev == nil {
 		return t.Run == "" && t.Revision == 0 && t.Epoch == 0
 	}
-	return !ev.Active && ev.RunID == t.Run && ev.Revision == t.Revision && ev.Epoch == t.Epoch
+	if ev.Active || ev.RunID != t.Run {
+		return false
+	}
+	// Repeated cleanup steps can share the very same end observation.
+	return t.end != nil && t.end == ev.end || ev.Revision == t.Revision && ev.Epoch == t.Epoch
 }
 
 func (s *session) closing(prior, stopped *Evidence, homes []home, now time.Time) *closingScan {
 	t := &closingScan{Namespace: s.ns, Version: s.version, Grant: prior.GrantID, Account: prior.ChatGPTAccountID, User: prior.ChatGPTUserID, Files: map[string]fileLimit{}, Due: now, Expires: now.Add(time.Duration(usage.AcceptWindowSeconds) * time.Second)}
 	if stopped != nil {
+		t.end = stopped.end
 		t.Run, t.Revision, t.Epoch = stopped.RunID, stopped.Revision, stopped.Epoch
 	}
 	for _, h := range homes {
@@ -140,7 +146,20 @@ func (s *session) scanClosed(ctx context.Context, t *closingScan, now time.Time)
 // The frozen manifest and queue survive a partially completed pass.
 func (s *session) finishIdle(ctx context.Context) {
 	ev := s.ev.Load()
-	if s.prev == nil || ev == nil || ev.Active || len(s.key) == 0 || !s.status.EnabledByServer {
+	if s.prev == nil || ev == nil || len(s.key) == 0 || !s.status.EnabledByServer {
+		return
+	}
+	if ev.Active {
+		if !sameEvidence(s.prev, ev) {
+			return
+		}
+		stopped := &Evidence{RunID: ev.RunID, Revision: ev.Revision + 1, Epoch: ev.Epoch, end: s.observeEnd(ev)}
+		if !s.ev.CompareAndSwap(ev, stopped) {
+			return
+		}
+		ev = stopped
+	}
+	if err := s.extendEnd(ev); err != nil {
 		return
 	}
 	if _, err := s.db.ExecContext(ctx, "UPDATE auth_coverage SET closed=1 WHERE target_ns=? AND closed=0", s.ns); err != nil {

@@ -84,7 +84,7 @@ func (s *session) scanRound(ctx context.Context, homes []home, tail *closingScan
 		if err = s.db.QueryRow("SELECT coalesce(min(from_ms),?) FROM auth_coverage WHERE target_ns=? AND home_key=?", s.horizon, s.ns, h.key).Scan(&earliest); err != nil {
 			return err
 		}
-		cold := time.UnixMilli(max(earliest, s.horizon)).Add(-24 * time.Hour)
+		cold := time.UnixMilli(max(earliest, min(s.horizon, h.from))).Add(-24 * time.Hour)
 		for _, name := range []string{"sessions", "archived_sessions"} {
 			var lane []*candidate
 			if err = r.walk(h, filepath.Join(h.path, name), cold, &lane); err != nil {

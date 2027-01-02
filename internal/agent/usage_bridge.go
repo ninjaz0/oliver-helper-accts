@@ -21,7 +21,7 @@ func (c *Core) initUsageLocked() {
 	c.usage = agentusage.New(agentusage.Config{
 		StateDir: c.stateDir, CollectorVersion: firstStr(AppVersion, Build, "dev"),
 		Probe: usageOwnershipProbe, HTTPProvider: c.usageHTTPProvider,
-		Now: c.Now, NowMono: c.NowMono, HasStaleProcess: usageStaleProcess,
+		Now: c.Now, NowMono: c.NowMono, Steady: c.Steady, HasStaleProcess: usageStaleProcess,
 	})
 	c.syncUsageOptionsLocked()
 	c.freezeUsage()
@@ -54,7 +54,26 @@ func (c *Core) freezeUsage() {
 		return
 	}
 	c.usageEvidence = agentusage.Evidence{RunID: c.usageRunID, Revision: c.usageRev.Add(1), Epoch: c.life.Epoch}
-	c.usage.PublishEvidence(c.usageEvidence)
+	c.usage.PublishEnd(c.usageEvidence)
+}
+
+// Suspend only a verified refresh of the installed grant. An unrelated
+// freeze always advances Revision and breaks continuity.
+func (c *Core) pauseUsage(grant string) {
+	e := &c.usageEvidence
+	if c.usage == nil || !e.Active || e.GrantID != grant || e.Epoch != c.life.Epoch {
+		c.freezeUsage()
+		return
+	}
+	for _, path := range e.Homes {
+		if !usageOwnershipProbe(path, *e).Owned {
+			c.freezeUsage()
+			return
+		}
+	}
+	e.Active = false
+	e.OpInProgress = true
+	c.usage.PublishEvidence(*e)
 }
 
 func (s *v2Stream) activateUsage(st LocalState) {
@@ -73,7 +92,7 @@ func (s *v2Stream) activateUsage(st LocalState) {
 		ServerURL: s.cfg.ServerURL, TenantID: v.TenantID, DeviceID: v.DeviceID,
 		GrantID: st.GrantID, AccountID: st.AccountID, ChatGPTAccountID: st.ChatGPTAccountID,
 		ChatGPTUserID: st.ChatGPTUserID, Mode: st.Mode, Active: true, StartedAt: c.Now().Round(0),
-		DeadlineWall: c.usageDeadline(), DeadlineMono: c.confirm.deadlineMono,
+		DeadlineWall: c.usageDeadline(), DeadlineMono: c.confirm.deadlineMono, DeadlineSteady: c.confirm.deadlineWall,
 		Homes: slices.Clone(s.d.Writer.TargetHomes(st.Mode)),
 	}
 	c.usage.PublishEvidence(c.usageEvidence)
@@ -94,6 +113,7 @@ func (s *v2Stream) extendUsage() {
 	}
 	// A heartbeat cannot activate a grant or bridge an intervening freeze.
 	e.DeadlineWall, e.DeadlineMono = c.usageDeadline(), c.confirm.deadlineMono
+	e.DeadlineSteady = c.confirm.deadlineWall
 	c.usage.PublishEvidence(*e)
 }
 
@@ -132,6 +152,12 @@ func probeWithMarker(home string, ev agentusage.Evidence, readMarker func(string
 		return agentusage.ProbeResult{}
 	}
 	return agentusage.ProbeResult{NonManagedIdentity: true}
+}
+
+func (c *Core) flushUsage(ctx context.Context) {
+	if c.usage != nil {
+		c.usage.Flush(ctx)
+	}
 }
 
 func (c *Core) usageHTTPProvider() agentusage.HTTPClientSnapshot {

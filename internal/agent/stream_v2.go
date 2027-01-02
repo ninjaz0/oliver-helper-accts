@@ -819,7 +819,7 @@ func (s *v2Stream) handshake(ctx context.Context, selected string) error {
 			return errVerdict
 		}
 	}
-	c.freezeUsage()
+	c.pauseUsage(ack.GrantID)
 	s.verified = ack
 	s.resumeID = ""
 	c.confirm = a
