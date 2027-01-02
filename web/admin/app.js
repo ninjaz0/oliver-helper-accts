@@ -781,7 +781,7 @@ const AUDIT_ACTIONS = {
   'exclusive.move': '转入号池', 'exclusive.move_failed': '没有转入号池',
   'exclusive.assign': '分配独享账号', 'exclusive.discard': '删除独享账号', 'exclusive.deliver': '下发独享账号',
   'exclusive.current_set': '设置当前账号', 'exclusive.auto_switch_set': '设置自动换号', 'exclusive.auto_switch': '自动换号',
-  'exclusive.password_view': '查看独享账号密码', 'exclusive.mail_code': '读取独享账号的邮箱验证码', 'exclusive.mail_enter': '填写独享账号的邮箱验证码', 'exclusive.mail_visit': '取得查邮件用的资料', 'exclusive.mail_site': '修改取件网站',
+  'exclusive.password_fill': '自动填写密码', 'exclusive.password_view': '查看独享账号密码', 'exclusive.mail_code': '读取独享账号的邮箱验证码', 'exclusive.mail_enter': '填写独享账号的邮箱验证码', 'exclusive.mail_visit': '取得查邮件用的资料', 'exclusive.mail_site': '修改取件网站',
   'exclusive.login_start': '开始在电脑上登录', 'exclusive.device_login': '电脑登录成功', 'exclusive.login_failed': '电脑登录失败',
   'exclusive.device_renew': '电脑上的登录续签', 'exclusive.device_fetch': '电脑取回登录', 'exclusive.device_lost': '电脑上的登录失效', 'exclusive.device_revoke': '撤销电脑上的登录',
   'exclusive.fault': '独享账号异常', 'exclusive.edit': '修改独享账号资料', 'exclusive.client_login': '修改独享登录方式', 'exclusive.signin_rules': '修改登录页识别规则',
@@ -1571,6 +1571,7 @@ function renderUsageSummary(res, devices = []) {
     : '管理员已在服务端停用用量采集，客户端暂不上报新记录，以下仅为历史数据。';
   const f = usageTotals(s.formal);
   const e = usageTotals(s.estimated);
+  const reviews = usageTotals(s.autoReview).eventCount;
   const conflictEvents = Number(s.conflictEvents) || 0;
   const payloadConflicts = Number(s.payloadConflicts) || 0;
   const missed = devices.filter((d) => d.status === 'missed' && (!state.usage.deviceId || d.deviceId === state.usage.deviceId)).length;
@@ -1591,6 +1592,7 @@ function renderUsageSummary(res, devices = []) {
       <div class="kpi-card__label">总量</div>
       ${value(f.observedTotal)}
       <div class="kpi-card__sub">${esc(fmtExactInt(f.eventCount))} 次请求</div>
+      ${reviews > 0 ? `<div class="kpi-card__sub">自动审查 ${esc(fmtExactInt(reviews))} 次</div>` : ''}
     </div>
     <div class="kpi-card">
       <div class="kpi-card__label">输入</div>

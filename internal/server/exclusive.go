@@ -307,7 +307,7 @@ func (s *Server) handleAgentExclusiveSecret(w http.ResponseWriter, r *http.Reque
 	if !s.admit(w, "查看过于频繁，请稍后再试", quota) {
 		return
 	}
-	secret, err := s.store.ExclusiveSecret(d.TenantID, d.ID, body.ID, body.Field)
+	secret, err := s.store.ExclusiveSigninSecret(d.TenantID, d.ID, body.ID, body.Field, body.Flow)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

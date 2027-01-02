@@ -196,9 +196,9 @@ func TestRadarComparableLocalEstimate(t *testing.T) {
 		"gpt-5/standard": {{Price: [4]int64{1000000, 500000, 2000000, 5000000}}},
 	}}
 	c, err := s.CalibratePlusWithPrices([]string{"x"}, prices)
-	// Each week has 20,000 micro-USD of API equivalent for 30 percentage
+	// Each week has 18,000 micro-USD of API equivalent for 30 percentage
 	// points. This is independent of the local fitted Fast multiplier.
-	if err != nil || !c.Ready || c.Capacity != 100000 || c.PriceVersion != 19 || c.WeeklyMicroUSD != 66667 {
+	if err != nil || !c.Ready || c.Capacity != 100000 || c.PriceVersion != 19 || c.WeeklyMicroUSD != 60000 {
 		t.Fatal(c, err)
 	}
 	delete(prices.Models, "gpt-5/standard")

@@ -17,6 +17,11 @@ import (
 //go:embed page.js
 var pageScript string
 
+//go:embed private.js
+var privateLook string
+
+var privateScript = "(function (cmd) { return (" + privateLook + ")(" + pageScript + ", cmd); })"
+
 // Window shows OpenAI's pages. Its pages must not be able to reach the program
 // in any way.
 type Window interface {
@@ -37,7 +42,8 @@ type Status struct {
 	// page, which has nothing for the person.
 	Show string `json:"show,omitempty"`
 	// Hole is the part of the page that shows through the cover, for ShowHole.
-	Hole Rect `json:"hole,omitzero"`
+	Hole      Rect `json:"hole,omitzero"`
+	CheckOnly bool `json:"-"` // the entire page is safe for a human check
 }
 
 // Rect is a part of a page, in its own points from the top left of what shows.
@@ -80,9 +86,11 @@ func (r *Refused) Error() string { return r.Note }
 // Guide fills in one sign-in.
 type Guide struct {
 	Window Window
-	Rules  *Rules
-	Email  string
-	Mail   bool // codes that OpenAI sends by email can be had
+	// Private windows cannot expose the whole form to scroll to a check.
+	Private func() bool
+	Rules   *Rules
+	Email   string
+	Mail    bool // codes that OpenAI sends by email can be had
 	// Mailbox: they are read automatically, and can stand in for the password.
 	Mailbox bool
 	// Secret gets the "password", or the current "code" of the authenticator and
@@ -127,11 +135,13 @@ type Guide struct {
 	mailLeft  bool // and it was left since: the next one sends another
 	resent    int
 
-	check   time.Time // since when a check has not passed
-	boxless time.Time // since when it takes no room
-	box     bool
-	asks    bool // it has shown its box since, so it wants a click
-	checked bool // the person had to look at a check before
+	check     time.Time // since when a check has not passed
+	boxless   time.Time // since when it takes no room
+	hole      Rect
+	checkOnly bool
+	box       bool
+	asks      bool // it has shown its box since, so it wants a click
+	checked   bool // the person had to look at a check before
 }
 
 // MailAsk is what the source of an emailed code should know.
@@ -217,6 +227,9 @@ func (g *Guide) refresh() {
 			s = Status{Step: stalledStep, Note: "请看看这一页，按提示继续", Ask: true, Show: ShowPage}
 		}
 	}
+	if s.Show == ShowPage {
+		g.flow.helped = true
+	}
 	if s != g.said {
 		g.said = s
 		g.Say(s)
@@ -236,6 +249,9 @@ func (g *Guide) checkDue(now time.Time) (Status, bool) {
 		return Status{}, false
 	}
 	s := Status{Step: StepCheck, Note: checkNote, Show: ShowCheck}
+	if g.Private != nil && g.Private() {
+		s.Hole, s.CheckOnly = g.hole, g.checkOnly
+	}
 	if !g.box {
 		s.Note = checkBlind
 	}
@@ -257,6 +273,8 @@ func (g *Guide) watch(p *Page, now time.Time) {
 	if g.check.IsZero() {
 		g.check = now
 	}
+	g.hole = p.Hole
+	g.checkOnly = g.flow.human(p) && !p.Sensitive && len(p.Fields) == 0 && !strings.Contains(p.Text+p.Title, "@")
 	g.box = p.Box
 	switch {
 	case !p.Box:
@@ -298,7 +316,13 @@ func (g *Guide) turn(ctx context.Context) error {
 		return nil
 	}
 	g.Leaving, g.born = 0, p.Born
+	checking := !g.check.IsZero()
 	g.watch(&p, now)
+	if checking && g.check.IsZero() && g.Private != nil && g.Private() && (g.said.Show == ShowCheck || g.said.Show == ShowPage) {
+		// Cover the previous check before a slow field request or any fill.
+		g.moved = now
+		g.say("正在继续登录", "")
+	}
 	if p.path() != g.path {
 		g.path, g.moved = p.path(), now
 	}
@@ -357,7 +381,7 @@ func (g *Guide) turn(ctx context.Context) error {
 		g.fail(a.Note)
 	case StepManual:
 		// Somebody may be at work on a page that shows.
-		if a.Stuck && g.said.Show != ShowPage && g.restart(a.Note, p.path()) {
+		if a.Stuck && g.said.Show != ShowPage && g.restart(a.Note+" "+describe(p), p.path()) {
 			return nil
 		}
 		g.log(a.Step, p.path(), a.Note+" "+describe(p))
@@ -455,6 +479,7 @@ func (g *Guide) restart(why, path string) bool {
 	g.flow = NewFlow(g.Rules)
 	g.flow.Mail, g.flow.Mailbox, g.flow.PasswordRefused = old.Mail, old.Mailbox, old.PasswordRefused
 	g.flow.fills["password"], g.flow.codesRefused = old.fills["password"], old.codesRefused
+	g.flow.passwords = old.passwords
 	g.flow.fills["mail"], g.flow.resends = old.fills["mail"], old.resends
 	// The old page can go on showing for a while. Nothing of it counts any more.
 	g.Leaving, g.path, g.arrived = g.Showing(), "", time.Time{}
@@ -576,13 +601,21 @@ func (g *Guide) act(ctx context.Context, cmd map[string]any) (ok bool, why strin
 }
 
 func (g *Guide) eval(ctx context.Context, cmd map[string]any) (string, string, error) {
+	script := pageScript
+	if cmd["do"] == "look" && g.Private != nil && g.Private() {
+		script = privateScript
+		now := g.now()
+		_, due := g.checkDue(now)
+		// A previously empty check may ask for a click on this very poll.
+		cmd["centreCheck"] = due || !g.boxless.IsZero() && now.Sub(g.boxless) > checkSilent
+	}
 	raw, err := json.Marshal(cmd)
 	if err != nil {
 		return "", "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, evalLimit)
 	defer cancel()
-	text, origin, err := g.Window.Eval(ctx, strings.TrimRight(strings.TrimSpace(pageScript), ";")+"("+string(raw)+")")
+	text, origin, err := g.Window.Eval(ctx, strings.TrimRight(strings.TrimSpace(script), ";")+"("+string(raw)+")")
 	if err == nil && text == "" {
 		err = errors.New("no answer from the page")
 	}

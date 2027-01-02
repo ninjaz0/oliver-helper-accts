@@ -4,7 +4,7 @@ import { bindMethods, methodPicker } from './account-login.js';
 import { esc, setBusy } from '../format.js';
 import { exclusivePlan } from '../exclusive.js';
 import { parseLine } from './paste-line.js';
-import { cleanNote, createCardLogins, daysError, daysField, enteredDays, fullDays, noteError, noteField } from './card-logins.js';
+import { cleanNote, createCardLogins, daysError, daysField, enteredDays, fullDays, noteError, noteField, visibilityField } from './card-logins.js';
 import { isUncertain, validTOTPSeed } from './flows.js';
 import { bindSource, createAddresses, keepSource, lastSource, mailTrouble, proofSite, sourceError, sourceOptions, takesAddress } from './mail-sources.js';
 
@@ -82,12 +82,16 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         ${snapshot().clientLogin === 'test' ? '<div class="field__hint">目前只有内测用户能领到这样的账号。</div>' : ''}</div>` : ''}
       ${direct ? '' : '<div class="fin-fields">'}${daysField('exclusive-days')}${costField()}</div>
       ${noteField('exclusive-note')}
+      ${visibilityField('exclusive-hide')}
       <div data-signin-part="server">${methodPicker()}</div>
       <div class="field__hint" role="status" id="exclusive-saved" hidden></div>
       <div class="banner banner--warn" role="status" id="exclusive-unmatched" hidden><div class="banner__body"></div></div>
       ${errorBox}</form>`, `${cancel}<button type="submit" form="exclusive-form" class="btn btn--primary" id="exclusive-submit">保存并生成授权链接</button>`);
     const form = $('#exclusive-form');
     const fields = $('#exclusive-fields', form);
+    const hide = $('#exclusive-hide', form);
+    const visibilityKey = 'accts-hide-exclusive-info';
+    try { hide.checked = localStorage.getItem(visibilityKey) === 'true'; } catch { /* storage disabled */ }
     const err = $('#exclusive-error', form);
     const submit = $('#exclusive-submit');
     const plan = $('#exclusive-plan', form);
@@ -201,6 +205,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
       const data = { email: entry.email, password: entry.password, totpSecret: entry.totpSecret, mailSource: source.value, ...(address && { inboxUrl: address }), validDays, ...(cleanNote(note.value) && { note: cleanNote(note.value) }) };
       const targetEmail = entry.email, { signal } = session;
       if (byUser) data.plan = plan.value;
+      if (hide.checked) data.hideInfo = true;
       setBusy(submit, true, '正在保存…');
       setModalLocked(true);
       $('#exclusive-cancel').disabled = true;
@@ -218,6 +223,7 @@ export function createExclusiveAdmin({ workspace, snapshot, openModal, closeModa
         if (amount != null) await recordAmount('cost', id, amount, toast);
         if (cost) cost.value = '';
         if (chosen) keepSource(source.value);
+        try { localStorage.setItem(visibilityKey, String(hide.checked)); } catch { /* storage disabled */ }
         if (proof) mailTrouble(api.checkMailbox, id, targetEmail, proof.name, signal).then(text => {
           if (!text) return;
           if (!form.isConnected) { toast(text, 'error'); return; }

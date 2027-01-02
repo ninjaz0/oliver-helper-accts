@@ -148,8 +148,8 @@ func Select(plan string, local *Calibration, radar Radar, now int64) (*Calibrati
 	}
 	d.Source = SourceRadar
 	d.Capacity = q.MicroUSD
-	d.Version = fmt.Sprintf("radar-%s-v%d-%d", plan, q.PriceVersion, q.MicroUSD)
-	return &Calibration{Ready: true, Capacity: d.Capacity, Version: d.Version, PriceVersion: q.PriceVersion, Radar: &q}, d
+	d.Version = fmt.Sprintf("radar-%s-v%d-%d-%s", plan, q.PriceVersion, q.MicroUSD, Personal202701)
+	return &Calibration{Tariff: Personal202701, Ready: true, Capacity: d.Capacity, Version: d.Version, PriceVersion: q.PriceVersion, Radar: &q}, d
 }
 
 func Decisions(local *Calibration, radar Radar, now int64) []Decision {

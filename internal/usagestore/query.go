@@ -77,6 +77,7 @@ type QueryFilter struct {
 }
 
 type SummaryResult struct {
+	AutoReview       *UsageTotals   `json:"autoReview,omitempty"`
 	FromMs           int64          `json:"fromMs"`
 	ToMs             int64          `json:"toMs"`
 	Timezone         string         `json:"timezone"`
@@ -231,6 +232,7 @@ func (s *Store) TenantReport(tenantID string, raw QueryFilter) (ReportResult, er
 // ---- implementation ----
 
 type normFilter struct {
+	reviewOnly bool
 	QueryFilter
 	loc *time.Location
 }
@@ -265,6 +267,11 @@ func (s *Store) normalize(f QueryFilter) (normFilter, error) {
 // dimFilters returns the tenant/account/device/model WHERE fragment.
 func (f normFilter) dimFilters() (string, []any) {
 	var b strings.Builder
+	if f.reviewOnly {
+		b.WriteString(" AND model = 'codex-auto-review'")
+	} else {
+		b.WriteString(" AND model <> 'codex-auto-review'")
+	}
 	var args []any
 	for _, c := range []struct{ col, val string }{
 		{"tenant_id", f.TenantID}, {"account_id", f.AccountID}, {"device_id", f.DeviceID}, {"model", f.Model},
@@ -429,6 +436,19 @@ func (s *Store) summaryTx(tx *sql.Tx, f normFilter) (SummaryResult, error) {
 		}
 	}
 	res.ActiveDevices = len(devices)
+
+	reviews := f
+	reviews.reviewOnly = true
+	auto, err := s.collect(tx, reviews, "", false, true, !f.IncludeEstimated)
+	if err != nil {
+		return SummaryResult{}, err
+	}
+	for _, row := range auto {
+		if res.AutoReview == nil {
+			res.AutoReview = &UsageTotals{}
+		}
+		res.AutoReview.add(row.vals)
+	}
 
 	dims, dimArgs := f.dimFilters()
 	if !f.IncludeEstimated {

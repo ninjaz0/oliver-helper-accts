@@ -33,6 +33,7 @@ type DeletionImpact struct {
 	Logins           int              `json:"logins,omitempty"`
 	AccessExpiresAt  string           `json:"accessExpiresAt,omitempty"`
 	ServiceEndsAt    string           `json:"serviceEndsAt,omitempty"`
+	HideInfo         bool             `json:"hideInfo,omitempty"`
 	PasswordViewedAt string           `json:"passwordViewedAt,omitempty"`
 	OwnerID          string           `json:"ownerId,omitempty"`
 	Users            []DeletionUser   `json:"users"`
@@ -129,14 +130,14 @@ func loadDeletionTarget(tx *sql.Tx, id string, now int64) (DeletionImpact, delet
 	if IsExclusiveID(id) {
 		p.Kind = UserKindExclusive
 		var ends, viewed int64
-		err = tx.QueryRow(`SELECT email,plan_type,COALESCE(tenant_id,''),ends_at,at_expires_at,
+		err = tx.QueryRow(`SELECT email,hide_info,plan_type,COALESCE(tenant_id,''),ends_at,at_expires_at,
  CASE WHEN ends_at<=? THEN 'expired' WHEN fault<>'' THEN 'fault' WHEN tenant_id IS NOT NULL THEN 'assigned'
  WHEN needs_relogin THEN 'needs_relogin' WHEN generation=0 AND plan_type='' THEN 'pending' ELSE 'unassigned' END,
  COALESCE((SELECT MAX(at) FROM audit_logs WHERE target_type='exclusive' AND target_id=x.id AND action='exclusive.password_view'),0),
  chatgpt_account_id,chatgpt_user_id,generation,enc_tokens,enc_tokens IS NOT NULL,
  COALESCE((SELECT id FROM audit_logs WHERE target_id=x.id AND action='exclusive.login' ORDER BY at DESC,rowid DESC LIMIT 1),''),
  (SELECT count(*) FROM exclusive_logins l WHERE l.card_id=x.id AND l.state='active')
- FROM exclusive_accounts x WHERE id=?`, now, id).Scan(&p.Email, &p.PlanType, &p.OwnerID, &ends, &exp, &p.Mode, &viewed,
+ FROM exclusive_accounts x WHERE id=?`, now, id).Scan(&p.Email, &p.HideInfo, &p.PlanType, &p.OwnerID, &ends, &exp, &p.Mode, &viewed,
 			&src.identity, &src.user, &src.generation, &src.sealed, &src.hasRefresh, &src.authorization, &p.Logins)
 		p.Label, p.ServiceEndsAt, p.PasswordViewedAt = p.Email, serviceEnd(ends), FormatTime(viewed)
 	} else {

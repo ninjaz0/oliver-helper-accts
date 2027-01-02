@@ -59,6 +59,16 @@ func ownedExclusiveTx(tx *sql.Tx, tenant, device, id string, now int64) (Exclusi
 // ExclusiveSecret reads one login field for a device of the card's owner.
 // Reading a password is audited; the code is read every period while shown.
 func (s *Store) ExclusiveSecret(tenant, device, id, field string) (ExclusiveSecret, error) {
+	return s.ExclusiveSigninSecret(tenant, device, id, field, "")
+}
+
+// ExclusiveSigninWindow matches the desktop window. Uploading an existing
+// result has its own, longer deadline.
+const ExclusiveSigninWindow = 18 * time.Minute
+
+// ExclusiveSigninSecret gets a flow only from a live automatic sign-in.
+// Recheck the flow and visibility under the same lock as the secret.
+func (s *Store) ExclusiveSigninSecret(tenant, device, id, field, flow string) (ExclusiveSecret, error) {
 	var out ExclusiveSecret
 	if field != ExclusiveFieldPassword && field != ExclusiveFieldCode {
 		return out, fmt.Errorf("%w: 请选择要查看的资料", ErrInvalid)
@@ -73,6 +83,17 @@ func (s *Store) ExclusiveSecret(tenant, device, id, field string) (ExclusiveSecr
 	if err != nil {
 		return out, err
 	}
+	if flow != "" {
+		if _, err = signinWindow(tx, device, id, flow, at); err != nil {
+			if !errors.Is(err, ErrForbidden) {
+				return out, err
+			}
+			flow = ""
+		}
+	}
+	if a.HideInfo && flow == "" {
+		return out, ErrForbidden
+	}
 	var sealed []byte
 	if err = tx.QueryRow(`SELECT enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&sealed); err != nil {
 		return out, err
@@ -86,7 +107,11 @@ func (s *Store) ExclusiveSecret(tenant, device, id, field string) (ExclusiveSecr
 		return out, err
 	}
 	out.Value = profile.Password
-	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.password_view", "exclusive", id, "设备读取了账号密码", at.Unix()); err != nil {
+	action, detail := "exclusive.password_view", "设备读取了账号密码"
+	if flow != "" {
+		action, detail = "exclusive.password_fill", "设备自动填写密码"
+	}
+	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), action, "exclusive", id, detail, at.Unix()); err != nil {
 		return ExclusiveSecret{}, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -99,6 +124,7 @@ func (s *Store) ExclusiveSecret(tenant, device, id, field string) (ExclusiveSecr
 // see internal/inbox, and otherwise somebody who is told who needs it. It must
 // not reach a device.
 type MailSource struct {
+	HideInfo         bool
 	Card, Address    string
 	Kind, URL        string
 	Proof            string        // see inbox.ProofOf
@@ -122,7 +148,7 @@ func (s *Store) ExclusiveInbox(tenant, device, id string) (out MailSource, err e
 		return out, err
 	}
 	var sealed []byte
-	out = MailSource{Card: id, Address: a.Email, Tenant: tenant}
+	out = MailSource{Card: id, Address: a.Email, Tenant: tenant, HideInfo: a.HideInfo}
 	err = tx.QueryRow(`SELECT enc_profile,(SELECT name FROM tenants WHERE id=?),
  COALESCE((SELECT id FROM shop_orders WHERE card_id=x.id AND status='active' AND reissue=0 AND ends_at>? AND `+unusedCard+`),'')
  FROM exclusive_accounts x WHERE id=?`, tenant, now, id).Scan(&sealed, &out.Customer, &out.Order)

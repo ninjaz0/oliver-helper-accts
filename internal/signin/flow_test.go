@@ -469,3 +469,105 @@ func TestSomebodyElseHasFilledItIn(t *testing.T) {
 	w.now = w.now.Add(stuckAfter)
 	w.want(p, StepPassword, "fill", "password")
 }
+
+// play walks through pages like a person's browser: after each thing that was sent
+// comes another page. It returns what was done, in order.
+func play(w *walk, page func(a Action) Page, limit time.Duration) (done []string, last Action) {
+	p := page(Action{})
+	for end := w.now.Add(limit); w.now.Before(end); {
+		w.now = w.now.Add(lookEvery)
+		last = w.f.Next(p, w.now)
+		switch {
+		case last.Step == StepManual || last.Step == StepFailed:
+			return done, last
+		case last.Do != "":
+			w.f.Did(last, w.now)
+			done = append(done, last.Do+" "+last.Secret)
+			p = page(last)
+		}
+	}
+	return done, last
+}
+
+func count(list []string, what string) (n int) {
+	for _, s := range list {
+		if s == what {
+			n++
+		}
+	}
+	return n
+}
+
+// A page whose scripts take over late empties what was filled in before. Nobody has
+// refused it, it was never sent.
+func TestAFieldThatIsEmptiedWasNotRefused(t *testing.T) {
+	w := newWalk(t)
+	started, at := w.now, emailPage
+	done, last := play(w, func(a Action) Page {
+		if a.Do == "click" {
+			at = passwordPage
+		}
+		p := at()
+		p.Fields[0].Filled = a.Do == "fill" && w.now.Sub(started) > 6*time.Second
+		return p
+	}, 20*time.Second)
+	if count(done, "click email") != 1 || count(done, "click password") != 1 || last.Step == StepManual {
+		t.Fatal(done, last.Note)
+	}
+}
+
+// A button that is pressed too early loads the page once more.
+func TestAPageThatLoadsAgainGetsMoreTime(t *testing.T) {
+	w := newWalk(t)
+	born, came := 1.0, w.now
+	at := emailPage
+	done, last := play(w, func(a Action) Page {
+		if a.Do == "click" && a.Secret == "email" {
+			if w.now.Sub(came) > 6*time.Second {
+				at = passwordPage
+			}
+			born, came = born+1, w.now
+		}
+		p := at()
+		p.Born, p.Fields[0].Filled = born, a.Do == "fill"
+		return p
+	}, 25*time.Second)
+	if count(done, "click password") != 1 || last.Step == StepManual {
+		t.Fatal(done, last.Note)
+	}
+}
+
+// OpenAI takes the password and then shows the first page again, without a word. The
+// same sign-in does not get any further, another one may.
+func TestBackAtTheStart(t *testing.T) {
+	w := newWalk(t)
+	full := false
+	at := emailPage
+	done, last := play(w, func(a Action) Page {
+		if full = a.Do == "fill"; a.Do == "click" {
+			at = map[string]func() Page{"email": passwordPage, "password": emailPage}[a.Secret]
+		}
+		p := at()
+		p.Fields[0].Filled = full
+		return p
+	}, 2*time.Minute)
+	if last.Step != StepManual || !last.Stuck || count(done, "click password") != 1 {
+		t.Fatal(done, last.Note, last.Stuck)
+	}
+}
+
+// Only the first page gets more time, not another one that shows the address.
+func TestACodePageWithTheAddressIsNotHeldUp(t *testing.T) {
+	w := newWalk(t)
+	w.form(emailPage(), StepEmail, "email")
+	p := emailCodePage("使用密码登录")
+	p.Fields = append(p.Fields, emailPage().Fields[0])
+	came := w.now
+	for w.now.Sub(came) < 2400*time.Millisecond {
+		w.now = w.now.Add(lookEvery)
+		if a := w.f.Next(p, w.now); a.Step == StepUsePassword {
+			return
+		}
+	}
+	t.Fatal("held up")
+}

@@ -351,13 +351,19 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 
 | 方法和路径 | 请求与成功响应 |
 | --- | --- |
-| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。用户被停用时 `exclusiveAccounts` 为 `[]`。卡片仅含 `id`、`email`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`quotaForecast`、`isCurrent`。有活动授权时 `grant` 使用该卡的邮箱和套餐。所有设备另收到毫秒精度的 `serverTime`，客户端据此计算到期和重置时间。独享用户不返回号池额度规则，`budgets` 为空。支持在本机登录的客户端每次读取都要带请求头 `X-ACCTS-Features: client-login`，相关字段见[下一节](#在电脑上登录独享账号)。 |
+| `GET /agent/v1/state` | 独享用户增加 `userKind: "exclusive"`、`exclusiveAutoSwitch`、`exclusiveCurrentId`、`exclusiveAllExhausted` 和 `exclusiveAccounts`。用户被停用时 `exclusiveAccounts` 为 `[]`。卡片含 `id`、`email`、可选的 `hideInfo`、`planType`、`endsAt`、`status` 及可选的 `quota`、`quotaUpdatedAt`、`quotaError`、`quotaForecast`、`isCurrent`。有活动授权时 `grant` 使用该卡的显示名称和套餐。所有设备另收到毫秒精度的 `serverTime`，客户端据此计算到期和重置时间。独享用户不返回号池额度规则，`budgets` 为空。支持在本机登录的客户端每次读取都要带请求头 `X-ACCTS-Features: client-login`，相关字段见[下一节](#在电脑上登录独享账号)。 |
 | `POST /agent/v1/exclusive/current` | 提交 `{"id":"exc_xxx"}`，只更改本设备使用的卡，成功返回 `{"ok":true}`。 |
-| `POST /agent/v1/exclusive/secret` | 提交 `{"id":"exc_xxx","field":"password"}` 或 `"field":"code"`，返回 `{"value":"…"}`。两步码另含 `expiresInMs`，即本周期剩余毫秒数。卡不存在或属于其他用户返回 404，状态不是 `assigned` 返回 409。读取密码写入审计 `exclusive.password_view`。每台设备每分钟最多读取 10 次密码、60 次两步码，超出返回 429。 |
+| `POST /agent/v1/exclusive/secret` | 提交 `{"id":"exc_xxx","field":"password"}` 或 `"field":"code"`，返回 `{"value":"…"}`。两步码另含 `expiresInMs`，即本周期剩余毫秒数。卡不存在或属于其他用户返回 404，状态不是 `assigned` 返回 409。隐藏卡普通读取返回 403。手动读取密码记为 `exclusive.password_view`，支持隐藏的新客户端在登录中自动填写记为 `exclusive.password_fill`。每台设备每分钟最多读取 10 次密码、60 次两步码，超出返回 429。 |
 | `POST /agent/v1/exclusive/refresh` | 提交 `{"id":"exc_xxx"}`，立即核验这张卡的额度。15 秒内重复提交不会再次查询。 |
 | `PUT /agent/v1/exclusive/auto-switch` | 提交 `{"enabled":true}` 或 `{"enabled":false}`，成功返回 `{"ok":true}`。 |
 
 门户、管理员与设备复用同一选择逻辑。多设备可同时使用当前卡。服务端统一续签，按共享协议发送 AT 和占位 RT。通过 `grants_updated` 通知在线设备重读列表，替换使用已有的授权切换与重新核验流程。每台设备只有一个独享授权，截止时间等于卡的截止时间。撤销时沿用共享清理流程。凭据只通过受校验的下发通道传输。在这台电脑上登录的卡例外：下发消息不带令牌，客户端使用自己保存的 AT，由它续签。
+
+#### 隐藏独享账号资料
+
+管理员录入 `POST /api/admin/exclusive` 和修改 `PATCH /api/admin/exclusive/{id}/profile` 接受布尔字段 `hideInfo`。省略时录入默认显示，修改保持原值。管理员快照保留邮箱，隐藏时另给 `displayName`，有密码查看记录时给 `passwordViewed: true`。用户快照不含后两项。隐藏时门户、设备和授权展示字段 `email`、`label`、订单的 `cardEmail` 及用户用量账号名均为固定名。范围与回退风险见[独享账号资料显示范围](exclusive/visibility.md)。
+
+客户端用 `hideInfo` 决定是否显示账号资料及手动填写入口。`canClose` 表示服务器支持在窗口关闭时结束本次资料访问。旧客户端看到 `update_required` 时需先更新，已有登录仍按原规则续签。
 
 #### 在电脑上登录独享账号
 
@@ -374,6 +380,7 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 | --- | --- |
 | `/agent/v1/exclusive/login/start` | 开始一次登录，每台设备 10 分钟最多 6 次，因为 IP 被拒绝的不计，连同这些最多 60 次。返回 `flow`、`email`、`plan`、`mail`（固定为 `true`，邮箱验证码由服务器给出）、`mailbox`（服务器能自动取码）和可选的 `rules`（页面规则）。 |
 | `/agent/v1/exclusive/secret` | `"field":"mail"` 加 `flow` 取这次登录的邮箱验证码，来自取信链接、取码网站或管理员填写。还没有时 `value` 为空，同一个验证码只返回一次。`waitMs` 是还可以等多久。可选字段：`waits`（按服务器给的时间等，10 分钟；不带时按旧客户端自己的 2 分钟算）、`resent`（已让 OpenAI 重新发送几次）、`passwordRefused`、`visit`（`able` 能自己去取件网站取，`failed` 没取到）。返回 `visit:true` 时，用 `"field":"visit"` 取得查邮件用的资料，条件见[设计说明](exclusive-login/README.md#68-客户点验证的取件网站)。`flow` 20 分钟有效。 |
+| `/agent/v1/exclusive/login/close` | 支持 `canClose` 的服务器接收 `id` 和 `flow`，停止为已关闭的登录窗口提供资料，返回 `{"ok":true}`。 |
 | `/agent/v1/exclusive/login/result` | 成功时提交 `version`、`accessToken`、`refreshToken`、`idToken`、`login/start` 给的 `flow` 和可选的 `passwordRefused`，返回 `{"ok":true}`。账号本身登录不了时提交 `fault`（`password`、`code`、`blocked`、`missing`、`mail`、`plan`）和 `login/start` 给的 `flow`，返回 `{"ok":false,"fault":"…","outcome":"…","newId":"…"}`。`outcome` 为 `replaced`（已换成 `newId`）、`waiting`（排队补发）或 `manual`（转人工）。`mail` 不处置账号，返回 409 `mail_late` 和可以直接显示的文字。同时带 `passwordRefused` 时按 `password` 处理。套餐不符时，成功的登录也按 `plan` 处理。登录成功的结果 30 天内都收，电脑可能一直没有网络；期间同一台电脑重新登录、管理员修改资料或撤销登录，就不再收。拒绝登录结果时一定带 `code`，不带的是网关或代理的回答。 |
 | `/agent/v1/exclusive/login/tokens` | 上传续签后的登录，`version` 加 1。重复上传同一份不会出错。 |
 | `/agent/v1/exclusive/login/fetch` | 提交 `have`（现有版本），服务器有更新的就返回 `version` 和三个令牌，只给原来那台电脑。 |
@@ -685,6 +692,8 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 
 ### 用量报表
 
+- 平台视图的 `GET /api/usage/summary` 及 `GET /api/usage/report` 的 `summary` 可另含 `autoReview`，字段与 `formal` 相同。自动安全审查独立汇总，沿用相同筛选条件，`includeEstimated` 控制是否包含估算。管理后台单列自动审查次数。客户视图不返回此字段。
+
 `GET /api/usage/report` 在同一用量库读事务内取汇总、每日序列和分组数据。租户只查本人，忽略传入的 `tenantId`。平台可按 `tenantId` 筛选，使用 `view=customer` 时必须指定租户，否则返回 400。
 
 - `from, to` 为 RFC3339 或正整数 Unix 毫秒，区间左闭右开，默认最近 30 天。`tz` 默认平台时区。`granularity` 只接受 `day`。可按 `accountId, deviceId, model` 过滤，`includeEstimated=true` 或 `1` 纳入估算。`by` 可选 `model`（默认）、`account`、`device` 或 `tenant`，客户视图按租户分组返回 403。
@@ -829,14 +838,45 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | 方法 | 路径 | 权限及结果 |
 |---|---|---|
 | GET | `/api/budgets/eligibility` | 平台须传 `tenantId`，租户默认本人，越权返回 403。返回 `{tenantId, eligibility}`，按有效号池的账号 ID 索引，每项含 `accountId, canGrant, canSwapOut` 和可选 `code, reason`。仅预判健康和额度，实际发放仍须校验设备和授权状态 |
-| GET | `/api/budgets` | 登录后返回 `{enabled, budgets}`。用户只能读本人。客户视图隐藏停用规则和内部账号标签，清空 `targetId`，仅对当前可见的单号目标附 `visibleAccountId`。平台使用 `view=customer` 时必须指定 `tenantId`。平台管理员可传 `tenantId` 过滤，另返回四档 `planSources`。已发布本地测算时还返回 `calibration` 和 `accountIds` 平台传 `reviewId` 时，该条待核对规则附 `unmetered`，按模型、档位和原因列出未计量的 Token |
+| GET | `/api/budgets` | 登录后返回 `{enabled, budgets}`。用户只能读本人。客户视图隐藏停用规则和内部账号标签，清空 `targetId`，仅对当前可见的单号目标附 `visibleAccountId`。平台使用 `view=customer` 时必须指定 `tenantId`。平台管理员可传 `tenantId` 过滤，另返回四档 `planSources`。已发布本地测算时还返回 `calibration` 和 `accountIds`。采用标准价估算的规则在平台视图附 `estimated: true`，不影响核对状态。平台传 `reviewId` 时，该条待核对规则附 `unmetered`，按模型、档位和原因列出未计量的 Token |
 | POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则。只能为号池用户启用规则，个人独享用户返回 400，已有规则仍可停用 |
 | POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, contributions, planSources}`，`contributions` 逐账号给出合格周样本数 `samples` 和没有贡献的 `reason`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
 | POST | `/api/admin/budgets/retry-start` | 仅平台管理员。使用 `GET /api/budgets` 的 `failedStarts` 中的 `deviceId` 和 `firstAt` 重新核准一次采集启动。仅适用于首次采集已超时且已下发的 A 授权已关闭的设备。过期或重复请求返回 409 |
-| POST | `/agent/v1/usage/batches` | 设备的共享授权高可信事件时间超前且在 5 分钟容差内时，响应中的 `deferred` 列出暂缓入账的 EID。客户端保留原事件并在后续批次重试 |
+| GET | `/agent/v1/usage/config` | 启用时可返回服务器 Unix 毫秒时间 `serverTimeMs` 和原设备凭据 `originReceipt`。旧服务器没有这两个字段，客户端可用响应中的 HTTP Date 校时 |
+| POST | `/agent/v1/usage/batches` | `loggedMs` 按采集时段校时。同一用户重新登录后补传旧设备队列时，整批带该设备的 `originReceipt`，仍须当前设备认证。服务端核验用户、原设备、授权和事件时间，按原设备记账。共享授权的高可信事件在 5 分钟容差内超前时，`deferred` 列出暂缓入账的 EID。客户端保留原事件重试 |
+| POST | `/agent/v1/usage/status` | 可带 `gaps` 和 `days`。服务端按设备保存状态和每日快照，重复发送不累加。旧客户端可省略，旧服务器忽略新增字段 |
 | POST | `/api/admin/budgets/refresh-radar` | 仅平台管理员。空对象触发同步公开周估算与匹配价表，成功返回 `{ok:true}`。30 秒内重复刷新返回 429，公开来源失败返回 502，原缓存不被覆盖。周估算要求的价表与公开价表版本不同时，502 附 `code:"price_version_conflict"` 和 `details:{required, public}` |
 | GET | `/agent/v1/state` | 设备会收到 `budgets` 和 `budgetCleanup`。仅在服务端允许原设备继续时附带 `budgetResumeId`。个人独享用户的 `budgets` 为空 |
 | POST | `/agent/v1/budget-cleanup` | 仅相应设备。传入任务的 `id`、`grantId`、`deviceSeq` 和 `status`（`clean` 或 `conflict`）。相同结果可以重试 |
+
+#### 用量状态中的 gaps
+
+`reason` 可省略，取值为 `inactive`、`sync_error`、`awaiting_config`、`unconfirmed_coverage`、`previous_account`、`closing_incomplete`、`file_unreadable`、`scan_budget`、`parse_gap`、`compressed_in_window`。计数为非负整数，按本机用量库中的用户与设备隔离。
+
+| 字段 | 口径 |
+| --- | --- |
+| `previous_account` | 历史托管对话的累计回复条数 |
+| `unconfirmed_time` | 各次托管期间身份已确认、时间段未确认的累计回复条数 |
+| `clock` | 时间异常，累计条数 |
+| `format` | 已确认托管来源的格式异常，累计记录条数 |
+| `unconfirmed_homes` | 本次未确认的目录数，不读取其中的会话来推算回复数 |
+| `pending_upload` | 当前设备队列待传的回复条数 |
+
+每次只统计本次托管开始后出现的时间缺口。客户端未运行、停止托管、交还账号或切换登录期间的回复不计入缺口。各类计数的单位不同，不能相加推算消耗。
+
+#### 每日采集统计
+
+平台管理员可用 `GET /api/admin/usage/gaps` 读取最近 35 个 UTC 自然日（含今天）的 `days`，按日期升序返回有数据的天。每一项是所有上报设备的合计。接口不返回客户、设备或对话标识。状态上报中的 `days` 采用相同格式，表示本设备的每日累计值。
+
+| 字段 | 含义 |
+| --- | --- |
+| `start_ms` | 当日最早一条统计记录的 Unix 毫秒时间 |
+| `matched`、`matched_tokens` | 当前托管对话的回复数和 Token 合计 |
+| `previous_account`、`previous_tokens` | 历史托管对话的回复数和 Token 合计 |
+| `other`、`other_tokens` | 其他旧对话的回复数和 Token 合计 |
+| `unconfirmed_time`、`unconfirmed_tokens` | 当日各次托管期间可识别的时间缺口回复数和 Token 合计 |
+
+省略的计数为零。Token 合计为输入与输出之和。旧对话占比为后两类旧对话之和除以前三类合计，条数和 Token 分开算。分母为零时占比未知。自动审查、时间缺口和估算记录不参与占比。多天合并时先汇总再计算。统计仅描述客户端观测到的样本，不能用于结算。
 
 ### 套餐计价来源
 

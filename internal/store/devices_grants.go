@@ -1198,7 +1198,7 @@ func (s *Store) OpenGrantsSnapshot(deviceID string) ([]DeviceGrantView, time.Tim
 	at := s.now()
 	now := at.Unix()
 	rows, err := tx.Query(
-		`SELECT g.id, g.account_id, a.label, coalesce(x.email,a.email), coalesce(x.chatgpt_account_id,a.chatgpt_account_id), coalesce(x.chatgpt_user_id,a.chatgpt_user_id), coalesce(x.plan_type,a.plan_type),
+		`SELECT g.id, g.account_id, a.label, CASE WHEN x.hide_info THEN `+aliasSQL("x.id")+` ELSE coalesce(x.email,a.email) END, coalesce(x.chatgpt_account_id,a.chatgpt_account_id), coalesce(x.chatgpt_user_id,a.chatgpt_user_id), coalesce(x.plan_type,a.plan_type),
 		        g.kind, g.rental, g.status, `+deliveredVersionSQL("g", "a")+`, a.at_expires_at, g.starts_at, g.ends_at,
 		        (`+grantLiveSQL+` AND t.status='active' AND d.status='active') AS valid
 		 FROM grants g

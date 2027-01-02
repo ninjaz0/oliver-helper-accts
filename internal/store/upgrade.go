@@ -16,7 +16,9 @@ var errUnknownLayout = fmt.Errorf("%w，请使用完整的 0.6.0 备份（含直
 
 // Differences from 55f5a52, the last deployed 0.6.0 server.
 var tablesAdded070 = map[string]bool{
-	"administrator_directory": true, "administrator_passkeys": true,
+	"exclusive_signin_windows": true,
+	"exclusive_aliases":        true,
+	"administrator_directory":  true, "administrator_passkeys": true,
 	"badge_progress":         true,
 	"badge_awards":           true,
 	"churn_contacts":         true,
@@ -70,13 +72,14 @@ var columnsAdded070 = strings.Fields(`
 	exclusive_accounts.verified_at exclusive_accounts.fault exclusive_accounts.fault_at
 	exclusive_accounts.fault_count exclusive_accounts.login_note exclusive_accounts.has_inbox
 	exclusive_accounts.quota_due_at exclusive_accounts.quota_read_ms exclusive_accounts.signin_turn
-	exclusive_accounts.note
+	exclusive_accounts.note exclusive_accounts.hide_info
 `)
 
+const addVisibilityColumn = `ALTER TABLE exclusive_accounts ADD COLUMN hide_info INTEGER NOT NULL DEFAULT 0;`
 const addNoteColumn = `ALTER TABLE exclusive_accounts ADD COLUMN note TEXT NOT NULL DEFAULT '';`
 
 func installSchema(tx *sql.Tx) error {
-	for _, ddl := range []string{schemaSQL, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, clientUpdateSchema, shopSchema, authSchema, clientShopSchema, ipPauseSchema, statusSchema, announcementSchema, churnSchema, badgeSchema, exclusiveCheckSchema, levelsSchema, couponsSchema, inviteGoalSchema, giftsSchema, teamsSchema, financeSchema, administratorSchema} {
+	for _, ddl := range []string{schemaSQL, exclusiveAliasSchema, budgetSchema, budgetSwapSchema, accountDeletionSchema, exclusiveLoginSchema, signinWindowSchema, clientUpdateSchema, shopSchema, authSchema, clientShopSchema, ipPauseSchema, statusSchema, announcementSchema, churnSchema, badgeSchema, exclusiveCheckSchema, levelsSchema, couponsSchema, inviteGoalSchema, giftsSchema, teamsSchema, financeSchema, administratorSchema} {
 		if _, err := tx.Exec(ddl); err != nil {
 			return accountWriteError(err)
 		}
@@ -141,7 +144,7 @@ func checkLayout(tx *sql.Tx) (int, error) {
 		// Added after 0.7.1 without a new version, because earlier servers do
 		// not mind these tables. Not in an empty database: that would look like
 		// an old one.
-		if _, err := tx.Exec(clientShopSchema + ipPauseSchema + statusSchema + announcementSchema + churnSchema + badgeSchema + exclusiveCheckSchema + levelsSchema + couponsSchema + inviteGoalSchema + giftsSchema + teamsSchema + financeSchema + administratorSchema); err != nil {
+		if _, err := tx.Exec(signinWindowSchema + exclusiveAliasSchema + clientShopSchema + ipPauseSchema + statusSchema + announcementSchema + churnSchema + badgeSchema + exclusiveCheckSchema + levelsSchema + couponsSchema + inviteGoalSchema + giftsSchema + teamsSchema + financeSchema + administratorSchema); err != nil {
 			return 0, err
 		}
 	}
@@ -156,6 +159,12 @@ func checkLayout(tx *sql.Tx) (int, error) {
 			return 0, err
 		}
 		actual["exclusive_accounts.note"] = true
+	}
+	if version == schemaVersion && actual["exclusive_accounts.id"] && !actual["exclusive_accounts.hide_info"] {
+		if _, err := tx.Exec(addVisibilityColumn); err != nil {
+			return 0, err
+		}
+		actual["exclusive_accounts.hide_info"] = true
 	}
 	// 0.6.0 adds these retired columns back without resetting user_version.
 	if version == schemaVersion && actual["tenants.exclusive_current_id"] && actual["exclusive_accounts.login_verified"] {
@@ -266,7 +275,7 @@ func (s *Store) upgrade060(tx *sql.Tx) error {
         ALTER TABLE exclusive_accounts ADD COLUMN quota_due_at INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN quota_read_ms INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE exclusive_accounts ADD COLUMN signin_turn INTEGER NOT NULL DEFAULT 0;
-        ` + addNoteColumn + `
+        ` + addNoteColumn + addVisibilityColumn + `
         UPDATE exclusive_accounts SET verified_at=authorized_at WHERE generation>0;
     `); err != nil {
 		return err

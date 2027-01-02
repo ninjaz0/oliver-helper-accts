@@ -331,7 +331,7 @@ func (s *Store) Orders(tenant, status string, before int64, limit int) ([]Order,
 }
 
 func (s *Store) orders(q reader, tenant, status string, before int64, limit int) ([]Order, int64, error) {
-	rows, err := q.Query(`SELECT `+orderColumns+`,t.name,COALESCE(x.email,a.email,(SELECT json_extract(d.impact_json,'$.email') FROM account_deletions d WHERE d.account_id=o.card_id),''),
+	rows, err := q.Query(`SELECT `+orderColumns+`,t.name,CASE WHEN COALESCE(x.hide_info,(SELECT json_extract(d.impact_json,'$.hideInfo') FROM account_deletions d WHERE d.account_id=o.card_id),0) THEN `+aliasSQL("o.card_id")+` ELSE '' END,COALESCE(x.email,a.email,(SELECT json_extract(d.impact_json,'$.email') FROM account_deletions d WHERE d.account_id=o.card_id),''),
  CASE WHEN `+orderWaitsSQL("o", "?5")+` THEN (SELECT count(*) FROM shop_orders q WHERE q.plan=o.plan
   AND `+orderWaitsSQL("q", "?5")+` AND (`+orderTurnSQL("q")+`)<(`+orderTurnSQL("o")+`)) ELSE 0 END,
  `+renewalPendingSQL("o", "?5")+`,COALESCE((SELECT p.ends_at FROM shop_orders p WHERE p.id=o.parent_id AND p.status='active'),0),
@@ -349,7 +349,8 @@ func (s *Store) orders(q reader, tenant, status string, before int64, limit int)
 		var ahead, renews int64
 		var pending bool
 		var renewal string
-		o, err := scanOrder(rows, &name, &email, &ahead, &pending, &renews, &renewal)
+		var alias string
+		o, err := scanOrder(rows, &name, &alias, &email, &ahead, &pending, &renews, &renewal)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -358,6 +359,9 @@ func (s *Store) orders(q reader, tenant, status string, before int64, limit int)
 			o.RenewsAt = FormatTime(renews)
 		}
 		if tenant != "" {
+			if alias != "" {
+				o.CardEmail = alias
+			}
 			o.TenantID, o.TenantName, o.GroupName, o.AutoReissues = "", "", "", 0
 		}
 		out, next = append(out, o), o.Seq

@@ -152,25 +152,29 @@ func (b *PriceBook) CostMicroUSD(model string, atMS int64, counts [4]int64) (int
 	case strings.HasSuffix(model, "-fast"):
 		model, tier = strings.TrimSuffix(model, "-fast"), "fast"
 	}
-	for _, n := range counts {
-		if n < 0 || n > 100_000_000 {
-			return 0, false
-		}
+	rates, ok := b.responseRates(model+"/"+tier, atMS, counts)
+	if !ok {
+		return 0, false
 	}
+	return responseCost(rates, counts)
+}
+
+func (b *PriceBook) responseRates(key string, atMS int64, counts [4]int64) ([4]int64, bool) {
 	input := counts[0] + counts[1] + counts[2]
 	var chosen [4]int64
-	for _, r := range b.Models[model+"/"+tier] {
+	for _, r := range b.Models[key] {
 		if atMS < r.From || r.Until > 0 && atMS >= r.Until || r.Above > 0 && input <= r.Above {
 			continue
 		}
 		chosen = r.Price
 	}
-	if chosen[0] == 0 {
-		return 0, false
-	}
+	return chosen, chosen[0] != 0
+}
+
+func responseCost(chosen, counts [4]int64) (int64, bool) {
 	var total int64
 	for j, n := range counts {
-		if n > 0 && (chosen[j] <= 0 || chosen[j] > (math.MaxInt64-Scale/2-total)/n) {
+		if n < 0 || n > 100_000_000 || n > 0 && (chosen[j] <= 0 || chosen[j] > (math.MaxInt64-Scale/2-total)/n) {
 			return 0, false
 		}
 		total += n * chosen[j]

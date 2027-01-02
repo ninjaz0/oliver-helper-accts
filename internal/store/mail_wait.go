@@ -146,7 +146,7 @@ func (s *Store) addMailSourcesTx(tx *sql.Tx, cards []ExclusiveCard) error {
 // This is the only way that the key of the two-step codes ever leaves the server,
 // so the caller has to know that the computer waits for a code right now. What
 // the website does not ask for is not given out.
-func (s *Store) MailVisit(tenant, device, card string, needPassword, needSecret bool) (email, password, secret string, err error) {
+func (s *Store) MailVisit(tenant, device, card, coveredFlow string, needPassword, needSecret bool) (email, password, secret string, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", "", "", err
@@ -168,6 +168,21 @@ func (s *Store) MailVisit(tenant, device, card string, needPassword, needSecret 
 	from := MailSource{Address: a.Email}
 	if err = from.fillTx(tx, p); err != nil {
 		return "", "", "", err
+	}
+	if a.HideInfo {
+		window, err := signinWindow(tx, device, card, coveredFlow, s.Now())
+		if err != nil {
+			return "", "", "", err
+		}
+		if !window.CoveredMail || window.Asked.IsZero() {
+			return "", "", "", ErrForbidden
+		}
+		if s.Now().Sub(window.Asked) >= MailVisitWindow || window.Visits >= MailVisitLimit {
+			return "", "", "", conflict("no_visit", "现在不能从取件网站取验证码")
+		}
+		if _, err = tx.Exec(`UPDATE exclusive_signin_windows SET visits=visits+1 WHERE flow=?`, coveredFlow); err != nil {
+			return "", "", "", err
+		}
 	}
 	if from.Kind != inbox.Visit {
 		return "", "", "", conflict("no_visit", "这个账号不从取件网站取验证码")

@@ -232,6 +232,7 @@ func (DeviceLoginInput) GoString() string { return "[REDACTED DeviceLoginInput]"
 // StartDeviceLogin authorizes a sign-in on a computer and says what it needs.
 type DeviceLoginStart struct {
 	Flow               string
+	HideInfo           bool
 	Email, Plan, Rules string
 	Mail               MailSource // where its mail can be read
 }
@@ -254,6 +255,11 @@ const signinLife = 60 * 60
 const signinKept = 30 * 24 * 60 * 60
 
 func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart, error) {
+	return s.StartDeviceLoginForClient(tenant, device, card, false, false)
+}
+
+// Check support in the same transaction that opens the login.
+func (s *Store) StartDeviceLoginForClient(tenant, device, card string, private, covered bool) (DeviceLoginStart, error) {
 	var out DeviceLoginStart
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -264,6 +270,10 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 	if err != nil {
 		return out, err
 	}
+	if a.HideInfo && !private {
+		return out, conflict("client_update", "请先把 Oliver ACCTS 更新到最新版本")
+	}
+	out.HideInfo = a.HideInfo
 	if a.faultCount >= maxFaults {
 		return out, conflict("card_fault", "这个账号连续登录失败，已停止自动登录。请联系管理员处理")
 	}
@@ -278,7 +288,7 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 	}
 	now := s.Now().Unix()
 	out.Flow, out.Email, out.Plan = NewID("sgn"), a.Email, a.PlanType
-	out.Mail = MailSource{Card: card, Address: a.Email, Tenant: tenant}
+	out.Mail = MailSource{Card: card, Address: a.Email, Tenant: tenant, HideInfo: a.HideInfo}
 	if err = out.Mail.fillTx(tx, p); err != nil {
 		return out, err
 	}
@@ -288,6 +298,14 @@ func (s *Store) StartDeviceLogin(tenant, device, card string) (DeviceLoginStart,
 	}
 	if _, err = tx.Exec(`INSERT INTO exclusive_signins(flow,card_id,device_id,turn,began_at) SELECT ?,id,?,signin_turn,? FROM exclusive_accounts WHERE id=?`, out.Flow, device, now, card); err != nil {
 		return out, err
+	}
+	if _, err = tx.Exec(`DELETE FROM exclusive_signin_windows WHERE device_id=?`, device); err != nil {
+		return out, err
+	}
+	if private {
+		if _, err = tx.Exec(`INSERT INTO exclusive_signin_windows(device_id,flow,covered_mail) VALUES(?,?,?)`, device, out.Flow, covered); err != nil {
+			return out, err
+		}
 	}
 	if err = s.recordAuditTx(tx, tenant, DeviceOwner(device), "exclusive.login_start", "exclusive", card, "电脑开始登录账号", now); err != nil {
 		return out, err
@@ -826,7 +844,8 @@ type ExclusiveEdit struct {
 	// ValidDays can change until the card has an owner, nil keeps it.
 	ValidDays *int64 `json:"validDays"`
 	// Note replaces the note, nil keeps it and "" removes it.
-	Note *string `json:"note"`
+	Note     *string `json:"note"`
+	HideInfo *bool   `json:"hideInfo"`
 }
 
 func (ExclusiveEdit) String() string   { return "[REDACTED ExclusiveEdit]" }
@@ -855,17 +874,44 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 	if err != nil {
 		return err
 	}
-	saveNote := func() error {
-		if !noted {
-			return nil
+	var metadata []string
+	if noted {
+		metadata = append(metadata, "备注")
+	}
+	visibilityChanged := in.HideInfo != nil && *in.HideInfo != a.HideInfo
+	if visibilityChanged {
+		if *in.HideInfo {
+			if err = reserveAliasTx(tx, id); err != nil {
+				return err
+			}
 		}
-		if err := s.recordAuditTx(tx, a.TenantID, actor, "exclusive.edit", "exclusive", id, "已修改备注", now); err != nil {
+		if _, err = tx.Exec(`UPDATE exclusive_accounts SET hide_info=? WHERE id=?`, *in.HideInfo, id); err != nil {
 			return err
 		}
-		return tx.Commit()
+		metadata = append(metadata, "账号信息显示设置")
 	}
-	if in.Note != nil && in == (ExclusiveEdit{Note: in.Note}) {
-		return saveNote()
+	saveMetadata := func() error {
+		if len(metadata) == 0 {
+			return nil
+		}
+		if err := s.recordAuditTx(tx, a.TenantID, actor, "exclusive.edit", "exclusive", id, "已修改"+strings.Join(metadata, "、"), now); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		// Refresh only the views. Normal grant reconciliation may switch cards
+		// or resume an order and must not run for a visibility edit.
+		if visibilityChanged && a.TenantID != "" && s.OnExclusiveDelivery != nil {
+			devices, _ := s.ListTenantActiveDevices(a.TenantID)
+			for _, device := range devices {
+				s.OnExclusiveDelivery(ExclusiveDelivery{DeviceID: device})
+			}
+		}
+		return nil
+	}
+	if (in.Note != nil || in.HideInfo != nil) && in == (ExclusiveEdit{Note: in.Note, HideInfo: in.HideInfo}) {
+		return saveMetadata()
 	}
 	var sealed []byte
 	if err = tx.QueryRow(`SELECT enc_profile FROM exclusive_accounts WHERE id=?`, id).Scan(&sealed); err != nil {
@@ -940,11 +986,9 @@ func (s *Store) EditExclusive(id string, in ExclusiveEdit, actor string) error {
 		changed = append(changed, fmt.Sprintf("有效天数（%d 改为 %d）", a.ServiceDays, days))
 	}
 	if len(changed) == 0 && a.Fault == "" && a.faultCount == 0 {
-		return saveNote()
+		return saveMetadata()
 	}
-	if noted {
-		changed = append(changed, "备注")
-	}
+	changed = append(changed, metadata...)
 	over := a.TenantID != "" && a.endsUnix <= now
 	if over && a.Fault == "" {
 		return conflict("card_over", "这个账号的服务已结束，不能再修改")

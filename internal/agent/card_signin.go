@@ -27,16 +27,17 @@ const (
 )
 
 // cardSigninLimit has room for the longest wait for a code sent by email.
-const cardSigninLimit = 18 * time.Minute
+const cardSigninLimit = store.ExclusiveSigninWindow
 
 // CardSignin is what the shell needs to know to show the sign-in window. The
 // core does not open any window itself.
 type CardSignin struct {
-	Flow   string `json:"flow"`
-	CardID string `json:"id"`
-	Phase  string `json:"phase"`
-	Link   string `json:"link,omitempty"`
-	Email  string `json:"email,omitempty"`
+	Flow     string `json:"flow"`
+	CardID   string `json:"id"`
+	Phase    string `json:"phase"`
+	Link     string `json:"link,omitempty"`
+	Email    string `json:"email,omitempty"`
+	HideInfo bool   `json:"hideInfo,omitempty"`
 	// Rules recognise OpenAI's pages, empty for the built-in ones.
 	Rules string `json:"rules,omitempty"`
 	// Mail says that the server hands out codes that OpenAI sends by email. With
@@ -61,7 +62,15 @@ type CardSignin struct {
 	Paused string `json:"paused,omitempty"`
 }
 
+// A previous server accepts only id. A previous shell must not receive
+// credentials for a card whose manual controls it cannot hide.
+type signinStartRequest struct {
+	ID      string `json:"id"`
+	Private bool   `json:"-"`
+}
+
 type cardSignin struct {
+	private bool
 	CardSignin
 	remote  string // the server's name for this sign-in
 	refused bool   // the password did not work, the emailed code did
@@ -103,8 +112,10 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 		// Older shells do not say any of this. Spare: nobody has clicked on this card,
 		// it shall only be able to take over. Person: somebody has cancelled, and not
 		// only the window is gone.
-		Spare  bool `json:"spare"`
-		Person bool `json:"person"`
+		Private bool `json:"private"`
+		Copy    bool `json:"copy"`
+		Spare   bool `json:"spare"`
+		Person  bool `json:"person"`
 	}
 	if json.Unmarshal(raw, &p) != nil {
 		return nil, errors.New("参数格式无效")
@@ -122,10 +133,24 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 				return nil, errNotNow
 			}
 		}
-		return k.startSignin(p.ID)
+		return k.startSignin(p.ID, p.Private)
 	case "exclusive_login_status":
 		return k.status(p.Flow)
 	case "exclusive_login_secret":
+		// The manual buttons have no automatic sign-in privileges, even if
+		// visibility just changed and the window has not redrawn yet.
+		if p.Copy {
+			data, err := k.status(p.Flow)
+			if err != nil {
+				return nil, err
+			}
+			s := data.(CardSignin)
+			if s.HideInfo || s.Phase != SigninOpen {
+				return nil, errNoSignin
+			}
+			body, _ := json.Marshal(map[string]string{"id": s.CardID, "field": p.Field})
+			return c.exclusiveSecret(ctx, body)
+		}
 		return k.signinSecret(ctx, p.Flow, p.Field, p.PasswordRefused, p.Resent, p.Visit)
 	case "exclusive_login_fail":
 		return k.failSignin(ctx, p.Flow, p.Fault)
@@ -144,7 +169,7 @@ func (c *Core) cardSigninCall(ctx context.Context, method string, raw json.RawMe
 	}
 }
 
-func (k *cardKeeper) startSignin(id string) (any, error) {
+func (k *cardKeeper) startSignin(id string, private bool) (any, error) {
 	if !signsInHere {
 		return nil, errors.New("请在 macOS 或 Windows 的 Oliver ACCTS 里登录")
 	}
@@ -156,7 +181,7 @@ func (k *cardKeeper) startSignin(id string) (any, error) {
 	run := k.c.runCtx
 	k.c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(run, cardSigninLimit)
-	s := &cardSignin{CardSignin: CardSignin{Flow: rand.Text(), CardID: id, Phase: SigninPreparing}, cancel: cancel}
+	s := &cardSignin{private: private, CardSignin: CardSignin{Flow: rand.Text(), CardID: id, Phase: SigninPreparing}, cancel: cancel}
 	k.cancelSignin(false)
 	k.mu.Lock()
 	k.signin = s
@@ -240,7 +265,7 @@ func (k *cardKeeper) finishLocked(s *cardSignin, set func()) bool {
 	if s.ended {
 		return false
 	}
-	s.ended, s.Link = true, ""
+	s.ended, s.Link, s.Email = true, "", ""
 	set()
 	s.cancel()
 	return true
@@ -256,6 +281,7 @@ func (k *cardKeeper) find(flow string) *cardSignin {
 }
 
 func (k *cardKeeper) status(flow string) (any, error) {
+	view, _ := k.c.cardView()
 	paused := k.restsFor()
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -266,7 +292,13 @@ func (k *cardKeeper) status(flow string) (any, error) {
 			s.pausedAsk = now
 			k.c.triggerGrantsRefresh()
 		}
+		if card := view.card(s.CardID); card != nil && card.HideInfo {
+			s.HideInfo = true // keep this window private for its entire lifetime
+		}
 		out := s.CardSignin
+		if out.Phase != SigninOpen {
+			out.Email = ""
+		}
 		out.Paused = cmp.Or(paused, out.Paused)
 		return out, nil
 	}
@@ -298,22 +330,35 @@ func (s *cardSignin) refusedForAddress(err error, now sentAt) {
 
 // signIn waits until somebody has signed in on OpenAI's page, and stores what
 // comes of it.
-func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
+func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) (err error) {
 	if done, err := k.reportEarlier(ctx, s); done {
 		return err
 	}
 	var start struct {
 		Flow, Email, Rules string
+		HideInfo           bool
+		CanClose           bool
 		Mail               bool
 		Mailbox            *bool // older servers only hand out codes that they read
 	}
 	rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	err := k.c.exclusiveRequest(rctx, http.MethodPost, "login/start", map[string]string{"id": s.CardID}, &start)
+	err = k.c.exclusiveRequest(rctx, http.MethodPost, "login/start", signinStartRequest{ID: s.CardID, Private: s.private}, &start)
 	cancel()
 	if err != nil {
 		return err
 	}
+	if start.CanClose {
+		defer func() {
+			if err == nil {
+				return // result already closed the flow
+			}
+			end, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer stop()
+			_ = k.c.exclusiveRequest(end, http.MethodPost, "login/close", map[string]string{"id": s.CardID, "flow": start.Flow}, nil)
+		}()
+	}
 	k.mu.Lock()
+	s.HideInfo = s.HideInfo || start.HideInfo
 	s.Accepted = true
 	k.mu.Unlock()
 	a, err := k.begin(ctx, k.c.OpenAI, newHiddenCommand)
@@ -363,6 +408,9 @@ func (k *cardKeeper) signIn(ctx context.Context, s *cardSignin) error {
 		Tokens: CodexAuthTokens{IDToken: b.IDToken, AccessToken: b.AccessToken, RefreshToken: b.RefreshToken, AccountID: cmp.Or(ui.ChatGPTAccountID, b.ChatGPTAccountID)}}
 	if !strings.EqualFold(strings.TrimSpace(ui.Email), start.Email) {
 		k.revoke(ctx, l)
+		if start.HideInfo || s.private {
+			return errors.New("登录的不是这个账号。请重新点「一键上号」")
+		}
 		return errors.New("登录的不是这个账号。请重新点「一键上号」，在登录页用 " + start.Email + " 登录")
 	}
 	k.work.Lock()
@@ -551,6 +599,19 @@ func (k *cardKeeper) failSignin(ctx context.Context, flow, fault string) (any, e
 	return k.status(flow)
 }
 
+// A lost login is not a rejected password. End before the mail timer can
+// report an account fault or replace the card.
+func (k *cardKeeper) lostWindowLocked(s *cardSignin, err error) bool {
+	var no *refusal
+	if !s.private || !s.HideInfo || s.Phase != SigninOpen || s.Agreed {
+		return false
+	}
+	if !errors.As(err, &no) || no.pause != nil || no.code == "ip_paused" || (no.code != "flow_missing" && no.status != http.StatusForbidden) {
+		return false
+	}
+	return k.finishLocked(s, func() { s.Phase, s.Error = SigninFailed, errNoSignin.Error() })
+}
+
 // lookForMail asks once.
 func (k *cardKeeper) lookForMail(s *cardSignin) {
 	k.c.mu.Lock()
@@ -584,6 +645,9 @@ func (k *cardKeeper) lookForMail(s *cardSignin) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.lostWindowLocked(s, err) {
+		return
+	}
 	s.refusedForAddress(err, k.c.clock())
 	if s.visit != "" || plain > 1 {
 		s.plain = max(s.plain, plain)
@@ -643,6 +707,7 @@ func (k *cardKeeper) signinSecret(ctx context.Context, flow, field string, refus
 	}
 	if err != nil {
 		k.mu.Lock()
+		k.lostWindowLocked(s, err)
 		s.refusedForAddress(err, k.c.clock())
 		k.mu.Unlock()
 		return nil, err

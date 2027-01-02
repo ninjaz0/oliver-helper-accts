@@ -491,7 +491,13 @@ func (c *Core) beginOp(kind, gid string, homes []string) error {
 }
 
 func (c *Core) recordOp(kind, gid string, homes []string) {
-	c.freezeUsage()
+	if kind == "applying" && c.life.Op == nil && c.usageEvidence.GrantID == gid && c.usageEvidence.Epoch == c.life.Epoch {
+		if !c.usageEvidence.OpInProgress {
+			c.pauseUsage(gid)
+		}
+	} else {
+		c.freezeUsage()
+	}
 	if c.life.Op == nil {
 		c.life.Op = &LocalOp{ID: rand.Text(), Kind: kind, Phase: kind, Homes: map[string]HomeOpState{}}
 	}

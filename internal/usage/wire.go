@@ -6,6 +6,8 @@ import (
 )
 
 type UsageConfigResponse struct {
+	ServerTimeMs        int64  `json:"serverTimeMs,omitempty"`
+	OriginReceipt       string `json:"originReceipt,omitempty"`
 	Enabled             bool   `json:"enabled"`
 	KeyVersion          int    `json:"keyVersion"`
 	DedupKey            string `json:"dedupKey"`
@@ -15,8 +17,9 @@ type UsageConfigResponse struct {
 }
 
 type UsageBatchRequest struct {
-	KeyVersion int              `json:"keyVersion"`
-	Events     []WireUsageEvent `json:"events"`
+	OriginReceipt string           `json:"originReceipt,omitempty"`
+	KeyVersion    int              `json:"keyVersion"`
+	Events        []WireUsageEvent `json:"events"`
 }
 
 type WireUsageEvent struct {
@@ -64,18 +67,76 @@ type RejectedEvent struct {
 	Reason string `json:"reason"`
 }
 
+// GapCounts contains cumulative managed observations and two live gauges.
+// A home without proof is never scanned to estimate a reply count.
+type GapCounts struct {
+	Reason           string `json:"reason,omitempty"`
+	PreviousAccount  int64  `json:"previous_account"`
+	UnconfirmedTime  int64  `json:"unconfirmed_time"`
+	Clock            int64  `json:"clock"`
+	Format           int64  `json:"format"`
+	UnconfirmedHomes int64  `json:"unconfirmed_homes"`
+	PendingUpload    int64  `json:"pending_upload"`
+}
+
+const DayMs = int64(86400000)
+const GapDays = 35
+
+func FirstGapDay(nowMs int64) int64 { return nowMs/DayMs - GapDays + 1 }
+
+// StartMs is the first observation in this UTC day. Counts are snapshots.
+type UsageDay struct {
+	StartMs           int64 `json:"start_ms"`
+	Matched           int64 `json:"matched,omitempty"`
+	MatchedTokens     int64 `json:"matched_tokens,omitempty"`
+	PreviousAccount   int64 `json:"previous_account,omitempty"`
+	PreviousTokens    int64 `json:"previous_tokens,omitempty"`
+	Other             int64 `json:"other,omitempty"`
+	OtherTokens       int64 `json:"other_tokens,omitempty"`
+	UnconfirmedTime   int64 `json:"unconfirmed_time,omitempty"`
+	UnconfirmedTokens int64 `json:"unconfirmed_tokens,omitempty"`
+}
+
+func validPair(n, tokens int64) bool {
+	return n >= 0 && n <= 1000000 && tokens >= n && tokens <= n*2*MaxTokenPerEvent
+}
+
 type UsageStatusRequest struct {
-	State             string `json:"state"`
-	CollectorVersion  string `json:"collector_version,omitempty"`
-	CoveredSeconds24h int64  `json:"covered_seconds_24h"`
-	GapNotManagedMin  int64  `json:"gap_not_managed_min"`
-	GapAgentDownMin   int64  `json:"gap_agent_down_min"`
-	OversizeLines     int64  `json:"oversize_lines"`
-	UnknownFormat     int64  `json:"unknown_format"`
-	DroppedOutbox     int64  `json:"dropped_outbox"`
+	Days              []UsageDay `json:"days,omitempty"`
+	Gaps              *GapCounts `json:"gaps,omitempty"`
+	State             string     `json:"state"`
+	CollectorVersion  string     `json:"collector_version,omitempty"`
+	CoveredSeconds24h int64      `json:"covered_seconds_24h"`
+	GapNotManagedMin  int64      `json:"gap_not_managed_min"`
+	GapAgentDownMin   int64      `json:"gap_agent_down_min"`
+	OversizeLines     int64      `json:"oversize_lines"`
+	UnknownFormat     int64      `json:"unknown_format"`
+	DroppedOutbox     int64      `json:"dropped_outbox"`
 }
 
 func (s UsageStatusRequest) Validate() error {
+	if len(s.Days) > GapDays {
+		return errors.New("usage: too many days")
+	}
+	seen := map[int64]bool{}
+	for _, d := range s.Days {
+		day := d.StartMs / DayMs
+		if d.StartMs <= 0 || seen[day] || !validPair(d.Matched, d.MatchedTokens) || !validPair(d.PreviousAccount, d.PreviousTokens) || !validPair(d.Other, d.OtherTokens) || !validPair(d.UnconfirmedTime, d.UnconfirmedTokens) {
+			return errors.New("usage: invalid day")
+		}
+		seen[day] = true
+	}
+	if g := s.Gaps; g != nil && min(g.PreviousAccount, g.UnconfirmedTime, g.Clock, g.Format, g.UnconfirmedHomes, g.PendingUpload) < 0 {
+		return errors.New("usage: invalid gap counters")
+	}
+	if s.Gaps != nil {
+		switch s.Gaps.Reason {
+		case "", "inactive", "sync_error", "awaiting_config", "unconfirmed_coverage", "previous_account",
+			"closing_incomplete", "file_unreadable", "scan_budget", "parse_gap", "compressed_in_window":
+		default:
+			return errors.New("usage: invalid gap reason")
+		}
+	}
 	if !ValidCollectionState(s.State) {
 		return errors.New("usage: invalid collection state")
 	}

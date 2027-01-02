@@ -103,6 +103,8 @@ func TestGuideInARealBrowser(t *testing.T) {
 		"dead":                            {false, []string{"正在重新打开登录页", StepEmail, StepConsent}, "mail"},
 		"keys":                            {false, []string{StepPassword, StepCode, StepConsent}, "mail"},
 		"password-first,asks":             {false, []string{StepEmail, StepPassword, StepCode, StepConsent}, "mail"},
+		"late":                            {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
+		"dropped":                         {false, []string{StepPassword, "正在重新打开登录页", StepEmail, StepPassword, StepCode, StepConsent}, "mail"},
 		"slow":                            {false, []string{StepEmail, StepUsePassword, StepPassword, StepCode, StepConsent}, "mail"},
 		"mailbox,refuse-password":         {true, []string{StepPassword, StepUseMail, StepMail, StepCode, StepConsent}, ""},
 		"mailbox,no-password":             {true, []string{StepEmail, StepMail, StepCode, StepConsent}, "password"},
@@ -125,7 +127,7 @@ func TestGuideInARealBrowser(t *testing.T) {
 			if (scene == "human,self" || scene == "beside,self") && (slices.Contains(steps, StepHuman) || slices.Contains(steps, "[check]")) {
 				t.Fatal("asked for help with a check that passed by itself")
 			}
-			if n := site.Tries("password"); n > 1 && !strings.Contains(scene, "refuse") {
+			if n := site.Tries("password"); n > 1 && !strings.Contains(scene, "refuse") && scene != "dropped" {
 				t.Fatal("sent the password", n, "times")
 			}
 			if want.never != "" && site.Tries(want.never) != 0 {
@@ -939,5 +941,241 @@ func TestSomebodyFillsItInByHand(t *testing.T) {
 	w.within(codePage(), 3*time.Second, ShowCover) // sent by hand
 	if err := w.pass(codePage(), 2*time.Second); err != nil || !slices.Contains(w.acts, "fill code") {
 		t.Fatal(err, w.acts)
+	}
+}
+
+func TestHiddenCheckPage(t *testing.T) {
+	w := newScreen(t)
+	w.g.Private = func() bool { return true }
+	p := beside(filled(passwordPage()), true)
+	p.Hole = Rect{X: 28, Y: 360, W: 455, H: 65}
+	w.within(p, 12*time.Second, ShowCheck)
+	if w.said.CheckOnly || w.said.Hole != p.Hole {
+		t.Fatal("mixed form mistaken for whole-page check")
+	}
+	p.Fields = nil
+	p.Text = "a@example.test"
+	w.pass(p, time.Second)
+	if w.said.CheckOnly {
+		t.Fatal("email on check page")
+	}
+	p.Text = ""
+	p.Sensitive = true
+	w.pass(p, time.Second)
+	if w.said.CheckOnly {
+		t.Fatal("sensitive page")
+	}
+	p.Sensitive = false
+	w.pass(p, time.Second)
+	if !w.said.CheckOnly {
+		t.Fatal("standalone check blocked")
+	}
+}
+
+func TestHiddenCheckGeometryInBrowser(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	c := browser.Start(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><input id="pwd" type="password" readonly value="test-pass">
+<div id="box" style="position:fixed;top:130px;left:22px;width:455px;height:65px;background:#eee">
+<input type="hidden" name="cf-turnstile-response"></div>
+<p id="owner"></p>`))
+	}))
+	defer srv.Close()
+	tab := c.Open(t, srv.URL+"/")
+	g := &Guide{Window: tab, Rules: RulesOr(nil), Private: func() bool { return true }}
+	g.check = time.Now().Add(-checkHidden - time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stop()
+	for {
+		p, err := g.look(ctx)
+		if err == nil && p.State == "complete" && p.Check {
+			if !p.Sensitive || p.Hole != (Rect{X: 22, Y: 130, W: 455, H: 65}) {
+				t.Fatal("missing check or read-only field", p.Hole)
+			}
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("page did not load", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	move := func(script string) Page {
+		t.Helper()
+		if _, _, err := tab.Eval(ctx, script+`;""`); err != nil {
+			t.Fatal(err)
+		}
+		p, err := g.look(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// A dormant first widget must not block the one a person can click.
+	if p := move(`document.body.insertAdjacentHTML('afterbegin','<div style="height:0"><input type="hidden" name="cf-turnstile-response"></div>');document.getElementById("owner").textContent="a@example.test"`); p.Hole.W != 455 {
+		t.Fatal("no visible check")
+	}
+	covered, _, err := tab.Eval(ctx, `(() => {
+		window.getSelection().selectAllChildren(document.body);
+		return String(getComputedStyle(document.getElementById('pwd')).visibility === 'hidden' &&
+		  getComputedStyle(document.getElementById('owner')).visibility === 'hidden' &&
+		  !window.getSelection().toString().includes('@') && document.elementFromPoint(100,150).id === 'box');
+	})()`)
+	if err != nil || covered != "true" {
+		t.Fatal("form exposed or check blocked", err)
+	}
+	if p := move(`document.getElementById('box').style='position:absolute;top:2300px;left:22px;width:455px;height:65px;background:#eee'`); p.Hole.W != 455 {
+		t.Fatal("off-screen check is unreachable")
+	}
+	if p := move(`window.scrollTo(0,0);document.getElementById('box').style.position='fixed';document.getElementById('box').style.top='130px';document.getElementById('pwd').style='position:fixed;top:140px;left:26px'`); p.Hole.W != 0 {
+		t.Fatal("overlapping input")
+	}
+	if p := move(`document.getElementById('pwd').remove();document.getElementById('owner').textContent='x'.repeat(1800)+'a@example.test'`); !p.Sensitive {
+		t.Fatal("email past the text preview")
+	}
+	if p := move(`document.getElementById('owner').remove()`); p.Sensitive || !p.Check {
+		t.Fatal("standalone check")
+	}
+	if p := move(`document.body.innerHTML='<input type="text" readonly value="a@example.test">'`); p.Check || !p.Sensitive {
+		t.Fatal("lost sensitivity when only the title identifies a check")
+	}
+}
+
+func TestVisibleCheckIgnoresGeometry(t *testing.T) {
+	w := newScreen(t)
+	p := beside(filled(passwordPage()), true)
+	p.Hole = Rect{X: 28, Y: 360, W: 455, H: 65}
+	w.within(p, 12*time.Second, ShowCheck)
+	if w.said.Hole != (Rect{}) || w.said.CheckOnly {
+		t.Fatal("ordinary check should not resize the window")
+	}
+}
+
+// The first page comes again after the password, whatever is tried.
+func TestDroppedAgainAndAgain(t *testing.T) {
+	w := newScreen(t)
+	empty := emailPage
+	born := 0.0
+	page := func(p Page) Page { p.Born = born; return p }
+	for range 2 {
+		born++
+		for _, p := range []Page{empty(), filled(empty()), passwordPage(), filled(passwordPage())} {
+			if err := w.pass(page(p), 2*time.Second); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if w.said.Show != ShowCover {
+			t.Fatalf("asks too early: %+v", w.said)
+		}
+		if err := w.pass(page(empty()), 4*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w.opened != 1 || count(w.acts, "click 继续") != 4 || w.said.Show != ShowPage || !strings.Contains(w.said.Note, "换一个网络") {
+		t.Fatalf("opened %d times, %v, %+v", w.opened, w.acts, w.said)
+	}
+	for _, l := range w.log {
+		if strings.Contains(l, "example.test") {
+			t.Fatal("the log names the account", l)
+		}
+	}
+}
+
+// dropped signs in up to the first page that comes after the password.
+func dropped(w *screen, born float64) {
+	w.t.Helper()
+	for _, p := range []Page{emailPage(), filled(emailPage()), passwordPage(), filled(passwordPage())} {
+		p.Born = born
+		if err := w.pass(p, 2*time.Second); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
+// However often a page offers another try, the password goes out twice at most.
+func TestThePasswordIsSentTwiceAtMost(t *testing.T) {
+	w := newScreen(t)
+	dropped(w, 1)
+	back := emailPage()
+	back.Born = 1
+	if err := w.pass(back, 4*time.Second); err != nil || w.opened != 1 {
+		t.Fatal(err, w.opened)
+	}
+	dropped(w, 2)
+	if w.g.flow.passwords != 2 {
+		t.Fatal(w.acts)
+	}
+	// The same page offers a retry and keeps what stands in the field.
+	p := filled(passwordPage())
+	p.Born, p.Text = 2, "出错了"
+	p.Buttons = append(p.Buttons, Button{I: 9, Tag: "button", Text: "重试", Form: -1})
+	if err := w.pass(p, 2*time.Second); err != nil || w.acts[len(w.acts)-1] != "click 重试" {
+		t.Fatal(err, w.acts)
+	}
+	p = filled(passwordPage())
+	p.Born = 2
+	if err := w.pass(p, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if w.acts[len(w.acts)-1] != "click 重试" || w.said.Show != ShowPage || w.opened != 1 {
+		t.Fatalf("%v %+v, opened %d times", w.acts, w.said, w.opened)
+	}
+}
+
+// A check on the first page is for the person. It is shown, and then goes on there.
+func TestDroppedBesideACheck(t *testing.T) {
+	w := newScreen(t)
+	dropped(w, 1)
+	p := beside(emailPage(), true)
+	p.Born = 1
+	w.within(p, checkHidden+6*time.Second, ShowCheck)
+	p = beside(filled(emailPage()), true)
+	p.Born = 1
+	if err := w.pass(p, 5*time.Second); err != nil || w.opened != 0 {
+		t.Fatal(err, "opened", w.opened, w.acts)
+	}
+	n := len(w.acts)
+	p = filled(emailPage())
+	p.Born = 1
+	if err := w.pass(p, 5*time.Second); err != nil || w.opened != 0 || !slices.Contains(w.acts[n:], "click 继续") {
+		t.Fatal(err, "opened", w.opened, w.acts)
+	}
+}
+
+// Whoever goes back to the first page by hand was not turned away.
+func TestSomebodyGoesBackByHand(t *testing.T) {
+	w := newScreen(t)
+	dropped(w, 1)
+	strange := Page{URL: auth + "/something-new", Born: 1, Text: "一个没见过的页面", Buttons: []Button{{Tag: "button", Text: "好"}}}
+	w.within(strange, unknownWait+5*time.Second, ShowPage)
+	p := emailPage()
+	p.Born = 1
+	n := len(w.acts)
+	if err := w.pass(p, 8*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(w.said.Note, "换一个网络") || !slices.Contains(w.acts[n:], "fill email") || w.opened != 0 {
+		t.Fatalf("%+v %v, opened %d times", w.said, w.acts, w.opened)
+	}
+}
+
+// What the window says after it has given up stays there.
+func TestTurnedAwayStaysOnTheScreen(t *testing.T) {
+	w := newScreen(t)
+	back := emailPage()
+	for born := 1.0; born < 3; born++ {
+		dropped(w, born)
+		back.Born = born
+		if err := w.pass(back, 4*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := len(w.acts)
+	w.stays(back, time.Minute, ShowPage)
+	if len(w.acts) != n || !strings.Contains(w.said.Note, "换一个网络") {
+		t.Fatalf("%v %+v", w.acts, w.said)
 	}
 }

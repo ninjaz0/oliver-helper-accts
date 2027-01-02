@@ -324,6 +324,9 @@ func (s *Store) initialize() (err error) {
 			return err
 		}
 	}
+	if err := backfillAliasesTx(tx); err != nil {
+		return err
+	}
 	if err := adoptCustomersTx(tx); err != nil {
 		return err
 	}

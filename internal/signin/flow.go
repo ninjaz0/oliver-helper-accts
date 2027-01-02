@@ -142,22 +142,24 @@ func (r *Rules) is(name, text string) bool { return r.re[name].MatchString(text)
 
 // Page is what page.js reports.
 type Page struct {
-	URL     string   `json:"url"`
-	Title   string   `json:"title"`
-	Lang    string   `json:"lang"`
-	State   string   `json:"state"`
-	Agent   string   `json:"agent"`
-	Text    string   `json:"text"`
-	Heads   []string `json:"heads"`
-	Alerts  []string `json:"alerts"`
-	Check   bool     `json:"check"`
-	Open    bool     `json:"open"`  // a check on the page has not passed yet
-	Box     bool     `json:"box"`   // and it takes room on the page
-	Busy    bool     `json:"busy"`  // the page is sending something
-	Marks   string   `json:"marks"` // what Busy was judged by
-	Born    float64  `json:"born"`  // when the page was loaded, no two are the same
-	Fields  []Field  `json:"fields"`
-	Buttons []Button `json:"buttons"`
+	URL       string   `json:"url"`
+	Title     string   `json:"title"`
+	Lang      string   `json:"lang"`
+	State     string   `json:"state"`
+	Agent     string   `json:"agent"`
+	Text      string   `json:"text"`
+	Heads     []string `json:"heads"`
+	Alerts    []string `json:"alerts"`
+	Check     bool     `json:"check"`
+	Open      bool     `json:"open"` // a check on the page has not passed yet
+	Hole      Rect     `json:"hole"`
+	Sensitive bool     `json:"sensitive"`
+	Box       bool     `json:"box"`   // and it takes room on the page
+	Busy      bool     `json:"busy"`  // the page is sending something
+	Marks     string   `json:"marks"` // what Busy was judged by
+	Born      float64  `json:"born"`  // when the page was loaded, no two are the same
+	Fields    []Field  `json:"fields"`
+	Buttons   []Button `json:"buttons"`
 }
 
 type Field struct {
@@ -315,6 +317,13 @@ type Flow struct {
 	born         float64
 	typed        string // which value this page has got from here
 	retyped      int
+	waiting      string  // which value was filled in and not sent yet
+	sentBorn     float64 // the page that the latest form was sent from
+	emptied      int
+	passwords    int  // how often a password was sent, over all tries
+	checked      bool // this page has or had a check for people
+	turned       bool // this page is the first one again, and OpenAI has sent us there
+	helped       bool // somebody could act on a page since the latest password
 	// What the page said already when its form was sent the last time is no answer
 	// to that. A complaint about an earlier try, true here, may be the answer again
 	// once the page has had time to work on it. Anything else never is.
@@ -334,7 +343,10 @@ const (
 	unknownWait = 12 * time.Second
 	checkWait   = 15 * time.Second // most security checks pass by themselves
 	maxTries    = 2
-	mailTries   = 3 // each of them comes from a mail of its own
+	mailTries   = 3               // each of them comes from a mail of its own
+	emailTries  = 4               // the address, as long as nobody complains about it
+	maxEmptied  = 5               // times that a page empties a field before the form was sent
+	reloadWait  = 2 * time.Second // more for each time that a page was loaded once more
 	maxResends  = 3
 	answerIn    = 6 * time.Second // from a page that never was busy
 	// A check without a box can wait for the form to be sent.
@@ -416,7 +428,13 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 		// A new page gets its own time to be recognised, and to wake up: a press
 		// that comes before its scripts have taken over is lost.
 		f.path, f.born, f.unknown, f.typed = p.path(), p.Born, time.Time{}, ""
-		if awake := now.Add(settle); awake.After(f.quiet) {
+		f.checked, f.turned = false, false
+		awake := now.Add(settle)
+		if p.field("email") != nil && p.field("password") == nil && p.field("code") == nil {
+			// It was sent, and the page starts over: the press came too early.
+			awake = awake.Add(time.Duration(f.clicks[StepEmail]) * reloadWait)
+		}
+		if awake.After(f.quiet) {
 			f.quiet = awake
 		}
 	}
@@ -442,6 +460,7 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 	} else if f.open.IsZero() {
 		f.open = now
 	}
+	f.checked = f.checked || p.Open
 	f.listen(&p, now)
 	// Another click would cancel the request that is under way.
 	if !p.Busy {
@@ -530,6 +549,14 @@ func (f *Flow) Next(p Page, now time.Time) Action {
 		f.unknown = time.Time{}
 		return Action{Step: StepEmailCode, Note: "OpenAI 要求邮箱验证码，页面上没有改用密码的选项"}
 	case email != nil:
+		// A check here is for the person, and goes on from here once it has passed.
+		// Whoever could act on a page may have gone back by hand.
+		if f.turned || (f.passwordSent || f.mailSent || f.codeOut) && !f.checked && !f.helped {
+			// OpenAI has dropped this sign-in without saying why. The same one ends
+			// here again, so it takes a new one. That sends the password once more.
+			f.turned = true
+			return Action{Step: StepManual, Note: "OpenAI 又回到了第一步。请换一个网络或代理再试，或点「改用浏览器」", Stuck: max(f.passwords, f.fills["password"]) < maxTries && f.fills["mail"] < mailTries}
+		}
 		return f.form(&p, StepEmail, "email", email, now)
 	}
 
@@ -610,8 +637,18 @@ func (f *Flow) form(p *Page, step, secret string, at *Field, now time.Time) Acti
 	// The form was sent and still shows: the page is working on it, unless it
 	// says that the value was wrong.
 	refused := f.heard != "" && !p.Open
-	if f.lastKey == step && now.Sub(f.lastAt) < stuckAfter && !refused {
+	anew := secret == "email" && f.born != f.sentBorn // loaded once more
+	if f.lastKey == step && !anew && now.Sub(f.lastAt) < stuckAfter && !refused {
 		f.unknown = time.Time{}
+		return Action{Step: StepWait}
+	}
+	// Scripts that take over late empty the address. It was never sent, so nobody
+	// has refused it.
+	if secret == "email" && !at.Filled && f.waiting == secret && !f.stale && f.emptied < maxEmptied {
+		f.waiting, f.unknown = "", time.Time{}
+		f.fills[secret]--
+		f.emptied++
+		f.quiet = now.Add(time.Duration(f.emptied) * settle)
 		return Action{Step: StepWait}
 	}
 	// Whatever else stands in the field may be what somebody has typed by mistake.
@@ -620,6 +657,8 @@ func (f *Flow) form(p *Page, step, secret string, at *Field, now time.Time) Acti
 		limit := maxTries
 		if secret == "mail" {
 			limit = mailTries
+		} else if secret == "email" && f.heard == "" {
+			limit = emailTries // the page was only loaded once more
 		}
 		if f.fills[secret] >= limit && secret == "mail" {
 			return failed(FaultMail, "验证码没有通过") // the person has none to enter by hand
@@ -638,6 +677,10 @@ func (f *Flow) form(p *Page, step, secret string, at *Field, now time.Time) Acti
 		return f.lost(now, "请看看这一页还缺什么，再点「继续」")
 	}
 	f.unknown = time.Time{}
+	// Another try that the page offers can leave the password in its field.
+	if secret == "password" && f.passwords >= maxTries {
+		return Action{Step: StepManual, Note: "密码提交了 " + fmt.Sprint(maxTries) + " 次都没有通过，请在登录窗口里手动完成"}
+	}
 	return Action{Step: step, Do: "click", Button: *b, Field: *at, Secret: secret, open: p.Open, alerts: p.Alerts}
 }
 
@@ -662,7 +705,7 @@ func (f *Flow) Did(a Action, now time.Time) {
 	f.quiet = now.Add(settle)
 	if a.Do == "fill" {
 		f.fills[a.Secret]++
-		f.lastKey, f.stale, f.typed = "", false, a.Secret // the submit follows
+		f.lastKey, f.stale, f.typed, f.waiting = "", false, a.Secret, a.Secret // the submit follows
 		return
 	}
 	if a.Step == StepResend {
@@ -671,12 +714,16 @@ func (f *Flow) Did(a Action, now time.Time) {
 	f.sentOpen = a.open
 	key := cmp.Or(a.key, a.Step)
 	if a.Secret != "" {
+		f.waiting, f.sentBorn = "", f.born
 		old := map[string]bool{}
 		for _, text := range a.alerts {
 			known, before := f.old[text]
 			old[text] = before && known || !before && f.clicks[key] > 0
 		}
 		f.old = old
+	}
+	if a.Secret == "password" {
+		f.passwords, f.helped = f.passwords+1, false
 	}
 	f.codeOut = f.codeOut || a.Step == StepCode
 	f.mailOut = f.mailOut || a.Step == StepMail
