@@ -198,17 +198,18 @@ func shortUsageKey(key string) string {
 }
 
 type usageSummaryResponse struct {
-	Enabled          bool                   `json:"enabled"`
-	Available        bool                   `json:"available"` // false when the usage store failed to open
-	From             string                 `json:"from"`
-	To               string                 `json:"to"`
-	Timezone         string                 `json:"timezone"`
-	Formal           usagestore.UsageTotals `json:"formal"`
-	Estimated        usagestore.UsageTotals `json:"estimated"`
-	ActiveDevices    int                    `json:"activeDevices"`
-	ConflictEvents   int64                  `json:"conflictEvents"`
-	PayloadConflicts int64                  `json:"payloadConflicts"`
-	DeviceStates     map[string]int         `json:"deviceStates"`
+	AutoReview       *usagestore.UsageTotals `json:"autoReview,omitempty"`
+	Enabled          bool                    `json:"enabled"`
+	Available        bool                    `json:"available"` // false when the usage store failed to open
+	From             string                  `json:"from"`
+	To               string                  `json:"to"`
+	Timezone         string                  `json:"timezone"`
+	Formal           usagestore.UsageTotals  `json:"formal"`
+	Estimated        usagestore.UsageTotals  `json:"estimated"`
+	ActiveDevices    int                     `json:"activeDevices"`
+	ConflictEvents   int64                   `json:"conflictEvents"`
+	PayloadConflicts int64                   `json:"payloadConflicts"`
+	DeviceStates     map[string]int          `json:"deviceStates"`
 }
 
 func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request, a authCtx) {
@@ -245,6 +246,9 @@ func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request, a au
 	if a.role == "platform" {
 		// Payload conflicts are a platform-internal anomaly signal.
 		out.PayloadConflicts = res.PayloadConflicts
+		if r.URL.Query().Get("view") != "customer" {
+			out.AutoReview = res.AutoReview
+		}
 	}
 	if res.DeviceStates != nil {
 		out.DeviceStates = res.DeviceStates
@@ -350,6 +354,7 @@ func (s *Server) handleUsageBreakdown(w http.ResponseWriter, r *http.Request, a 
 	}
 	if customer {
 		result.Summary.PayloadConflicts = 0
+		result.Summary.AutoReview = nil
 	}
 	if result.Summary.DeviceStates == nil {
 		result.Summary.DeviceStates = map[string]int{}

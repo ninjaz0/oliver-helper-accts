@@ -28,6 +28,7 @@ const (
 // or a plan that does not cover part of the observed usage.
 type Total struct {
 	Used          int64
+	Estimated     bool
 	Unknown       bool
 	UnknownReason string `json:"unknownReason,omitempty"`
 	Revision      int64
@@ -40,6 +41,7 @@ type Total struct {
 type Calibration struct {
 	// A local fit has a comparable weekly projection. A radar-backed fit
 	// carries one tier's own allowance and the exact price version it used.
+	Tariff            string     `json:"tariff,omitempty"`
 	WeeklyMicroUSD    int64      `json:"weeklyMicroUsd,omitempty"`
 	PriceVersion      int        `json:"priceVersion,omitempty"`
 	Radar             *Quote     `json:"radar,omitempty"`

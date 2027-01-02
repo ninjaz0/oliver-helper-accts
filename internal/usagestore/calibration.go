@@ -194,7 +194,7 @@ func matchTokens(tx *sql.Tx, account string, spans []plusInterval, prices *budge
 			AND e.received_ms-e.logged_ms<=? AND e.logged_ms>COALESCE(t.erased_before_ms,0))
 		FROM usage_event e LEFT JOIN budget_attribution a USING(tenant_id,eid)
 		LEFT JOIN tenant_erasure_tombstones t USING(tenant_id)
-		WHERE e.account_id=? AND e.logged_ms>? AND e.logged_ms<=? ORDER BY e.logged_ms`,
+		WHERE e.model<>'codex-auto-review' AND e.account_id=? AND e.logged_ms>? AND e.logged_ms<=? ORDER BY e.logged_ms`,
 		maxCoverageGapMs, account, spans[0].startMs, spans[len(spans)-1].endMs)
 	if err != nil {
 		return err
@@ -223,7 +223,9 @@ func matchTokens(tx *sql.Tx, account string, spans []plusInterval, prices *budge
 			continue
 		}
 		span.owner, span.key = owner, key
-		price, known := prices.CostMicroUSD(key.model, at, x)
+		// Compare the standard API value for legacy models independently
+		// of the locally fitted speeds.
+		price, known := prices.ReferenceMicroUSD(key.model, key.tier, at, x)
 		span.addPrice(price, known)
 		for j, n := range x {
 			span.counts[j] += float64(n)

@@ -356,6 +356,8 @@ func (s *Store) ApplyBudgetTotals(list []Budget, totals []budget.Total, generati
 		reason := ""
 		if unknown {
 			reason = reconciliationReason(t.UnknownReason)
+		} else if t.Estimated {
+			reason = estimatedRate
 		}
 		res, e := tx.Exec(`UPDATE budget_rules SET spent=?,uncertain=?,uncertain_reason=?,checked_at=?,generation=?,revision=?
          WHERE id=? AND version=? AND start_ms=? AND frozen=0 AND (generation='' OR generation=?) AND

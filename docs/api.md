@@ -685,6 +685,8 @@ POST 成功返回 `{"ok":true}`，写入和操作记录在同一事务内提交�
 
 ### 用量报表
 
+- 平台视图的 `GET /api/usage/summary` 及 `GET /api/usage/report` 的 `summary` 可另含 `autoReview`，字段与 `formal` 相同。自动安全审查独立汇总，沿用相同筛选条件，`includeEstimated` 控制是否包含估算。管理后台单列自动审查次数。客户视图不返回此字段。
+
 `GET /api/usage/report` 在同一用量库读事务内取汇总、每日序列和分组数据。租户只查本人，忽略传入的 `tenantId`。平台可按 `tenantId` 筛选，使用 `view=customer` 时必须指定租户，否则返回 400。
 
 - `from, to` 为 RFC3339 或正整数 Unix 毫秒，区间左闭右开，默认最近 30 天。`tz` 默认平台时区。`granularity` 只接受 `day`。可按 `accountId, deviceId, model` 过滤，`includeEstimated=true` 或 `1` 纳入估算。`by` 可选 `model`（默认）、`account`、`device` 或 `tenant`，客户视图按租户分组返回 403。
@@ -829,7 +831,7 @@ Core 提供 `get_pending_crashes`、`dismiss_crash`（`id` 或 `all:true`）、`
 | 方法 | 路径 | 权限及结果 |
 |---|---|---|
 | GET | `/api/budgets/eligibility` | 平台须传 `tenantId`，租户默认本人，越权返回 403。返回 `{tenantId, eligibility}`，按有效号池的账号 ID 索引，每项含 `accountId, canGrant, canSwapOut` 和可选 `code, reason`。仅预判健康和额度，实际发放仍须校验设备和授权状态 |
-| GET | `/api/budgets` | 登录后返回 `{enabled, budgets}`。用户只能读本人。客户视图隐藏停用规则和内部账号标签，清空 `targetId`，仅对当前可见的单号目标附 `visibleAccountId`。平台使用 `view=customer` 时必须指定 `tenantId`。平台管理员可传 `tenantId` 过滤，另返回四档 `planSources`。已发布本地测算时还返回 `calibration` 和 `accountIds` 平台传 `reviewId` 时，该条待核对规则附 `unmetered`，按模型、档位和原因列出未计量的 Token |
+| GET | `/api/budgets` | 登录后返回 `{enabled, budgets}`。用户只能读本人。客户视图隐藏停用规则和内部账号标签，清空 `targetId`，仅对当前可见的单号目标附 `visibleAccountId`。平台使用 `view=customer` 时必须指定 `tenantId`。平台管理员可传 `tenantId` 过滤，另返回四档 `planSources`。已发布本地测算时还返回 `calibration` 和 `accountIds`。采用标准价估算的规则在平台视图附 `estimated: true`，不影响核对状态。平台传 `reviewId` 时，该条待核对规则附 `unmetered`，按模型、档位和原因列出未计量的 Token |
 | POST | `/api/admin/budgets` | 仅平台管理员。返回 `{budget, affectedDevices, standby, message}`。单次预览不保存规则。只能为号池用户启用规则，个人独享用户返回 400，已有规则仍可停用 |
 | POST | `/api/admin/budgets/calibrate` | 仅平台管理员。传入 `{accountIds}` 试算，选 1 至 128 个独立的 Plus 账号。返回 `{calibration, contributions, planSources}`，`contributions` 逐账号给出合格周样本数 `samples` 和没有贡献的 `reason`。确认发布时附 `publish=true` 和试算所得 `version`。基准未就绪或已变化时返回 409 |
 | POST | `/api/admin/budgets/retry-start` | 仅平台管理员。使用 `GET /api/budgets` 的 `failedStarts` 中的 `deviceId` 和 `firstAt` 重新核准一次采集启动。仅适用于首次采集已超时且已下发的 A 授权已关闭的设备。过期或重复请求返回 409 |

@@ -55,6 +55,13 @@ type BudgetInput struct {
 	ReviewRemaining     bool   `json:"reviewRemaining,omitempty"`
 }
 
+// A rate estimate is informational. Only the uncertain flag requires review.
+const estimatedRate = "estimated_rate"
+
+func (b Budget) EstimatedRate() bool {
+	return !b.Unknown && b.UncertainReason == estimatedRate
+}
+
 type Budget struct {
 	ExhaustionSeq   int64  `json:"exhaustionSeq"`
 	UncertainReason string `json:"-"`

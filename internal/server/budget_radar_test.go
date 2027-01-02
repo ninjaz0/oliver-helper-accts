@@ -42,7 +42,7 @@ func TestRadarRefreshAndPersonalAllowance(t *testing.T) {
 		case budget.RadarURL:
 			reply = fmt.Sprintf(`{"contract":"deng-quota-estimates/1","reportingSpecVersion":7,"asOf":%q,"dataStatus":"available","accountDeduplicated":true,"enabled":true,"unit":"api_equivalent_micro_usd","method":"confidence_coverage_weighted_median_p10_low_p90_high","groups":[{"vendor":"openai","plan":"prolite","window":{"kind":"sevenDay","minutes":10080},"updatedAt":%q,"sampleBasis":"account_window","dataStatus":"available","sampleCount":39,"capMicroUsd":1053000000,"priceVersion":19,"freshForSeconds":43200}]}`, now, now)
 		case budget.PriceURL:
-			reply = `{"schema":2,"version":19,"currency":"USD","unit":"perMillionTokens","models":[{"id":"gpt-5","provider":"openai","prices":{"input":8,"cachedInput":0.4,"output":40}}]}`
+			reply = `{"schema":2,"version":19,"currency":"USD","unit":"perMillionTokens","models":[{"id":"gpt-6.3-astra","provider":"openai","prices":{"input":8,"cachedInput":0.4,"output":40}}]}`
 		default:
 			t.Fatal("unexpected URL", r.URL)
 		}
@@ -82,6 +82,8 @@ func TestRadarRefreshAndPersonalAllowance(t *testing.T) {
 	cfg := usageConfig(t, e, d)
 	g, _ := liveBudgetShare(t, e, d, id)
 	ev := usageEvent(t, dedupKey(t, cfg), "api-one", g.ID, time.Now().UnixMilli())
+	ev.Model = "gpt-6.3-astra"
+	ev.Tokens.CacheWriteInput = 70
 	batch := usage.UsageBatchRequest{KeyVersion: cfg.KeyVersion, Events: []usage.WireUsageEvent{ev}}
 	for range 2 {
 		postBatch(t, e, d, batch, 200)
@@ -90,10 +92,20 @@ func TestRadarRefreshAndPersonalAllowance(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules, err := e.store.Budgets(e.tenant)
-	if err != nil || len(rules) != 1 || rules[0].Limit != 263250000 || rules[0].Used != 2724 || rules[0].Source != "codexradar" {
+	if err != nil || len(rules) != 1 || rules[0].Limit != 263250000 || rules[0].Status != "ok" || rules[0].Used != 2724 || rules[0].Source != "codexradar" {
 		t.Fatal(rules, err)
 	}
+	if active, err := e.store.GetActiveGrantForDevice(d.dev.ID); err != nil || active == nil {
+		t.Fatal("grant lost", err)
+	}
+	admin := e.web(t, "admin-session", "GET", "/api/budgets", 200)
+	if admin["budgets"].([]any)[0].(map[string]any)["estimated"] != true {
+		t.Fatal(admin)
+	}
 	personal := e.web(t, session, "GET", "/api/budgets", 200)
+	if _, ok := personal["budgets"].([]any)[0].(map[string]any)["estimated"]; ok {
+		t.Fatal("leaked rate diagnostics")
+	}
 	if _, ok := personal["planSources"]; ok {
 		t.Fatal("leaked admin comparison")
 	}
@@ -101,6 +113,7 @@ func TestRadarRefreshAndPersonalAllowance(t *testing.T) {
 	in.BasisPoints = 1
 	budgetPOST(t, e, "admin-session", "/api/admin/budgets", in, 200)
 	ev = usageEvent(t, dedupKey(t, cfg), "api-two", g.ID, time.Now().UnixMilli())
+	ev.Model, ev.ServiceTier = "gpt-6.3-astra", "default"
 	ev.Tokens = usage.TokenCounts{Output: 3000, ReportedTotal: 3000}
 	batch.Events = []usage.WireUsageEvent{ev}
 	postBatch(t, e, d, batch, 200)
