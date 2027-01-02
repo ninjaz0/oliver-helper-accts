@@ -6,8 +6,8 @@ import "strconv"
 //
 //	-ldflags "-X main.AppVersion=0.2.0 -X main.AppBuild=200"
 var (
-	AppVersion = "0.7.5"
-	AppBuild   = "750"
+	AppVersion = "0.7.6"
+	AppBuild   = "760"
 )
 
 // appBuildNumber parses AppBuild; malformed values (a bad -X override) count as 0 so
