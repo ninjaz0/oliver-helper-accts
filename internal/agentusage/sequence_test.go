@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,7 +33,13 @@ func TestCollectorSequences(t *testing.T) {
 			t.Fatal("short reference")
 		}
 	}
-	for seed := range *sequenceCount {
+	count := *sequenceCount
+	if runtime.GOOS == "windows" && *sequenceRecord == "" {
+		// Each one has databases of its own. On the slow disks of the machines for
+		// tests, 300 take 20 minutes and keep the other packages from theirs.
+		count = min(count, 20)
+	}
+	for seed := range count {
 		t.Run(strconv.Itoa(seed), func(t *testing.T) {
 			got := sequence(t, uint64(seed))
 			if *sequenceRecord != "" {
