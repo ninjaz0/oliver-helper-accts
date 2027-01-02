@@ -23,8 +23,10 @@ var Websites = []Website{
 		Line:    "#inImport",
 		Submit:  "#btnImportAndFetch",
 		Refresh: "#btnRefreshActive",
-		Code:    "#viewerContent .otp-code",
-		Time:    "#viewerContent .meta-item:nth-child(3) .meta-v",
+		// The text of the mail. Above it the website writes the code with a space
+		// in the middle, which clients up to 0.7.5 do not read.
+		Code: "#viewerContent .mail-body-box",
+		Time: "#viewerContent .meta-item:nth-child(3) .meta-v",
 	}},
 }
 
