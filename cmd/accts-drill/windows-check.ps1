@@ -17,7 +17,8 @@ $app = Join-Path $home1 'OliverACCTS.exe'
 $log = Join-Path $data 'logs\desktop.log'
 $failed = $false
 function Running { Get-Process OliverACCTS -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app } }
-function Hash($p) { (Get-FileHash -Algorithm SHA256 $p).Hash }
+# Nothing while the file is being exchanged: whoever waits looks again.
+function Hash($p) { try { (Get-FileHash -Algorithm SHA256 $p -ErrorAction Stop).Hash } catch [System.IO.IOException] { '' } catch { if ("$_" -match 'used by another process') { '' } else { throw } } }
 function Logged($text) { (Test-Path $log) -and (Select-String -Path $log -SimpleMatch $text -Quiet) }
 function Check($what, [bool]$ok) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed = $true } }
 function Push-Build($build) { & "$Dir\accts-drill.exe" push -dir $Dir -build $build }
