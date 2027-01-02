@@ -43,3 +43,20 @@ func TestHiddenLostWindowIsNotPasswordFailure(t *testing.T) {
 		}
 	}
 }
+
+// A change of visibility between the two lists of one answer shows nowhere.
+func TestCardNamesAgree(t *testing.T) {
+	const id, name = "exc_0123456789abcdef01234567", "独享账号 4567"
+	s := LocalSnapshot{
+		ExclusiveState: &store.ExclusiveState{ExclusiveAccounts: []store.ExclusiveCard{{ID: id, Email: name}}},
+		CloudGrants: []store.DeviceGrantView{{ID: "g1", AccountID: id, Email: "one@example.test", Label: "one@example.test"},
+			{ID: "g2", AccountID: "acc_other", Email: "pool@example.test", Label: "pool"}},
+	}
+	s.useCardNames(t.TempDir())
+	if g := s.CloudGrants[0]; g.Email != name || g.Label != name {
+		t.Fatal(g)
+	}
+	if g := s.CloudGrants[1]; g.Email != "pool@example.test" || g.Label != "pool" {
+		t.Fatal(g)
+	}
+}

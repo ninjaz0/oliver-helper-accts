@@ -2251,6 +2251,18 @@ func (c *Core) switchAccount(ctx context.Context, raw json.RawMessage) (any, err
 // useCardNames matches by card ID. The installed grant can predate a change
 // of visibility, and at startup the server may not have replied yet.
 func (s *LocalSnapshot) useCardNames(dir string) {
+	// The server reads the grants and the accounts one after the other, so a
+	// change in between gives both names at once. The account has the later one.
+	if s.ExclusiveState != nil {
+		for i := range s.CloudGrants {
+			g := &s.CloudGrants[i]
+			for _, a := range s.ExclusiveAccounts {
+				if a.ID == g.AccountID && a.Email != g.Email {
+					g.Email, g.Label = a.Email, store.TenantAccountName(a.Email)
+				}
+			}
+		}
+	}
 	if !store.IsExclusiveID(s.Grant.AccountID) {
 		return
 	}
