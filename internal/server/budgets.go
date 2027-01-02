@@ -190,6 +190,7 @@ func (s *Server) handleBudgets(w http.ResponseWriter, r *http.Request, a authCtx
 	}
 	type webBudget struct {
 		store.Budget
+		Estimated        bool                        `json:"estimated,omitempty"`
 		Unmetered        []usagestore.UnmeteredUsage `json:"unmetered,omitempty"`
 		UnknownReason    string                      `json:"unknownReason"`
 		VisibleAccountID string                      `json:"visibleAccountId,omitempty"`
@@ -204,7 +205,7 @@ func (s *Server) handleBudgets(w http.ResponseWriter, r *http.Request, a authCtx
 	}
 	rows := make([]webBudget, 0, len(list))
 	for _, b := range list {
-		row := webBudget{Budget: b, UnknownReason: b.ReviewReason}
+		row := webBudget{Budget: b, UnknownReason: b.ReviewReason, Estimated: admin && b.EstimatedRate()}
 		if admin && b.ID == r.URL.Query().Get("reviewId") && b.Status == "pending" && b.Calibration != nil && s.usageOn && s.usageStore != nil {
 			if c := b.Calibration; c.Radar != nil {
 				c.Prices, err = s.store.BudgetPrices(c.PriceVersion)
