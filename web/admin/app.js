@@ -1571,6 +1571,7 @@ function renderUsageSummary(res, devices = []) {
     : '管理员已在服务端停用用量采集，客户端暂不上报新记录，以下仅为历史数据。';
   const f = usageTotals(s.formal);
   const e = usageTotals(s.estimated);
+  const reviews = usageTotals(s.autoReview).eventCount;
   const conflictEvents = Number(s.conflictEvents) || 0;
   const payloadConflicts = Number(s.payloadConflicts) || 0;
   const missed = devices.filter((d) => d.status === 'missed' && (!state.usage.deviceId || d.deviceId === state.usage.deviceId)).length;
@@ -1591,6 +1592,7 @@ function renderUsageSummary(res, devices = []) {
       <div class="kpi-card__label">总量</div>
       ${value(f.observedTotal)}
       <div class="kpi-card__sub">${esc(fmtExactInt(f.eventCount))} 次请求</div>
+      ${reviews > 0 ? `<div class="kpi-card__sub">自动审查 ${esc(fmtExactInt(reviews))} 次</div>` : ''}
     </div>
     <div class="kpi-card">
       <div class="kpi-card__label">输入</div>

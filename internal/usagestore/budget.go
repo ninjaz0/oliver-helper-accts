@@ -153,7 +153,7 @@ func windowTotal(tx *sql.Tx, w budget.Window, cutoff int64, missing missingUsage
 	SELECT model,service_tier,SUM(net),SUM(cached),SUM(written),SUM(outp),
 	           MAX(first_ms<?3 OR last_ms>=?4)
 	  FROM budget_rollup
-	  WHERE tenant_id=?1 AND `+field+`=?2 AND last_ms>=?3 AND first_ms<?4
+	  WHERE model<>'codex-auto-review' AND tenant_id=?1 AND `+field+`=?2 AND last_ms>=?3 AND first_ms<?4
 	    AND start_ms>=?5 AND start_ms<?4
 	  GROUP BY model,service_tier`, w.TenantID, w.TargetID, w.FromMs, end, w.FromMs/3600000*3600000)
 	if err != nil {
@@ -229,7 +229,7 @@ func radarTotal(tx *sql.Tx, w budget.Window, t budget.Total, cutoff int64, missi
 		field = "pool_id"
 	}
 	rows, err := tx.Query(`SELECT model,service_tier,logged_ms,net,cached,written,outp FROM budget_source
-		WHERE tenant_id=? AND `+field+`=? AND logged_ms>=? AND logged_ms<?`, w.TenantID, w.TargetID, w.FromMs, w.ToMs)
+		WHERE model<>'codex-auto-review' AND tenant_id=? AND `+field+`=? AND logged_ms>=? AND logged_ms<?`, w.TenantID, w.TargetID, w.FromMs, w.ToMs)
 	if err != nil {
 		return t, err
 	}
@@ -241,7 +241,16 @@ func radarTotal(tx *sql.Tx, w budget.Window, t budget.Total, cutoff int64, missi
 		if err := rows.Scan(&model, &tier, &at, &counts[0], &counts[1], &counts[2], &counts[3]); err != nil {
 			return t, err
 		}
-		amount, ok := c.Prices.CostMicroUSD(model, at, counts)
+		var amount int64
+		var ok bool
+		switch c.Tariff {
+		case "":
+			amount, ok = c.Prices.CostMicroUSD(model, at, counts)
+		case budget.Personal202701:
+			var estimated bool
+			amount, estimated, ok = c.Prices.PersonalMicroUSD(model, tier, at, counts)
+			t.Estimated = t.Estimated || estimated
+		}
 		if !ok {
 			missing.add(model, tier, budget.ReasonMissingPrice, counts[:]...)
 			t.Unknown, t.UnknownReason = true, budget.ReasonMissingPrice
@@ -299,6 +308,8 @@ func planTier(tier string) string {
 		return "fast"
 	case "default", "standard":
 		return "standard"
+	case "ultrafast":
+		return "ultrafast"
 	default:
 		return ""
 	}
