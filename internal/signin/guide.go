@@ -227,6 +227,9 @@ func (g *Guide) refresh() {
 			s = Status{Step: stalledStep, Note: "请看看这一页，按提示继续", Ask: true, Show: ShowPage}
 		}
 	}
+	if s.Show == ShowPage {
+		g.flow.helped = true
+	}
 	if s != g.said {
 		g.said = s
 		g.Say(s)
@@ -378,7 +381,7 @@ func (g *Guide) turn(ctx context.Context) error {
 		g.fail(a.Note)
 	case StepManual:
 		// Somebody may be at work on a page that shows.
-		if a.Stuck && g.said.Show != ShowPage && g.restart(a.Note, p.path()) {
+		if a.Stuck && g.said.Show != ShowPage && g.restart(a.Note+" "+describe(p), p.path()) {
 			return nil
 		}
 		g.log(a.Step, p.path(), a.Note+" "+describe(p))
@@ -476,6 +479,7 @@ func (g *Guide) restart(why, path string) bool {
 	g.flow = NewFlow(g.Rules)
 	g.flow.Mail, g.flow.Mailbox, g.flow.PasswordRefused = old.Mail, old.Mailbox, old.PasswordRefused
 	g.flow.fills["password"], g.flow.codesRefused = old.fills["password"], old.codesRefused
+	g.flow.passwords = old.passwords
 	g.flow.fills["mail"], g.flow.resends = old.fills["mail"], old.resends
 	// The old page can go on showing for a while. Nothing of it counts any more.
 	g.Leaving, g.path, g.arrived = g.Showing(), "", time.Time{}
