@@ -69,6 +69,8 @@ test('admin only sees allowed operations and untrusted labels are escaped', () =
   assert.match(render({ status: 'pending' }), /继续授权/);
   assert.match(render({ status: 'expired', canDiscard: true }), /data-acc-del="e"[^]*?删除/);
   assert.doesNotMatch(render({ status: 'expired' }), /data-exclusive=/);
+  assert.match(render({ status: 'expired', tenantId: 'u' }), /data-exclusive="manage"/);
+  assert.deepEqual(editPayload({ status: 'expired' }, { hideInfo: true, password: 'ignored' }), { body: { hideInfo: true } });
   assert.match(render({ status: 'needs_relogin' }), /重新授权/);
   assert.match(render({ endsAt: '' }), /交付后 28 天/);
   assert.doesNotMatch(render({ email: '<img src=x>', quotaError: '<script>test</script>' }), /<(?:script|img)/);
@@ -751,4 +753,12 @@ test('exclusive forecast appears once, only by a live reading in the hero and de
   assert.match(weekly(1441), /周二用完/);
   assert.match(weekly(2880), /周三用完/);
   assert.match(weekly(2881), /撑不到周六重置/);
+});
+
+test('both directions of the visibility change are separate from profile corrections', () => {
+  const values = { password: '', seed: '', source: 'manual', inbox: '' };
+  for (const hideInfo of [false, true]) {
+    assert.deepEqual(editPayload({ status: 'fault', hideInfo: !hideInfo }, { ...values, hideInfo }).body, { hideInfo });
+    assert.ok(editPayload({ status: 'assigned', hideInfo }, { ...values, hideInfo }).problem);
+  }
 });

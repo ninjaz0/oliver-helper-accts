@@ -1000,3 +1000,120 @@ func TestMailCodeWithoutTheWebsite(t *testing.T) {
 		}
 	}
 }
+
+func TestHiddenCardSignInAndExistingGrant(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	g.run(t)
+	g.login()
+	g.signIn(id, "one")
+	g.host(id)
+	g.until("installed", func() bool { return g.installed("one") })
+	hide := true
+	g.must(g.db.EditExclusive(id, store.ExclusiveEdit{HideInfo: &hide}, "platform"))
+	g.until("hidden", func() bool { return g.card(id).HideInfo })
+	snap := g.core.Snapshot()
+	view := agent.BuildSnapshotView(snap, time.Now())
+	raw, _ := json.Marshal([]any{snap, view})
+	if strings.Contains(string(raw), "one@example.test") || view.InstalledEmail != store.ExclusiveAlias(id) || view.ExclusiveSwitching {
+		t.Fatal("stale identity after hiding")
+	}
+	for method, params := range map[string]any{
+		"checkup_state":      snap.Config,
+		"export_diagnostics": nil,
+		"preview_report":     agent.ReportParams{Kind: "manual", Category: "other", Title: "反馈", Description: "账号切换", IncludeLogs: true},
+	} {
+		data, err := json.Marshal(params)
+		g.must(err)
+		reply, err := g.core.Call(g.ctx, method, data)
+		g.must(err)
+		text, err := json.Marshal(reply)
+		g.must(err)
+		for _, v := range []string{"one@example.test", "card-password", "JBSWY3DPEHPK3PXP"} {
+			if strings.Contains(string(text), v) {
+				t.Fatal("private field in", method)
+			}
+		}
+	}
+	if _, err := g.ask("exclusive_secret", map[string]string{"id": id, "field": "password"}); err == nil {
+		t.Fatal("password view allowed")
+	}
+	s, err := g.ask("exclusive_login_start", map[string]any{"id": id, "private": true})
+	g.must(err)
+	s = g.phase(s.Flow, agent.SigninOpen)
+	if !s.HideInfo || s.Email != "one@example.test" {
+		t.Fatal("missing private window state")
+	}
+	if _, err = g.ask("exclusive_login_secret", map[string]string{"flow": s.Flow, "field": "password"}); err != nil {
+		t.Fatal(err)
+	}
+	g.person <- g.openai.signIn("somebody@example.test")
+	g.until("mismatch", func() bool {
+		s, _ = g.ask("exclusive_login_status", map[string]string{"flow": s.Flow})
+		return s.Phase == agent.SigninFailed
+	})
+	if strings.Contains(s.Error, "@") || s.Email != "" {
+		t.Fatal("email in sign-in error")
+	}
+}
+
+func TestHiddenSignInAndSwitch(t *testing.T) {
+	g := newSigninGateway(t)
+	first, second := g.sell("one", 5), g.sell("two", 5)
+	hidden := true
+	for _, id := range []string{first, second} {
+		g.must(g.db.EditExclusive(id, store.ExclusiveEdit{HideInfo: &hidden}, "platform"))
+	}
+	g.run(t)
+	g.login()
+	for i, id := range []string{first, second} {
+		name := []string{"one", "two"}[i]
+		s, err := g.ask("exclusive_login_start", map[string]any{"id": id, "private": true})
+		g.must(err)
+		s = g.phase(s.Flow, agent.SigninOpen)
+		if _, err = g.ask("exclusive_login_secret", map[string]any{"flow": s.Flow, "field": "password", "copy": true}); err == nil {
+			t.Fatal("copy allowed")
+		}
+		g.person <- g.openai.signIn(name + "@example.test")
+		if end := g.phase(s.Flow, agent.SigninDone); end.Email != "" {
+			t.Fatal("retained email")
+		}
+		g.host(id)
+		g.until("switched", func() bool {
+			v := g.core.Snapshot().View
+			return g.installed(name) && v.InstalledEmail == store.ExclusiveAlias(id) && !v.ExclusiveSwitching
+		})
+	}
+	if g.card(first).Email == g.card(second).Email {
+		t.Fatal("indistinguishable cards")
+	}
+}
+
+func TestHiddenFeatureWithOldServer(t *testing.T) {
+	g := newSigninGateway(t)
+	id := g.sell("one", 5)
+	// The previous server ignores unknown features and accepts only id in
+	// the strict start body. It has no close endpoint.
+	legacy := func(r *http.Request) {
+		r.Header.Del("X-ACCTS-Features")
+		if strings.HasSuffix(r.URL.Path, "/state") {
+			r.Header.Set("X-ACCTS-Features", "client-login,ip-pause")
+		}
+		if strings.HasSuffix(r.URL.Path, "/login/close") {
+			t.Error("called a new route on the old server")
+		}
+	}
+	g.asked.Store(&legacy)
+	g.run(t)
+	g.login()
+	s, err := g.ask("exclusive_login_start", map[string]any{"id": id, "private": true})
+	g.must(err)
+	s = g.phase(s.Flow, agent.SigninOpen)
+	if s.HideInfo || s.Email != "one@example.test" {
+		t.Fatal("incorrect fallback")
+	}
+	_, err = g.ask("exclusive_login_secret", map[string]any{"field": "password", "copy": true, "flow": s.Flow})
+	g.must(err)
+	g.person <- g.openai.signIn(s.Email)
+	g.phase(s.Flow, agent.SigninDone)
+}

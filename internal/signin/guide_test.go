@@ -941,3 +941,113 @@ func TestSomebodyFillsItInByHand(t *testing.T) {
 		t.Fatal(err, w.acts)
 	}
 }
+
+func TestHiddenCheckPage(t *testing.T) {
+	w := newScreen(t)
+	w.g.Private = func() bool { return true }
+	p := beside(filled(passwordPage()), true)
+	p.Hole = Rect{X: 28, Y: 360, W: 455, H: 65}
+	w.within(p, 12*time.Second, ShowCheck)
+	if w.said.CheckOnly || w.said.Hole != p.Hole {
+		t.Fatal("mixed form mistaken for whole-page check")
+	}
+	p.Fields = nil
+	p.Text = "a@example.test"
+	w.pass(p, time.Second)
+	if w.said.CheckOnly {
+		t.Fatal("email on check page")
+	}
+	p.Text = ""
+	p.Sensitive = true
+	w.pass(p, time.Second)
+	if w.said.CheckOnly {
+		t.Fatal("sensitive page")
+	}
+	p.Sensitive = false
+	w.pass(p, time.Second)
+	if !w.said.CheckOnly {
+		t.Fatal("standalone check blocked")
+	}
+}
+
+func TestHiddenCheckGeometryInBrowser(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	c := browser.Start(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><input id="pwd" type="password" readonly value="test-pass">
+<div id="box" style="position:fixed;top:130px;left:22px;width:455px;height:65px;background:#eee">
+<input type="hidden" name="cf-turnstile-response"></div>
+<p id="owner"></p>`))
+	}))
+	defer srv.Close()
+	tab := c.Open(t, srv.URL+"/")
+	g := &Guide{Window: tab, Rules: RulesOr(nil), Private: func() bool { return true }}
+	g.check = time.Now().Add(-checkHidden - time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stop()
+	for {
+		p, err := g.look(ctx)
+		if err == nil && p.State == "complete" && p.Check {
+			if !p.Sensitive || p.Hole != (Rect{X: 22, Y: 130, W: 455, H: 65}) {
+				t.Fatal("missing check or read-only field", p.Hole)
+			}
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("page did not load", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	move := func(script string) Page {
+		t.Helper()
+		if _, _, err := tab.Eval(ctx, script+`;""`); err != nil {
+			t.Fatal(err)
+		}
+		p, err := g.look(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// A dormant first widget must not block the one a person can click.
+	if p := move(`document.body.insertAdjacentHTML('afterbegin','<div style="height:0"><input type="hidden" name="cf-turnstile-response"></div>');document.getElementById("owner").textContent="a@example.test"`); p.Hole.W != 455 {
+		t.Fatal("no visible check")
+	}
+	covered, _, err := tab.Eval(ctx, `(() => {
+		window.getSelection().selectAllChildren(document.body);
+		return String(getComputedStyle(document.getElementById('pwd')).visibility === 'hidden' &&
+		  getComputedStyle(document.getElementById('owner')).visibility === 'hidden' &&
+		  !window.getSelection().toString().includes('@') && document.elementFromPoint(100,150).id === 'box');
+	})()`)
+	if err != nil || covered != "true" {
+		t.Fatal("form exposed or check blocked", err)
+	}
+	if p := move(`document.getElementById('box').style='position:absolute;top:2300px;left:22px;width:455px;height:65px;background:#eee'`); p.Hole.W != 455 {
+		t.Fatal("off-screen check is unreachable")
+	}
+	if p := move(`window.scrollTo(0,0);document.getElementById('box').style.position='fixed';document.getElementById('box').style.top='130px';document.getElementById('pwd').style='position:fixed;top:140px;left:26px'`); p.Hole.W != 0 {
+		t.Fatal("overlapping input")
+	}
+	if p := move(`document.getElementById('pwd').remove();document.getElementById('owner').textContent='x'.repeat(1800)+'a@example.test'`); !p.Sensitive {
+		t.Fatal("email past the text preview")
+	}
+	if p := move(`document.getElementById('owner').remove()`); p.Sensitive || !p.Check {
+		t.Fatal("standalone check")
+	}
+	if p := move(`document.body.innerHTML='<input type="text" readonly value="a@example.test">'`); p.Check || !p.Sensitive {
+		t.Fatal("lost sensitivity when only the title identifies a check")
+	}
+}
+
+func TestVisibleCheckIgnoresGeometry(t *testing.T) {
+	w := newScreen(t)
+	p := beside(filled(passwordPage()), true)
+	p.Hole = Rect{X: 28, Y: 360, W: 455, H: 65}
+	w.within(p, 12*time.Second, ShowCheck)
+	if w.said.Hole != (Rect{}) || w.said.CheckOnly {
+		t.Fatal("ordinary check should not resize the window")
+	}
+}

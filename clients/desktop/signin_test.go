@@ -1389,3 +1389,93 @@ func TestSigninAgreedInTheBrowser(t *testing.T) {
 		f.wait("done")
 	})
 }
+
+func TestHiddenSigninWindow(t *testing.T) {
+	for _, show := range []string{signin.ShowPage, signin.ShowError} {
+		if got := privateSigninStatus(signin.Status{Show: show, Ask: true}); got.Show != signin.ShowLate {
+			t.Fatal("manual credentials offered", got)
+		}
+	}
+	for _, step := range []string{signin.StepCheck, signin.StepHuman} {
+		if got := privateSigninStatus(signin.Status{Show: signin.ShowPage, Step: step, Ask: true, CheckOnly: true}); got.Show != signin.ShowCheck || !got.Ask {
+			t.Fatal("security check blocked")
+		}
+	}
+	for _, withoutWindow := range []bool{false, true} {
+		f := newSigninFixture(t)
+		if withoutWindow {
+			f.refuse = errNoSigninWindow
+		}
+		if err := f.start("card"); err != nil {
+			t.Fatal(err)
+		}
+		f.wait("preparing")
+		for until := time.Now().Add(3 * time.Second); !f.core.called("exclusive_login_start card"); time.Sleep(time.Millisecond) {
+			if time.Now().After(until) {
+				t.Fatal("start")
+			}
+		}
+		f.core.mu.Lock()
+		f.core.now.HideInfo = true
+		f.core.mu.Unlock()
+		f.core.phase(agent.SigninOpen)
+		if withoutWindow {
+			f.wait("failed")
+		} else {
+			f.wait("window")
+			for _, event := range []string{"email", "password", "code", signinBrowser} {
+				f.window.happen <- event
+			}
+			f.core.phase(agent.SigninDone)
+			f.wait("done")
+		}
+		f.mu.Lock()
+		if f.browsed != "" || f.copied != "" {
+			t.Error("manual action was allowed")
+		}
+		f.mu.Unlock()
+	}
+}
+
+func TestHiddenRetryStartsFresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSigninFixture(t)
+		f.window.page = `{"url":"https://auth.openai.com/log-in/password","state":"complete","born":1,"fields":[{"type":"password","name":"password"}],"buttons":[{"tag":"button","type":"submit","text":"Continue"}]}`
+		if err := f.start("card"); err != nil {
+			t.Fatal(err)
+		}
+		for round := 1; round <= 2; round++ {
+			f.eventually("no new flow", func() bool {
+				f.core.mu.Lock()
+				defer f.core.mu.Unlock()
+				return f.core.called2("exclusive_login_start card", round)
+			})
+			f.core.mu.Lock()
+			f.core.now.HideInfo = true
+			f.core.mu.Unlock()
+			f.core.phase(agent.SigninOpen)
+			f.eventually("no new fill", func() bool { return f.window.count(&f.window.fills) >= 2*round })
+			if round == 1 {
+				f.eventually("no retry", func() bool { return f.current().Show == signin.ShowLate })
+				f.window.mu.Lock()
+				f.window.page = strings.Replace(f.window.page, `"born":1`, `"born":2`, 1)
+				f.window.mu.Unlock()
+				f.window.happen <- signinRetry
+			}
+		}
+		f.core.phase(agent.SigninDone)
+		f.wait("done")
+	})
+}
+func TestHiddenOnlyTheCheckShows(t *testing.T) {
+	for _, show := range []string{signin.ShowCheck, signin.ShowPage} {
+		s := signin.Status{Show: show, Step: signin.StepHuman, Ask: true, Hole: signin.Rect{X: 15, Y: 340, W: 455, H: 65}}
+		if got := privateSigninStatus(s); got.Show != signin.ShowHole || got.Hole != s.Hole {
+			t.Fatal("wrong check", got)
+		}
+		s.Hole = signin.Rect{}
+		if got := privateSigninStatus(s); got.Show != signin.ShowLate {
+			t.Fatal("exposed form", got)
+		}
+	}
+}

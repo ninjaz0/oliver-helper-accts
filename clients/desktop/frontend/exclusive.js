@@ -170,7 +170,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   /** The login details of this card may be on screen now. */
   // A sign-in waits for another address. The server gives nothing meanwhile.
   const stopped = () => signin()?.show === 'paused';
-  const open = (card) => visible() && !menu && !view?.pause && !stopped() && !view?.secretsPaused && !view?.pauseOver && !accountsLocked(view) && !!card && isUsable(card, viewNow(view)) && !signing();
+  const open = (card) => visible() && !menu && !view?.pause && !stopped() && !view?.secretsPaused && !view?.pauseOver && !accountsLocked(view) && !!card && !card.hideInfo && isUsable(card, viewNow(view)) && !signing();
 
   // Losing permission or reaching the deadline must not wait for a window redraw.
   function conceal() {
@@ -467,7 +467,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
       });
       row.append(b);
     } else row.append(h('div', { class: 'xc-pick' }, ...who));
-    row.append(dom.copyEmail = copyButton('email', '复制邮箱', card));
+    if (!card.hideInfo) row.append(dom.copyEmail = copyButton('email', '复制邮箱', card));
     return row;
   }
 
@@ -482,6 +482,11 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
   }
 
   function details(card, now) {
+    if (card.hideInfo) {
+      if (isUsable(card, now)) return [];
+      const text = card.status === 'fault' || card.status === 'update_required' ? blockedText(card, now) : stateText(card, now);
+      return [h('div', { class: 'xc-callout', role: 'status' }, text)];
+    }
     const blocked = accountsLocked(view) ? '当前只读或操作受限，已收起登录资料。' : signing() ? '切换期间已收起登录资料。' : !isUsable(card, now) ? blockedText(card, now) : codeError;
     if (blocked) return [h('div', { class: 'xc-callout', role: 'status' }, blocked)];
     dom.password = h('span', { class: 'xc-value mono' + (password ? '' : ' is-hidden'), dataset: { part: 'password' } }, password ? password.value : MASK);
@@ -634,7 +639,7 @@ export function createExclusiveCard({ op, onError, redraw, refresh, confirmExit,
 
   // ---------- render ----------
 
-  const fingerprint = card => card && JSON.stringify([card.id, card.email, card.status, card.endsAt, card.renewed, card.isCurrent, card.login]);
+  const fingerprint = card => card && JSON.stringify([card.id, card.email, card.hideInfo, card.status, card.endsAt, card.renewed, card.isCurrent, card.login]);
 
   function render(v, busyKey) {
     if (view && (v.installedEmail !== view.installedEmail || v.exclusiveCurrentId !== view.exclusiveCurrentId ||

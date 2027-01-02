@@ -46,21 +46,26 @@ func setNoteTx(tx *sql.Tx, card string, note *string) (bool, error) {
 // They are not among exclusiveColumns, because those also reach owners and
 // their computers.
 func addNotesTx(tx *sql.Tx, cards []ExclusiveCard) error {
-	rows, err := tx.Query(`SELECT id,note FROM exclusive_accounts WHERE note<>''`)
+	rows, err := tx.Query(`SELECT id,note,seen.seen_id IS NOT NULL FROM exclusive_accounts
+ LEFT JOIN (SELECT DISTINCT target_id AS seen_id FROM audit_logs WHERE target_type='exclusive' AND action='exclusive.password_view') seen
+ ON seen.seen_id=exclusive_accounts.id`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	notes := map[string]string{}
+	viewed := map[string]bool{}
 	for rows.Next() {
 		var id, note string
-		if err = rows.Scan(&id, &note); err != nil {
+		var seen bool
+		if err = rows.Scan(&id, &note, &seen); err != nil {
 			return err
 		}
-		notes[id] = note
+		notes[id], viewed[id] = note, seen
 	}
 	for i := range cards {
-		cards[i].Note = notes[cards[i].ID]
+		a := &cards[i]
+		a.Note, a.PasswordViewed = notes[a.ID], viewed[a.ID]
 	}
 	return rows.Err()
 }

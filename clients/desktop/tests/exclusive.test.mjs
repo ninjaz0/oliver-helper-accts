@@ -922,3 +922,19 @@ test('forecast follows portal wording and disappears with the snapshot or readin
   for (const snap of [{ connectionState: 'reconnecting' }, { cached: true }, { stale: true }]) assert.doesNotMatch(show({}, snap), /照现在的速度/);
   assert.doesNotMatch(show({}, {}, 15), /照现在的速度/);
 });
+
+test('hiding a card drops revealed fields and stops code requests, keeping sign-in available', async () => {
+  const m = mount({ exclusiveAccounts: [plus()] });
+  await m.click('xc:eye');
+  assert.match(m.text(), /pw-a/);
+  calls = [];
+  m.view = { exclusiveAccounts: [{ ...plus(), email: '独享账号 18DC', hideInfo: true, login: 'required' }] };
+  m.draw();
+  await settle();
+  assert.match(m.text(), /独享账号 18DC/);
+  assert.doesNotMatch(m.text(), /@|复制|密码|两步码|pw-a|761 983/);
+  for (const control of ['eye', 'copy-email', 'copy-password', 'copy-code']) assert.equal(m.find('xc:' + control), undefined);
+  assert.deepEqual(calls, []);
+  await m.click('xc:login');
+  assert.equal(calls[0][0], 'start_card_signin');
+});

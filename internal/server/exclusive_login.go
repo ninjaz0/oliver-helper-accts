@@ -25,6 +25,8 @@ const (
 	// A client names what it can do in this header when it reads its state.
 	featuresHeader     = "X-ACCTS-Features"
 	featureClientLogin = "client-login"
+	featureHiddenInfo  = "hidden-info"
+	featureCoveredMail = "covered-mail"
 
 	// ownLoginGrace is how many seconds a computer may go on with its own login
 	// without hearing from the server. It never lasts beyond the service.
@@ -39,12 +41,15 @@ func clientLoginSupported(r *http.Request) bool { return hasFeature(r, featureCl
 // signinFlow is a sign-in that is under way on a computer. OpenAI may send a
 // code by email, and only a later mail than seen has it.
 type signinFlow struct {
-	id, card string
-	device   string // its name
-	start    time.Time
-	seen     inbox.Mail
-	used     []usedCode
-	closed   bool // the website has nothing for this account
+	id, card    string
+	resumed     bool // mail polling resumed after a server restart
+	coveredMail bool
+	private     bool   // the shell can sign in without offering to copy credentials
+	device      string // its name
+	start       time.Time
+	seen        inbox.Mail
+	used        []usedCode
+	closed      bool // the website has nothing for this account
 	// compared is closed once seen is known, or blind: it never will be. It is nil
 	// if nobody looks for it anymore.
 	compared chan struct{}
@@ -231,19 +236,48 @@ func (s *Server) handleLoginStart(w http.ResponseWriter, r *http.Request) {
 	if s.refuseSignin(w, r, d, body.ID) || !s.admit(w, often, quota) {
 		return
 	}
-	start, err := s.store.StartDeviceLogin(d.TenantID, d.ID, body.ID)
+	private := hasFeature(r, featureHiddenInfo)
+	covered := private && hasFeature(r, featureCoveredMail)
+	start, err := s.store.StartDeviceLoginForClient(d.TenantID, d.ID, body.ID, private, covered)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	f := signinFlow{id: start.Flow, card: body.ID, device: d.Name, start: s.store.Now()}
+	f := signinFlow{private: private, coveredMail: covered, id: start.Flow, card: body.ID, device: d.Name, start: s.store.Now()}
 	f = s.beginSignin(r.Context(), d.ID, f, start.Mail)
 	// Codes that no mailbox gives come from the administrator.
 	reply := map[string]any{"flow": f.id, "email": start.Email, "plan": start.Plan, "mail": true, "mailbox": readsMail(start.Mail.Kind) && !f.closed}
+	if private {
+		reply["canClose"] = true
+	}
+	if start.HideInfo {
+		reply["hideInfo"] = true
+	}
 	if start.Rules != "" {
 		reply["rules"] = start.Rules
 	}
 	writeJSON(w, http.StatusOK, reply)
+}
+
+// Closing the window ends access to login fields. It must not invalidate
+// a login that is awaiting upload after a network interruption.
+func (s *Server) handleLoginClose(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID   string `json:"id"`
+		Flow string `json:"flow"`
+	}
+	d, ok := s.agentExclusiveCard(w, r, &body, &body.ID)
+	if !ok {
+		return
+	}
+	if err := s.store.CloseSigninWindow(d.ID, body.ID, body.Flow); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	s.signins.end(func(device string, f signinFlow) bool {
+		return d.ID == device && f.card == body.ID && f.id == body.Flow
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // deviceTokens is a login on its way between a computer and the server. Who it
@@ -304,7 +338,7 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		// The code was only the way around it. But a computer that may not use an
 		// account gets no code, and a client up to 0.7.1 takes that for a missing
 		// one. This must not cost the account.
-		if hold, _, err := s.ipRefusal(r.Context(), d); err == nil && hold == nil {
+		if hold, _, err := s.ipRefusal(r.Context(), d); err == nil && hold == nil && s.confirmPasswordRefusal(d.ID, body.ID, body.Flow) {
 			body.Fault = signin.FaultPassword
 		}
 	}
@@ -320,6 +354,19 @@ func (s *Server) handleLoginResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": false, "fault": body.Fault, "outcome": out.Outcome, "newId": out.CardID})
+}
+
+// A missing code during a server restart is not evidence of a bad password.
+// Keep the normal handling for accounts with visible details.
+func (s *Server) confirmPasswordRefusal(device, card, flow string) bool {
+	a, err := s.store.Exclusive(card)
+	if err != nil || !a.HideInfo {
+		return err == nil
+	}
+	s.signins.mu.Lock()
+	defer s.signins.mu.Unlock()
+	f, ok := s.signins.open[device]
+	return ok && f.card == card && f.id == flow && !f.resumed && !f.mail.asked.IsZero()
 }
 
 // writeSigninErr gives every last word about a login a code. Without one the

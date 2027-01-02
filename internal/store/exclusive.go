@@ -48,6 +48,7 @@ type ExclusiveInput struct {
 	// Without it the card waits for the administrator's authorization.
 	Plan      string `json:"plan"`
 	ValidDays int64  `json:"validDays"`
+	HideInfo  bool   `json:"hideInfo,omitempty"`
 	Note      string `json:"note"` // see cleanNote
 }
 
@@ -217,8 +218,8 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 	if err != nil {
 		return "", err
 	}
-	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,has_inbox,plan_type,created_at,ends_at,service_days,note) VALUES(?,?,?,?,?,?,?,?,?)`,
-		id, in.Email, sealed, profile.Inbox != "", in.Plan, now, int64(stockEndsAt), in.ValidDays, in.Note)
+	_, err = tx.Exec(`INSERT INTO exclusive_accounts(id,email,enc_profile,has_inbox,plan_type,created_at,ends_at,service_days,note,hide_info) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		id, in.Email, sealed, profile.Inbox != "", in.Plan, now, int64(stockEndsAt), in.ValidDays, in.Note, in.HideInfo)
 	if err != nil {
 		return "", exclusiveWriteErr(err)
 	}
@@ -227,6 +228,12 @@ func (s *Store) CreateExclusiveDraft(in ExclusiveInput, actor string, guard *Log
 		detail = "独享账号已入库，" + in.Plan + "，由用户首次登录时验证"
 	}
 	detail += fmt.Sprintf("，有效 %d 天", in.ValidDays)
+	if in.HideInfo {
+		if err = reserveAliasTx(tx, id); err != nil {
+			return "", err
+		}
+		detail += "，已隐藏账号信息"
+	}
 	if err = s.recordAuditTx(tx, "", actor, "exclusive.add", "exclusive", id, detail, now); err != nil {
 		return "", err
 	}
@@ -243,11 +250,14 @@ func exclusiveWriteErr(err error) error {
 // ExclusiveCard contains display-only metadata. No login material or provider
 // identity claims are serialized into the shared dashboard snapshot.
 type ExclusiveCard struct {
-	ID        string `json:"id"`
-	Email     string `json:"email"`
-	PlanType  string `json:"planType"`
-	TenantID  string `json:"tenantId,omitempty"`
-	CreatedAt string `json:"createdAt,omitempty"`
+	ID             string `json:"id"`
+	Email          string `json:"email"`
+	HideInfo       bool   `json:"hideInfo,omitempty"`
+	DisplayName    string `json:"displayName,omitempty"`    // for support
+	PasswordViewed bool   `json:"passwordViewed,omitempty"` // administrator only
+	PlanType       string `json:"planType"`
+	TenantID       string `json:"tenantId,omitempty"`
+	CreatedAt      string `json:"createdAt,omitempty"`
 	// EndsAt is empty until the card is delivered and its service starts.
 	EndsAt          string            `json:"endsAt"`
 	ServiceDays     int64             `json:"serviceDays"`
@@ -381,7 +391,7 @@ func exclusiveWindows(plan string, q QuotaSnapshot, now int64) ([]ExclusiveWindo
 	return out, ""
 }
 
-const exclusiveColumns = `id,email,plan_type,COALESCE(tenant_id,''),created_at,ends_at,chatgpt_account_id,chatgpt_user_id,
+var exclusiveColumns = `id,email,hide_info,CASE WHEN hide_info THEN ` + aliasSQL("exclusive_accounts.id") + ` ELSE '' END,plan_type,COALESCE(tenant_id,''),created_at,ends_at,chatgpt_account_id,chatgpt_user_id,
 generation,at_expires_at,authorized_at,needs_relogin,quota_json,quota_updated_at,quota_error,sample_id,service_days,
 checked_at,quota_due_at,quota_read_ms,verified_at,fault,fault_at,fault_count,login_note,has_inbox,` + clientLoginModeSQL + `,
 COALESCE((SELECT t.insider FROM tenants t WHERE t.id=exclusive_accounts.tenant_id),0),
@@ -397,7 +407,7 @@ func scanExclusive(row interface{ Scan(...any) error }, now int64) (ExclusiveCar
 	var created, ends, sampled, verified, faultAt int64
 	var raw string
 	var insider, signedIn bool // signedIn: on some computer of the owner, at any time
-	err := row.Scan(&a.ID, &a.Email, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
+	err := row.Scan(&a.ID, &a.Email, &a.HideInfo, &a.DisplayName, &a.PlanType, &a.TenantID, &created, &ends, &a.AccountID, &a.UserID, &a.Generation, &a.ATExpiresAt, &a.AuthorizedAt, &a.relogin, &raw, &sampled, &a.QuotaError, &a.SampleID, &a.ServiceDays,
 		&a.checkedAt, &a.dueAt, &a.readMs, &verified, &a.Fault, &faultAt, &a.faultCount, &a.LoginNote, &a.HasInbox, &a.mode, &insider, &a.computers, &a.SigninLost, &signedIn, &a.startedAt, &a.Renewed, &a.orderSeq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
@@ -546,6 +556,13 @@ func listExclusive(tx *sql.Tx, admin bool, tenantID string, now int64) ([]Exclus
 
 // forOwner drops what only the administrator may know about a card.
 func (a *ExclusiveCard) forOwner() {
+	if a.HideInfo {
+		a.Email = a.DisplayName
+		if a.QuotaError != "" {
+			a.QuotaError = "暂时无法读取额度"
+		}
+	}
+	a.DisplayName, a.PasswordViewed = "", false
 	a.CreatedAt, a.SampleID, a.LoginNote, a.ServerLogin, a.VerifiedAt = "", "", "", "", ""
 	a.CanAssign, a.CanDiscard, a.HasInbox = false, false, false
 	a.Logins = nil

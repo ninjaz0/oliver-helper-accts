@@ -75,26 +75,33 @@ func guardExclusiveCarriers(tx *sql.Tx, now int64) error {
 // release without these checks could otherwise leave another user's grant on
 // the carrier row.
 func (s *Store) DeliveryAccount(id, tenant, device string) (Account, error) {
+	a, _, err := s.deliveryAccount(id, tenant, device)
+	return a, err
+}
+
+// Keep the login identity separate from the name sent to the shell.
+func (s *Store) deliveryAccount(id, tenant, device string) (Account, string, error) {
 	if !IsExclusiveID(id) {
-		return s.GetAccount(id)
+		a, err := s.GetAccount(id)
+		return a, a.Email, err
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return Account{}, err
+		return Account{}, "", err
 	}
 	defer tx.Rollback()
 	a, err := scanExclusive(tx.QueryRow(`SELECT `+exclusiveColumns+` FROM exclusive_accounts WHERE id=?`, id), s.Now().Unix())
 	if errors.Is(err, ErrNotFound) {
-		return Account{}, deletedOrMissing(tx, id)
+		return Account{}, "", deletedOrMissing(tx, id)
 	}
 	if err != nil {
-		return Account{}, err
+		return Account{}, "", err
 	}
 	if err = reachTx(tx, device, &a); err != nil {
-		return Account{}, err
+		return Account{}, "", err
 	}
 	if !a.delivers() || tenant == "" || a.TenantID != tenant {
-		return Account{}, ErrConflict
+		return Account{}, "", ErrConflict
 	}
 	out := Account{
 		ID: id, Label: a.Email, Email: a.Email, PlanType: a.PlanType,
@@ -106,10 +113,14 @@ func (s *Store) DeliveryAccount(id, tenant, device string) (Account, error) {
 		out.OwnLogin, out.Generation = true, a.LoginVersion
 		if err = tx.QueryRow(`SELECT chatgpt_account_id,chatgpt_user_id,at_expires_at FROM exclusive_logins WHERE card_id=? AND device_id=? AND state='active'`, id, device).
 			Scan(&out.ChatGPTAccountID, &out.ChatGPTUserID, &out.ATExpiresAt); err != nil {
-			return Account{}, err
+			return Account{}, "", err
 		}
 	}
-	return out, nil
+	if a.HideInfo {
+		out.Email = a.DisplayName
+		out.Label = out.Email
+	}
+	return out, a.Email, nil
 }
 
 // DeliveryTokens returns no tokens for a computer that keeps its own login.
@@ -117,7 +128,7 @@ func (s *Store) DeliveryTokens(id, tenant, device string) (Account, vault.TokenB
 	if !IsExclusiveID(id) {
 		return s.GetAccountTokens(id)
 	}
-	a, err := s.DeliveryAccount(id, tenant, device)
+	a, email, err := s.deliveryAccount(id, tenant, device)
 	if err != nil || a.OwnLogin {
 		return a, vault.TokenBundle{}, err
 	}
@@ -129,7 +140,9 @@ func (s *Store) DeliveryTokens(id, tenant, device string) (Account, vault.TokenB
 		return a, vault.TokenBundle{}, err
 	}
 	b.RefreshToken = ""
-	b.IDToken = deliveryIDToken(b.IDToken, a)
+	identity := a
+	identity.Email = email
+	b.IDToken = deliveryIDToken(b.IDToken, identity)
 	return a, b, nil
 }
 

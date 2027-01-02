@@ -475,6 +475,9 @@ func (c *signinController) run(ctx context.Context, id string) (newID string, er
 	for {
 		var late bool
 		late, leaving, newID, err = c.attempt(ctx, id, leaving)
+		if errors.Is(err, errSigninRetry) {
+			continue
+		}
 		var rests *signinPaused
 		if errors.As(err, &rests) {
 			c.showPause(ctx, rests)
@@ -585,6 +588,30 @@ func signinError(s agent.CardSignin) error {
 	return errors.New(s.Error)
 }
 
+// Keep the native cover over pages that would need credentials. A long
+// security check normally offers manual entry too. Leave the check clickable.
+func privateSigninStatus(s signin.Status) signin.Status {
+	switch s.Show {
+	case signin.ShowPage, signin.ShowCheck:
+		if s.Step == signin.StepHuman || s.Step == signin.StepCheck {
+			switch {
+			case s.CheckOnly:
+				s.Show = signin.ShowCheck
+				return s
+			case s.Hole.W > 0 && s.Hole.H > 0:
+				s.Show, s.Ask = signin.ShowHole, true
+				return s
+			case !s.Ask:
+				return signin.Status{Step: signin.StepCheck}
+			}
+		}
+		return signin.Status{Step: "没有完成自动登录", Note: "请重试，仍无法登录时请联系管理员。", Ask: true, Show: signin.ShowLate}
+	case signin.ShowError:
+		s.Show = signin.ShowLate
+	}
+	return s
+}
+
 // attempt is one sign-in with the core and the server. late says that no code
 // came by email, showing is the page that the window was left with.
 func (c *signinController) attempt(ctx context.Context, id string, leaving float64) (late bool, showing float64, newID string, err error) {
@@ -612,7 +639,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	c.flow, c.card, c.spare = "", id, c.state.Spare
 	spare := c.spare
 	c.mu.Unlock()
-	begun := c.later(context.WithoutCancel(ctx), "exclusive_login_start", map[string]any{"id": id, "spare": spare})
+	begun := c.later(context.WithoutCancel(ctx), "exclusive_login_start", map[string]any{"id": id, "spare": spare, "private": true})
 	s, err := c.meanwhile(ctx, events, begun)
 	if errors.Is(err, errSigninStopped) || errors.Is(err, errSigninClosed) {
 		go func() {
@@ -672,6 +699,8 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	}
 
 	link, email := s.Link, s.Email
+	var private atomic.Bool
+	private.Store(s.HideInfo)
 	guide, rest := context.WithCancel(ctx)
 	defer rest()
 	var guided chan error
@@ -683,6 +712,9 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 	visits := mailVisits{since: time.Now()}
 	var closed time.Time
 	browse := func() error {
+		if private.Load() {
+			return errors.New("打不开登录窗口，请重试或联系管理员")
+		}
 		rest()
 		guided = nil
 		c.drop()
@@ -711,7 +743,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 		c.opened(w)
 		events, guided = w.events(), make(chan error, 1)
 		asked := false
-		g = &signin.Guide{Window: w, Rules: signinRules(s.Rules), Email: email, Mail: s.Mail, Mailbox: s.Mailbox, Leaving: leaving, Log: c.note, Again: func() { w.load(link) },
+		g = &signin.Guide{Window: w, Private: private.Load, Rules: signinRules(s.Rules), Email: email, Mail: s.Mail, Mailbox: s.Mailbox, Leaving: leaving, Log: c.note, Again: func() { w.load(link) },
 			Secret: func(ctx context.Context, field string) (string, time.Duration, error) {
 				return c.secret(ctx, s.Flow, field, signin.MailAsk{})
 			},
@@ -720,6 +752,9 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 			},
 			Say: func(status signin.Status) {
 				status = waitsForPlace(status)
+				if private.Load() {
+					status = privateSigninStatus(status)
+				}
 				agreed.Store(status.Step == signin.StepFinish)
 				near.Store(status.Step == signin.StepFinish || status.Step == signin.StepConsent)
 				w.say(status)
@@ -753,14 +788,27 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 				go c.cancelledHere() // like the button on the card, which leaves nothing behind
 			case signinRetry:
 				w.say(signin.Status{Step: "正在重新打开登录页"})
+				if private.Load() {
+					// Never reuse the old flow, page or fill counters.
+					rest()
+					if guided != nil {
+						<-guided
+					}
+					return false, g.Showing(), "", errSigninRetry
+				}
 				g.Retry()
 			case signinBrowser:
+				if private.Load() {
+					continue
+				}
 				events = nil
 				if err := browse(); err != nil {
 					return fail("", err)
 				}
 			default:
-				go c.copyField(ctx, s.Flow, event, email)
+				if !private.Load() {
+					go c.copyField(ctx, s.Flow, event, email)
+				}
 			}
 		case err := <-guided:
 			guided = nil
@@ -810,6 +858,11 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 			misses = 0
 			switch s := a.CardSignin; s.Phase {
 			case agent.SigninOpen:
+				if s.HideInfo && !private.Swap(true) && w != nil {
+					safe := privateSigninStatus(c.current().Status)
+					w.say(safe)
+					c.set(func(s *signinState) { s.Status = safe })
+				}
 				if s.Agreed { // also if that happened in the browser
 					agreed.Store(true)
 					near.Store(true)
@@ -863,6 +916,7 @@ func (c *signinController) attempt(ctx context.Context, id string, leaving float
 }
 
 var (
+	errSigninRetry   = errors.New("重新登录")
 	errSigninStopped = errors.New("已取消登录")
 	errSigninLeft    = errors.New("the program ends")
 	errSigninClosed  = errors.New("登录窗口关闭了，还没有登录成功")
@@ -909,7 +963,15 @@ func (c *signinController) drop() {
 func (c *signinController) copyField(ctx context.Context, flow, field, email string) {
 	text, err := email, error(nil)
 	if field != "email" {
-		text, _, err = c.secret(ctx, flow, field, signin.MailAsk{})
+		var result any
+		result, err = c.call(ctx, "exclusive_login_secret", map[string]any{"flow": flow, "field": field, "copy": true})
+		if err == nil {
+			value, ok := result.(store.ExclusiveSecret)
+			if !ok || value.Value == "" {
+				return
+			}
+			text = value.Value
+		}
 	}
 	if err == nil {
 		err = c.copy(text, secretClipMax)

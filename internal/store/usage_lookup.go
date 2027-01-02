@@ -88,7 +88,7 @@ func (s *Store) LookupUsageDisplayNames(tenantIDs, accountIDs, deviceIDs []strin
 	}
 	ids := uniqueNonEmpty(accountIDs)
 	err := forEachChunk(ids, func(chunk []string) error {
-		rows, err := s.db.Query(`SELECT a.id, coalesce(x.email,a.label), coalesce(x.email,a.email), coalesce(x.plan_type,a.plan_type),a.deleted_at<>0 FROM accounts a LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id WHERE a.id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
+		rows, err := s.db.Query(`SELECT a.id,CASE WHEN x.hide_info THEN `+aliasSQL("x.id")+` ELSE '' END, coalesce(x.email,a.label), coalesce(x.email,a.email), coalesce(x.plan_type,a.plan_type),a.deleted_at<>0 FROM accounts a LEFT JOIN exclusive_accounts x ON x.id=a.exclusive_id WHERE a.id IN (`+placeholders(len(chunk))+`)`, stringArgs(chunk)...)
 		if err != nil {
 			return err
 		}
@@ -96,10 +96,14 @@ func (s *Store) LookupUsageDisplayNames(tenantIDs, accountIDs, deviceIDs []strin
 		for rows.Next() {
 			var a UsageAccountDisplay
 			var email string
-			if err := rows.Scan(&a.ID, &a.Label, &email, &a.PlanType, &a.Deleted); err != nil {
+			var alias string
+			if err := rows.Scan(&a.ID, &alias, &a.Label, &email, &a.PlanType, &a.Deleted); err != nil {
 				return err
 			}
 			a.TenantName = TenantAccountName(email)
+			if alias != "" {
+				a.TenantName = alias
+			}
 			if a.Deleted {
 				a.Label = ""
 				if email != "" {

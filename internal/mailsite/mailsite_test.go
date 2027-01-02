@@ -50,7 +50,7 @@ type screen struct {
 
 func newScreen(t *testing.T) *screen {
 	w := &screen{t: t, now: time.Unix(1000, 0), origin: "https://codes.example.test"}
-	w.page = Page{Fields: []string{"email", "password", "secret"}, Empty: []string{"email", "password", "secret"}, Submit: true}
+	w.page = Page{State: "complete", Fields: []string{"email", "password", "secret"}, Empty: []string{"email", "password", "secret"}, Submit: true}
 	w.v = &Visitor{Window: w, Job: Job{Site: rules, Email: "a@example.test", Password: "test-pass", Secret: "test-key"}, Until: w.now.Add(10 * time.Minute),
 		clock: func() time.Time { return w.now }, Say: func(s signin.Status) { w.shows = append(w.shows, s) }}
 	w.v.begin()
@@ -273,7 +273,8 @@ func TestVisitInARealBrowser(t *testing.T) {
 		t.Skip("slow")
 	}
 	c := browser.Start(t)
-	for _, self := range []bool{true, false} {
+	for _, mode := range []string{"automatic", "click", "hidden"} {
+		self, hidden := mode == "automatic", mode == "hidden"
 		var sent []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
@@ -290,9 +291,15 @@ func TestVisitInARealBrowser(t *testing.T) {
 		site.URL = srv.URL + "/"
 		tab := c.Open(t, site.URL)
 		var holes []signin.Rect
-		v := &Visitor{Window: tab, Job: Job{Site: site, Email: "a@example.test", Password: "test-pass", Secret: "test-key"}, Until: time.Now().Add(time.Minute), Say: func(s signin.Status) {
+		v := &Visitor{Window: tab, Job: Job{Site: site, HideInfo: hidden, Email: "a@example.test", Password: "test-pass", Secret: "test-key"}, Until: time.Now().Add(time.Minute), Say: func(s signin.Status) {
 			if s.Show == signin.ShowHole {
 				holes = append(holes, s.Hole)
+				if hidden {
+					result, _, err := tab.Eval(t.Context(), `String(['email','password','secret'].every(id=>!document.getElementById(id).value))`)
+					if err != nil || result != "true" {
+						t.Fatal("non-empty form during verification", err)
+					}
+				}
 				// The practice button, as the person in front of the window.
 				_, _, _ = tab.Eval(t.Context(), `document.getElementById("fake").click(), ""`)
 			}
@@ -303,8 +310,173 @@ func TestVisitInARealBrowser(t *testing.T) {
 		if err != nil || code != "482913" || len(sent) != 1 || sent[0] != "a@example.test test-pass test-key practice" {
 			t.Fatal(self, code, err, sent)
 		}
+		if hidden {
+			result, _, err := tab.Eval(t.Context(), `getComputedStyle(document.documentElement).opacity`)
+			if err != nil || result != "0" {
+				t.Fatal("filled document is visible", err)
+			}
+		}
 		if self && len(holes) != 0 || !self && (len(holes) == 0 || holes[0].W != 300 || holes[0].H != 65) {
 			t.Fatal(self, holes)
 		}
+	}
+}
+
+func TestHiddenVisit(t *testing.T) {
+	open := func(t *testing.T) *screen {
+		t.Helper()
+		w := newScreen(t)
+		w.v.Job.HideInfo = true
+		w.v.Job.Site = Site{URL: rules.URL, Line: "#line", Submit: "#go", Code: "#mail"}
+		w.page = Page{State: "complete", Submit: true, Fields: []string{"line"}, Empty: []string{"line"},
+			Check: &Check{Hole: signin.Rect{X: 30, Y: 80, W: 300, H: 65}, Whole: true}}
+		if _, err := w.pass(8 * time.Second); err != nil || len(w.acts) != 0 || w.shown().Show != signin.ShowHole {
+			t.Fatal("check should be clickable before filling", err)
+		}
+		return w
+	}
+	for name, change := range map[string]func(*screen){
+		"timeout":  func(*screen) {},
+		"resize":   func(w *screen) { w.page.Check.Whole = false },
+		"moved":    func(w *screen) { w.page.Check.Hole.Y++ },
+		"changed":  func(w *screen) { w.page = Page{} },
+		"failed":   func(w *screen) { w.page.Other = true },
+		"redirect": func(w *screen) { w.origin = "https://elsewhere.example" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := open(t)
+			change(w)
+			if _, err := w.pass(90 * time.Second); err == nil || len(w.acts) != 0 || w.shown().Show != signin.ShowCover {
+				t.Fatal("did not end safely", err)
+			}
+		})
+	}
+	w := open(t)
+	w.page.Check = nil
+	w.pass(2 * time.Second)
+	if len(w.acts) != 2 || w.acts[1] != "click submit" || w.shown().Show != signin.ShowCover {
+		t.Fatal("check was removed on success")
+	}
+	for _, again := range []bool{false, true} {
+		w := open(t)
+		w.page.Check.Passed = true
+		w.pass(lookEvery)
+		if len(w.acts) != 0 || w.shown().Show != signin.ShowCover {
+			t.Fatal("expected cover before first fill")
+		}
+		w.pass(time.Second)
+		if !slices.Equal(w.acts, []string{"fill line a@example.test----test-pass----test-key", "click submit"}) {
+			t.Fatal("did not submit")
+		}
+		w.page.Check.Passed = false
+		if !again {
+			w.page.Text = "482913"
+		}
+		code, err := w.pass(time.Minute)
+		if again && !errors.Is(err, errOther) || !again && (code != "482913" || err != nil) {
+			t.Fatal("unexpected result", err)
+		}
+		for _, s := range w.shows[2:] {
+			if s.Show != signin.ShowCover {
+				t.Fatal("reopened the page after filling")
+			}
+		}
+	}
+}
+
+func TestHiddenVisitChangedFormInBrowser(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	c := browser.Start(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `<!doctype html><textarea id="line"></textarea>
+<div style="position:fixed;left:0;top:0;width:300px;height:65px"><input type="hidden" name="cf-turnstile-response"></div>
+<button id="go">submit</button>`)
+	}))
+	defer srv.Close()
+	tab := c.Open(t, srv.URL+"/")
+	v := &Visitor{Window: tab, Job: Job{HideInfo: true, Site: Site{URL: srv.URL, Line: "#line", Submit: "#go"}}, Say: func(s signin.Status) {
+		if s.Show != signin.ShowCover {
+			t.Fatal("opened on top of an input")
+		}
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	if _, err := v.Run(ctx); !errors.Is(err, errOther) {
+		t.Fatal("overlapping input", err)
+	}
+}
+
+func TestHiddenSlowFlexibleCheck(t *testing.T) {
+	w := newScreen(t)
+	w.v.Job.HideInfo = true
+	w.page.Submit = false
+	if _, err := w.pass(12 * time.Second); err != nil || len(w.acts) > 0 {
+		t.Fatal("filled before site ready", err)
+	}
+	box := signin.Rect{X: 25, Y: 176, W: 455, H: 65}
+	w.page.Check = &Check{Hole: box, Whole: true}
+	if _, err := w.pass(7 * time.Second); err != nil || w.shown().Hole != box || len(w.acts) > 0 {
+		t.Fatal("flexible check unavailable", err)
+	}
+	w.page.Check = nil
+	if _, err := w.pass(7 * time.Second); err != nil || len(w.acts) > 0 || w.shown().Show != signin.ShowCover {
+		t.Fatal("did not wait for submit", err)
+	}
+	w.page.Submit = true
+	w.pass(3 * time.Second)
+	if len(w.acts) != 4 || w.shown().Show != signin.ShowCover {
+		t.Fatal("form not submitted under cover")
+	}
+}
+
+func TestHiddenWaitsForWebsiteReadiness(t *testing.T) {
+	w := newScreen(t)
+	w.v.Job.HideInfo = true
+	w.page.Submit = false
+	w.origin = ""
+	wait := func() {
+		t.Helper()
+		if _, err := w.pass(25 * time.Second); err != nil || len(w.acts) != 0 || w.shown().Show != signin.ShowCover {
+			t.Fatal("loading website", err)
+		}
+	}
+	wait()
+	w.origin = rules.origin()
+	w.page.Check = &Check{}
+	wait()
+	w.page.Check = nil
+	wait()
+	w.page.Submit = true
+	w.pass(3 * time.Second)
+	if len(w.acts) != 4 || w.acts[3] != "click submit" {
+		t.Fatal("did not continue after loading")
+	}
+}
+
+// The HTML already has an enabled submit button. Only the deferred script
+// knows that a check must be completed before the form can be submitted.
+func TestHiddenWaitsForDeferredScript(t *testing.T) {
+	for _, delay := range []time.Duration{600 * time.Millisecond, 3 * time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			w := newScreen(t)
+			w.v.Job.HideInfo = true
+			w.page.State = "interactive"
+			if _, err := w.pass(delay); err != nil || len(w.acts) != 0 {
+				t.Fatal("filled before script loaded", err)
+			}
+			w.page.State = "complete"
+			w.page.Submit = false
+			w.page.Check = &Check{Hole: signin.Rect{X: 40, Y: 160, W: 455, H: 65}, Whole: true}
+			if _, err := w.pass(8 * time.Second); err != nil || w.shown().Show != signin.ShowHole || len(w.acts) != 0 {
+				t.Fatal("check unavailable", err)
+			}
+			w.page.Check.Passed, w.page.Submit = true, true
+			w.pass(4 * time.Second)
+			if w.shown().Show != signin.ShowCover || len(w.acts) != 4 || w.acts[3] != "click submit" {
+				t.Fatal("did not submit under cover")
+			}
+		})
 	}
 }

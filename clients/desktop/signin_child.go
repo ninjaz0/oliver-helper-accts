@@ -36,9 +36,16 @@ type signinChild struct {
 // sent twice: it could fill in or press something a second time.
 const signinAsk = 500 * time.Millisecond
 
-// onlyLooks reads the order that page.js gets. Quotes inside of values are
-// escaped there, so no password can look like it.
-func onlyLooks(script string) bool { return strings.Contains(script, `{"do":"look"`) }
+// Both scripts end in a call with a JSON object. Read the outer command,
+// regardless of field order. Quotes inside string values are escaped.
+func onlyLooks(script string) bool {
+	i := strings.LastIndex(script, `({"`)
+	if i < 0 || !strings.HasSuffix(script, ")") {
+		return false
+	}
+	var cmd struct{ Do string }
+	return json.Unmarshal([]byte(script[i+1:len(script)-1]), &cmd) == nil && cmd.Do == "look"
+}
 
 // signinMessage is one line between the two processes, in either direction.
 type signinMessage struct {

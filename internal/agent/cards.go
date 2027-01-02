@@ -50,7 +50,7 @@ const (
 func announce(r *http.Request) {
 	// ip-pause: while this computer is paused for its address, it leaves its own
 	// logins alone and keeps them.
-	can := "ip-pause"
+	can := "ip-pause,hidden-info"
 	if signsInHere {
 		can = "client-login," + can
 	}
